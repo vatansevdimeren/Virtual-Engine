@@ -22,6 +22,9 @@ struct AgentSystemSpec {
     u64 writes_mask = 0;
     std::vector<std::string> after;
     std::vector<std::string> owned_files;
+    bool has_invalid_phase = false;
+    std::string invalid_phase_detail;
+    std::vector<std::string> invalid_components;
 };
 
 enum class HazardKind : u8 {
@@ -30,7 +33,12 @@ enum class HazardKind : u8 {
     DependencyCycle,
     UnknownDependency,
     FileOwnershipCollision,
-    DuplicateSystem
+    DuplicateSystem,
+    CrossPhaseDependency,
+    InvalidPhase,
+    InvalidComponent,
+    MissingOwnedFile,
+    InvalidOwnedFilePath
 };
 
 const char* hazard_kind_name(HazardKind kind) noexcept;
@@ -53,15 +61,25 @@ struct ConflictReport {
     std::string to_json() const;
 };
 
-// Analyzes a list of agent system specifications for duplicate names, file
-// ownership collisions, unknown dependencies, dependency cycles, and
-// unordered WriteWrite / ReadWrite hazards within the same phase.
+// Analyzes a list of agent system specifications for duplicate names, invalid
+// phases/components, invalid or colliding owned file paths, unknown or
+// cross-phase dependencies, dependency cycles, and unordered WriteWrite /
+// ReadWrite hazards within the same phase.
 ConflictReport analyze_systems(const std::vector<AgentSystemSpec>& systems);
 
 // Converts C-ABI manifests and runs analyze_systems().
 ConflictReport analyze_manifests(const GeaiSystemManifest* manifests, u32 count);
 
-// Loads all `*.manifest.json` files from `dir_path` using geai::json::parse().
+// Verifies that every owned_files entry is a safe relative path and exists on
+// disk under `repo_root`. Appends InvalidOwnedFilePath or MissingOwnedFile
+// hazards to `report` and updates `report.ok`.
+// Returns true if all owned files are valid and exist on disk.
+bool verify_owned_files_exist(const std::vector<AgentSystemSpec>& systems,
+                              const std::string& repo_root,
+                              ConflictReport& report);
+
+// Recursively loads all `*.manifest.json` files from `dir_path` using
+// geai::json::parse().
 bool load_manifest_directory(const std::string& dir_path,
                              std::vector<AgentSystemSpec>& out_systems,
                              std::string& out_error);

@@ -1,0 +1,136 @@
+// ============================================================================
+// Neon Crypt — System: combat (phase: post_physics)
+// Owned by: agent-combat
+// Reads:  transform, collider, tag, health, ai
+// Writes: health, audio
+// ============================================================================
+
+#include "../neon_crypt_state.hpp"
+
+namespace neon_crypt {
+
+int nc_tick_combat(GeaiHostContext* ctx) {
+    NeonCryptState* s = ensure_state(ctx);
+    if (!s || s->game_over != 0u) return s ? 0 : -1;
+
+    const float bolt_damage = 16.0f + static_cast<float>(s->upgrade_level - 1u) * 3.0f;
+
+    // Player bolts vs Boss & Minions
+    for (uint32_t i = 0u; i < kMaxPlayerBolts; ++i) {
+        PlayerBolt& b = s->bolts[i];
+        if (!b.active) continue;
+
+        if (circles_overlap(b.x, b.y, kBoltRadius, s->boss_x, s->boss_y, kBossRadius)) {
+            b.active = 0u;
+            s->boss_hp -= bolt_damage;
+            s->boss_hurt_flash = 0.12f;
+            ++s->hits_landed;
+            s->score += 25u;
+            add_screen_shake(s, 0.08f);
+            emit_sfx(ctx, GEAI_SFX_HIT, 0.35f, 1.0f + rng_range(s, -0.06f, 0.10f));
+            spawn_particle_burst(s, b.x, b.y, 10u, 1.8f, 6.2f, 0.15f,
+                                 0.95f, 0.28f, 0.98f, 0.18f, 0.42f);
+
+            if ((s->hits_landed % 4u) == 0u) {
+                spawn_relic(s,
+                            s->boss_x + rng_range(s, -3.0f, 1.5f),
+                            s->boss_y + rng_range(s, -2.5f, 2.5f),
+                            (s->hits_landed % 8u) == 0u ? 1u : 0u);
+            }
+
+            if (s->boss_hp <= 0.0f) {
+                ++s->boss_defeats;
+                ++s->wave;
+                s->score += 500u * s->wave;
+                s->boss_max_hp = 360.0f + static_cast<float>(s->wave - 1u) * 140.0f;
+                s->boss_hp = s->boss_max_hp;
+                s->boss_banner_timer = 2.6f;
+                s->boss_pattern = 0u;
+                s->boss_orb_timer = 0.65f;
+
+                add_screen_shake(s, 0.92f);
+                emit_sfx(ctx, GEAI_SFX_EXPLOSION, 0.90f, 0.85f);
+                emit_sfx(ctx, GEAI_SFX_BOSS_ROAR, 0.85f, 0.95f);
+
+                // Clear active boss orbs for clean wave transition breathing room
+                for (uint32_t oi = 0u; oi < kMaxBossOrbs; ++oi) {
+                    s->orbs[oi].active = 0u;
+                }
+
+                // Explosion + generous relic fountain
+                spawn_particle_burst(s, s->boss_x, s->boss_y, 32u, 2.0f, 9.5f, 0.24f,
+                                     1.0f, 0.35f, 0.95f, 0.35f, 0.85f);
+                for (uint32_t ri = 0u; ri < 5u; ++ri) {
+                    const float ra = static_cast<float>(ri) * (kTwoPi / 5.0f);
+                    spawn_relic(s,
+                                s->boss_x + std::cos(ra) * 1.9f,
+                                s->boss_y + std::sin(ra) * 1.9f,
+                                (ri % 2u) == 0u ? 0u : 1u);
+                }
+            }
+            continue;
+        }
+
+        for (uint32_t m_idx = 0u; m_idx < kMaxMinions; ++m_idx) {
+            Minion& m = s->minions[m_idx];
+            if (!m.active) continue;
+            if (circles_overlap(b.x, b.y, kBoltRadius, m.x, m.y, kMinionRadius)) {
+                b.active = 0u;
+                m.hp -= (bolt_damage + 2.0f);
+                m.hurt_flash = 0.12f;
+                ++s->hits_landed;
+                s->score += 15u;
+                spawn_particle_burst(s, m.x, m.y, 8u, 1.5f, 5.2f, 0.14f,
+                                     0.35f, 0.98f, 0.65f, 0.15f, 0.36f);
+                if (m.hp <= 0.0f) {
+                    m.active = 0u;
+                    ++s->kills;
+                    s->score += 120u;
+                    add_screen_shake(s, 0.16f);
+                    emit_sfx(ctx, GEAI_SFX_EXPLOSION, 0.45f, 1.15f + rng_range(s, -0.05f, 0.10f));
+                    spawn_relic(s, m.x, m.y, (s->kills % 2u) == 0u ? 1u : 0u);
+                    spawn_particle_burst(s, m.x, m.y, 16u, 2.0f, 7.0f, 0.18f,
+                                         1.0f, 0.82f, 0.25f, 0.25f, 0.55f);
+                } else {
+                    emit_sfx(ctx, GEAI_SFX_HIT, 0.28f, 1.18f);
+                }
+                break;
+            }
+        }
+    }
+
+    // Boss orbs vs Player (dash grants brief i-frames)
+    if (s->dash_timer <= 0.0f) {
+        for (uint32_t i = 0u; i < kMaxBossOrbs; ++i) {
+            BossOrb& o = s->orbs[i];
+            if (!o.active) continue;
+            if (circles_overlap(o.x, o.y, kOrbRadius, s->player_x, s->player_y, kPlayerRadius)) {
+                o.active = 0u;
+                s->player_hp -= 10.0f;
+                s->player_hurt_flash = 0.20f;
+                add_screen_shake(s, 0.48f);
+                emit_sfx(ctx, GEAI_SFX_HIT, 0.72f, 0.72f);
+                spawn_particle_burst(s, s->player_x, s->player_y, 12u, 1.8f, 5.8f, 0.15f,
+                                     1.0f, 0.22f, 0.32f, 0.18f, 0.42f);
+
+                if (s->player_hp <= 0.0f) {
+                    s->player_hp = 0.0f;
+                    s->game_over = 1u;
+                    s->game_over_ticks = 0u;
+                    add_screen_shake(s, 1.0f);
+                    emit_sfx(ctx, GEAI_SFX_GAME_OVER, 0.95f, 1.0f);
+                    for (uint32_t oi = 0u; oi < kMaxBossOrbs; ++oi) {
+                        s->orbs[oi].active = 0u;
+                    }
+                    spawn_particle_burst(s, s->player_x, s->player_y, 28u, 2.0f, 8.0f, 0.22f,
+                                         0.25f, 0.95f, 1.0f, 0.35f, 0.75f);
+                    break;
+                }
+            }
+        }
+    }
+
+    return 0;
+}
+
+} // namespace neon_crypt

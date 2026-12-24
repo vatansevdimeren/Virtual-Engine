@@ -180,7 +180,7 @@ endif()
 
 if(GEAI_BUILD_CLI AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/main_agent.cpp")
     add_executable(geai_agent "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/main_agent.cpp")
-    target_link_libraries(geai_agent PRIVATE geai_core geai_module geai_gpu geai_build_options)
+    target_link_libraries(geai_agent PRIVATE geai_core geai_platform geai_module geai_gpu geai_build_options)
     if(WIN32)
         target_link_libraries(geai_agent PRIVATE user32 gdi32)
     endif()
@@ -280,7 +280,7 @@ if(GEAI_BUILD_TESTS)
 
     if(TARGET geai_agent)
         add_test(NAME agent_verify_neon_crypt_conflicts
-            COMMAND geai_agent verify-conflicts "${CMAKE_CURRENT_SOURCE_DIR}/games/neon_crypt/manifests")
+            COMMAND geai_agent verify-conflicts "${CMAKE_CURRENT_SOURCE_DIR}/games/neon_crypt/manifests" --check-files --repo-root "${CMAKE_CURRENT_SOURCE_DIR}")
         add_test(NAME agent_render_3d_demo
             COMMAND geai_agent render-3d-demo --out agent_demo_3d.png)
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/games/neon_crypt/shaders/neon_crypt.hlsl")
@@ -289,7 +289,7 @@ if(GEAI_BUILD_TESTS)
         endif()
         if(TARGET neon_crypt)
             add_test(NAME agent_run_neon_crypt
-                COMMAND geai_agent module-run $<TARGET_FILE:neon_crypt> --ticks 180 --frames 4 --debug --out agent_neon_crypt_strip.png)
+                COMMAND geai_agent module-run $<TARGET_FILE:neon_crypt> --ticks 180 --frames 4 --debug --shader "${CMAKE_CURRENT_SOURCE_DIR}/games/neon_crypt/shaders/neon_crypt.hlsl" --verify-determinism --profile --out agent_neon_crypt_strip.png)
         endif()
     endif()
 

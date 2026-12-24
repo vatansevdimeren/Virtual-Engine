@@ -22,6 +22,12 @@ bool has_hazard(const ConflictReport& r, HazardKind kind) {
                        [kind](const auto& h) { return h.kind == kind; });
 }
 
+size_t count_hazard(const ConflictReport& r, HazardKind kind) {
+    return static_cast<size_t>(std::count_if(
+        r.hazards.begin(), r.hazards.end(),
+        [kind](const auto& h) { return h.kind == kind; }));
+}
+
 void test_clean_20_agent_schedule() {
     std::vector<AgentSystemSpec> specs;
     specs.reserve(20);
@@ -140,14 +146,14 @@ void test_cycles_duplicates_unknown_deps_and_file_collisions() {
         CHECK(has_hazard(r, HazardKind::DependencyCycle));
     }
 
-    // Self-cycle detection
+    // Self-cycle detection: MUST be reported exactly ONCE (no duplicate).
     {
         std::vector<AgentSystemSpec> specs = {
             {"solo", "agent_1", GEAI_PHASE_SIMULATION, 0, 0, {"solo"}, {}},
         };
         const ConflictReport r = geai::conflict::analyze_systems(specs);
         CHECK(!r.ok);
-        CHECK(has_hazard(r, HazardKind::DependencyCycle));
+        CHECK(count_hazard(r, HazardKind::DependencyCycle) == 1u);
     }
 
     // Unknown dependency
@@ -158,6 +164,17 @@ void test_cycles_duplicates_unknown_deps_and_file_collisions() {
         const ConflictReport r = geai::conflict::analyze_systems(specs);
         CHECK(!r.ok);
         CHECK(has_hazard(r, HazardKind::UnknownDependency));
+    }
+
+    // Cross-phase backwards dependency (earlier phase depending on later phase)
+    {
+        std::vector<AgentSystemSpec> specs = {
+            {"early", "agent_1", GEAI_PHASE_INPUT, 0, 0, {"late"}, {}},
+            {"late",  "agent_2", GEAI_PHASE_RENDER, 0, 0, {}, {}},
+        };
+        const ConflictReport r = geai::conflict::analyze_systems(specs);
+        CHECK(!r.ok);
+        CHECK(has_hazard(r, HazardKind::CrossPhaseDependency));
     }
 
     // Duplicate system
@@ -181,6 +198,38 @@ void test_cycles_duplicates_unknown_deps_and_file_collisions() {
         CHECK(!r.ok);
         CHECK(has_hazard(r, HazardKind::FileOwnershipCollision));
     }
+
+    // Path traversal normalization collision: games/a/../b/foo.cpp == games/b/foo.cpp
+    {
+        std::vector<AgentSystemSpec> specs = {
+            {"a", "agent_1", GEAI_PHASE_INPUT, 0, 0, {}, {"games/a/../b/foo.cpp"}},
+            {"b", "agent_2", GEAI_PHASE_UI, 0, 0, {}, {"games/b/foo.cpp"}},
+        };
+        const ConflictReport r = geai::conflict::analyze_systems(specs);
+        CHECK(!r.ok);
+        CHECK(has_hazard(r, HazardKind::FileOwnershipCollision));
+    }
+
+    // Path traversal escape & absolute path rejection
+    {
+        std::vector<AgentSystemSpec> specs = {
+            {"esc", "agent_1", GEAI_PHASE_INPUT, 0, 0, {}, {"../escape.cpp", "/etc/passwd", "C:\\Windows\\System32\\cmd.exe"}},
+        };
+        const ConflictReport r = geai::conflict::analyze_systems(specs);
+        CHECK(!r.ok);
+        CHECK(count_hazard(r, HazardKind::InvalidOwnedFilePath) == 3u);
+    }
+
+    // Out-of-range phase enum
+    {
+        AgentSystemSpec bad;
+        bad.name = "bad_phase";
+        bad.owner_agent = "agent_bp";
+        bad.phase = static_cast<GeaiSystemPhase>(99);
+        const ConflictReport r = geai::conflict::analyze_systems({bad});
+        CHECK(!r.ok);
+        CHECK(has_hazard(r, HazardKind::InvalidPhase));
+    }
 }
 
 void test_analyze_manifests_c_abi() {
@@ -193,6 +242,7 @@ void test_analyze_manifests_c_abi() {
             GEAI_COMP_TRANSFORM,
             nullptr,
             "src/phys.cpp, src/phys.hpp",
+            nullptr,
         },
         {
             "collision_resolve",
@@ -202,6 +252,7 @@ void test_analyze_manifests_c_abi() {
             GEAI_COMP_TRANSFORM,
             "physics_step",
             "src/col.cpp",
+            nullptr,
         },
     };
 
@@ -212,12 +263,12 @@ void test_analyze_manifests_c_abi() {
     CHECK(r.execution_order[1] == "collision_resolve");
 }
 
-void test_load_manifest_directory() {
+void test_load_manifest_directory_and_strict_validation() {
     const std::filesystem::path tmp_dir =
-        std::filesystem::temp_directory_path() / "geai_test_manifests_v2";
+        std::filesystem::temp_directory_path() / "geai_test_manifests_v3";
     std::error_code ec;
     std::filesystem::remove_all(tmp_dir, ec);
-    std::filesystem::create_directories(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir / "nested", ec);
     CHECK(!ec);
 
     {
@@ -232,7 +283,8 @@ void test_load_manifest_directory() {
         })";
     }
     {
-        std::ofstream f(tmp_dir / "b.manifest.json");
+        // Put in nested subdirectory to verify recursive_directory_iterator.
+        std::ofstream f(tmp_dir / "nested" / "b.manifest.json");
         f << R"({
             "systems": [
                 {
@@ -259,21 +311,63 @@ void test_load_manifest_directory() {
     CHECK(err.empty());
     CHECK(loaded.size() == 2u);
 
-    const ConflictReport r = geai::conflict::analyze_systems(loaded);
+    ConflictReport r = geai::conflict::analyze_systems(loaded);
     CHECK(r.ok);
     CHECK(r.execution_order.size() == 2u);
     CHECK(r.execution_order[0] == "input_sys");
     CHECK(r.execution_order[1] == "phys_sys");
 
+    // Verify missing owned files check catches both missing files.
+    const bool exists_ok = geai::conflict::verify_owned_files_exist(loaded, tmp_dir.string(), r);
+    CHECK(!exists_ok);
+    CHECK(!r.ok);
+    CHECK(count_hazard(r, HazardKind::MissingOwnedFile) == 2u);
+
+    // Create the owned files and confirm verify_owned_files_exist succeeds.
+    std::filesystem::create_directories(tmp_dir / "src", ec);
+    {
+        std::ofstream f1(tmp_dir / "src" / "input.cpp");
+        f1 << "// input\n";
+        std::ofstream f2(tmp_dir / "src" / "phys.cpp");
+        f2 << "// phys\n";
+    }
+    ConflictReport r_clean = geai::conflict::analyze_systems(loaded);
+    CHECK(geai::conflict::verify_owned_files_exist(loaded, tmp_dir.string(), r_clean));
+    CHECK(r_clean.ok);
+
+    // Test strict unknown component and invalid phase reporting via JSON.
+    const std::filesystem::path bad_dir =
+        std::filesystem::temp_directory_path() / "geai_test_manifests_v3_bad";
+    std::filesystem::remove_all(bad_dir, ec);
+    std::filesystem::create_directories(bad_dir, ec);
+    {
+        std::ofstream f(bad_dir / "bad.manifest.json");
+        f << R"({
+            "name": "bad_sys",
+            "owner_agent": "agent_bad",
+            "phase": "NOT_A_PHASE",
+            "reads": ["velocity", "telepathy"],
+            "writes": ["warp_drive"]
+        })";
+    }
+    std::vector<AgentSystemSpec> bad_loaded;
+    CHECK(geai::conflict::load_manifest_directory(bad_dir.string(), bad_loaded, err));
+    const ConflictReport bad_report = geai::conflict::analyze_systems(bad_loaded);
+    CHECK(!bad_report.ok);
+    CHECK(has_hazard(bad_report, HazardKind::InvalidPhase));
+    CHECK(count_hazard(bad_report, HazardKind::InvalidComponent) == 2u);
+
     std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::remove_all(bad_dir, ec);
 }
 
-void test_module_host_errors() {
+void test_module_host_and_orchestrator() {
     geai::module::ModuleHost host;
     CHECK(!host.is_loaded());
     CHECK(host.exports() == nullptr);
     CHECK(host.reload_count() == 0u);
     CHECK(host.manifests().empty());
+    CHECK(host.shadow_path().empty());
 
     std::string err;
     CHECK(!host.load("", err));
@@ -288,6 +382,30 @@ void test_module_host_errors() {
     CHECK(err.empty());
     host.unload(nullptr);
     CHECK(!host.is_loaded());
+
+    // MultiModuleOrchestrator empty schedule lifecycle.
+    geai::module::MultiModuleOrchestrator orch;
+    CHECK(orch.module_count() == 0u);
+    CHECK(orch.finalize_schedule(err));
+    CHECK(err.empty());
+    CHECK(orch.schedule_report().ok);
+    CHECK(orch.schedule().empty());
+
+    GeaiHostContext ctx{};
+    ctx.api_version = GEAI_MODULE_API_VERSION;
+    ctx.dt = 1.0f / 60.0f;
+    CHECK(orch.init_all(ctx) == 0);
+    CHECK(orch.tick_all(ctx) == 0);
+    CHECK(orch.check_and_reload_all(ctx, err) == 0u);
+    CHECK(err.empty());
+    (void)orch.combined_state_hash(ctx);
+    orch.unload_all(&ctx);
+    CHECK(orch.module_count() == 0u);
+
+    // Confirm load_module rejects invalid path cleanly.
+    CHECK(!orch.load_module("nonexistent_module_12345.dll", 1024u, err));
+    CHECK(!err.empty());
+    CHECK(orch.module_count() == 0u);
 }
 
 }  // namespace
@@ -297,7 +415,7 @@ int main() {
     test_write_write_and_read_write_hazards();
     test_cycles_duplicates_unknown_deps_and_file_collisions();
     test_analyze_manifests_c_abi();
-    test_load_manifest_directory();
-    test_module_host_errors();
+    test_load_manifest_directory_and_strict_validation();
+    test_module_host_and_orchestrator();
     return test::finish("test_module_v2");
 }

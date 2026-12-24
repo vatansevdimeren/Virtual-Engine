@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <queue>
@@ -56,32 +57,75 @@ std::vector<std::string> split_csv(const char* csv) {
     return out;
 }
 
-std::string normalize_path_key(std::string_view path) {
-    std::string out;
-    out.reserve(path.size());
-    bool prev_slash = false;
-    for (unsigned char ch : path) {
-        char c = static_cast<char>(std::tolower(ch));
-        if (c == '\\') {
-            c = '/';
-        }
-        if (c == '/') {
-            if (prev_slash) {
-                continue;
+bool is_valid_phase_value(GeaiSystemPhase p) noexcept {
+    const i32 v = static_cast<i32>(p);
+    return v >= static_cast<i32>(GEAI_PHASE_INPUT) && v <= static_cast<i32>(GEAI_PHASE_UI);
+}
+
+// Normalizes a relative path by collapsing `.` and `..` segments and converting
+// backslashes to forward slashes. Rejects absolute paths (POSIX `/...`, UNC
+// `\\...`, Windows drive `C:...`) and escaping `..` traversal.
+// Returns true on success with `out_normalized` set (lowercased ASCII).
+// If the trimmed input is empty, returns true with `out_normalized` empty.
+bool normalize_relative_path(std::string_view raw_path, std::string& out_normalized, std::string& out_reason) {
+    out_normalized.clear();
+    out_reason.clear();
+
+    const std::string cleaned = trim(raw_path);
+    if (cleaned.empty()) {
+        return true;
+    }
+
+    std::string slash_path;
+    slash_path.reserve(cleaned.size());
+    for (unsigned char ch : cleaned) {
+        slash_path.push_back(ch == '\\' ? '/' : static_cast<char>(ch));
+    }
+
+    if (slash_path[0] == '/') {
+        out_reason = "Absolute or UNC paths are not permitted";
+        return false;
+    }
+
+    if (slash_path.size() >= 2 &&
+        std::isalpha(static_cast<unsigned char>(slash_path[0])) &&
+        slash_path[1] == ':') {
+        out_reason = "Drive-qualified absolute paths are not permitted";
+        return false;
+    }
+
+    std::vector<std::string> segments;
+    usize pos = 0;
+    while (pos < slash_path.size()) {
+        const usize next = slash_path.find('/', pos);
+        const std::string_view seg =
+            (next == std::string::npos)
+                ? std::string_view(slash_path).substr(pos)
+                : std::string_view(slash_path).substr(pos, next - pos);
+        if (!seg.empty() && seg != ".") {
+            if (seg == "..") {
+                if (segments.empty()) {
+                    out_reason = "Path escapes repository root via '..' traversal";
+                    return false;
+                }
+                segments.pop_back();
+            } else {
+                segments.push_back(to_lower_ascii(seg));
             }
-            prev_slash = true;
-        } else {
-            prev_slash = false;
         }
-        out.push_back(c);
+        if (next == std::string::npos) {
+            break;
+        }
+        pos = next + 1;
     }
-    while (out.size() >= 2 && out[0] == '.' && out[1] == '/') {
-        out.erase(0, 2);
+
+    for (usize i = 0; i < segments.size(); ++i) {
+        if (i > 0) {
+            out_normalized.push_back('/');
+        }
+        out_normalized += segments[i];
     }
-    while (!out.empty() && out.back() == '/') {
-        out.pop_back();
-    }
-    return out;
+    return true;
 }
 
 struct ComponentBitEntry {
@@ -129,17 +173,71 @@ std::string format_mask_names(u64 mask) {
     return out.empty() ? "none" : out;
 }
 
-u64 parse_single_component_name(std::string_view text) {
+bool parse_single_component_name_strict(std::string_view text, u64& out_bit) noexcept {
     const std::string lower = to_lower_ascii(trim(text));
     if (lower.empty() || lower == "none" || lower == "geai_comp_none") {
-        return GEAI_COMP_NONE;
+        out_bit = GEAI_COMP_NONE;
+        return true;
     }
     for (const auto& e : kComponentBits) {
         if (lower == e.short_name || lower == e.macro_name) {
-            return e.bit;
+            out_bit = e.bit;
+            return true;
         }
     }
-    return GEAI_COMP_NONE;
+    out_bit = GEAI_COMP_NONE;
+    return false;
+}
+
+u64 parse_component_mask_strict(const geai::json::Value& value,
+                                std::vector<std::string>& out_invalid) {
+    if (value.is_number()) {
+        const f64 num = value.as_number(-1.0);
+        if (num < 0.0 || !std::isfinite(num) || std::floor(num) != num) {
+            out_invalid.push_back(std::to_string(num));
+            return 0ULL;
+        }
+        return static_cast<u64>(num);
+    }
+    if (value.is_string()) {
+        const auto parts = split_csv(value.as_string().c_str());
+        u64 mask = 0ULL;
+        for (const auto& p : parts) {
+            u64 bit = 0ULL;
+            if (parse_single_component_name_strict(p, bit)) {
+                mask |= bit;
+            } else {
+                out_invalid.push_back(p);
+            }
+        }
+        return mask;
+    }
+    if (value.is_array()) {
+        u64 mask = 0ULL;
+        for (const auto& item : value.items()) {
+            if (item.is_string()) {
+                u64 bit = 0ULL;
+                const std::string cleaned = trim(item.as_string());
+                if (parse_single_component_name_strict(cleaned, bit)) {
+                    mask |= bit;
+                } else {
+                    out_invalid.push_back(cleaned);
+                }
+            } else if (item.is_number()) {
+                const f64 num = item.as_number(-1.0);
+                if (num >= 0.0 && std::isfinite(num) && std::floor(num) == num) {
+                    mask |= static_cast<u64>(num);
+                } else {
+                    out_invalid.push_back(std::to_string(num));
+                }
+            } else {
+                out_invalid.push_back("<non-string-component>");
+            }
+        }
+        return mask;
+    }
+    out_invalid.push_back("<invalid-component-field>");
+    return 0ULL;
 }
 
 std::vector<std::string> parse_string_list(const geai::json::Value* val) {
@@ -182,30 +280,36 @@ bool parse_spec_object(const geai::json::Value& obj, AgentSystemSpec& out, std::
 
     if (const auto* phase_val = obj.find("phase")) {
         if (phase_val->is_number()) {
-            const i64 p = static_cast<i64>(phase_val->as_number(-1.0));
-            if (p < static_cast<i64>(GEAI_PHASE_INPUT) || p > static_cast<i64>(GEAI_PHASE_UI)) {
-                out_error = "Manifest '" + out.name + "' has invalid numeric phase";
-                return false;
+            const f64 num = phase_val->as_number(-1.0);
+            const i64 p = static_cast<i64>(num);
+            if (!std::isfinite(num) || std::floor(num) != num ||
+                p < static_cast<i64>(GEAI_PHASE_INPUT) || p > static_cast<i64>(GEAI_PHASE_UI)) {
+                out.has_invalid_phase = true;
+                out.invalid_phase_detail = "Manifest '" + out.name + "' has invalid numeric phase " + std::to_string(num);
+            } else {
+                out.phase = static_cast<GeaiSystemPhase>(p);
             }
-            out.phase = static_cast<GeaiSystemPhase>(p);
         } else if (phase_val->is_string()) {
             if (!parse_phase(phase_val->as_string(), out.phase)) {
-                out_error = "Manifest '" + out.name + "' has invalid phase '" + phase_val->as_string() + "'";
-                return false;
+                out.has_invalid_phase = true;
+                out.invalid_phase_detail = "Manifest '" + out.name + "' has invalid phase '" + phase_val->as_string() + "'";
             }
+        } else {
+            out.has_invalid_phase = true;
+            out.invalid_phase_detail = "Manifest '" + out.name + "' phase field must be a string or integer in [0..6]";
         }
     }
 
     if (const auto* rm = obj.find("reads_mask")) {
-        out.reads_mask = parse_component_mask(*rm);
+        out.reads_mask = parse_component_mask_strict(*rm, out.invalid_components);
     } else if (const auto* r = obj.find("reads")) {
-        out.reads_mask = parse_component_mask(*r);
+        out.reads_mask = parse_component_mask_strict(*r, out.invalid_components);
     }
 
     if (const auto* wm = obj.find("writes_mask")) {
-        out.writes_mask = parse_component_mask(*wm);
+        out.writes_mask = parse_component_mask_strict(*wm, out.invalid_components);
     } else if (const auto* w = obj.find("writes")) {
-        out.writes_mask = parse_component_mask(*w);
+        out.writes_mask = parse_component_mask_strict(*w, out.invalid_components);
     }
 
     if (const auto* after_val = obj.find("after")) {
@@ -229,6 +333,17 @@ bool read_file_text(const std::filesystem::path& path, std::string& out_text) {
     return true;
 }
 
+bool has_invalid_path_hazard(const ConflictReport& report, const std::string& sys_name, const std::string& raw_file) {
+    for (const auto& h : report.hazards) {
+        if (h.kind == HazardKind::InvalidOwnedFilePath &&
+            h.system_a == sys_name &&
+            h.detail.find("'" + raw_file + "'") != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
 }  // namespace
 
 const char* hazard_kind_name(HazardKind kind) noexcept {
@@ -239,6 +354,11 @@ const char* hazard_kind_name(HazardKind kind) noexcept {
         case HazardKind::UnknownDependency:      return "UnknownDependency";
         case HazardKind::FileOwnershipCollision: return "FileOwnershipCollision";
         case HazardKind::DuplicateSystem:        return "DuplicateSystem";
+        case HazardKind::CrossPhaseDependency:   return "CrossPhaseDependency";
+        case HazardKind::InvalidPhase:           return "InvalidPhase";
+        case HazardKind::InvalidComponent:       return "InvalidComponent";
+        case HazardKind::MissingOwnedFile:       return "MissingOwnedFile";
+        case HazardKind::InvalidOwnedFilePath:   return "InvalidOwnedFilePath";
     }
     return "Unknown";
 }
@@ -292,7 +412,7 @@ bool parse_phase(std::string_view text, GeaiSystemPhase& out_phase) noexcept {
 u64 parse_component_mask(const geai::json::Value& value) noexcept {
     if (value.is_number()) {
         const f64 num = value.as_number(0.0);
-        if (num < 0.0) {
+        if (num < 0.0 || !std::isfinite(num)) {
             return 0ULL;
         }
         return static_cast<u64>(num);
@@ -301,7 +421,10 @@ u64 parse_component_mask(const geai::json::Value& value) noexcept {
         const auto parts = split_csv(value.as_string().c_str());
         u64 mask = 0ULL;
         for (const auto& p : parts) {
-            mask |= parse_single_component_name(p);
+            u64 bit = 0ULL;
+            if (parse_single_component_name_strict(p, bit)) {
+                mask |= bit;
+            }
         }
         return mask;
     }
@@ -309,10 +432,13 @@ u64 parse_component_mask(const geai::json::Value& value) noexcept {
         u64 mask = 0ULL;
         for (const auto& item : value.items()) {
             if (item.is_string()) {
-                mask |= parse_single_component_name(item.as_string());
+                u64 bit = 0ULL;
+                if (parse_single_component_name_strict(item.as_string(), bit)) {
+                    mask |= bit;
+                }
             } else if (item.is_number()) {
                 const f64 num = item.as_number(0.0);
-                if (num >= 0.0) {
+                if (num >= 0.0 && std::isfinite(num)) {
                     mask |= static_cast<u64>(num);
                 }
             }
@@ -373,11 +499,54 @@ ConflictReport analyze_systems(const std::vector<AgentSystemSpec>& systems) {
 
     const usize n = unique_specs.size();
 
-    // 2. Detect file ownership collisions across different systems.
+    // 1b. Validate phase and component specifications recorded during parsing or direct construction.
+    for (usize i = 0; i < n; ++i) {
+        const AgentSystemSpec& s = *unique_specs[i];
+        if (s.has_invalid_phase) {
+            report.hazards.push_back(Hazard{
+                HazardKind::InvalidPhase,
+                s.name,
+                s.name,
+                s.invalid_phase_detail.empty()
+                    ? ("System '" + s.name + "' has invalid phase specification")
+                    : s.invalid_phase_detail,
+            });
+        } else if (!is_valid_phase_value(s.phase)) {
+            report.hazards.push_back(Hazard{
+                HazardKind::InvalidPhase,
+                s.name,
+                s.name,
+                "System '" + s.name + "' has out-of-range phase value " +
+                    std::to_string(static_cast<i32>(s.phase)),
+            });
+        }
+
+        for (const auto& bad_comp : s.invalid_components) {
+            report.hazards.push_back(Hazard{
+                HazardKind::InvalidComponent,
+                s.name,
+                bad_comp,
+                "System '" + s.name + "' references unknown component '" + bad_comp + "'",
+            });
+        }
+    }
+
+    // 2. Validate relative owned file paths and detect collisions across different systems.
     std::unordered_map<std::string, usize> file_owner;
     for (usize i = 0; i < n; ++i) {
         for (const auto& raw_file : unique_specs[i]->owned_files) {
-            const std::string key = normalize_path_key(raw_file);
+            std::string key;
+            std::string reason;
+            if (!normalize_relative_path(raw_file, key, reason)) {
+                report.hazards.push_back(Hazard{
+                    HazardKind::InvalidOwnedFilePath,
+                    unique_specs[i]->name,
+                    raw_file,
+                    "System '" + unique_specs[i]->name + "' has invalid owned file path '" +
+                        raw_file + "': " + reason,
+                });
+                continue;
+            }
             if (key.empty()) {
                 continue;
             }
@@ -398,9 +567,10 @@ ConflictReport analyze_systems(const std::vector<AgentSystemSpec>& systems) {
         }
     }
 
-    // 3. Build dependency graph (dep -> node) and check unknown dependencies.
+    // 3. Build dependency graph (dep -> node), check unknown deps, self-cycles, and cross-phase deps.
     std::vector<std::vector<usize>> adj(n);
     std::vector<usize> indegree(n, 0);
+    std::vector<u8> is_self_cycle(n, 0);
     // reachable[v][u] == 1 means v transitively depends on u.
     std::vector<std::vector<u8>> reachable(n, std::vector<u8>(n, 0));
 
@@ -418,14 +588,28 @@ ConflictReport analyze_systems(const std::vector<AgentSystemSpec>& systems) {
             }
             const usize dep_idx = it->second;
             if (dep_idx == i) {
-                report.hazards.push_back(Hazard{
-                    HazardKind::DependencyCycle,
-                    unique_specs[i]->name,
-                    unique_specs[i]->name,
-                    "System '" + unique_specs[i]->name + "' depends on itself",
-                });
-                indegree[i] += 1;
+                if (is_self_cycle[i] == 0) {
+                    is_self_cycle[i] = 1;
+                    report.hazards.push_back(Hazard{
+                        HazardKind::DependencyCycle,
+                        unique_specs[i]->name,
+                        unique_specs[i]->name,
+                        "System '" + unique_specs[i]->name + "' depends on itself",
+                    });
+                    indegree[i] += 1;
+                }
                 continue;
+            }
+            if (static_cast<i32>(unique_specs[i]->phase) < static_cast<i32>(unique_specs[dep_idx]->phase)) {
+                report.hazards.push_back(Hazard{
+                    HazardKind::CrossPhaseDependency,
+                    unique_specs[i]->name,
+                    unique_specs[dep_idx]->name,
+                    "System '" + unique_specs[i]->name + "' in phase " +
+                        std::string(phase_name(unique_specs[i]->phase)) +
+                        " cannot depend on '" + unique_specs[dep_idx]->name +
+                        "' in later phase " + std::string(phase_name(unique_specs[dep_idx]->phase)),
+                });
             }
             if (reachable[i][dep_idx] == 0) {
                 reachable[i][dep_idx] = 1;
@@ -474,7 +658,7 @@ ConflictReport analyze_systems(const std::vector<AgentSystemSpec>& systems) {
         std::string first_a;
         std::string second_b;
         for (usize i = 0; i < n; ++i) {
-            if (indegree[i] > 0) {
+            if (indegree[i] > 0 && is_self_cycle[i] == 0) {
                 if (first_a.empty()) {
                     first_a = unique_specs[i]->name;
                 } else if (second_b.empty()) {
@@ -486,15 +670,17 @@ ConflictReport analyze_systems(const std::vector<AgentSystemSpec>& systems) {
                 cycle_members += unique_specs[i]->name;
             }
         }
-        if (second_b.empty()) {
-            second_b = first_a;
+        if (!first_a.empty()) {
+            if (second_b.empty()) {
+                second_b = first_a;
+            }
+            report.hazards.push_back(Hazard{
+                HazardKind::DependencyCycle,
+                first_a,
+                second_b,
+                "Dependency cycle detected involving: " + cycle_members,
+            });
         }
-        report.hazards.push_back(Hazard{
-            HazardKind::DependencyCycle,
-            first_a,
-            second_b,
-            "Dependency cycle detected involving: " + cycle_members,
-        });
     }
 
     // 5. Compute transitive closure for reachability (handles DAGs and cycles safely).
@@ -583,6 +769,52 @@ ConflictReport analyze_manifests(const GeaiSystemManifest* manifests, u32 count)
     return analyze_systems(specs);
 }
 
+bool verify_owned_files_exist(const std::vector<AgentSystemSpec>& systems,
+                              const std::string& repo_root,
+                              ConflictReport& report) {
+    bool all_ok = true;
+    const std::filesystem::path root(repo_root);
+
+    for (const auto& s : systems) {
+        for (const auto& raw_file : s.owned_files) {
+            std::string normalized;
+            std::string reason;
+            if (!normalize_relative_path(raw_file, normalized, reason)) {
+                all_ok = false;
+                if (!has_invalid_path_hazard(report, s.name, raw_file)) {
+                    report.hazards.push_back(Hazard{
+                        HazardKind::InvalidOwnedFilePath,
+                        s.name,
+                        raw_file,
+                        "System '" + s.name + "' has invalid owned file path '" +
+                            raw_file + "': " + reason,
+                    });
+                }
+                continue;
+            }
+            if (normalized.empty()) {
+                continue;
+            }
+
+            std::error_code ec;
+            const std::filesystem::path full_path = root / std::filesystem::path(normalized);
+            if (!std::filesystem::exists(full_path, ec) || ec) {
+                all_ok = false;
+                report.hazards.push_back(Hazard{
+                    HazardKind::MissingOwnedFile,
+                    s.name,
+                    normalized,
+                    "Owned file '" + normalized + "' declared by system '" +
+                        s.name + "' does not exist under '" + repo_root + "'",
+                });
+            }
+        }
+    }
+
+    report.ok = report.hazards.empty();
+    return all_ok;
+}
+
 bool load_manifest_directory(const std::string& dir_path,
                              std::vector<AgentSystemSpec>& out_systems,
                              std::string& out_error) {
@@ -602,12 +834,13 @@ bool load_manifest_directory(const std::string& dir_path,
 
     std::vector<std::filesystem::path> files;
     constexpr std::string_view kSuffix = ".manifest.json";
-    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(dir, ec)) {
         if (ec) {
             out_error = "Failed iterating manifest directory: " + ec.message();
             return false;
         }
         if (!entry.is_regular_file(ec) || ec) {
+            ec.clear();
             continue;
         }
         const std::string fname = entry.path().filename().string();

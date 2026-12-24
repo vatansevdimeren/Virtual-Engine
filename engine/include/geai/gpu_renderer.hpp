@@ -4,6 +4,7 @@
 
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace geai::gpu {
@@ -13,6 +14,7 @@ namespace geai::gpu {
 // ============================================================================
 
 inline constexpr u32 kMaxPointLights = 64u;
+inline constexpr u32 kMaxPointLights3D = 8u;
 
 // ============================================================================
 // Data Types
@@ -35,6 +37,11 @@ struct Quad2D {
     f32 b = 1.0f;
     f32 a = 1.0f;
     f32 emissive = 0.0f;
+    u32 texture_id = 0u;
+    f32 u0 = 0.0f;
+    f32 v0 = 0.0f;
+    f32 u1 = 1.0f;
+    f32 v1 = 1.0f;
 };
 
 struct PointLight2D {
@@ -45,6 +52,35 @@ struct PointLight2D {
     f32 r = 1.0f;
     f32 g = 1.0f;
     f32 b = 1.0f;
+};
+
+struct PointLight3D {
+    Vec3 pos{};
+    f32 radius = 10.0f;
+    f32 r = 1.0f;
+    f32 g = 1.0f;
+    f32 b = 1.0f;
+    f32 intensity = 1.0f;
+};
+
+struct PostProcessConfig {
+    bool enable_bloom = true;
+    f32 bloom_threshold = 0.85f;
+    f32 bloom_intensity = 0.65f;
+    f32 exposure = 1.15f;
+    f32 vignette = 0.25f;
+    f32 time_sec = 0.0f;
+};
+
+struct TextDraw {
+    f32 x = 0.0f;
+    f32 y = 0.0f;
+    f32 scale = 1.0f;
+    f32 r = 1.0f;
+    f32 g = 1.0f;
+    f32 b = 1.0f;
+    f32 a = 1.0f;
+    std::string text;
 };
 
 struct DebugBox2D {
@@ -120,6 +156,14 @@ void build_plane_mesh(f32 width,
                       std::vector<MeshVertex3D>& out_v,
                       std::vector<u32>& out_i);
 
+bool load_obj_mesh(const std::string& obj_text,
+                   f32 r,
+                   f32 g,
+                   f32 b,
+                   std::vector<MeshVertex3D>& out_v,
+                   std::vector<u32>& out_i,
+                   std::string& out_error);
+
 // ============================================================================
 // Zero-Dependency DirectX 11 GPU Renderer (PIMPL: no Windows headers exposed)
 // ============================================================================
@@ -135,6 +179,7 @@ public:
     Dx11Renderer& operator=(Dx11Renderer&& other) noexcept;
 
     bool init(const GpuConfig& config, std::string& out_error);
+    bool resize(u32 new_width, u32 new_height, std::string& out_error);
     void shutdown();
 
     bool is_initialized() const noexcept;
@@ -142,13 +187,22 @@ public:
     u32 height() const noexcept;
     const GpuFrameStats& stats() const noexcept;
 
+    void set_post_process(const PostProcessConfig& cfg);
+    const PostProcessConfig& post_process() const noexcept;
+
     bool compile_custom_2d_shader(const std::string& hlsl_source, std::string& out_compiler_error);
     void reset_default_2d_shader();
+
+    bool compile_custom_post_shader(const std::string& hlsl_source, std::string& out_compiler_error);
+    void reset_default_post_shader();
 
     static bool validate_hlsl_source(const std::string& hlsl_source,
                                      const std::string& entry_point,
                                      const std::string& profile,
                                      std::string& out_error);
+
+    u32 create_texture_rgba8(u32 width, u32 height, const u8* rgba_pixels, bool pixel_art = true);
+    void destroy_texture(u32 texture_id);
 
     void begin_frame(f32 clear_r = 0.03f, f32 clear_g = 0.04f, f32 clear_b = 0.07f);
 
@@ -166,9 +220,22 @@ public:
                       u32 vert_count,
                       const u32* indices,
                       u32 index_count,
-                      Vec3 light_dir = {0.4f, 0.8f, -0.4f});
+                      Vec3 light_dir = {0.4f, 0.8f, -0.4f},
+                      const PointLight3D* lights = nullptr,
+                      u32 light_count = 0);
 
-    void present(bool vsync = true);
+    void draw_text_screen(f32 x_px,
+                          f32 y_px,
+                          f32 scale,
+                          f32 r,
+                          f32 g,
+                          f32 b,
+                          f32 a,
+                          std::string_view text);
+
+    void end_frame();
+
+    bool present(bool vsync = true);
     bool readback_rgb24(std::vector<u8>& out_rgb24);
     bool save_png(const std::string& path_utf8);
 
