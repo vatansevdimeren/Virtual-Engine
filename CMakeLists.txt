@@ -153,6 +153,54 @@ if(GEAI_BUILD_CLI AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/main_cli.cp
 endif()
 
 # ============================================================================
+# v2 Module Host & Multi-Agent Conflict Checker: geai_module
+# ============================================================================
+
+add_library(geai_module STATIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/module/module_host.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/module/conflict_checker.cpp"
+)
+target_link_libraries(geai_module PUBLIC geai_core PRIVATE geai_build_options)
+
+# ============================================================================
+# v2 DirectX 11 GPU Renderer: geai_gpu (2D/2.5D lights, 3D mesh, HLSL, PNG)
+# ============================================================================
+
+add_library(geai_gpu STATIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/render/dx11_renderer.cpp"
+)
+target_link_libraries(geai_gpu PUBLIC geai_core PRIVATE geai_build_options)
+if(WIN32)
+    target_link_libraries(geai_gpu PRIVATE d3d11 d3dcompiler dxgi)
+endif()
+
+# ============================================================================
+# v2 CLI-First Agent Command Processor: geai_agent
+# ============================================================================
+
+if(GEAI_BUILD_CLI AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/main_agent.cpp")
+    add_executable(geai_agent "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/main_agent.cpp")
+    target_link_libraries(geai_agent PRIVATE geai_core geai_module geai_gpu geai_build_options)
+    if(WIN32)
+        target_link_libraries(geai_agent PRIVATE user32 gdi32)
+    endif()
+    if(MSVC)
+        target_sources(geai_agent PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/geai_cli.manifest")
+    endif()
+endif()
+
+# ============================================================================
+# v2 Showcase Hot-Reloadable Gameplay DLL: neon_crypt
+# ============================================================================
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/games/neon_crypt/neon_crypt_module.cpp")
+    add_library(neon_crypt SHARED "${CMAKE_CURRENT_SOURCE_DIR}/games/neon_crypt/neon_crypt_module.cpp")
+    target_include_directories(neon_crypt PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/engine/include")
+    target_link_libraries(neon_crypt PRIVATE geai_build_options)
+    set_target_properties(neon_crypt PROPERTIES PREFIX "")
+endif()
+
+# ============================================================================
 # Studio: geai_studio (interview, build, play, live changes)
 # ============================================================================
 
@@ -225,6 +273,25 @@ if(GEAI_BUILD_TESTS)
     target_link_libraries(test_window PRIVATE geai_platform)
     geai_add_test(test_platform "tests/test_platform.cpp")
     target_link_libraries(test_platform PRIVATE geai_platform)
+    geai_add_test(test_module_v2 "tests/test_module_v2.cpp")
+    target_link_libraries(test_module_v2 PRIVATE geai_module)
+    geai_add_test(test_gpu_renderer "tests/test_gpu_renderer.cpp")
+    target_link_libraries(test_gpu_renderer PRIVATE geai_gpu)
+
+    if(TARGET geai_agent)
+        add_test(NAME agent_verify_neon_crypt_conflicts
+            COMMAND geai_agent verify-conflicts "${CMAKE_CURRENT_SOURCE_DIR}/games/neon_crypt/manifests")
+        add_test(NAME agent_render_3d_demo
+            COMMAND geai_agent render-3d-demo --out agent_demo_3d.png)
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/games/neon_crypt/shaders/neon_crypt.hlsl")
+            add_test(NAME agent_check_neon_crypt_shader
+                COMMAND geai_agent check-shader "${CMAKE_CURRENT_SOURCE_DIR}/games/neon_crypt/shaders/neon_crypt.hlsl")
+        endif()
+        if(TARGET neon_crypt)
+            add_test(NAME agent_run_neon_crypt
+                COMMAND geai_agent module-run $<TARGET_FILE:neon_crypt> --ticks 180 --frames 4 --debug --out agent_neon_crypt_strip.png)
+        endif()
+    endif()
 
     if(GEAI_BUILD_SHARED)
         add_executable(test_c_api "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_c_api.c")

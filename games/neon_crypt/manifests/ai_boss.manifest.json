@@ -1,0 +1,9 @@
+{
+  "name": "ai_boss",
+  "owner_agent": "agent-ai-boss",
+  "phase": "ai",
+  "reads": ["transform", "health", "tag", "ai"],
+  "writes": ["ai", "velocity"],
+  "after": [],
+  "owned_files": ["games/neon_crypt/systems/ai_boss.cpp"]
+}

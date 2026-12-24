@@ -1,0 +1,205 @@
+#pragma once
+
+#include "geai/types.hpp"
+
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace geai::gpu {
+
+// ============================================================================
+// Constants
+// ============================================================================
+
+inline constexpr u32 kMaxPointLights = 64u;
+
+// ============================================================================
+// Data Types
+// ============================================================================
+
+struct Vec3 {
+    f32 x = 0.0f;
+    f32 y = 0.0f;
+    f32 z = 0.0f;
+};
+
+struct Quad2D {
+    f32 x = 0.0f;
+    f32 y = 0.0f;
+    f32 w = 1.0f;
+    f32 h = 1.0f;
+    f32 rotation = 0.0f;
+    f32 r = 1.0f;
+    f32 g = 1.0f;
+    f32 b = 1.0f;
+    f32 a = 1.0f;
+    f32 emissive = 0.0f;
+};
+
+struct PointLight2D {
+    f32 x = 0.0f;
+    f32 y = 0.0f;
+    f32 radius = 4.0f;
+    f32 intensity = 1.0f;
+    f32 r = 1.0f;
+    f32 g = 1.0f;
+    f32 b = 1.0f;
+};
+
+struct DebugBox2D {
+    f32 min_x = 0.0f;
+    f32 min_y = 0.0f;
+    f32 max_x = 0.0f;
+    f32 max_y = 0.0f;
+    f32 r = 0.0f;
+    f32 g = 1.0f;
+    f32 b = 0.0f;
+};
+
+struct MeshVertex3D {
+    f32 px = 0.0f;
+    f32 py = 0.0f;
+    f32 pz = 0.0f;
+    f32 nx = 0.0f;
+    f32 ny = 1.0f;
+    f32 nz = 0.0f;
+    f32 r = 1.0f;
+    f32 g = 1.0f;
+    f32 b = 1.0f;
+    f32 a = 1.0f;
+};
+
+struct Camera2D {
+    f32 center_x = 0.0f;
+    f32 center_y = 0.0f;
+    f32 view_width = 32.0f;
+    f32 view_height = 18.0f;
+};
+
+struct Camera3D {
+    Vec3 pos{0.0f, 4.0f, -8.0f};
+    Vec3 target{0.0f, 0.0f, 0.0f};
+    Vec3 up{0.0f, 1.0f, 0.0f};
+    f32 fov_deg = 60.0f;
+    f32 near_z = 0.1f;
+    f32 far_z = 200.0f;
+};
+
+struct GpuConfig {
+    u32 width = 640u;
+    u32 height = 360u;
+    bool headless = true;
+    void* native_hwnd = nullptr;
+    bool prefer_warp = false;
+};
+
+struct GpuFrameStats {
+    u32 quads_drawn = 0;
+    u32 lights_active = 0;
+    u32 triangles_3d = 0;
+    bool used_warp = false;
+};
+
+// ============================================================================
+// Procedural 3D Mesh Helpers
+// ============================================================================
+
+void build_cube_mesh(f32 size,
+                     f32 r,
+                     f32 g,
+                     f32 b,
+                     std::vector<MeshVertex3D>& out_v,
+                     std::vector<u32>& out_i);
+
+void build_plane_mesh(f32 width,
+                      f32 depth,
+                      f32 r,
+                      f32 g,
+                      f32 b,
+                      std::vector<MeshVertex3D>& out_v,
+                      std::vector<u32>& out_i);
+
+// ============================================================================
+// Zero-Dependency DirectX 11 GPU Renderer (PIMPL: no Windows headers exposed)
+// ============================================================================
+
+class Dx11Renderer {
+public:
+    Dx11Renderer();
+    ~Dx11Renderer();
+
+    Dx11Renderer(const Dx11Renderer&) = delete;
+    Dx11Renderer& operator=(const Dx11Renderer&) = delete;
+    Dx11Renderer(Dx11Renderer&& other) noexcept;
+    Dx11Renderer& operator=(Dx11Renderer&& other) noexcept;
+
+    bool init(const GpuConfig& config, std::string& out_error);
+    void shutdown();
+
+    bool is_initialized() const noexcept;
+    u32 width() const noexcept;
+    u32 height() const noexcept;
+    const GpuFrameStats& stats() const noexcept;
+
+    bool compile_custom_2d_shader(const std::string& hlsl_source, std::string& out_compiler_error);
+    void reset_default_2d_shader();
+
+    static bool validate_hlsl_source(const std::string& hlsl_source,
+                                     const std::string& entry_point,
+                                     const std::string& profile,
+                                     std::string& out_error);
+
+    void begin_frame(f32 clear_r = 0.03f, f32 clear_g = 0.04f, f32 clear_b = 0.07f);
+
+    void draw_2d_scene(const Camera2D& cam,
+                       const Quad2D* quads,
+                       u32 quad_count,
+                       const PointLight2D* lights,
+                       u32 light_count,
+                       f32 ambient_intensity = 0.18f,
+                       const DebugBox2D* debug_boxes = nullptr,
+                       u32 debug_count = 0);
+
+    void draw_3d_mesh(const Camera3D& cam,
+                      const MeshVertex3D* verts,
+                      u32 vert_count,
+                      const u32* indices,
+                      u32 index_count,
+                      Vec3 light_dir = {0.4f, 0.8f, -0.4f});
+
+    void present(bool vsync = true);
+    bool readback_rgb24(std::vector<u8>& out_rgb24);
+    bool save_png(const std::string& path_utf8);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// ============================================================================
+// Keyframe Strip (side-by-side PNG contact sheet for Vision AI agents)
+// ============================================================================
+
+class KeyframeStrip {
+public:
+    void init(u32 frame_w, u32 frame_h, u32 max_frames);
+    void push_frame(const u8* rgb24);
+    void clear() noexcept;
+
+    u32 frame_count() const noexcept { return frame_count_; }
+    u32 frame_width() const noexcept { return frame_w_; }
+    u32 frame_height() const noexcept { return frame_h_; }
+    u32 max_frames() const noexcept { return max_frames_; }
+
+    bool save_png(const std::string& path_utf8) const;
+
+private:
+    u32 frame_w_ = 0;
+    u32 frame_h_ = 0;
+    u32 max_frames_ = 0;
+    u32 frame_count_ = 0;
+    std::vector<u8> pixels_;
+};
+
+}  // namespace geai::gpu

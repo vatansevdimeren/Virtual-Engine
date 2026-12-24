@@ -1,0 +1,9 @@
+{
+  "name": "combat",
+  "owner_agent": "agent-combat",
+  "phase": "post_physics",
+  "reads": ["transform", "collider", "tag", "health", "ai"],
+  "writes": ["health", "audio"],
+  "after": ["movement", "ai_boss"],
+  "owned_files": ["games/neon_crypt/systems/combat.cpp"]
+}

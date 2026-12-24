@@ -1,0 +1,9 @@
+{
+  "name": "hud",
+  "owner_agent": "agent-hud",
+  "phase": "ui",
+  "reads": ["health", "inventory", "ai", "ui", "camera"],
+  "writes": ["ui"],
+  "after": ["combat", "inventory", "ai_boss"],
+  "owned_files": ["games/neon_crypt/systems/hud.cpp"]
+}

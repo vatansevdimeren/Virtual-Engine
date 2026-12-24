@@ -2,6 +2,7 @@
 
 #if defined(_MSC_VER) && defined(_DEBUG)
     #include <crtdbg.h>
+    #include <initializer_list>
 
 // Debug builds let the CRT list every heap block that is still allocated at exit; CTest treats that
 // report ("Detected memory leaks!") as a failure. Including this file is enough.

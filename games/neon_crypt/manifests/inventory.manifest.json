@@ -1,0 +1,9 @@
+{
+  "name": "inventory",
+  "owner_agent": "agent-inventory",
+  "phase": "post_physics",
+  "reads": ["transform", "collider", "tag", "inventory"],
+  "writes": ["inventory"],
+  "after": ["movement", "combat"],
+  "owned_files": ["games/neon_crypt/systems/inventory.cpp"]
+}

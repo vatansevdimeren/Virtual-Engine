@@ -1,0 +1,9 @@
+{
+  "name": "particles",
+  "owner_agent": "agent-particles",
+  "phase": "render",
+  "reads": ["transform", "velocity", "health", "particles"],
+  "writes": ["particles"],
+  "after": ["movement", "combat"],
+  "owned_files": ["games/neon_crypt/systems/particles.cpp"]
+}
