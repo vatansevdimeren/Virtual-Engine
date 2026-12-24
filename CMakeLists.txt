@@ -1,0 +1,253 @@
+cmake_minimum_required(VERSION 3.21)
+
+project(GameEngineForAI
+    VERSION 0.1.0
+    DESCRIPTION "Bare-Metal C++20 AI-First Deterministic Game Engine"
+    LANGUAGES C CXX
+)
+
+# ============================================================================
+# Global Options & Standards
+# ============================================================================
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
+
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+# The programs carry the C++ runtime with them, so that exported games start on any PC. Only the DLL
+# and its test use the shared runtime (see below). A parent project decides for itself.
+if(PROJECT_IS_TOP_LEVEL AND NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+
+option(GEAI_ENABLE_AVX2 "Enable AVX2/FMA SIMD code generation" OFF)
+option(GEAI_ENABLE_ASAN "Enable AddressSanitizer (Debug builds)" OFF)
+# Off by default when a parent project pulls the engine in with add_subdirectory().
+option(GEAI_BUILD_TESTS "Build CTest unit and determinism test suite" ${PROJECT_IS_TOP_LEVEL})
+option(GEAI_BUILD_CLI "Build headless geai_cli driver" ${PROJECT_IS_TOP_LEVEL})
+option(GEAI_BUILD_STUDIO "Build geai_studio (AI game director and play window)" ${PROJECT_IS_TOP_LEVEL})
+option(GEAI_BUILD_SHARED "Build the C API as a shared library (Python ctypes, C#, ...)" ${PROJECT_IS_TOP_LEVEL})
+
+# ============================================================================
+# Compiler Flags (Strict Warnings + Deterministic Floating Point)
+#
+# Linked PRIVATE everywhere so that projects using geai_core do not inherit /WX or -Werror.
+# ============================================================================
+
+add_library(geai_build_options INTERFACE)
+target_compile_features(geai_build_options INTERFACE cxx_std_20)
+
+if(MSVC)
+    target_compile_options(geai_build_options INTERFACE
+        $<$<COMPILE_LANGUAGE:CXX>:/W4 /WX /permissive- /Zc:__cplusplus /EHsc /utf-8>
+        $<$<COMPILE_LANGUAGE:C>:/W4 /WX>
+        /fp:precise
+        /wd4324 # structure was padded due to alignment specifier (expected with alignas(64))
+    )
+    target_compile_definitions(geai_build_options INTERFACE
+        NOMINMAX
+        WIN32_LEAN_AND_MEAN
+        _CRT_SECURE_NO_WARNINGS
+    )
+    if(GEAI_ENABLE_AVX2)
+        target_compile_options(geai_build_options INTERFACE /arch:AVX2)
+    endif()
+else()
+    target_compile_options(geai_build_options INTERFACE
+        -Wall
+        -Wextra
+        -Werror
+        -Wpedantic
+        -fno-fast-math
+        # GCC and Clang may otherwise fuse a*b+c into FMA (e.g. with -mfma), which rounds
+        # differently and breaks bit-exact AVX2/scalar equality.
+        -ffp-contract=off
+    )
+    if(GEAI_ENABLE_AVX2)
+        target_compile_options(geai_build_options INTERFACE -mavx2 -mfma)
+    endif()
+endif()
+
+# Sanitizers must cover the whole program, so consumers do inherit these.
+add_library(geai_sanitizers INTERFACE)
+if(GEAI_ENABLE_ASAN)
+    if(MSVC)
+        target_compile_options(geai_sanitizers INTERFACE /fsanitize=address)
+    else()
+        target_compile_options(geai_sanitizers INTERFACE -fsanitize=address,undefined -fno-omit-frame-pointer)
+        target_link_options(geai_sanitizers INTERFACE -fsanitize=address,undefined)
+    endif()
+endif()
+
+# ============================================================================
+# Core Static Library: geai_core
+# ============================================================================
+
+# Portable, no OS dependencies beyond virtual memory. New modules in these folders are picked up
+# automatically.
+set(GEAI_CORE_SOURCES)
+foreach(module memory ecs physics observer audio ipc json game)
+    file(GLOB module_sources CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/${module}/*.cpp")
+    list(APPEND GEAI_CORE_SOURCES ${module_sources})
+endforeach()
+
+add_library(geai_core STATIC ${GEAI_CORE_SOURCES})
+target_include_directories(geai_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/engine/include")
+target_compile_features(geai_core PUBLIC cxx_std_20)
+target_link_libraries(geai_core PUBLIC geai_sanitizers PRIVATE geai_build_options)
+
+# ============================================================================
+# Windows Layer: geai_platform (window, gamepad, speakers; compiles to stubs elsewhere)
+# ============================================================================
+
+file(GLOB GEAI_PLATFORM_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/platform/*.cpp")
+add_library(geai_platform STATIC ${GEAI_PLATFORM_SOURCES})
+target_link_libraries(geai_platform PUBLIC geai_core PRIVATE geai_build_options)
+if(WIN32)
+    target_link_libraries(geai_platform PRIVATE user32 gdi32 ole32 avrt windowscodecs)
+endif()
+
+# ============================================================================
+# Built-in AI: geai_ai (LLM client over WinHTTP, game director)
+# ============================================================================
+
+file(GLOB GEAI_AI_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/ai/*.cpp")
+add_library(geai_ai STATIC ${GEAI_AI_SOURCES})
+target_link_libraries(geai_ai PUBLIC geai_core PRIVATE geai_build_options)
+if(WIN32)
+    target_link_libraries(geai_ai PRIVATE winhttp)
+endif()
+
+# ============================================================================
+# Shared C API: geai_capi (geai.dll / libgeai.so), exports only engine_api.h
+# ============================================================================
+
+if(GEAI_BUILD_SHARED)
+    add_library(geai_capi SHARED ${GEAI_CORE_SOURCES})
+    target_include_directories(geai_capi PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/engine/include")
+    target_compile_definitions(geai_capi PUBLIC GEAI_SHARED PRIVATE GEAI_BUILDING_SHARED)
+    target_link_libraries(geai_capi PUBLIC geai_sanitizers PRIVATE geai_build_options)
+    set_target_properties(geai_capi PROPERTIES
+        OUTPUT_NAME geai
+        CXX_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN ON
+    )
+endif()
+
+# ============================================================================
+# Headless CLI Driver: geai_cli
+# ============================================================================
+
+if(GEAI_BUILD_CLI AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/main_cli.cpp")
+    add_executable(geai_cli "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/main_cli.cpp")
+    target_link_libraries(geai_cli PRIVATE geai_core geai_build_options)
+    if(MSVC)
+        target_sources(geai_cli PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/geai_cli.manifest")
+    endif()
+endif()
+
+# ============================================================================
+# Studio: geai_studio (interview, build, play, live changes)
+# ============================================================================
+
+file(GLOB GEAI_STUDIO_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/studio/*.cpp")
+add_library(geai_studio_lib STATIC ${GEAI_STUDIO_SOURCES})
+target_link_libraries(geai_studio_lib PUBLIC geai_ai geai_platform PRIVATE geai_build_options)
+
+if(GEAI_BUILD_STUDIO)
+    add_executable(geai_studio "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/main_studio.cpp")
+    target_link_libraries(geai_studio PRIVATE geai_studio_lib geai_build_options)
+    if(MSVC)
+        target_sources(geai_studio PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/geai_cli.manifest")
+    endif()
+endif()
+
+# ============================================================================
+# CTest Suite
+# ============================================================================
+
+if(GEAI_BUILD_TESTS)
+    include(CTest)
+    enable_testing()
+
+    function(geai_add_test target_name source_rel_path)
+        set(full_path "${CMAKE_CURRENT_SOURCE_DIR}/${source_rel_path}")
+        if(EXISTS "${full_path}")
+            add_executable(${target_name} "${full_path}")
+            target_link_libraries(${target_name} PRIVATE geai_core geai_build_options)
+            # Further arguments are parts of the test that can run at the same time.
+            set(names ${target_name})
+            if(ARGN)
+                list(TRANSFORM ARGN PREPEND "${target_name}_" OUTPUT_VARIABLE names)
+                foreach(part IN LISTS ARGN)
+                    add_test(NAME ${target_name}_${part} COMMAND ${target_name} ${part})
+                endforeach()
+            else()
+                add_test(NAME ${target_name} COMMAND ${target_name})
+            endif()
+            set_tests_properties(${names} PROPERTIES
+                FAIL_REGULAR_EXPRESSION "Detected memory leaks")
+        endif()
+    endfunction()
+
+    geai_add_test(test_memory   "tests/test_memory.cpp")
+    geai_add_test(test_ecs      "tests/test_ecs.cpp")
+    geai_add_test(test_physics  "tests/test_physics.cpp")
+    geai_add_test(test_observer "tests/test_observer.cpp")
+    geai_add_test(test_json     "tests/test_json.cpp")
+    geai_add_test(test_audio    "tests/test_audio.cpp")
+    geai_add_test(test_blueprint "tests/test_blueprint.cpp")
+    geai_add_test(test_game     "tests/test_game.cpp")
+    geai_add_test(test_features "tests/test_features.cpp")
+    geai_add_test(test_abilities "tests/test_abilities.cpp")
+    geai_add_test(test_playtest "tests/test_playtest.cpp" findings kinds games)
+    target_compile_definitions(test_playtest PRIVATE GEAI_GAMES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/games")
+    geai_add_test(test_llm      "tests/test_llm.cpp")
+    target_link_libraries(test_llm PRIVATE geai_ai)
+    if(WIN32)
+        target_link_libraries(test_llm PRIVATE ws2_32)
+    endif()
+    geai_add_test(test_director "tests/test_director.cpp")
+    target_link_libraries(test_director PRIVATE geai_ai)
+    geai_add_test(test_editor   "tests/test_editor.cpp")
+    target_link_libraries(test_editor PRIVATE geai_studio_lib)
+    target_compile_definitions(test_editor PRIVATE GEAI_GAMES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/games")
+    geai_add_test(test_studio   "tests/test_studio.cpp")
+    target_link_libraries(test_studio PRIVATE geai_studio_lib)
+    target_compile_definitions(test_studio PRIVATE GEAI_GAMES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/games")
+    geai_add_test(test_window   "tests/test_window.cpp")
+    target_link_libraries(test_window PRIVATE geai_platform)
+    geai_add_test(test_platform "tests/test_platform.cpp")
+    target_link_libraries(test_platform PRIVATE geai_platform)
+
+    if(GEAI_BUILD_SHARED)
+        add_executable(test_c_api "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_c_api.c")
+        target_link_libraries(test_c_api PRIVATE geai_capi geai_build_options)
+        # One heap for both, so that the leak check of the test covers the DLL.
+        set_target_properties(geai_capi test_c_api PROPERTIES
+            MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+        add_test(NAME test_c_api COMMAND test_c_api)
+        set_tests_properties(test_c_api PROPERTIES FAIL_REGULAR_EXPRESSION "Detected memory leaks")
+    endif()
+
+    if(TARGET geai_cli)
+        add_test(NAME cli_demo_deterministic COMMAND geai_cli --steps 120 --ppm cli_demo_test.ppm)
+        set_tests_properties(cli_demo_deterministic PROPERTIES
+            PASS_REGULAR_EXPRESSION "\"deterministic\":true")
+        add_test(NAME cli_rejects_bad_number COMMAND geai_cli --steps -5)
+        set_tests_properties(cli_rejects_bad_number PROPERTIES WILL_FAIL TRUE)
+    endif()
+
+    if(TARGET geai_studio)
+        add_test(NAME studio_check_sample
+            COMMAND geai_studio check "${CMAKE_CURRENT_SOURCE_DIR}/games/yildiz_nobeti.json")
+        add_test(NAME studio_rejects_unknown_command COMMAND geai_studio nonsense)
+        set_tests_properties(studio_rejects_unknown_command PROPERTIES WILL_FAIL TRUE)
+    endif()
+endif()

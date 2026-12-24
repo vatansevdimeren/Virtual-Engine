@@ -1,0 +1,450 @@
+"""Thin wrapper around geai.dll, the C API of GameEngineForAI (engine/include/geai/engine_api.h).
+
+Needs nothing but Python 3.8 or newer (64-bit). The library is looked up in this order: the file named by
+the environment variable GEAI_LIBRARY, the folder of this file, the newest one below build/.
+
+    import geai
+
+    with geai.Game.from_file("games/altin_tepeler.json") as game:
+        while game.info.status == geai.PLAYING:
+            game.step(geai.RIGHT | geai.JUMP, ticks=10)
+        print(game.observe())
+
+A World or Game must not be used by two threads at the same time.
+"""
+
+import ctypes
+import json
+import math
+import os
+from ctypes import POINTER, byref, c_char_p, c_float, c_int32, c_size_t, c_uint8, c_uint32, c_uint64, c_void_p
+from pathlib import Path
+
+# Result codes
+OK, INVALID_ARG, OUT_OF_MEMORY, BUFFER_TOO_SMALL, INVALID_SLOT = 0, -1, -2, -3, -4
+IO_FAILED, CAPACITY, NOT_FOUND, INVALID_BLUEPRINT = -5, -6, -7, -8
+
+# Entity tags; ALL_TAGS is the filter that accepts everything
+TAG_NONE, TAG_PLAYER, TAG_ENEMY, TAG_WALL, TAG_PROJECTILE, TAG_HAZARD, TAG_GOAL = range(7)
+ALL_TAGS = 0xFFFFFFFF
+
+# Entity flags
+STATIC, ACTIVE = 1, 2
+
+# Buttons, to be combined with |
+LEFT, RIGHT, UP, DOWN, JUMP, FIRE, ACTION, MOUSE = (1 << i for i in range(8))
+
+# Game status
+PLAYING, WON, LOST = 0, 1, 2
+
+SNAPSHOT_SLOTS = 16
+
+
+class Error(Exception):
+    """A call failed. `code` is the result code."""
+
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+class BlueprintError(Error):
+    """The blueprint is not valid. `diagnostics` says where and why."""
+
+    def __init__(self, message, diagnostics):
+        super().__init__(INVALID_BLUEPRINT, message)
+        self.diagnostics = diagnostics
+
+
+class _Struct(ctypes.Structure):
+    def __repr__(self):
+        values = ", ".join(f"{name}={getattr(self, name)!r}" for name, *_ in self._fields_ if name != "reserved")
+        return f"{type(self).__name__}({values})"
+
+
+class WorldConfig(_Struct):
+    _fields_ = [("max_entities", c_uint32), ("rng_seed", c_uint64),
+                ("bounds_min_x", c_float), ("bounds_min_y", c_float),
+                ("bounds_max_x", c_float), ("bounds_max_y", c_float)]
+
+
+class EntityDesc(_Struct):
+    _fields_ = [("pos_x", c_float), ("pos_y", c_float), ("vel_x", c_float), ("vel_y", c_float),
+                ("half_w", c_float), ("half_h", c_float), ("tag", c_uint32), ("is_static", c_uint8)]
+
+
+class EntityState(_Struct):
+    _fields_ = [("id", c_uint64), ("pos_x", c_float), ("pos_y", c_float), ("vel_x", c_float), ("vel_y", c_float),
+                ("half_w", c_float), ("half_h", c_float), ("inv_mass", c_float), ("restitution", c_float),
+                ("tag", c_uint32), ("flags", c_uint32)]
+
+
+class RayHit(_Struct):
+    _fields_ = [("entity", c_uint64), ("point_x", c_float), ("point_y", c_float),
+                ("normal_x", c_float), ("normal_y", c_float), ("distance", c_float), ("reserved", c_uint32)]
+
+
+class Collision(_Struct):
+    _fields_ = [("entity_a", c_uint64), ("entity_b", c_uint64), ("normal_x", c_float), ("normal_y", c_float),
+                ("point_x", c_float), ("point_y", c_float), ("penetration", c_float), ("impulse", c_float),
+                ("tick", c_uint64)]
+
+
+class GameInfo(_Struct):
+    _fields_ = [("tick", c_uint64), ("status", c_uint32), ("level", c_uint32), ("level_count", c_uint32),
+                ("level_tick", c_uint32), ("lives", c_int32), ("lives_lost", c_uint32),
+                ("entity_count", c_uint32), ("dropped", c_uint32), ("player_id", c_uint64),
+                ("player_x", c_float), ("player_y", c_float), ("player_vel_x", c_float), ("player_vel_y", c_float),
+                ("player_half_w", c_float), ("player_half_h", c_float),
+                ("player_health", c_int32), ("player_on_ground", c_uint32)]
+
+
+class PlaytestConfig(_Struct):
+    _fields_ = [("idle_ticks", c_uint32), ("random_ticks", c_uint32), ("search_ticks_per_level", c_uint32),
+                ("reserved", c_uint32), ("max_snapshot_bytes", c_uint64), ("seed", c_uint64)]
+
+
+# ============================================================================
+# Library
+# ============================================================================
+
+_World = c_void_p
+_Game = c_void_p
+_Size = POINTER(c_size_t)
+_Count = POINTER(c_uint32)
+
+# Functions that return a GeaiResult. ctypes checks and converts the arguments.
+_RESULT_FUNCTIONS = {
+    "geai_destroy_entity": [_World, c_uint64],
+    "geai_get_entity": [_World, c_uint64, POINTER(EntityState)],
+    "geai_set_entity_position": [_World, c_uint64, c_float, c_float],
+    "geai_set_entity_velocity": [_World, c_uint64, c_float, c_float],
+    "geai_add_entity_velocity": [_World, c_uint64, c_float, c_float],
+    "geai_add_entity_impulse": [_World, c_uint64, c_float, c_float],
+    "geai_set_entity_active": [_World, c_uint64, c_uint8],
+    "geai_list_entities": [_World, c_uint32, c_uint32, POINTER(c_uint64), c_uint32, _Count],
+    "geai_raycast": [_World, c_float, c_float, c_float, c_float, c_float, c_uint32, c_uint64, POINTER(RayHit)],
+    "geai_query_box": [_World, c_float, c_float, c_float, c_float, c_uint32, c_uint64, POINTER(c_uint64), c_uint32,
+                       _Count],
+    "geai_step": [_World, c_uint32, c_float],
+    "geai_list_collisions": [_World, c_uint32, POINTER(Collision), c_uint32, _Count],
+    "geai_snapshot_save": [_World, c_uint32],
+    "geai_snapshot_restore": [_World, c_uint32],
+    "geai_observe_json": [_World, c_char_p, c_size_t, _Size],
+    "geai_render_ppm": [_World, c_void_p, c_char_p],
+    "geai_blueprint_validate": [c_char_p, c_size_t, _Count, c_char_p, c_size_t, _Size],
+    "geai_game_create": [c_char_p, c_size_t, POINTER(_Game), c_char_p, c_size_t, _Size],
+    "geai_game_restart": [_Game],
+    "geai_game_step": [_Game, c_uint32, c_uint32, c_float, c_float, POINTER(GameInfo)],
+    "geai_game_info": [_Game, POINTER(GameInfo)],
+    "geai_game_variable": [_Game, c_char_p, POINTER(c_int32)],
+    "geai_game_observe_json": [_Game, c_float, c_uint32, c_char_p, c_size_t, _Size],
+    "geai_game_render": [_Game, c_uint32, c_uint32, c_void_p, c_size_t],
+    "geai_game_pixel_to_world": [_Game, c_uint32, c_uint32, c_float, c_float, POINTER(c_float), POINTER(c_float)],
+    "geai_game_snapshot_save": [_Game, c_uint32],
+    "geai_game_snapshot_restore": [_Game, c_uint32],
+    "geai_game_playtest": [_Game, POINTER(PlaytestConfig), _Count],
+    "geai_game_playtest_json": [_Game, c_char_p, c_size_t, _Size],
+}
+
+_OTHER_FUNCTIONS = {
+    "geai_last_error": (c_char_p, []),
+    "geai_world_create": (_World, [POINTER(WorldConfig)]),
+    "geai_world_destroy": (None, [_World]),
+    "geai_spawn_entity": (c_uint64, [_World, POINTER(EntityDesc)]),
+    "geai_state_hash": (c_uint64, [_World]),
+    "geai_world_tick": (c_uint64, [_World]),
+    "geai_world_entity_count": (c_uint32, [_World]),
+    "geai_game_destroy": (None, [_Game]),
+    "geai_game_state_hash": (c_uint64, [_Game]),
+}
+
+_library = None
+
+
+def _find_library():
+    if os.environ.get("GEAI_LIBRARY"):
+        return Path(os.environ["GEAI_LIBRARY"]).resolve()
+    name = "geai.dll" if os.name == "nt" else "libgeai.so"
+    here = Path(__file__).resolve().parent
+    if (here / name).exists():
+        return here / name
+    found = list((here.parents[1] / "build").glob(f"**/{name}"))
+    if not found:
+        raise FileNotFoundError(f"{name} not found. Build the engine first, or set GEAI_LIBRARY to the file.")
+    return max(found, key=lambda path: path.stat().st_mtime)
+
+
+def load(path=None):
+    """Loads the library, on first use automatically. Returns the raw ctypes functions."""
+    global _library
+    if _library is None:
+        library = ctypes.CDLL(str(path or _find_library()))
+        for name, arguments in _RESULT_FUNCTIONS.items():
+            function = getattr(library, name)
+            function.argtypes = arguments
+            function.restype = c_int32
+        for name, (result, arguments) in _OTHER_FUNCTIONS.items():
+            function = getattr(library, name)
+            function.argtypes = arguments
+            function.restype = result
+        _library = library
+    return _library
+
+
+def last_error():
+    """Text of the last failure on this thread."""
+    return load().geai_last_error().decode("utf-8", "replace")
+
+
+def _check(code):
+    if code != OK:
+        raise Error(code, last_error())
+
+
+def _read_text(call, size=16384):
+    """call(buffer, size, out_written) -> text, with the size the library asks for."""
+    written = c_size_t()
+    while True:
+        buffer = ctypes.create_string_buffer(size)
+        code = call(buffer, size, byref(written))
+        if code != BUFFER_TOO_SMALL:
+            _check(code)
+            return buffer.raw[:written.value].decode("utf-8")
+        size = written.value
+
+
+def _read_list(item, call):
+    """call(offset, items, capacity, out_total) -> list, one page after the other."""
+    total = c_uint32()
+    result = []
+    page = (item * 1024)()
+    while True:
+        _check(call(len(result), page, len(page), byref(total)))
+        new = min(len(page), max(total.value - len(result), 0))
+        # Structures are views into the page, so each needs its own copy.
+        result += page[:new] if item is c_uint64 else [item.from_buffer_copy(page[i]) for i in range(new)]
+        if len(result) >= total.value or new == 0:
+            return result
+
+
+class _Handle:
+    _destroy = ""
+    _handle = None
+
+    def close(self):
+        """Frees the memory in the library. Also done at the end of a `with` block."""
+        if self._handle is not None:
+            handle, self._handle = self._handle, None
+            getattr(self._lib, self._destroy)(handle)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    def __del__(self):
+        self.close()
+
+
+# ============================================================================
+# World: a bare physics world
+# ============================================================================
+
+class World(_Handle):
+    _destroy = "geai_world_destroy"
+
+    def __init__(self, max_entities=0, seed=42, bounds=(0.0, 0.0, 0.0, 0.0)):
+        """max_entities 0 and all-zero bounds (min_x, min_y, max_x, max_y) select the defaults."""
+        self._lib = load()
+        self._handle = self._lib.geai_world_create(byref(WorldConfig(max_entities, seed, *bounds)))
+        if self._handle is None:
+            raise Error(INVALID_ARG, last_error())
+
+    def spawn(self, x, y, vx=0.0, vy=0.0, half_w=0.5, half_h=0.5, tag=TAG_NONE, static=False):
+        """Returns the id of the new entity."""
+        desc = EntityDesc(x, y, vx, vy, half_w, half_h, tag, 1 if static else 0)
+        entity = self._lib.geai_spawn_entity(self._handle, byref(desc))
+        if entity == 0:
+            raise Error(CAPACITY, last_error())
+        return entity
+
+    def destroy(self, entity):
+        _check(self._lib.geai_destroy_entity(self._handle, entity))
+
+    def get(self, entity):
+        state = EntityState()
+        _check(self._lib.geai_get_entity(self._handle, entity, byref(state)))
+        return state
+
+    def set_position(self, entity, x, y):
+        _check(self._lib.geai_set_entity_position(self._handle, entity, x, y))
+
+    def set_velocity(self, entity, x, y):
+        _check(self._lib.geai_set_entity_velocity(self._handle, entity, x, y))
+
+    def add_velocity(self, entity, x, y):
+        _check(self._lib.geai_add_entity_velocity(self._handle, entity, x, y))
+
+    def add_impulse(self, entity, x, y):
+        _check(self._lib.geai_add_entity_impulse(self._handle, entity, x, y))
+
+    def set_active(self, entity, active):
+        _check(self._lib.geai_set_entity_active(self._handle, entity, 1 if active else 0))
+
+    def entities(self, tag=ALL_TAGS):
+        """Ids of all entities, or of those with one tag."""
+        return _read_list(c_uint64, lambda offset, ids, capacity, total: self._lib.geai_list_entities(
+            self._handle, tag, offset, ids, capacity, total))
+
+    def raycast(self, x, y, dx, dy, max_distance=math.inf, tag_mask=ALL_TAGS, ignore=0):
+        """Returns a RayHit, or None. tag_mask is made of bits such as 1 << TAG_WALL."""
+        hit = RayHit()
+        _check(self._lib.geai_raycast(self._handle, x, y, dx, dy, max_distance, tag_mask, ignore, byref(hit)))
+        return hit if hit.entity != 0 else None
+
+    def query_box(self, min_x, min_y, max_x, max_y, tag_mask=ALL_TAGS, ignore=0):
+        """Ids of the active entities that touch the box, in ascending order."""
+        total = c_uint32()
+        capacity = 256
+        while True:
+            ids = (c_uint64 * capacity)()
+            _check(self._lib.geai_query_box(self._handle, min_x, min_y, max_x, max_y, tag_mask, ignore,
+                                            ids, capacity, byref(total)))
+            if total.value <= capacity:
+                return ids[:total.value]
+            capacity = total.value
+
+    def step(self, ticks=1, dt=1.0 / 60.0):
+        _check(self._lib.geai_step(self._handle, ticks, dt))
+
+    def collisions(self):
+        """Collisions of the last tick."""
+        return _read_list(Collision, lambda offset, items, capacity, total: self._lib.geai_list_collisions(
+            self._handle, offset, items, capacity, total))
+
+    def save(self, slot=0):
+        _check(self._lib.geai_snapshot_save(self._handle, slot))
+
+    def restore(self, slot=0):
+        _check(self._lib.geai_snapshot_restore(self._handle, slot))
+
+    @property
+    def tick(self):
+        return self._lib.geai_world_tick(self._handle)
+
+    @property
+    def state_hash(self):
+        return self._lib.geai_state_hash(self._handle)
+
+    def __len__(self):
+        return self._lib.geai_world_entity_count(self._handle)
+
+    def observe_text(self):
+        return _read_text(lambda *buffer: self._lib.geai_observe_json(self._handle, *buffer))
+
+    def observe(self):
+        return json.loads(self.observe_text())
+
+    def render_ppm(self, path):
+        _check(self._lib.geai_render_ppm(self._handle, None, os.fsencode(path)))
+
+
+# ============================================================================
+# Game: a complete game made from a blueprint
+# ============================================================================
+
+def _blueprint_bytes(blueprint):
+    if isinstance(blueprint, bytes):
+        return blueprint
+    text = blueprint if isinstance(blueprint, str) else json.dumps(blueprint, ensure_ascii=False)
+    return text.encode("utf-8")
+
+
+def validate(blueprint):
+    """Checks a blueprint (JSON text or dict) without running it and returns the diagnostics as a dict."""
+    data = _blueprint_bytes(blueprint)
+    lib = load()
+    return json.loads(_read_text(lambda *buffer: lib.geai_blueprint_validate(data, len(data), None, *buffer)))
+
+
+class Game(_Handle):
+    _destroy = "geai_game_destroy"
+
+    def __init__(self, blueprint, seed=None):
+        """blueprint is JSON text or a dict. seed replaces the blueprint's own seed for random numbers."""
+        self._lib = load()
+        if seed is not None:
+            document = blueprint if isinstance(blueprint, dict) else json.loads(blueprint)
+            blueprint = {**document, "seed": seed}
+        data = _blueprint_bytes(blueprint)
+        handle = _Game()
+        code = self._lib.geai_game_create(data, len(data), byref(handle), None, 0, None)
+        if code == INVALID_BLUEPRINT:
+            raise BlueprintError(last_error(), validate(data))
+        _check(code)
+        self._handle = handle.value
+        self.info = GameInfo()  # Brought up to date by restart(), step() and restore()
+        self._update()
+
+    @classmethod
+    def from_file(cls, path, seed=None):
+        return cls(Path(path).read_text(encoding="utf-8"), seed)
+
+    def _update(self):
+        _check(self._lib.geai_game_info(self._handle, byref(self.info)))
+        return self.info
+
+    def restart(self):
+        _check(self._lib.geai_game_restart(self._handle))
+        return self._update()
+
+    def step(self, buttons=0, ticks=1, pointer=(0.0, 0.0), buttons2=0):
+        """Plays with the same input for a number of ticks (60 per second). Stops when the game ends.
+        buttons2 are those of the second player, in games for two."""
+        _check(self._lib.geai_game_step(self._handle, ticks, buttons | buttons2 << 16, pointer[0], pointer[1], byref(self.info)))
+        return self.info
+
+    def variable(self, name):
+        value = c_int32()
+        _check(self._lib.geai_game_variable(self._handle, name.encode("utf-8"), byref(value)))
+        return value.value
+
+    def observe_text(self, radius=0.0, max_things=0):
+        """The state as compact JSON, e.g. for a language model. See geai_game_observe_json()."""
+        return _read_text(lambda *buffer: self._lib.geai_game_observe_json(self._handle, radius, max_things, *buffer))
+
+    def observe(self, radius=0.0, max_things=0):
+        return json.loads(self.observe_text(radius, max_things))
+
+    def render(self, width, height, buffer=None):
+        """RGB bytes, row by row from the top. Pass a bytearray of the right size to use it again."""
+        if buffer is None:
+            buffer = bytearray(width * height * 3)
+        view = (c_uint8 * len(buffer)).from_buffer(buffer)
+        _check(self._lib.geai_game_render(self._handle, width, height, view, len(buffer)))
+        return buffer
+
+    def pixel_to_world(self, width, height, x, y):
+        """World position of a point in a picture made by render(), for the pointer of step()."""
+        out_x, out_y = c_float(), c_float()
+        _check(self._lib.geai_game_pixel_to_world(self._handle, width, height, x, y, byref(out_x), byref(out_y)))
+        return out_x.value, out_y.value
+
+    def save(self, slot=0):
+        _check(self._lib.geai_game_snapshot_save(self._handle, slot))
+
+    def restore(self, slot=0):
+        _check(self._lib.geai_game_snapshot_restore(self._handle, slot))
+        return self._update()
+
+    @property
+    def state_hash(self):
+        return self._lib.geai_game_state_hash(self._handle)
+
+    def playtest(self, **config):
+        """Lets the engine test the game by itself, which can take a while. Takes the members of
+        PlaytestConfig and returns the report as a dict."""
+        _check(self._lib.geai_game_playtest(self._handle, byref(PlaytestConfig(**config)), None))
+        return json.loads(_read_text(lambda *buffer: self._lib.geai_game_playtest_json(self._handle, *buffer)))

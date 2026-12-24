@@ -1,0 +1,378 @@
+{
+  "format": "geai.blueprint/1",
+  "title": "Altın Tepeler",
+  "description": "Üç bölümlük platform oyunu: altınları topla, düşmanların üstüne zıpla, bayrağa ulaş.",
+  "seed": 11,
+  "settings": {
+    "view": "side",
+    "gravity": 34,
+    "background": {
+      "top": "#16203c",
+      "bottom": "#5a6aa0",
+      "stars": 40,
+      "layers": [
+        {"kind": "mountains", "color": "#26345c", "height": 0.5, "parallax": 0.15},
+        {"kind": "clouds", "color": "#8c9cc8", "height": 0.8, "parallax": 0.25},
+        {"kind": "hills", "color": "#2c4a4c", "height": 0.3, "parallax": 0.45}
+      ]
+    },
+    "lives": 5,
+    "on_death": "respawn",
+    "continue": true,
+    "win_text": "Bütün tepeleri aştın! Altın: {gold}",
+    "lose_text": "Toplanan altın: {gold}",
+    "music": "adventure"
+  },
+  "vars": {"gold": 0, "rekor": 0},
+  "save": ["rekor"],
+  "sprites": {
+    "hero": {
+      "colors": {"h": "#5a3420", "s": "#f2c090", "k": "#1c1c28", "b": "#3aa8e8", "p": "#28508c", "o": "#402818"},
+      "frames": [
+        [
+          "..hhhh..",
+          ".hhhhhh.",
+          ".hssss..",
+          ".sksks..",
+          ".ssssss.",
+          "..ssss..",
+          ".bbbbbb.",
+          "sbbbbbbs",
+          "sbbbbbbs",
+          ".bbbbbb.",
+          ".pp..pp.",
+          ".oo..oo."
+        ],
+        [
+          "..hhhh..",
+          ".hhhhhh.",
+          ".hssss..",
+          ".sksks..",
+          ".ssssss.",
+          "..ssss..",
+          ".bbbbbb.",
+          "sbbbbbbs",
+          "sbbbbbbs",
+          ".bbbbbb.",
+          "..pppp..",
+          "..oooo.."
+        ],
+        [
+          "..hhhh..",
+          ".hhhhhh.",
+          ".hssss..",
+          ".sksks..",
+          ".ssssss.",
+          "..ssss..",
+          ".bbbbbb.",
+          "sbbbbbbs",
+          "sbbbbbbs",
+          ".bbbbbb.",
+          "ppp..ppp",
+          "oo....oo"
+        ]
+      ],
+      "animations": {"idle": [0], "run": [0, 1, 2, 1], "jump": [2], "fall": [2], "hurt": [1]},
+      "fps": 10
+    },
+    "slime": {
+      "colors": {"g": "#e05a5a", "d": "#a83848", "w": "#ffffff", "k": "#1c1c28"},
+      "frames": [
+        [
+          "..........",
+          "...gggg...",
+          "..gggggg..",
+          ".gwwggwwg.",
+          ".gwkggwkg.",
+          "gggggggggg",
+          "gggggggggg",
+          "dddddddddd"
+        ],
+        [
+          "..........",
+          "..........",
+          "..gggggg..",
+          ".gwwggwwg.",
+          "ggwkggwkgg",
+          "gggggggggg",
+          "gggggggggg",
+          "dddddddddd"
+        ]
+      ],
+      "fps": 4
+    },
+    "gold": {
+      "colors": {"y": "#ffd84a", "d": "#c89020", "w": "#fff4b0"},
+      "frames": [
+        [
+          "..yyyy..",
+          ".ywwyyd.",
+          "ywwyyyyd",
+          "ywyyyyyd",
+          "ywyyyyyd",
+          "yyyyyyyd",
+          ".yyyydd.",
+          "..dddd.."
+        ],
+        [
+          "...yy...",
+          "..ywyd..",
+          "..ywyd..",
+          "..ywyd..",
+          "..yyyd..",
+          "..yyyd..",
+          "..yyyd..",
+          "...dd..."
+        ]
+      ],
+      "fps": 4
+    },
+    "flag": {
+      "colors": {"p": "#d8d8e0", "g": "#6fe07a", "d": "#3ca850"},
+      "frames": [
+        [
+          "p.....",
+          "pgggg.",
+          "pggggg",
+          "pggggg",
+          "pdddd.",
+          "p.....",
+          "p.....",
+          "p.....",
+          "p.....",
+          "p.....",
+          "p.....",
+          "p.....",
+          "p.....",
+          "p.....",
+          "p.....",
+          "p.....",
+          "p.....",
+          "p....."
+        ],
+        [
+          "p.....",
+          "p.ggg.",
+          "pggggg",
+          "pggggg",
+          "pd.ddd",
+          "p.....",
+          "p.....",
+          "p.....",
+          "p.....",
+          "p.....",
+          "p.....",
+          "p.....",
+          "p.....",
+          "p.....",
+          "p.....",
+          "p.....",
+          "p.....",
+          "p....."
+        ]
+      ],
+      "fps": 3
+    }
+  },
+  "prefabs": {
+    "hero": {
+      "size": [0.8, 1.2],
+      "color": "#4ec9ff",
+      "controller": {"type": "platformer", "speed": 8, "jump_height": 3.4},
+      "sprite": "hero"
+    },
+    "ground": {"tag": "wall", "color": "#5b7b4a"},
+    "stone": {"tag": "wall", "color": "#7a7f8c"},
+    "ledge": {"tag": "wall", "size": [3, 0.4], "color": "#a07840", "one_way": true},
+    "lift": {
+      "tag": "wall",
+      "size": [3, 0.5],
+      "color": "#d0b070",
+      "behaviors": [{"type": "path", "points": [[0, 5]], "speed": 2.5}]
+    },
+    "ferry": {
+      "tag": "wall",
+      "size": [3, 0.5],
+      "color": "#d0b070",
+      "behaviors": [{"type": "path", "points": [[7, 0]], "speed": 3}]
+    },
+    "slime": {
+      "tag": "enemy",
+      "size": [1, 0.8],
+      "color": "#e05a5a",
+      "body": "kinematic",
+      "behaviors": [{"type": "patrol", "speed": 2}],
+      "sprite": "slime"
+    },
+    "frog": {
+      "tag": "enemy",
+      "size": [0.9, 0.8],
+      "color": "#b0d050",
+      "body": "kinematic",
+      "behaviors": [{"type": "hop", "every": 1.2, "height": 2}]
+    },
+    "saw": {
+      "tag": "hazard",
+      "size": [1.2, 1.2],
+      "shape": "circle",
+      "color": "#c8ccd8",
+      "body": "sensor",
+      "behaviors": [{"type": "path", "points": [[0, 3.5]], "speed": 3}],
+      "spin": 360
+    },
+    "spike": {"tag": "hazard", "size": [1, 0.6], "shape": "triangle", "color": "#d8d8e0", "body": "sensor"},
+    "gold": {"size": [0.6, 0.6], "shape": "circle", "color": "#ffd84a", "body": "sensor", "sprite": "gold"},
+    "heart": {"size": [0.7, 0.7], "shape": "diamond", "color": "#ff6f91", "body": "sensor"},
+    "post": {"size": [0.3, 1.6], "color": "#9fb4ff", "body": "sensor"},
+    "flag": {"tag": "goal", "size": [0.6, 2], "color": "#6fe07a", "body": "sensor", "sprite": "flag"}
+  },
+  "levels": [
+    {
+      "name": "Çayır",
+      "message": "Ok tuşları ve boşluk ile bayrağa ulaş",
+      "bounds": [0, 0, 48, 14],
+      "tiles": {
+        "legend": {"#": "ground", "P": "hero", "o": "gold", "s": "slime", "^": "spike", "F": "flag"},
+        "rows": [
+          "................................................",
+          "................................................",
+          "................................................",
+          "................................................",
+          "................................................",
+          "................................................",
+          ".............................o.o................",
+          "............................#####...............",
+          "..........o.....................................",
+          ".........###...........o........................",
+          ".....................####.............o.o.......",
+          "..P..............s....####.....s......####...F..",
+          "##############..################..##############",
+          "##############..################..##############"
+        ]
+      },
+      "entities": [{"prefab": "ledge", "at": [18, 4.6]}]
+    },
+    {
+      "name": "Mağara",
+      "message": "Asansörü kullan, testereye dikkat",
+      "bounds": [0, 0, 56, 18],
+      "tiles": {
+        "legend": {
+          "#": "stone",
+          "P": "hero",
+          "o": "gold",
+          "s": "slime",
+          "f": "frog",
+          "^": "spike",
+          "F": "flag",
+          "h": "heart",
+          "|": "post"
+        },
+        "rows": [
+          "........................................................",
+          "........................................................",
+          "........................................................",
+          "........................................................",
+          "........................................................",
+          "..............................o.o.o.....................",
+          ".............................########...................",
+          "........................................................",
+          "........................................................",
+          "......................o.................................",
+          ".....................###..................o.o...........",
+          ".........................................#####..........",
+          "........................................................",
+          "............o...........................................",
+          "...........###..........................................",
+          "..P.............f.............h...|.......s......F......",
+          "####################..#########..#######################",
+          "####################..#########..#######################"
+        ]
+      },
+      "entities": [{"prefab": "lift", "at": [26.5, 3.5]}, {"prefab": "saw", "at": [37, 2.6]}]
+    },
+    {
+      "name": "Uçurum",
+      "message": "Son bölüm: sal ile karşıya geç",
+      "bounds": [0, 0, 60, 16],
+      "tiles": {
+        "legend": {"#": "stone", "P": "hero", "o": "gold", "s": "slime", "^": "spike", "F": "flag", "|": "post"},
+        "rows": [
+          "............................................................",
+          "............................................................",
+          "............................................................",
+          "............................................................",
+          "............................................................",
+          "............................................................",
+          "............................................................",
+          "............................................................",
+          "..............o.............................................",
+          ".............###.................................o..........",
+          ".................................................###........",
+          "........###.................................................",
+          "..P...................................|......s......^.....F.",
+          "##################...........###############################",
+          "##################...........###############################",
+          "##################...........###############################"
+        ]
+      },
+      "entities": [
+        {"prefab": "ferry", "at": [19.7, 2.7]},
+        {"prefab": "gold", "at": [21, 5], "repeat": {"count": 3, "step": [2, 0]}},
+        {"prefab": "saw", "at": [34.5, 3.6]}
+      ]
+    }
+  ],
+  "rules": [
+    {
+      "id": "collect",
+      "when": {"event": "touch", "a": "hero", "b": "gold"},
+      "do": [
+        {"action": "destroy", "target": "b"},
+        {"action": "add_var", "var": "gold", "value": 1},
+        {"action": "popup", "text": "+1", "at": "b", "color": "#ffd84a"}
+      ]
+    },
+    {
+      "id": "heart",
+      "when": {"event": "touch", "a": "hero", "b": "heart"},
+      "do": [
+        {"action": "destroy", "target": "b"},
+        {"action": "add_var", "var": "lives", "value": 1},
+        {"action": "message", "text": "Bir can kazandın"}
+      ]
+    },
+    {
+      "id": "stomp",
+      "when": {"event": "touch", "a": "hero", "b": "tag:enemy", "side": "top"},
+      "do": [{"action": "destroy", "target": "b"}, {"action": "set_velocity", "target": "a", "y": 13}]
+    },
+    {
+      "id": "hurt",
+      "when": {"event": "touch", "a": "hero", "b": "tag:enemy", "side": ["left", "right", "bottom"]},
+      "do": [{"action": "damage", "target": "a"}]
+    },
+    {
+      "id": "hazard",
+      "when": {"event": "touch", "a": "hero", "b": "tag:hazard", "stay": true},
+      "do": [{"action": "damage", "target": "a"}]
+    },
+    {
+      "id": "checkpoint",
+      "when": {"event": "touch", "a": "hero", "b": "post"},
+      "do": [{"action": "checkpoint"}, {"action": "message", "text": "Kayıt noktası", "seconds": 1}]
+    },
+    {"id": "finish", "when": {"event": "touch", "a": "hero", "b": "flag"}, "do": [{"action": "next_level"}]},
+    {
+      "id": "record",
+      "when": {"event": "condition"},
+      "if": [{"var": "gold", "op": ">", "value": "rekor"}],
+      "do": [{"action": "set_var", "var": "rekor", "value": "gold"}]
+    }
+  ],
+  "hud": [
+    {"text": "Altın {gold}", "anchor": "top_left", "color": "#ffd84a"},
+    {"text": "Bölüm {level}", "anchor": "top"},
+    {"text": "Can {lives}", "anchor": "top_right", "color": "#ff8fa8"}
+  ]
+}

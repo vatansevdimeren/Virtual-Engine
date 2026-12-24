@@ -1,0 +1,195 @@
+{
+  "format": "geai.blueprint/1",
+  "title": "Hayalet Labirenti",
+  "description": "Kuş bakışı labirent: elmasları topla, anahtarı bul, hayaletlerden kaç.",
+  "seed": 3,
+  "settings": {
+    "view": "top",
+    "view_size": [28, 15.75],
+    "background": {"top": "#14121f", "bottom": "#1d1830"},
+    "lives": 4,
+    "on_death": "respawn",
+    "win_text": "Labirentten kaçtın!",
+    "lose_text": "Hayaletler kazandı",
+    "music": "mystery"
+  },
+  "vars": {"gems": 0},
+  "sprites": {
+    "hero": {
+      "colors": {"y": "#ffe08a", "d": "#d0a040", "k": "#2a2030", "b": "#4060c0"},
+      "frames": [
+        [
+          "..yyyy..",
+          ".yyyyyy.",
+          "yykyykyy",
+          "yyyyyyyy",
+          ".yydddy.",
+          ".bbbbbb.",
+          ".bb..bb.",
+          "........"
+        ],
+        [
+          "..yyyy..",
+          ".yyyyyy.",
+          "yykyykyy",
+          "yyyyyyyy",
+          ".yydddy.",
+          ".bbbbbb.",
+          "..bbbb..",
+          "........"
+        ]
+      ],
+      "animations": {"idle": [0], "run": [0, 1]},
+      "fps": 8
+    },
+    "ghost": {
+      "colors": {"m": "#e07ad0", "w": "#ffffff", "k": "#1c1c28"},
+      "frames": [
+        [
+          "..mmmm..",
+          ".mmmmmm.",
+          "mwwmmwwm",
+          "mwkmmwkm",
+          "mmmmmmmm",
+          "mmmmmmmm",
+          "mmmmmmmm",
+          "m.mm.mm."
+        ],
+        [
+          "..mmmm..",
+          ".mmmmmm.",
+          "mwwmmwwm",
+          "mwkmmwkm",
+          "mmmmmmmm",
+          "mmmmmmmm",
+          "mmmmmmmm",
+          ".mm.mm.m"
+        ]
+      ],
+      "fps": 5
+    },
+    "guard": {
+      "colors": {"m": "#ff7060", "w": "#ffffff", "k": "#1c1c28"},
+      "frames": [
+        [
+          "..mmmm..",
+          ".mmmmmm.",
+          "mwwmmwwm",
+          "mwkmmwkm",
+          "mmmmmmmm",
+          "mmmmmmmm",
+          "mmmmmmmm",
+          "m.mm.mm."
+        ],
+        [
+          "..mmmm..",
+          ".mmmmmm.",
+          "mwwmmwwm",
+          "mwkmmwkm",
+          "mmmmmmmm",
+          "mmmmmmmm",
+          "mmmmmmmm",
+          ".mm.mm.m"
+        ]
+      ],
+      "fps": 5
+    },
+    "key": {
+      "colors": {"y": "#ffd84a", "d": "#c89020"},
+      "frames": [[".yyy......", "yy.yyyyyyy", "yy.ydddydy", ".yyy...d.d"]],
+      "fps": 1
+    }
+  },
+  "prefabs": {
+    "hero": {
+      "size": [0.7, 0.7],
+      "shape": "circle",
+      "color": "#ffe08a",
+      "controller": {"type": "topdown", "speed": 6},
+      "sprite": "hero"
+    },
+    "wall": {"tag": "wall", "color": "#4a4370"},
+    "door": {"tag": "wall", "color": "#b0813a"},
+    "gem": {"size": [0.5, 0.5], "shape": "diamond", "color": "#5ce0d0", "body": "sensor"},
+    "key": {"size": [0.6, 0.4], "color": "#ffd84a", "body": "sensor", "sprite": "key"},
+    "ghost": {
+      "tag": "enemy",
+      "size": [0.8, 0.8],
+      "color": "#e07ad0",
+      "body": "kinematic",
+      "behaviors": [{"type": "chase", "speed": 2.2, "radius": 6, "pathfinding": true}],
+      "sprite": "ghost"
+    },
+    "guard": {
+      "tag": "enemy",
+      "size": [0.8, 0.8],
+      "color": "#ff7060",
+      "body": "kinematic",
+      "behaviors": [{"type": "patrol", "axis": "x", "speed": 3}],
+      "sprite": "guard"
+    },
+    "exit": {"tag": "goal", "size": [1, 1], "color": "#6fe07a", "body": "sensor"}
+  },
+  "levels": [
+    {
+      "name": "Labirent",
+      "message": "4 elmas topla, sonra anahtarı al",
+      "bounds": [0, 0, 28, 15],
+      "tiles": {
+        "legend": {"#": "wall", "P": "hero", "g": "gem", "K": "key", "D": "door", "G": "ghost", "R": "guard", "E": "exit"},
+        "rows": [
+          "############################",
+          "#P.....#........g..#.......#",
+          "#......#...........#..g....#",
+          "#..#####..######...#.......#",
+          "#.............#....###..####",
+          "#..g..........#............#",
+          "#######...#...#....#####...#",
+          "#.........#...............R#",
+          "#...G.....#####..#######...#",
+          "#.........#...#..#.....#...#",
+          "#..g...####.K.#..#..E..D...#",
+          "#......#......#..#.....#...#",
+          "####...#...####..#######...#",
+          "#......g.........g......G..#",
+          "############################"
+        ]
+      }
+    }
+  ],
+  "rules": [
+    {
+      "id": "gem",
+      "when": {"event": "touch", "a": "hero", "b": "gem"},
+      "do": [{"action": "destroy", "target": "b"}, {"action": "add_var", "var": "gems", "value": 1}]
+    },
+    {
+      "id": "key",
+      "when": {"event": "touch", "a": "hero", "b": "key"},
+      "if": [{"var": "gems", "op": ">=", "value": 4}],
+      "do": [
+        {"action": "destroy", "target": "b"},
+        {"action": "destroy", "target": "door"},
+        {"action": "message", "text": "Kapı açıldı!"},
+        {"action": "sound", "sound": "door"},
+        {"action": "shake", "strength": 0.2, "seconds": 0.3}
+      ]
+    },
+    {
+      "id": "key_early",
+      "when": {"event": "touch", "a": "hero", "b": "key"},
+      "if": [{"var": "gems", "op": "<", "value": 4}],
+      "do": [{"action": "message", "text": "Önce 4 elmas topla ({gems}/4)"}, {"action": "sound", "sound": "click"}]
+    },
+    {
+      "id": "caught",
+      "when": {"event": "touch", "a": "hero", "b": "tag:enemy", "stay": true},
+      "do": [{"action": "lose_life"}]
+    },
+    {"id": "escape", "when": {"event": "touch", "a": "hero", "b": "exit"}, "do": [{"action": "win"}]}
+  ],
+  "hud": [
+    {"text": "Elmas {gems}/4", "anchor": "top_left", "color": "#5ce0d0"},
+    {"text": "Can {lives}", "anchor": "top_right"}
+  ]
+}

@@ -1,0 +1,123 @@
+{
+  "format": "geai.blueprint/1",
+  "title": "Gece Yarışı",
+  "description": "Kuş bakışı araba yarışı: süre dolmadan üç tur at.",
+  "seed": 9,
+  "settings": {
+    "view": "top",
+    "view_size": [28, 15.75],
+    "background": {"top": "#16241c", "bottom": "#1c3024"},
+    "music": "action",
+    "lives": 3,
+    "time_limit": 75,
+    "win_text": "Bitirdin! Kalan süre: {time_left} sn, en iyi: {en_iyi}",
+    "lose_text": "Süre yetmedi"
+  },
+  "vars": {"lap": 0, "kalan": 0, "en_iyi": 0},
+  "save": ["en_iyi"],
+  "sprites": {
+    "car": {
+      "colors": {"r": "#e84848", "d": "#902838", "w": "#c8e8ff", "k": "#181820", "y": "#fff0a0"},
+      "frames": [
+        [
+          "..kk....kk..",
+          "rrrrrrrrrrry",
+          "rdrrwwrrwwrr",
+          "rdrrwwrrwwrr",
+          "rdrrwwrrwwrr",
+          "rrrrrrrrrrry",
+          "..kk....kk.."
+        ]
+      ],
+      "fps": 1
+    }
+  },
+  "prefabs": {
+    "car": {
+      "size": [1.1, 1.1],
+      "sprite": "car",
+      "sprite_scale": 1.35,
+      "rotate": "facing",
+      "controller": {"type": "vehicle", "speed": 11, "acceleration": 14, "turn_speed": 190, "drag": 0.8, "grip": 0.75}
+    },
+    "wall": {"tag": "wall", "color": "#30503c"},
+    "road": {"color": "#34363e", "body": "sensor"},
+    "gate": {"color": "#4a4c56", "body": "sensor"},
+    "finish": {"color": "#d8d8e0", "body": "sensor"},
+    "oil": {"size": [1.6, 1.2], "shape": "circle", "color": "#1c1c24", "body": "sensor"}
+  },
+  "levels": [
+    {
+      "name": "Pist",
+      "message": "Yukarı: gaz, sağ sol: direksiyon. 3 tur!",
+      "bounds": [0, 0, 48, 30],
+      "entities": [
+        {"prefab": "road", "at": [24, 5], "size": [44, 7]},
+        {"prefab": "road", "at": [24, 25], "size": [44, 7]},
+        {"prefab": "road", "at": [5.5, 15], "size": [7, 14]},
+        {"prefab": "road", "at": [42.5, 15], "size": [7, 14]},
+        {"prefab": "gate", "at": [42.5, 15], "size": [7, 0.6]},
+        {"prefab": "gate", "at": [24, 25], "size": [0.6, 7]},
+        {"prefab": "gate", "at": [5.5, 15], "size": [7, 0.6]},
+        {"prefab": "finish", "at": [24, 5], "size": [0.6, 7]},
+        {"prefab": "oil", "at": [34, 6.5]},
+        {"prefab": "oil", "at": [14, 23.5]},
+        {"prefab": "wall", "at": [24, 0.75], "size": [48, 1.5]},
+        {"prefab": "wall", "at": [24, 29.25], "size": [48, 1.5]},
+        {"prefab": "wall", "at": [1, 15], "size": [2, 27]},
+        {"prefab": "wall", "at": [47, 15], "size": [2, 27]},
+        {"prefab": "wall", "at": [24, 15], "size": [30, 13]},
+        {"prefab": "car", "at": [20, 5]}
+      ]
+    }
+  ],
+  "rules": [
+    {
+      "id": "gate",
+      "when": {"event": "touch", "a": "car", "b": "gate"},
+      "do": [
+        {"action": "destroy", "target": "b"},
+        {"action": "sound", "sound": "checkpoint"},
+        {"action": "checkpoint"}
+      ]
+    },
+    {
+      "id": "lap",
+      "when": {"event": "touch", "a": "car", "b": "finish"},
+      "if": [{"count": "gate", "op": "==", "value": 0}],
+      "do": [
+        {"action": "add_var", "var": "lap", "value": 1},
+        {"action": "spawn", "prefab": "gate", "at": [42.5, 15]},
+        {"action": "spawn", "prefab": "gate", "at": [24, 25]},
+        {"action": "spawn", "prefab": "gate", "at": [5.5, 15]},
+        {"action": "message", "text": "Tur {lap}/3 bitti", "seconds": 1.5},
+        {"action": "sound", "sound": "levelup"}
+      ]
+    },
+    {
+      "id": "slip",
+      "when": {"event": "touch", "a": "car", "b": "oil"},
+      "do": [
+        {"action": "push", "target": "a", "from": "b", "speed": 9},
+        {"action": "sound", "sound": "splash"},
+        {"action": "particles", "at": "b", "style": "smoke", "count": 8}
+      ]
+    },
+    {
+      "id": "done",
+      "when": {"event": "condition"},
+      "if": [{"var": "lap", "op": ">=", "value": 3}],
+      "do": [{"action": "set_var", "var": "kalan", "value": "time_left"}, {"action": "win"}]
+    },
+    {
+      "id": "record",
+      "when": {"event": "condition"},
+      "if": [{"var": "kalan", "op": ">", "value": "en_iyi"}],
+      "do": [{"action": "set_var", "var": "en_iyi", "value": "kalan"}]
+    }
+  ],
+  "hud": [
+    {"text": "Tur {lap}/3", "anchor": "top_left"},
+    {"text": "Süre {time_left}", "anchor": "top_right", "color": "#ffd84a"}
+  ]
+}

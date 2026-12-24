@@ -1,0 +1,194 @@
+{
+  "format": "geai.blueprint/1",
+  "title": "Kasa Ustası",
+  "description": "Bulmaca: kasaları iterek işaretli yerlere yerleştir. Üç bölüm.",
+  "seed": 2,
+  "settings": {
+    "view": "top",
+    "view_size": [16, 9],
+    "background": {"top": "#1e1a18", "bottom": "#2c2420"},
+    "music": "calm",
+    "camera": {"mode": "fixed"},
+    "lives": 1,
+    "continue": true,
+    "win_text": "Depo tertemiz! Hamle: {moves}",
+    "default_effects": true
+  },
+  "vars": {"moves": 0},
+  "sprites": {
+    "worker": {
+      "colors": {"y": "#ffc83c", "s": "#f2c090", "k": "#1c1c28", "b": "#3a78d0", "o": "#402818"},
+      "frames": [
+        [
+          "..yyyy..",
+          ".yyyyyy.",
+          ".ssssss.",
+          ".sksks..",
+          ".ssssss.",
+          ".bbbbbb.",
+          "sbbbbbbs",
+          ".oo..oo."
+        ],
+        [
+          "..yyyy..",
+          ".yyyyyy.",
+          ".ssssss.",
+          ".sksks..",
+          ".ssssss.",
+          ".bbbbbb.",
+          "sbbbbbbs",
+          "..oooo.."
+        ]
+      ],
+      "animations": {"idle": [0], "run": [0, 1]},
+      "fps": 8
+    },
+    "crate": {
+      "colors": {"w": "#c08a4c", "d": "#7c5228"},
+      "frames": [
+        [
+          "dddddddddd",
+          "dwwwwwwwwd",
+          "dwdwwwwdwd",
+          "dwwdwwdwwd",
+          "dwwwddwwwd",
+          "dwwwddwwwd",
+          "dwwdwwdwwd",
+          "dwdwwwwdwd",
+          "dwwwwwwwwd",
+          "dddddddddd"
+        ]
+      ],
+      "fps": 1
+    },
+    "stored": {
+      "colors": {"w": "#7cc070", "d": "#3c7840"},
+      "frames": [
+        [
+          "dddddddddd",
+          "dwwwwwwwwd",
+          "dwwwwwwwdd",
+          "dwwwwwwdwd",
+          "dwwwwwdwwd",
+          "ddwwwdwwwd",
+          "dwdwdwwwwd",
+          "dwwdwwwwwd",
+          "dwwwwwwwwd",
+          "dddddddddd"
+        ]
+      ],
+      "fps": 1
+    },
+    "wall": {
+      "colors": {"b": "#6c6474", "d": "#3c3644"},
+      "frames": [["bbbbdbbb", "bbbbdbbb", "dddddddd", "bdbbbbbb", "bdbbbbbb", "dddddddd", "bbbbbdbb", "dddddddd"]],
+      "fps": 1
+    }
+  },
+  "prefabs": {
+    "worker": {"size": [0.9, 0.9], "sprite": "worker", "controller": {"type": "grid", "cell": 1, "step": 0.14}},
+    "wall": {"tag": "wall", "sprite": "wall"},
+    "crate": {"size": [0.9, 0.9], "body": "dynamic", "sprite": "crate"},
+    "stored": {"size": [0.9, 0.9], "sprite": "stored"},
+    "spot": {"size": [0.4, 0.4], "shape": "diamond", "color": "#6fe07a", "body": "sensor"}
+  },
+  "levels": [
+    {
+      "name": "Isınma",
+      "message": "Kasaları yeşil işaretlere it. Çekemezsin! E: baştan",
+      "bounds": [0, 0, 16, 9],
+      "tiles": {
+        "legend": {"#": "wall", "P": "worker", "o": "crate", "x": "spot"},
+        "rows": [
+          "################",
+          "################",
+          "######....######",
+          "######.o.x######",
+          "######P..x######",
+          "######.o..######",
+          "######....######",
+          "################",
+          "################"
+        ]
+      }
+    },
+    {
+      "name": "Köşe",
+      "message": "Kasayı köşeye sıkıştırma",
+      "bounds": [0, 0, 16, 9],
+      "tiles": {
+        "legend": {"#": "wall", "P": "worker", "o": "crate", "x": "spot"},
+        "rows": [
+          "################",
+          "#####......#####",
+          "#####.x....#####",
+          "#####.#.o..#####",
+          "#####...#x.#####",
+          "#####.oo.P.#####",
+          "#####x.....#####",
+          "################",
+          "################"
+        ]
+      }
+    },
+    {
+      "name": "Depo",
+      "message": "Önce hangisini itmeli?",
+      "bounds": [0, 0, 16, 9],
+      "tiles": {
+        "legend": {"#": "wall", "P": "worker", "o": "crate", "x": "spot"},
+        "rows": [
+          "################",
+          "####...##...####",
+          "####.o......####",
+          "####..#.#.o.####",
+          "####.x.x.x..####",
+          "####..#o#...####",
+          "####....P...####",
+          "####...##...####",
+          "################"
+        ]
+      }
+    }
+  ],
+  "rules": [
+    {
+      "id": "placed",
+      "when": {"event": "touch", "a": "crate", "b": "spot"},
+      "do": [
+        {"action": "destroy", "target": "b"},
+        {"action": "become", "target": "a", "prefab": "stored"},
+        {"action": "sound", "sound": "checkpoint"},
+        {"action": "particles", "at": "a", "style": "sparks", "count": 10, "color": "#6fe07a"}
+      ]
+    },
+    {
+      "id": "clear",
+      "when": {"event": "condition"},
+      "if": [{"count": "spot", "op": "==", "value": 0}],
+      "do": [{"action": "wait", "seconds": 0.8}, {"action": "next_level"}]
+    },
+    {"id": "again", "when": {"event": "key", "button": "action"}, "do": [{"action": "restart_level"}]},
+    {
+      "id": "up",
+      "when": {"event": "key", "button": "up"},
+      "do": [{"action": "add_var", "var": "moves", "value": 1}]
+    },
+    {
+      "id": "down",
+      "when": {"event": "key", "button": "down"},
+      "do": [{"action": "add_var", "var": "moves", "value": 1}]
+    },
+    {
+      "id": "left",
+      "when": {"event": "key", "button": "left"},
+      "do": [{"action": "add_var", "var": "moves", "value": 1}]
+    },
+    {
+      "id": "right",
+      "when": {"event": "key", "button": "right"},
+      "do": [{"action": "add_var", "var": "moves", "value": 1}]
+    }
+  ],
+  "hud": [{"text": "Bölüm {level}/3", "anchor": "top_left"}, {"text": "Hamle {moves}", "anchor": "top_right"}]
+}

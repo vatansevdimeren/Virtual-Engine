@@ -1,0 +1,108 @@
+{
+  "format": "geai.blueprint/1",
+  "title": "Çift Tenis",
+  "description": "Aynı klavyede iki kişi: 7 sayıya ilk ulaşan kazanır.",
+  "seed": 4,
+  "settings": {
+    "view": "top",
+    "view_size": [28, 15.75],
+    "camera": {"mode": "fixed"},
+    "background": {"top": "#0c2a24", "bottom": "#103830"},
+    "music": "action",
+    "lives": 1,
+    "win_text": "Mavi {left} - {right} Turuncu",
+    "lose_text": "Mavi {left} - {right} Turuncu"
+  },
+  "vars": {"left": 0, "right": 0},
+  "prefabs": {
+    "blue": {
+      "size": [0.6, 3],
+      "color": "#5cb8ff",
+      "controller": {"type": "topdown", "axis": "y", "speed": 13, "acceleration": 140}
+    },
+    "orange": {
+      "size": [0.6, 3],
+      "color": "#ffa04c",
+      "controller": {"type": "topdown", "axis": "y", "speed": 13, "acceleration": 140, "player": 2}
+    },
+    "ball_left": {
+      "size": [0.6, 0.6],
+      "shape": "circle",
+      "color": "#ffffff",
+      "body": "kinematic",
+      "on_exit": "ignore",
+      "behaviors": [{"type": "bounce", "speed": 11, "direction": [-1, 0.45]}]
+    },
+    "ball_right": {
+      "size": [0.6, 0.6],
+      "shape": "circle",
+      "color": "#ffffff",
+      "body": "kinematic",
+      "on_exit": "ignore",
+      "behaviors": [{"type": "bounce", "speed": 11, "direction": [1, -0.45]}]
+    },
+    "wall": {"tag": "wall", "color": "#2c6858"},
+    "line": {"size": [0.15, 0.8], "color": "#2c6858", "body": "sensor"},
+    "goal_left": {"size": [0.4, 15], "visible": false, "body": "sensor"},
+    "goal_right": {"size": [0.4, 15], "visible": false, "body": "sensor"}
+  },
+  "levels": [
+    {
+      "name": "Kort",
+      "message": "Mavi: W S     Turuncu: yukarı aşağı",
+      "bounds": [0, 0, 28, 15.75],
+      "entities": [
+        {"prefab": "line", "at": [14, 1.4], "repeat": {"count": 10, "step": [0, 1.45]}},
+        {"prefab": "wall", "at": [14, 0.25], "size": [28, 0.5]},
+        {"prefab": "wall", "at": [14, 15.5], "size": [28, 0.5]},
+        {"prefab": "goal_left", "at": [0.2, 7.9]},
+        {"prefab": "goal_right", "at": [27.8, 7.9]},
+        {"prefab": "blue", "at": [1.5, 7.9]},
+        {"prefab": "orange", "at": [26.5, 7.9]},
+        {"prefab": "ball_left", "at": [14, 7.9]}
+      ]
+    }
+  ],
+  "rules": [
+    {
+      "id": "hit",
+      "when": {"event": "touch", "a": "tag:player", "b": ["ball_left", "ball_right"]},
+      "do": [{"action": "particles", "at": "b", "style": "sparks", "count": 6}]
+    },
+    {
+      "id": "point_right",
+      "when": {"event": "touch", "a": ["ball_left", "ball_right"], "b": "goal_left"},
+      "do": [
+        {"action": "add_var", "var": "right", "value": 1},
+        {"action": "destroy", "target": "a"},
+        {"action": "shake", "strength": 0.25, "seconds": 0.25},
+        {"action": "wait", "seconds": 0.7},
+        {"action": "spawn", "prefab": "ball_right", "at": [14, 7.9]}
+      ]
+    },
+    {
+      "id": "point_left",
+      "when": {"event": "touch", "a": ["ball_left", "ball_right"], "b": "goal_right"},
+      "do": [
+        {"action": "add_var", "var": "left", "value": 1},
+        {"action": "destroy", "target": "a"},
+        {"action": "shake", "strength": 0.25, "seconds": 0.25},
+        {"action": "wait", "seconds": 0.7},
+        {"action": "spawn", "prefab": "ball_left", "at": [14, 7.9]}
+      ]
+    },
+    {
+      "id": "over",
+      "when": {"event": "condition"},
+      "if": [{"var": "left", "op": ">=", "value": 7}],
+      "do": [{"action": "win"}]
+    },
+    {
+      "id": "over_right",
+      "when": {"event": "condition"},
+      "if": [{"var": "right", "op": ">=", "value": 7}],
+      "do": [{"action": "win"}]
+    }
+  ],
+  "hud": [{"text": "{left} : {right}", "anchor": "top", "size": 3}]
+}

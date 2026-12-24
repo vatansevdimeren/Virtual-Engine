@@ -1,0 +1,124 @@
+{
+  "format": "geai.blueprint/1",
+  "title": "Tuğla Kırmaca",
+  "description": "Klasik tuğla kırma oyunu, iki bölüm.",
+  "seed": 5,
+  "settings": {
+    "view": "top",
+    "view_size": [32, 18],
+    "background": {"top": "#101828", "bottom": "#1c3040"},
+    "lives": 4,
+    "win_text": "Bütün tuğlalar kırıldı! Puan: {score}",
+    "lose_text": "Puan: {score}",
+    "music": "calm"
+  },
+  "vars": {"score": 0, "rekor": 0},
+  "save": ["rekor"],
+  "prefabs": {
+    "paddle": {
+      "size": [4, 0.6],
+      "color": "#8fd0ff",
+      "controller": {"type": "topdown", "axis": "x", "speed": 18, "acceleration": 160}
+    },
+    "ball": {
+      "size": [0.5, 0.5],
+      "shape": "circle",
+      "color": "#ffffff",
+      "body": "kinematic",
+      "behaviors": [{"type": "bounce", "speed": 11, "direction": [0.5, 1]}]
+    },
+    "wall": {"tag": "wall", "color": "#405060"},
+    "brick": {"size": [2.4, 0.8], "color": "#e08050"},
+    "hard": {"size": [2.4, 0.8], "color": "#b0b8c8", "health": 2},
+    "bonus": {
+      "size": [0.8, 0.8],
+      "shape": "diamond",
+      "color": "#70e080",
+      "body": "sensor",
+      "behaviors": [{"type": "linear", "velocity": [0, -4]}]
+    }
+  },
+  "levels": [
+    {
+      "name": "Isınma",
+      "message": "Ok tuşları ile topu karşıla",
+      "bounds": [0, 0, 32, 18],
+      "entities": [
+        {"prefab": "wall", "at": [0.5, 9], "size": [1, 18]},
+        {"prefab": "wall", "at": [31.5, 9], "size": [1, 18]},
+        {"prefab": "wall", "at": [16, 17.5], "size": [30, 1]},
+        {"prefab": "paddle", "at": [16, 1.2]},
+        {"prefab": "ball", "at": [16, 4]},
+        {"prefab": "brick", "at": [5.6, 14.5], "repeat": {"count": 9, "step": [2.6, 0]}},
+        {"prefab": "brick", "at": [5.6, 13.2], "repeat": {"count": 9, "step": [2.6, 0]}}
+      ]
+    },
+    {
+      "name": "Sert",
+      "message": "Gri tuğlalar iki vuruş ister",
+      "bounds": [0, 0, 32, 18],
+      "entities": [
+        {"prefab": "wall", "at": [0.5, 9], "size": [1, 18]},
+        {"prefab": "wall", "at": [31.5, 9], "size": [1, 18]},
+        {"prefab": "wall", "at": [16, 17.5], "size": [30, 1]},
+        {"prefab": "paddle", "at": [16, 1.2]},
+        {"prefab": "ball", "at": [16, 4]},
+        {"prefab": "hard", "at": [5.6, 15], "repeat": {"count": 9, "step": [2.6, 0]}},
+        {"prefab": "brick", "at": [5.6, 13.7], "repeat": {"count": 9, "step": [2.6, 0]}},
+        {"prefab": "brick", "at": [8.2, 12.4], "repeat": {"count": 7, "step": [2.6, 0]}}
+      ]
+    }
+  ],
+  "rules": [
+    {
+      "id": "hit",
+      "when": {"event": "touch", "a": "ball", "b": ["brick", "hard"]},
+      "do": [
+        {"action": "damage", "target": "b"},
+        {"action": "add_var", "var": "score", "value": 10},
+        {"action": "sound", "sound": "bounce", "volume": 0.6}
+      ]
+    },
+    {
+      "id": "drop",
+      "when": {"event": "destroyed", "a": "brick"},
+      "if": [{"chance": 0.15}],
+      "do": [{"action": "spawn", "prefab": "bonus", "at": "a"}]
+    },
+    {
+      "id": "bonus",
+      "when": {"event": "touch", "a": "paddle", "b": "bonus"},
+      "do": [
+        {"action": "destroy", "target": "b"},
+        {"action": "add_var", "var": "score", "value": 50},
+        {"action": "popup", "text": "+50", "at": "a", "color": "#70e080"}
+      ]
+    },
+    {
+      "id": "miss",
+      "when": {"event": "leave_bounds", "a": "ball"},
+      "do": [
+        {"action": "lose_life"},
+        {"action": "spawn", "prefab": "ball", "at": [16, 4]},
+        {"action": "shake", "strength": 0.3, "seconds": 0.3}
+      ]
+    },
+    {
+      "id": "clear",
+      "when": {"event": "condition"},
+      "if": [{"count": ["brick", "hard"], "op": "==", "value": 0}],
+      "do": [{"action": "next_level"}]
+    },
+    {
+      "id": "record",
+      "when": {"event": "condition"},
+      "if": [{"var": "score", "op": ">", "value": "rekor"}],
+      "do": [{"action": "set_var", "var": "rekor", "value": "score"}]
+    }
+  ],
+  "hud": [
+    {"text": "Puan {score}", "anchor": "bottom_left"},
+    {"text": "Top {lives}", "anchor": "bottom_right"},
+    {"text": "Rekor {rekor}", "anchor": "bottom", "color": "#8898a8"}
+  ]
+}

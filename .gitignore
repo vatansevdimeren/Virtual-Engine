@@ -1,0 +1,13 @@
+/build/
+/out/
+/.vs/
+/CMakeUserPresets.json
+*.ppm
+# May contain an API key
+geai.config.json
+__pycache__/
+# Saved values of games
+*.kayit.json
+# Pictures and rescued files of the studio
+*_resim*.png
+*_kurtarma*.json

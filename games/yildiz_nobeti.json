@@ -1,0 +1,204 @@
+{
+  "format": "geai.blueprint/1",
+  "title": "Yıldız Nöbeti",
+  "description": "Uzay nişancısı: 25 düşman vur, vurulma.",
+  "seed": 21,
+  "settings": {
+    "view": "top",
+    "view_size": [24, 18],
+    "background": {"top": "#060814", "bottom": "#141838", "stars": 90},
+    "lives": 3,
+    "on_death": "respawn",
+    "win_text": "Gezegen kurtuldu!",
+    "lose_text": "Vurulan düşman: {kills}",
+    "music": "action"
+  },
+  "vars": {"kills": 0, "rekor": 0},
+  "save": ["rekor"],
+  "sprites": {
+    "ship": {
+      "colors": {"c": "#7fd8ff", "w": "#e8f8ff", "d": "#3070a8", "o": "#ffb050"},
+      "frames": [
+        [
+          ".....cc.....",
+          ".....cc.....",
+          "....cwwc....",
+          "....cwwc....",
+          "...cccccc...",
+          "..cccccccc..",
+          ".ccddccddcc.",
+          "ccddccccddcc",
+          "cd..cccc..dc",
+          "....o..o...."
+        ],
+        [
+          ".....cc.....",
+          ".....cc.....",
+          "....cwwc....",
+          "....cwwc....",
+          "...cccccc...",
+          "..cccccccc..",
+          ".ccddccddcc.",
+          "ccddccccddcc",
+          "cd..cccc..dc",
+          "...oo..oo..."
+        ]
+      ],
+      "fps": 12
+    },
+    "drone": {
+      "colors": {"r": "#ff7a6a", "d": "#a83848", "w": "#fff0c0"},
+      "frames": [
+        [
+          "r........r",
+          "rr..rr..rr",
+          ".rrrrrrrr.",
+          "..rwwwwr..",
+          "..rrwwrr..",
+          "...rrrr...",
+          "....dd....",
+          "....dd...."
+        ]
+      ],
+      "fps": 1
+    },
+    "gunner": {
+      "colors": {"p": "#d070ff", "d": "#7038a0", "w": "#fff0c0"},
+      "frames": [
+        [
+          "...pppppp....",
+          "..pppppppp...",
+          ".ppwwppwwpp..",
+          "ppppppppppppp",
+          "ppppppppppppp",
+          "d.dd.ddd.dd.d",
+          "d..d..d..d..d",
+          ".....ddd.....",
+          "......d......"
+        ]
+      ],
+      "fps": 1
+    }
+  },
+  "prefabs": {
+    "ship": {
+      "size": [1.2, 1],
+      "shape": "triangle",
+      "color": "#7fd8ff",
+      "controller": {"type": "topdown", "speed": 11},
+      "weapon": {"projectile": "laser", "speed": 22, "cooldown": 0.18, "aim": "up"},
+      "health": 3,
+      "invulnerable": 1.5,
+      "sprite": "ship"
+    },
+    "laser": {"tag": "projectile", "size": [0.15, 0.7], "color": "#a8ff9a", "body": "sensor"},
+    "drone": {
+      "tag": "enemy",
+      "size": [1, 0.8],
+      "shape": "diamond",
+      "color": "#ff7a6a",
+      "body": "sensor",
+      "behaviors": [{"type": "linear", "velocity": [0, -3]}],
+      "sprite": "drone"
+    },
+    "gunner": {
+      "tag": "enemy",
+      "size": [1.3, 0.9],
+      "color": "#d070ff",
+      "body": "sensor",
+      "health": 2,
+      "behaviors": [
+        {"type": "linear", "velocity": [0, -1.5]},
+        {"type": "shoot", "projectile": "plasma", "speed": 7, "every": 1.6}
+      ],
+      "sprite": "gunner"
+    },
+    "plasma": {
+      "tag": "projectile",
+      "size": [0.35, 0.35],
+      "shape": "circle",
+      "color": "#ffb050",
+      "body": "sensor",
+      "spin": 0
+    },
+    "repair": {
+      "size": [0.8, 0.8],
+      "shape": "diamond",
+      "color": "#70e080",
+      "body": "sensor",
+      "behaviors": [{"type": "linear", "velocity": [0, -2.5]}]
+    }
+  },
+  "levels": [
+    {
+      "name": "Yörünge",
+      "message": "X veya Ctrl ile ateş et",
+      "bounds": [0, 0, 24, 18],
+      "entities": [
+        {"prefab": "ship", "at": [12, 2]},
+        {"prefab": "drone", "at": [6, 15]},
+        {"prefab": "drone", "at": [18, 16]}
+      ]
+    }
+  ],
+  "rules": [
+    {
+      "id": "wave",
+      "when": {"event": "timer", "every": 0.9},
+      "if": [{"count": "tag:enemy", "op": "<", "value": 12}],
+      "do": [{"action": "spawn", "prefab": "drone", "at": [1.5, 17.8, 22.5, 17.8]}]
+    },
+    {
+      "id": "gunners",
+      "when": {"event": "timer", "every": 3.5},
+      "if": [{"count": "gunner", "op": "<", "value": 4}],
+      "do": [{"action": "spawn", "prefab": "gunner", "at": [2, 17.8, 22, 17.8]}]
+    },
+    {
+      "id": "shot",
+      "when": {"event": "touch", "a": "laser", "b": "tag:enemy"},
+      "do": [{"action": "destroy", "target": "a"}, {"action": "damage", "target": "b"}]
+    },
+    {
+      "id": "kill",
+      "when": {"event": "destroyed", "a": "tag:enemy"},
+      "do": [
+        {"action": "add_var", "var": "kills", "value": 1},
+        {"action": "popup", "text": "{kills}", "at": "a", "color": "#ffd84a"}
+      ]
+    },
+    {
+      "id": "repair_drop",
+      "when": {"event": "destroyed", "a": "gunner"},
+      "if": [{"chance": 0.4}],
+      "do": [{"action": "spawn", "prefab": "repair", "at": "a"}]
+    },
+    {
+      "id": "repair",
+      "when": {"event": "touch", "a": "ship", "b": "repair"},
+      "do": [{"action": "destroy", "target": "b"}, {"action": "heal", "target": "a", "value": 1}]
+    },
+    {
+      "id": "hit",
+      "when": {"event": "touch", "a": "ship", "b": ["plasma", "tag:enemy"]},
+      "do": [{"action": "destroy", "target": "b"}, {"action": "damage", "target": "a"}]
+    },
+    {
+      "id": "win",
+      "when": {"event": "condition"},
+      "if": [{"var": "kills", "op": ">=", "value": 25}],
+      "do": [{"action": "win"}]
+    },
+    {
+      "id": "record",
+      "when": {"event": "condition"},
+      "if": [{"var": "kills", "op": ">", "value": "rekor"}],
+      "do": [{"action": "set_var", "var": "rekor", "value": "kills"}]
+    }
+  ],
+  "hud": [
+    {"text": "Vurulan {kills}/25", "anchor": "top_left"},
+    {"bar": "health", "max": 3, "text": "Zırh", "anchor": "top_right", "color": "#7fd8ff", "width": 90},
+    {"text": "Can {lives}", "anchor": "bottom_right"}
+  ]
+}
