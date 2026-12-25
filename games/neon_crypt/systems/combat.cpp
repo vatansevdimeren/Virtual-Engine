@@ -167,6 +167,56 @@ int nc_tick_combat(GeaiHostContext* ctx) {
                 }
             }
         }
+
+        // Minion & Boss melee contact damage vs Player (when not dashing and post-hit invuln expired)
+        if (s->game_over == 0u && s->player_hurt_flash <= 0.0f) {
+            auto apply_contact_hit = [&](float src_x, float src_y, float dmg, float knockback, float shake, float pitch) {
+                s->player_hp -= dmg;
+                s->player_hurt_flash = 0.65f;
+                const float kdx = s->player_x - src_x;
+                const float kdy = s->player_y - src_y;
+                const float klen = vec_len(kdx, kdy);
+                const float nx = (klen > 0.001f) ? (kdx / klen) : 1.0f;
+                const float ny = (klen > 0.001f) ? (kdy / klen) : 0.0f;
+                s->player_x = clampf(s->player_x + nx * knockback, kArenaMinX + kPlayerRadius, kArenaMaxX - kPlayerRadius);
+                s->player_y = clampf(s->player_y + ny * knockback, kArenaMinY + kPlayerRadius, kArenaMaxY - kPlayerRadius);
+                resolve_all_pillars(&s->player_x, &s->player_y, kPlayerRadius);
+                s->player_x = clampf(s->player_x, kArenaMinX + kPlayerRadius, kArenaMaxX - kPlayerRadius);
+                s->player_y = clampf(s->player_y, kArenaMinY + kPlayerRadius, kArenaMaxY - kPlayerRadius);
+
+                add_screen_shake(s, shake);
+                emit_sfx_spatial(ctx, GEAI_SFX_HIT, s->player_x, s->player_y, 0.75f, pitch);
+                spawn_particle_burst(s, s->player_x, s->player_y, 12u, 1.8f, 6.0f, 0.16f,
+                                     1.0f, 0.25f, 0.35f, 0.18f, 0.42f);
+
+                if (s->player_hp <= 0.0f) {
+                    s->player_hp = 0.0f;
+                    s->game_over = 1u;
+                    s->game_over_ticks = 0u;
+                    add_screen_shake(s, 1.0f);
+                    emit_sfx_spatial(ctx, GEAI_SFX_GAME_OVER, s->player_x, s->player_y, 0.95f, 1.0f);
+                    for (uint32_t oi = 0u; oi < kMaxBossOrbs; ++oi) {
+                        s->orbs[oi].active = 0u;
+                    }
+                    spawn_particle_burst(s, s->player_x, s->player_y, 28u, 2.0f, 8.0f, 0.22f,
+                                         0.25f, 0.95f, 1.0f, 0.35f, 0.75f);
+                }
+            };
+
+            for (uint32_t m_idx = 0u; m_idx < kMaxMinions; ++m_idx) {
+                const Minion& m = s->minions[m_idx];
+                if (!m.active) continue;
+                if (circles_overlap(m.x, m.y, kMinionRadius, s->player_x, s->player_y, kPlayerRadius)) {
+                    apply_contact_hit(m.x, m.y, 10.0f, 0.85f, 0.42f, 0.76f);
+                    break;
+                }
+            }
+
+            if (s->game_over == 0u && s->player_hurt_flash <= 0.0f &&
+                circles_overlap(s->boss_x, s->boss_y, kBossRadius, s->player_x, s->player_y, kPlayerRadius)) {
+                apply_contact_hit(s->boss_x, s->boss_y, 16.0f, 1.35f, 0.56f, 0.64f);
+            }
+        }
     }
 
     return 0;

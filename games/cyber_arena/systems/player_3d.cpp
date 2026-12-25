@@ -75,13 +75,16 @@ int ca_tick_player_3d(GeaiHostContext* ctx) {
         s->flash_intensity = clampf(s->flash_intensity - dt * 7.5f, 0.0f, 3.0f);
     }
 
-    // Handle game-over auto-restart
+    // Handle game-over auto-restart (with 30-tick lockout before manual restart)
     if (s->game_over != 0u) {
         if (s->restart_timer > 0u) {
             --s->restart_timer;
         }
-        const uint32_t any_btn = ctx->buttons | ctx->mouse_buttons;
-        if (s->restart_timer == 0u || ((any_btn & GEAI_BTN_ACTION) != 0u)) {
+        const bool lockout_done = (s->restart_timer <= (kRestartDelayTicks - 30u));
+        const bool action_edge = ((ctx->buttons & GEAI_BTN_ACTION) != 0u) &&
+                                 ((ctx->prev_buttons & GEAI_BTN_ACTION) == 0u);
+        const bool click_restart = (ctx->mouse_buttons & GEAI_MOUSE_LMB) != 0u;
+        if (s->restart_timer == 0u || (lockout_done && (action_edge || click_restart))) {
             const uint32_t reloads = s->reload_count;
             init_fresh_state(s);
             s->reload_count = reloads;
@@ -122,7 +125,8 @@ int ca_tick_player_3d(GeaiHostContext* ctx) {
         if ((btns & GEAI_BTN_UP)    != 0u) move_z += 1.0f;
         if ((btns & GEAI_BTN_DOWN)  != 0u) move_z -= 1.0f;
         want_fire = ((btns & GEAI_BTN_ACTION) != 0u) || ((mbtns & GEAI_MOUSE_LMB) != 0u);
-        want_dash = ((btns & GEAI_BTN_DASH) != 0u) && ((ctx->prev_buttons & GEAI_BTN_DASH) == 0u);
+        want_dash = (((btns & GEAI_BTN_DASH) != 0u) && ((ctx->prev_buttons & GEAI_BTN_DASH) == 0u)) ||
+                    ((mbtns & GEAI_MOUSE_RMB) != 0u);
     } else {
         // Smart deterministic arena-orbit autopilot
         s->autopilot_angle += 0.92f * dt;
@@ -222,13 +226,26 @@ int ca_tick_player_3d(GeaiHostContext* ctx) {
         b.z += b.vz * dt;
         b.life -= dt;
 
-        // Deactivate if expired, outside arena, or hitting central obelisk
+        // Deactivate if expired, outside arena, hitting central obelisk, or hitting corner pillars
         const float ob_d2 = b.x * b.x + b.z * b.z;
         if (b.life <= 0.0f ||
             std::fabs(b.x) > kArenaHalfSize ||
             std::fabs(b.z) > kArenaHalfSize ||
             ob_d2 < (kObeliskRadius * kObeliskRadius)) {
             b.active = 0u;
+            continue;
+        }
+
+        const float pillar_hit_r = kPillarRadius + kBoltRadius;
+        const float pillar_hit_r2 = pillar_hit_r * pillar_hit_r;
+        for (uint32_t pi = 0u; pi < kPillarCount; ++pi) {
+            const float pdx = b.x - kPillarPositions[pi].x;
+            const float pdz = b.z - kPillarPositions[pi].y;
+            if (pdx * pdx + pdz * pdz <= pillar_hit_r2) {
+                b.active = 0u;
+                spawn_spark_burst(*s, b.x, b.y, b.z, 0.20f, 0.95f, 1.0f, 5u, 0.75f);
+                break;
+            }
         }
     }
 

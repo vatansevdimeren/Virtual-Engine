@@ -190,18 +190,18 @@ int nc_tick_movement(GeaiHostContext* ctx) {
     const float dt = nc_dt(ctx);
 
     if (s->game_over != 0u) {
+        ++s->game_over_ticks;
         const bool action_edge = ((ctx->buttons & GEAI_BTN_ACTION) != 0u) &&
                                  ((ctx->prev_buttons & GEAI_BTN_ACTION) == 0u);
         const bool click_restart = (ctx->mouse_buttons & GEAI_MOUSE_LMB) != 0u;
         const bool autopilot = (ctx->buttons == 0u) && (ctx->mouse_buttons == 0u);
 
         if (autopilot) {
-            ++s->game_over_ticks;
             if (s->game_over_ticks >= kAutoRestartDelay) {
                 init_fresh_state(s);
                 emit_sfx_spatial(ctx, GEAI_SFX_BOSS_ROAR, s->boss_x, s->boss_y, 0.55f, 1.0f);
             }
-        } else if (action_edge || click_restart) {
+        } else if (s->game_over_ticks >= 30u && (action_edge || click_restart)) {
             init_fresh_state(s);
             emit_sfx_spatial(ctx, GEAI_SFX_LEVEL_UP, s->player_x, s->player_y, 0.65f, 1.0f);
         }

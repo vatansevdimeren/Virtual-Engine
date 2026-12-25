@@ -1,4 +1,4 @@
-# GameEngineForAI (v1.0.0)
+# GameEngineForAI (v1.1.0)
 
 A **zero-dependency, bare-metal C++20 AI-First Game Engine** built for **15–40 parallel AI coding agents** (Claude Code, Gemini CLI, Antigravity, Cursor, Codex) **and** standalone AI-directed game creation — with **zero MCP servers required** and **zero third-party libraries**.
 
@@ -10,6 +10,12 @@ A **zero-dependency, bare-metal C++20 AI-First Game Engine** built for **15–40
 ## Key Capabilities
 
 - **Bare-Metal C++20 Core (`geai_core`)**: `VirtualAlloc`/`mmap` virtual memory, `LinearArena` (peak & allocation tracking), `FrameStackAllocator`, `PoolAllocator`, `MemoryTracker` JSON telemetry, cache-line-aligned lock-free Vyukov `JobSystem`, contiguous SoA ECS with `memcpy` snapshots, deterministic AVX2/scalar 2D physics, strict JSON + RFC 6902 patch, 44.1 kHz procedural stereo spatial chiptune synthesizer + WAV writer.
+- **Universal All-Genre Engine Pillars (Header-Only, Zero-Heap, DLL-Ready)**:
+  - **3D Physics (`physics3d.hpp`)**: `Vec3`/`Quat`/`AABB3`/`Sphere`/`Capsule`, `PhysicsWorld3D` in `LinearArena`, raycast, `move_and_slide` FPS/3D platformer controller.
+  - **Navigation (`nav.hpp`)**: `NavGrid`, zero-heap A\* + Bresenham LOS smoothing, Dijkstra **Flow Fields** (1,000+ RTS/horde units), separation steering.
+  - **Procedural World Gen (`procgen.hpp`)**: Value/Gradient/Worley 2D noise + FBM, `Tilemap` + 4-bit autotile, **BSP Dungeon** rooms & corridors, **Cellular Automata** caves, weighted loot tables.
+  - **Animation & UI (`anim.hpp`, `ui.hpp`)**: 14 easing curves, `TweenBank<N>`, `SpriteAnimPlayer`, hitstop `StateMachine`, and zero-heap Immediate-Mode GPU UI widgets (`Panel`, `Button`, `Slider`, `Checkbox`, `ProgressBar`, `SlotGrid`).
+  - **Particles, Save/Load & Rollback Netcode (`particles.hpp`, `save.hpp`, `net.hpp`)**: 64-byte aligned SoA `StaticParticlePool<N>`, little-endian chunked binary `SaveHeader` + FNV-1a checksum + atomic file I/O, and GGPO-style deterministic `RollbackSession` + `LoopbackNetwork` simulator.
 - **Hot-Reloadable Multi-DLL Gameplay Architecture (`geai_module`, ABI v4)**: Load multiple independent C++20 gameplay DLLs via `MultiModuleOrchestrator`, atomic shadow-copy hot-reload (rolls back automatically on corrupt/failing DLLs), deterministic inter-DLL Event Bus (`publish_event`/`poll_events`), full `save_all_snapshots`/`restore_all_snapshots` rollback, and static/runtime **Multi-Agent Conflict & Ownership Checker** (`verify-conflicts` catching Write-Write, Read-Write, cycles, cross-phase hazards, path traversal, and missing owned files).
 - **Zero-Dependency DirectX 11 GPU Renderer (`geai_gpu`)**:
   - **2D / 2.5D**: Instanced textured quads, Alpha & Additive blending, up to 64 dynamic colored point lights, 2D ray-tested shadow occluders, procedural `SpriteAtlasBuilder`, WIC PNG loader, GPU 5×9 bitmap text HUD, and **multi-pass `R16G16B16A16_FLOAT` HDR + 9-tap separable Gaussian Bloom + ACES tonemapping** with hot-reloadable `ps_5_0` post-process HLSL shaders.
@@ -29,7 +35,7 @@ A **zero-dependency, bare-metal C++20 AI-First Game Engine** built for **15–40
 ## Quick Start (Windows / Visual Studio 2022)
 
 ```powershell
-# Configure, build, and run all 36 CTests (Debug, Release, or Release-AVX2)
+# Configure, build, and run all 46 CTests (Debug, Release, or Release-AVX2)
 cmd /c '"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" && cmake --preset release && cmake --build --preset release && ctest --preset release --output-on-failure'
 ```
 

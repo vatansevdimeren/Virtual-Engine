@@ -11,7 +11,7 @@ Operational manual for **any** AI coding agent (Claude Code, Gemini CLI, Antigra
 - **Standard**: C++20, MSVC `/W4 /WX /permissive- /fp:precise`.
 - **Quality bar**: **ZERO** warnings, **ZERO** memory leaks, **ZERO** third-party dependencies.
 - **Reuse existing engine headers** under `engine/include/geai/`:
-  - `types.hpp`, `memory.hpp`, `ecs.hpp`, `physics.hpp`, `json.hpp`, `image.hpp`, `observer.hpp`, `audio.hpp`, `blueprint.hpp`, `game.hpp`, `game_view.hpp`, `playtest.hpp`, `module_api.h`, `module_host.hpp`, `gpu_renderer.hpp`, `conflict_checker.hpp`, `picture.hpp`, `window.hpp`.
+  - `types.hpp`, `memory.hpp`, `jobs.hpp`, `ecs.hpp`, `physics.hpp`, `physics3d.hpp`, `particles.hpp`, `nav.hpp`, `procgen.hpp`, `anim.hpp`, `ui.hpp`, `save.hpp`, `net.hpp`, `sprite_atlas.hpp`, `json.hpp`, `image.hpp`, `observer.hpp`, `audio.hpp`, `audio_output.hpp`, `blueprint.hpp`, `game.hpp`, `game_view.hpp`, `playtest.hpp`, `engine_api.h`, `module_api.h`, `module_host.hpp`, `gpu_renderer.hpp`, `conflict_checker.hpp`, `picture.hpp`, `window.hpp`.
 - **Namespace & style**: All engine symbols live in `geai::` (C ABI in `engine_api.h` and `module_api.h` uses `extern "C"`).
 - **Minimal edits**: Only touch files explicitly assigned to your task. Never edit `CMakeLists.txt` or core headers unless your task owns them.
 
@@ -164,6 +164,8 @@ If you edited any `.hlsl` file, also run:
 
 ```text
 games/neon_crypt/
+├── neon_crypt_module.cpp          # ABI v4 DLL entry & manifest table
+├── neon_crypt_state.hpp           # Shared POD persistent state & helpers
 ├── manifests/
 │   ├── ai_boss.manifest.json      # phase: ai           | writes: ai, velocity
 │   ├── movement.manifest.json     # phase: simulation   | writes: transform, velocity
@@ -173,6 +175,5 @@ games/neon_crypt/
 │   ├── lighting.manifest.json     # phase: render       | writes: light (owns .hlsl)
 │   └── hud.manifest.json          # phase: ui           | writes: ui
 ├── systems/                       # One C++20 system file per manifest
-├── shaders/                       # Custom HLSL shaders
-└── levels/                        # Level JSON definitions
+└── shaders/                       # Custom HLSL shaders
 ```

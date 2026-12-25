@@ -169,6 +169,23 @@ int ca_tick_enemies_3d(GeaiHostContext* ctx) {
             continue;
         }
 
+        bool hit_pillar = false;
+        const float pillar_hit_r = kPillarRadius + kOrbRadius;
+        const float pillar_hit_r2 = pillar_hit_r * pillar_hit_r;
+        for (uint32_t pi = 0u; pi < kPillarCount; ++pi) {
+            const float pdx = o.x - kPillarPositions[pi].x;
+            const float pdz = o.z - kPillarPositions[pi].y;
+            if (pdx * pdx + pdz * pdz <= pillar_hit_r2) {
+                hit_pillar = true;
+                break;
+            }
+        }
+        if (hit_pillar) {
+            o.active = 0u;
+            spawn_spark_burst(*s, o.x, o.y, o.z, 1.0f, 0.30f, 0.45f, 5u, 0.70f);
+            continue;
+        }
+
         const float dx = o.x - s->player_x;
         const float dz = o.z - s->player_z;
         if (dx * dx + dz * dz <= player_orb_r2) {

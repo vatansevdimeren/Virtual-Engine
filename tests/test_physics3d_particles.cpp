@@ -1,0 +1,509 @@
+#include "heap_check.hpp"
+#include "test_support.hpp"
+
+#include "geai/memory.hpp"
+#include "geai/particles.hpp"
+#include "geai/physics3d.hpp"
+#include "geai/types.hpp"
+
+#include <cmath>
+#include <type_traits>
+
+namespace {
+
+using namespace geai;
+using namespace geai::physics3d;
+using namespace geai::particles;
+
+constexpr f32 kPi = 3.14159265358979323846f;
+
+bool approx(f32 a, f32 b, f32 eps = 1e-3f) noexcept {
+    return std::fabs(a - b) <= eps;
+}
+
+bool approx_vec3(Vec3 a, Vec3 b, f32 eps = 1e-3f) noexcept {
+    return approx(a.x, b.x, eps) && approx(a.y, b.y, eps) && approx(a.z, b.z, eps);
+}
+
+// 1. 3D Math primitives (Vec3, Quat, AABB3, Sphere, Capsule)
+void test_math_primitives() {
+    constexpr Vec3 a{1.0f, 2.0f, 3.0f};
+    constexpr Vec3 b{4.0f, 5.0f, 6.0f};
+    constexpr Vec3 sum = a + b;
+    constexpr Vec3 diff = b - a;
+    constexpr f32 d = a.dot(b);
+    constexpr Vec3 c = Vec3{1.0f, 0.0f, 0.0f}.cross(Vec3{0.0f, 1.0f, 0.0f});
+    static_assert(sum.x == 5.0f && sum.y == 7.0f && sum.z == 9.0f);
+    static_assert(diff.x == 3.0f && diff.y == 3.0f && diff.z == 3.0f);
+    static_assert(d == 32.0f);
+    static_assert(c.x == 0.0f && c.y == 0.0f && c.z == 1.0f);
+
+    CHECK(approx(Vec3{3.0f, 4.0f, 0.0f}.length(), 5.0f, 1e-5f));
+    CHECK(approx_vec3(Vec3{0.0f, 5.0f, 0.0f}.normalized(), Vec3{0.0f, 1.0f, 0.0f}, 1e-5f));
+
+    // Quaternion 90-degree rotation around Y maps +X to -Z.
+    const Quat q90 = Quat::from_axis_angle(Vec3{0.0f, 1.0f, 0.0f}, kPi * 0.5f);
+    const Vec3 rotated = q90.rotate_vec(Vec3{1.0f, 0.0f, 0.0f});
+    CHECK(approx_vec3(rotated, Vec3{0.0f, 0.0f, -1.0f}, 1e-4f));
+
+    // Composition: two 90-degree rotations == 180 degrees (+X -> -X).
+    const Quat q180 = Quat::multiply(q90, q90);
+    CHECK(approx_vec3(q180.rotate_vec(Vec3{1.0f, 0.0f, 0.0f}), Vec3{-1.0f, 0.0f, 0.0f}, 1e-4f));
+
+    // Slerp halfway between identity and 90 degrees around Y == 45 degrees.
+    const Quat q45 = Quat::slerp(Quat::identity(), q90, 0.5f);
+    const f32 inv_sqrt2 = 0.70710678f;
+    CHECK(approx_vec3(q45.rotate_vec(Vec3{1.0f, 0.0f, 0.0f}), Vec3{inv_sqrt2, 0.0f, -inv_sqrt2}, 1e-4f));
+
+    // AABB3 overlaps & contains
+    constexpr AABB3 box_a = AABB3::from_center_extents({0.0f, 0.0f, 0.0f}, {1.0f, 1.0f, 1.0f});
+    constexpr AABB3 box_b = AABB3::from_center_extents({1.5f, 0.0f, 0.0f}, {1.0f, 1.0f, 1.0f});
+    constexpr AABB3 box_c = AABB3::from_center_extents({5.0f, 0.0f, 0.0f}, {1.0f, 1.0f, 1.0f});
+    static_assert(box_a.overlaps(box_b));
+    static_assert(!box_a.overlaps(box_c));
+    static_assert(box_a.contains({0.5f, -0.5f, 0.5f}));
+    static_assert(!box_a.contains({1.5f, 0.0f, 0.0f}));
+
+    // Capsule bounds check
+    constexpr Capsule cap{{0.0f, 2.0f, 0.0f}, 0.4f, 1.8f};
+    CHECK(approx(cap.half_segment(), 0.5f, 1e-5f));
+    CHECK(approx(cap.bounds().min.y, 1.1f, 1e-5f));
+    CHECK(approx(cap.bounds().max.y, 2.9f, 1e-5f));
+}
+
+// 2. 3D gravity + ground landing
+void test_gravity_and_ground_landing() {
+    memory::LinearArena arena;
+    CHECK(arena.init(1024ULL * 1024ULL, 64ULL * 1024ULL, memory::MEM_PHYSICS));
+
+    memory::FrameStackAllocator scratch;
+    CHECK(scratch.init(256ULL * 1024ULL, memory::MEM_PHYSICS));
+
+    PhysicsWorld3D world;
+    CHECK(world.init(64u, arena));
+
+    // Static ground slab: top surface at y = 0.0
+    BodyDesc3D ground{};
+    ground.pos = {0.0f, -0.5f, 0.0f};
+    ground.half_extents = {20.0f, 0.5f, 20.0f};
+    ground.shape = ShapeType::AABB;
+    ground.is_static = 1u;
+    ground.restitution = 0.0f;
+    const u32 ground_id = world.add_body(ground);
+    CHECK(ground_id != kInvalidBody);
+
+    // Dynamic crate falling from y = 3.0 with half_extent y = 0.5 -> settles at y = 0.5
+    BodyDesc3D crate{};
+    crate.pos = {0.0f, 3.0f, 0.0f};
+    crate.half_extents = {0.5f, 0.5f, 0.5f};
+    crate.shape = ShapeType::AABB;
+    crate.inv_mass = 1.0f;
+    crate.restitution = 0.0f;
+    const u32 crate_id = world.add_body(crate);
+    CHECK(crate_id != kInvalidBody);
+
+    // Dynamic capsule falling from y = 4.0 (radius=0.4, height=1.8 -> half_y=0.9 -> settles at y=0.9)
+    BodyDesc3D cap{};
+    cap.pos = {3.0f, 4.0f, 0.0f};
+    cap.radius = 0.4f;
+    cap.height = 1.8f;
+    cap.shape = ShapeType::Capsule;
+    cap.inv_mass = 1.0f;
+    cap.restitution = 0.0f;
+    const u32 cap_id = world.add_body(cap);
+    CHECK(cap_id != kInvalidBody);
+
+    Contact3D contacts[32]{};
+    const f32 dt = 1.0f / 60.0f;
+    const Vec3 gravity{0.0f, -9.81f, 0.0f};
+
+    bool saw_ground_contact = false;
+    for (u32 tick = 0u; tick < 180u; ++tick) {
+        const u32 n = world.step(scratch, dt, gravity, contacts, 32u);
+        CHECK(scratch.used_bytes() == 0u);
+        for (u32 i = 0u; i < n; ++i) {
+            CHECK(contacts[i].body_a < contacts[i].body_b);
+            if (contacts[i].body_a == ground_id && contacts[i].body_b == crate_id) {
+                saw_ground_contact = true;
+            }
+        }
+    }
+
+    CHECK(saw_ground_contact);
+    CHECK(approx(world.position(crate_id).y, 0.5f, 0.05f));
+    CHECK(std::fabs(world.velocity(crate_id).y) < 0.25f);
+    CHECK(approx(world.position(cap_id).y, 0.9f, 0.05f));
+    CHECK(std::fabs(world.velocity(cap_id).y) < 0.25f);
+
+    scratch.shutdown();
+    arena.shutdown();
+}
+
+// 3. Dynamic sphere / AABB bounce
+void test_dynamic_sphere_aabb_bounce() {
+    memory::LinearArena arena;
+    CHECK(arena.init(1024ULL * 1024ULL, 64ULL * 1024ULL, memory::MEM_PHYSICS));
+
+    memory::FrameStackAllocator scratch;
+    CHECK(scratch.init(256ULL * 1024ULL, memory::MEM_PHYSICS));
+
+    PhysicsWorld3D world;
+    CHECK(world.init(32u, arena));
+
+    BodyDesc3D floor{};
+    floor.pos = {0.0f, -0.5f, 0.0f};
+    floor.half_extents = {10.0f, 0.5f, 10.0f};
+    floor.shape = ShapeType::AABB;
+    floor.is_static = 1u;
+    floor.restitution = 0.85f;
+    (void)world.add_body(floor);
+
+    BodyDesc3D ball{};
+    ball.pos = {0.0f, 2.0f, 0.0f};
+    ball.radius = 0.5f;
+    ball.shape = ShapeType::Sphere;
+    ball.inv_mass = 1.0f;
+    ball.restitution = 0.85f;
+    const u32 ball_id = world.add_body(ball);
+
+    Contact3D contacts[16]{};
+    const f32 dt = 1.0f / 60.0f;
+    const Vec3 gravity{0.0f, -9.81f, 0.0f};
+
+    bool bounced_up = false;
+    f32 max_vel_y_after_hit = 0.0f;
+    bool hit_floor = false;
+    for (u32 tick = 0u; tick < 90u; ++tick) {
+        const u32 n = world.step(scratch, dt, gravity, contacts, 16u);
+        if (n > 0u) {
+            hit_floor = true;
+            CHECK(contacts[0].impulse > 0.0f);
+        }
+        if (hit_floor) {
+            const f32 vy = world.velocity(ball_id).y;
+            if (vy > max_vel_y_after_hit) {
+                max_vel_y_after_hit = vy;
+            }
+            if (vy > 2.0f) {
+                bounced_up = true;
+            }
+        }
+    }
+
+    CHECK(hit_floor);
+    CHECK(bounced_up);
+    CHECK(max_vel_y_after_hit > 3.0f);
+
+    scratch.shutdown();
+    arena.shutdown();
+}
+
+// 4. Raycast hit + miss + ignore_body + layer_mask
+void test_raycast() {
+    memory::LinearArena arena;
+    CHECK(arena.init(1024ULL * 1024ULL, 64ULL * 1024ULL, memory::MEM_PHYSICS));
+
+    PhysicsWorld3D world;
+    CHECK(world.init(32u, arena));
+
+    BodyDesc3D box{};
+    box.pos = {0.0f, 0.0f, 5.0f};
+    box.half_extents = {1.0f, 1.0f, 1.0f};
+    box.shape = ShapeType::AABB;
+    box.layer_mask = 0x1u;
+    const u32 box_id = world.add_body(box);
+
+    BodyDesc3D sph{};
+    sph.pos = {0.0f, 0.0f, 10.0f};
+    sph.radius = 1.0f;
+    sph.shape = ShapeType::Sphere;
+    sph.layer_mask = 0x2u;
+    const u32 sph_id = world.add_body(sph);
+
+    BodyDesc3D cap{};
+    cap.pos = {4.0f, 0.0f, 5.0f};
+    cap.radius = 0.5f;
+    cap.height = 2.0f;
+    cap.shape = ShapeType::Capsule;
+    cap.layer_mask = 0x4u;
+    const u32 cap_id = world.add_body(cap);
+
+    // Hit nearer AABB at z = 4.0
+    const RaycastHit3D h1 = world.raycast({0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 1.0f}, 20.0f);
+    CHECK(h1.hit);
+    CHECK(h1.body == box_id);
+    CHECK(approx(h1.distance, 4.0f, 1e-3f));
+    CHECK(approx_vec3(h1.normal, {0.0f, 0.0f, -1.0f}, 1e-3f));
+
+    // Ignore nearer AABB -> hits Sphere at z = 9.0
+    const RaycastHit3D h2 =
+        world.raycast({0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 1.0f}, 20.0f, 0xFFFFFFFFu, box_id);
+    CHECK(h2.hit);
+    CHECK(h2.body == sph_id);
+    CHECK(approx(h2.distance, 9.0f, 1e-3f));
+    CHECK(approx_vec3(h2.normal, {0.0f, 0.0f, -1.0f}, 1e-3f));
+
+    // Layer mask filtering -> only layer 0x2 hits Sphere directly
+    const RaycastHit3D h3 = world.raycast({0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 1.0f}, 20.0f, 0x2u);
+    CHECK(h3.hit);
+    CHECK(h3.body == sph_id);
+
+    // Hit Capsule
+    const RaycastHit3D h4 = world.raycast({4.0f, 0.25f, 0.0f}, {0.0f, 0.0f, 1.0f}, 20.0f);
+    CHECK(h4.hit);
+    CHECK(h4.body == cap_id);
+    CHECK(approx(h4.distance, 4.5f, 1e-3f));
+
+    // Miss (ray pointing away / out of range)
+    const RaycastHit3D miss_dir = world.raycast({0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, 20.0f);
+    CHECK(!miss_dir.hit);
+    CHECK(miss_dir.body == kInvalidBody);
+
+    const RaycastHit3D miss_dist = world.raycast({0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 1.0f}, 2.0f);
+    CHECK(!miss_dist.hit);
+
+    arena.shutdown();
+}
+
+// 5. move_and_slide wall sliding & grounded detection
+void test_move_and_slide() {
+    memory::LinearArena arena;
+    CHECK(arena.init(1024ULL * 1024ULL, 64ULL * 1024ULL, memory::MEM_PHYSICS));
+
+    PhysicsWorld3D world;
+    CHECK(world.init(32u, arena));
+
+    // Floor: top at y = 0.0
+    BodyDesc3D floor{};
+    floor.pos = {0.0f, -0.5f, 0.0f};
+    floor.half_extents = {20.0f, 0.5f, 20.0f};
+    floor.shape = ShapeType::AABB;
+    floor.is_static = 1u;
+    (void)world.add_body(floor);
+
+    // Vertical wall at x = 2.0 (min.x = 1.5, max.x = 2.5)
+    BodyDesc3D wall{};
+    wall.pos = {2.0f, 2.0f, 0.0f};
+    wall.half_extents = {0.5f, 2.0f, 10.0f};
+    wall.shape = ShapeType::AABB;
+    wall.is_static = 1u;
+    (void)world.add_body(wall);
+
+    // Character capsule standing on floor (radius = 0.4, height = 1.8 -> center y = 0.9)
+    BodyDesc3D player{};
+    player.pos = {0.0f, 0.91f, 0.0f};
+    player.radius = 0.4f;
+    player.height = 1.8f;
+    player.shape = ShapeType::Capsule;
+    player.inv_mass = 1.0f;
+    const u32 player_id = world.add_body(player);
+
+    const f32 dt = 1.0f / 60.0f;
+    MoveSlideResult res{};
+    // Move diagonally into the wall (+X and +Z) with gentle downward gravity.
+    for (u32 tick = 0u; tick < 60u; ++tick) {
+        res = world.move_and_slide(player_id, {6.0f, -2.0f, 4.0f}, dt, 0.7f, 0.35f);
+    }
+
+    // Should be grounded on the floor, blocked at x <= 1.1 (wall min.x 1.5 - radius 0.4),
+    // and sliding cleanly forward along +Z!
+    CHECK(res.grounded);
+    CHECK(approx_vec3(res.ground_normal, {0.0f, 1.0f, 0.0f}, 1e-2f));
+    CHECK(res.pos.x <= 1.15f);
+    CHECK(res.pos.x >= 0.95f);
+    CHECK(res.pos.z > 3.5f);
+    CHECK(approx(res.pos.y, 0.9f, 0.05f));
+
+    arena.shutdown();
+}
+
+// 6. Bit-exact 3D determinism hash
+void test_physics3d_determinism() {
+    auto run_sim = []() -> u64 {
+        memory::LinearArena arena;
+        CHECK(arena.init(1024ULL * 1024ULL, 64ULL * 1024ULL, memory::MEM_PHYSICS));
+        memory::FrameStackAllocator scratch;
+        CHECK(scratch.init(256ULL * 1024ULL, memory::MEM_PHYSICS));
+
+        PhysicsWorld3D world;
+        CHECK(world.init(64u, arena));
+
+        BodyDesc3D floor{};
+        floor.pos = {0.0f, -0.5f, 0.0f};
+        floor.half_extents = {20.0f, 0.5f, 20.0f};
+        floor.is_static = 1u;
+        (void)world.add_body(floor);
+
+        PCG32 rng(0xC0FFEE12345678ULL);
+        for (u32 i = 0u; i < 12u; ++i) {
+            BodyDesc3D b{};
+            b.pos = {rng.range_f32(-3.0f, 3.0f), rng.range_f32(1.0f, 6.0f), rng.range_f32(-3.0f, 3.0f)};
+            b.vel = {rng.range_f32(-2.0f, 2.0f), 0.0f, rng.range_f32(-2.0f, 2.0f)};
+            b.shape = static_cast<ShapeType>(i % 3u);
+            b.half_extents = {0.4f, 0.4f, 0.4f};
+            b.radius = 0.4f;
+            b.height = 1.2f;
+            b.restitution = 0.4f;
+            b.friction = 0.5f;
+            (void)world.add_body(b);
+        }
+
+        // Test remove & reuse determinism
+        world.remove_body(3u);
+        CHECK(!world.is_active(3u));
+        BodyDesc3D replacement{};
+        replacement.pos = {0.0f, 4.0f, 0.0f};
+        replacement.shape = ShapeType::Sphere;
+        replacement.radius = 0.5f;
+        const u32 reused_id = world.add_body(replacement);
+        CHECK(reused_id == 3u);
+        CHECK(world.is_active(3u));
+
+        Contact3D contacts[64]{};
+        for (u32 tick = 0u; tick < 120u; ++tick) {
+            (void)world.step(scratch, 1.0f / 60.0f, {0.0f, -9.81f, 0.0f}, contacts, 64u);
+        }
+        const u64 h = world.state_hash();
+
+        scratch.shutdown();
+        arena.shutdown();
+        return h;
+    };
+
+    const u64 h1 = run_sim();
+    const u64 h2 = run_sim();
+    CHECK(h1 != 0u);
+    CHECK(h1 == h2);
+}
+
+// 7. StaticParticlePool<256> emission, expiration, interpolation, determinism
+void test_particle_pool() {
+    static_assert(std::is_trivially_copyable_v<StaticParticlePool<256>>,
+                  "StaticParticlePool<256> must be trivially copyable");
+
+    StaticParticlePool<256> pool{};
+    CHECK(is_aligned(pool.px, 64u));
+    CHECK(is_aligned(pool.py, 64u));
+    CHECK(is_aligned(pool.pz, 64u));
+    CHECK(is_aligned(pool.r, 64u));
+    CHECK(pool.count() == 0u);
+
+    PCG32 rng(0x1337BEEFu);
+
+    // Emit 1 particle with exact deterministic parameters to verify color & size interpolation.
+    EmitterDesc interp_desc{};
+    interp_desc.px = 1.0f;
+    interp_desc.py = 2.0f;
+    interp_desc.pz = 3.0f;
+    interp_desc.vx_min = 2.0f;
+    interp_desc.vx_max = 2.0f;
+    interp_desc.vy_min = 0.0f;
+    interp_desc.vy_max = 0.0f;
+    interp_desc.vz_min = 0.0f;
+    interp_desc.vz_max = 0.0f;
+    interp_desc.ax = 0.0f;
+    interp_desc.ay = -4.0f;
+    interp_desc.az = 0.0f;
+    interp_desc.life_min = 1.0f;
+    interp_desc.life_max = 1.0f;
+    interp_desc.size_start = 1.0f;
+    interp_desc.size_end = 3.0f;
+    interp_desc.r0 = 1.0f;
+    interp_desc.g0 = 0.0f;
+    interp_desc.b0 = 0.0f;
+    interp_desc.a0 = 1.0f;
+    interp_desc.r1 = 0.0f;
+    interp_desc.g1 = 1.0f;
+    interp_desc.b1 = 0.5f;
+    interp_desc.a1 = 0.0f;
+    interp_desc.count = 1u;
+    interp_desc.texture_id = 7u;
+    interp_desc.additive = 1u;
+
+    CHECK(pool.emit(interp_desc, rng) == 1u);
+    CHECK(pool.count() == 1u);
+
+    // Step halfway through lifetime (t = 0.5).
+    pool.step(0.5f, 0.0f);
+    CHECK(pool.count() == 1u);
+    CHECK(approx(pool.px[0], 2.0f, 1e-4f));
+    CHECK(approx(pool.vy[0], -2.0f, 1e-4f));
+    CHECK(approx(pool.py[0], 1.0f, 1e-4f));
+    CHECK(approx(pool.size[0], 2.0f, 1e-4f));
+    CHECK(approx(pool.r[0], 0.5f, 1e-4f));
+    CHECK(approx(pool.g[0], 0.5f, 1e-4f));
+    CHECK(approx(pool.b[0], 0.25f, 1e-4f));
+    CHECK(approx(pool.a[0], 0.5f, 1e-4f));
+    CHECK(pool.texture_id[0] == 7u);
+    CHECK(pool.additive[0] == 1u);
+
+    // Step past expiration -> swap-and-pop leaves 0 particles.
+    pool.step(0.6f, 0.0f);
+    CHECK(pool.count() == 0u);
+
+    // Capacity clamping & mixed-life swap-and-pop
+    EmitterDesc short_desc = interp_desc;
+    short_desc.life_min = 0.2f;
+    short_desc.life_max = 0.2f;
+    short_desc.count = 100u;
+
+    EmitterDesc long_desc = interp_desc;
+    long_desc.life_min = 1.0f;
+    long_desc.life_max = 1.0f;
+    long_desc.count = 200u;
+
+    CHECK(pool.emit(short_desc, rng) == 100u);
+    CHECK(pool.emit(long_desc, rng) == 156u);  // Clamped to MaxParticles (256)
+    CHECK(pool.count() == 256u);
+
+    pool.step(0.3f, 0.1f);
+    CHECK(pool.count() == 156u);
+
+    pool.clear();
+    CHECK(pool.count() == 0u);
+
+    // Bit-exact determinism across two pools
+    auto run_particles = []() -> u64 {
+        StaticParticlePool<256> p{};
+        PCG32 prng(0xDEADBEEF42ULL);
+        EmitterDesc d{};
+        d.vx_min = -5.0f;
+        d.vx_max = 5.0f;
+        d.vy_min = 1.0f;
+        d.vy_max = 8.0f;
+        d.vz_min = -5.0f;
+        d.vz_max = 5.0f;
+        d.ay = -9.81f;
+        d.life_min = 0.25f;
+        d.life_max = 1.25f;
+        d.size_start = 0.5f;
+        d.size_end = 0.05f;
+        d.count = 32u;
+
+        for (u32 tick = 0u; tick < 60u; ++tick) {
+            if (tick % 5u == 0u) {
+                (void)p.emit(d, prng);
+            }
+            p.step(1.0f / 60.0f, 0.25f);
+        }
+        return p.state_hash();
+    };
+
+    const u64 ph1 = run_particles();
+    const u64 ph2 = run_particles();
+    CHECK(ph1 != 0u);
+    CHECK(ph1 == ph2);
+}
+
+}  // namespace
+
+int main() {
+    test_math_primitives();
+    test_gravity_and_ground_landing();
+    test_dynamic_sphere_aabb_bounce();
+    test_raycast();
+    test_move_and_slide();
+    test_physics3d_determinism();
+    test_particle_pool();
+    return test::finish("test_physics3d_particles");
+}

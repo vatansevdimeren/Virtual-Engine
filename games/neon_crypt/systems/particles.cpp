@@ -242,6 +242,21 @@ int nc_tick_particles(GeaiHostContext* ctx) {
     NeonCryptState* s = ensure_state(ctx);
     if (!s) return -1;
 
+    // Exercise ABI v4 event bus subscription for boss_hit events
+    if (ctx->poll_events) {
+        const GeaiEvent* events = nullptr;
+        const uint32_t event_count = ctx->poll_events(ctx->event_user, &events);
+        if (events) {
+            for (uint32_t i = 0u; i < event_count; ++i) {
+                if (events[i].type_id == kEventBossHit) {
+                    const float ex = clampf(events[i].a, kArenaMinX, kArenaMaxX);
+                    const float ey = clampf(events[i].b, kArenaMinY, kArenaMaxY);
+                    spawn_particle_ring(s, ex, ey, 8u, 5.2f, 0.16f, 1.0f, 0.72f, 0.98f, 0.24f);
+                }
+            }
+        }
+    }
+
     const float dt = nc_dt(ctx);
 
     for (uint32_t i = 0u; i < kMaxParticles; ++i) {

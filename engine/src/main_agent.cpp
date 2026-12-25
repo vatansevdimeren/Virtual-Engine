@@ -1335,6 +1335,7 @@ bool run_determinism_check(const std::vector<std::string>& dll_paths,
 int cmd_module_run(int argc, char** argv) {
     std::vector<std::string> dll_paths;
     u32 ticks = 180u;
+    bool explicit_ticks = false;
     u32 frames = 4u;
     u32 width = 640u;
     u32 height = 360u;
@@ -1358,6 +1359,7 @@ int cmd_module_run(int argc, char** argv) {
                 print_json_error("Invalid --ticks value (must be 1..10000000)");
                 return 1;
             }
+            explicit_ticks = true;
         } else if (arg == "--frames" && i + 1 < argc) {
             if (!parse_u32_arg(argv[++i], frames) || frames == 0u || frames > kMaxFrames) {
                 print_json_error("Invalid --frames value (must be 1..256)");
@@ -1414,6 +1416,11 @@ int cmd_module_run(int argc, char** argv) {
 
     if (dll_paths.empty()) {
         print_json_error("Missing required argument: <dll_path>");
+        return 1;
+    }
+
+    if (!replay_inputs_path.empty() && fuzz_mode) {
+        print_json_error("--replay-inputs and --fuzz-ticks are mutually exclusive");
         return 1;
     }
 
@@ -1481,7 +1488,7 @@ int cmd_module_run(int argc, char** argv) {
 #if defined(_WIN32)
         enable_dpi_awareness();
 
-        const char* kClassName = "GeaiAgentWindowClassV3";
+        const char* kClassName = "GeaiAgentWindowClassV1_1";
         HINSTANCE hinst = GetModuleHandleA(nullptr);
         WNDCLASSA wc{};
         wc.lpfnWndProc = &agent_wnd_proc;
@@ -1497,7 +1504,7 @@ int cmd_module_run(int argc, char** argv) {
         win_state.client_w = width;
         win_state.client_h = height;
 
-        const std::string title = "geai_agent v3 - " + dll_paths.front();
+        const std::string title = "geai_agent v1.1 - " + dll_paths.front();
         HWND hwnd = CreateWindowExA(
             0,
             kClassName,
@@ -1582,6 +1589,7 @@ int cmd_module_run(int argc, char** argv) {
         u64 total_ticks = 0u;
         u32 total_reloads = 0u;
         bool show_stats = false;
+        bool take_screenshot = false;
         bool running = true;
         int tick_error = 0;
 
@@ -1610,6 +1618,9 @@ int cmd_module_run(int argc, char** argv) {
             if (win_state.m_pressed) {
                 win_state.m_pressed = false;
                 audio_muted = !audio_muted;
+                if (!audio_muted && master_volume <= 0.01f) {
+                    master_volume = 0.5f;
+                }
                 mixer.set_volume(audio_muted ? 0.0f : master_volume);
             }
             if (win_state.vol_up_pressed) {
@@ -1624,7 +1635,6 @@ int cmd_module_run(int argc, char** argv) {
                 audio_muted = (master_volume <= 0.001f);
                 mixer.set_volume(audio_muted ? 0.0f : master_volume);
             }
-            bool take_screenshot = false;
             if (win_state.f12_pressed) {
                 win_state.f12_pressed = false;
                 take_screenshot = true;
@@ -1768,10 +1778,11 @@ int cmd_module_run(int argc, char** argv) {
                                   static_cast<unsigned>(capture.lights.size() + capture.lights_3d.size()),
                                   static_cast<unsigned>(total_reloads));
                     char line3[128];
+                    const char* audio_tag = !audio_opened ? " [NO AUDIO]" : (audio_muted ? " [MUTED]" : "");
                     std::snprintf(line3, sizeof(line3),
                                   "VOL:%u%%%s | F1:STATS F3:DBG M:MUTE +/-:VOL",
                                   static_cast<unsigned>(std::lround(master_volume * 100.0f)),
-                                  audio_muted ? " [MUTED]" : "");
+                                  audio_tag);
                     renderer.draw_text_screen(14.0f, 14.0f, 1.4f, 0.35f, 1.0f, 0.85f, 1.0f, line1);
                     renderer.draw_text_screen(14.0f, 32.0f, 1.4f, 0.85f, 0.92f, 1.0f, 1.0f, line2);
                     renderer.draw_text_screen(14.0f, 50.0f, 1.3f, 0.72f, 0.78f, 0.90f, 1.0f, line3);
@@ -1780,6 +1791,7 @@ int cmd_module_run(int argc, char** argv) {
                 renderer.end_frame();
 
                 if (take_screenshot) {
+                    take_screenshot = false;
                     const std::string shot_path = "agent_shot_" + std::to_string(total_ticks) + ".png";
                     if (renderer.save_png(shot_path)) {
                         std::cerr << "[geai_agent] Saved screenshot: " << shot_path << '\n';
@@ -1849,6 +1861,15 @@ int cmd_module_run(int argc, char** argv) {
             orchestrator.unload_all(&ctx);
             print_json_error(err);
             return 1;
+        }
+        if (!explicit_ticks && !scripted_inputs.empty()) {
+            const usize clamped = std::min<usize>(scripted_inputs.size(), static_cast<usize>(kMaxTicks));
+            ticks = static_cast<u32>(std::max<usize>(1u, clamped));
+            if (!export_wav_path.empty() && ticks > kMaxWavTicks) {
+                orchestrator.unload_all(&ctx);
+                print_json_error("Invalid --ticks with --export-wav (must be <= 36000 / 10 min)");
+                return 1;
+            }
         }
     } else if (fuzz_mode) {
         geai::PCG32 rng(fuzz_seed);
@@ -2087,10 +2108,10 @@ int cmd_module_run(int argc, char** argv) {
         deterministic = run_determinism_check(dll_paths, ticks, scripted_inputs, state_hash, det_error);
     }
 
-    const bool fuzz_ok = !fuzz_mode || (capture.anomalies == 0u);
+    const bool anomalies_ok = (capture.anomalies == 0u);
     const bool overall_ok = (!verify_determinism || deterministic) &&
                             (!verify_snapshot || snapshot_verified) &&
-                            fuzz_ok;
+                            anomalies_ok;
 
     std::cout << "{\"ok\":" << (overall_ok ? "true" : "false")
               << ",\"modules\":[";
@@ -2326,7 +2347,7 @@ int cmd_render_3d_demo(int argc, char** argv) {
         0.98f,
         1.0f,
         1.0f,
-        "GEAI v3 DX11 3D + HDR BLOOM");
+        "GEAI DX11 3D + HDR BLOOM");
     renderer.end_frame();
 
     if (!renderer.save_png(out_path)) {
@@ -2417,6 +2438,10 @@ int cmd_diff_png(int argc, char** argv) {
 
     const std::string path_a = argv[2];
     const std::string path_b = argv[3];
+    if (path_a.rfind("--", 0u) == 0u || path_b.rfind("--", 0u) == 0u) {
+        print_json_error("Usage: diff-png <a.png> <b.png> [--out diff.png] [--threshold T]");
+        return 1;
+    }
     std::string out_diff_path;
     double threshold = 0.0;
 

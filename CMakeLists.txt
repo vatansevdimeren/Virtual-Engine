@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 
 project(GameEngineForAI
-    VERSION 0.1.0
+    VERSION 1.1.0
     DESCRIPTION "Bare-Metal C++20 AI-First Deterministic Game Engine"
     LANGUAGES C CXX
 )
@@ -303,11 +303,21 @@ if(GEAI_BUILD_TESTS)
     geai_add_test(test_gpu_renderer "tests/test_gpu_renderer.cpp")
     target_link_libraries(test_gpu_renderer PRIVATE geai_gpu)
 
+    geai_add_test(test_physics3d_particles "tests/test_physics3d_particles.cpp")
+    geai_add_test(test_nav_procgen "tests/test_nav_procgen.cpp")
+    geai_add_test(test_anim_ui "tests/test_anim_ui.cpp")
+    geai_add_test(test_save_net "tests/test_save_net.cpp")
+
     if(TARGET geai_agent)
         add_test(NAME agent_verify_neon_crypt_conflicts
             COMMAND geai_agent verify-conflicts "${CMAKE_CURRENT_SOURCE_DIR}/games/neon_crypt/manifests" --check-files --repo-root "${CMAKE_CURRENT_SOURCE_DIR}")
+        add_test(NAME agent_verify_neon_crypt_mermaid
+            COMMAND geai_agent verify-conflicts "${CMAKE_CURRENT_SOURCE_DIR}/games/neon_crypt/manifests" --mermaid)
         add_test(NAME agent_render_3d_demo
             COMMAND geai_agent render-3d-demo --out agent_demo_3d.png)
+        add_test(NAME agent_diff_png_self
+            COMMAND geai_agent diff-png agent_demo_3d.png agent_demo_3d.png)
+        set_tests_properties(agent_diff_png_self PROPERTIES DEPENDS agent_render_3d_demo)
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/games/neon_crypt/shaders/neon_crypt.hlsl")
             add_test(NAME agent_check_neon_crypt_shader
                 COMMAND geai_agent check-shader "${CMAKE_CURRENT_SOURCE_DIR}/games/neon_crypt/shaders/neon_crypt.hlsl")
@@ -321,12 +331,20 @@ if(GEAI_BUILD_TESTS)
                 COMMAND geai_agent benchmark $<TARGET_FILE:neon_crypt> --ticks 600)
             add_test(NAME agent_fuzz_neon_crypt
                 COMMAND geai_agent module-run $<TARGET_FILE:neon_crypt> --fuzz-ticks 300 --seed 42 --out agent_neon_crypt_fuzz.png)
+            add_test(NAME agent_export_wav_neon_crypt
+                COMMAND geai_agent module-run $<TARGET_FILE:neon_crypt> --ticks 60 --frames 1 --export-wav agent_neon_crypt.wav --out agent_wav_strip.png)
         endif()
         if(TARGET cyber_arena)
             add_test(NAME agent_verify_cyber_arena_conflicts
                 COMMAND geai_agent verify-conflicts "${CMAKE_CURRENT_SOURCE_DIR}/games/cyber_arena/manifests" --check-files --repo-root "${CMAKE_CURRENT_SOURCE_DIR}")
             add_test(NAME agent_run_cyber_arena
                 COMMAND geai_agent module-run $<TARGET_FILE:cyber_arena> --ticks 180 --frames 4 --verify-determinism --verify-snapshot --profile --out agent_cyber_arena_strip.png)
+            add_test(NAME agent_inspect_cyber_arena
+                COMMAND geai_agent inspect-dll $<TARGET_FILE:cyber_arena>)
+            add_test(NAME agent_benchmark_cyber_arena
+                COMMAND geai_agent benchmark $<TARGET_FILE:cyber_arena> --ticks 600)
+            add_test(NAME agent_fuzz_cyber_arena
+                COMMAND geai_agent module-run $<TARGET_FILE:cyber_arena> --fuzz-ticks 300 --seed 7 --out agent_cyber_arena_fuzz.png)
         endif()
     endif()
 
