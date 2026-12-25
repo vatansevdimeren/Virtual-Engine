@@ -5,5 +5,6 @@
   "reads": ["transform", "collider", "tag", "health", "ai"],
   "writes": ["health", "audio"],
   "after": ["movement", "ai_boss"],
-  "owned_files": ["games/neon_crypt/systems/combat.cpp"]
+  "owned_files": ["games/neon_crypt/systems/combat.cpp"],
+  "events_published": ["boss_hit"]
 }

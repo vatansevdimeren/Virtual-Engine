@@ -84,11 +84,32 @@ struct ScheduledSystem {
     u32 system_index = 0;
     std::string name;
     GeaiSystemPhase phase = GEAI_PHASE_SIMULATION;
+    u64 reads_mask = 0;
+    u64 writes_mask = 0;
+    std::vector<std::string> after;
     GeaiSystemTickFn tick_fn = nullptr;
+};
+
+struct ParallelBatch {
+    GeaiSystemPhase phase = GEAI_PHASE_SIMULATION;
+    std::vector<usize> schedule_indices;
+};
+
+struct MultiModuleSnapshot {
+    struct ModuleState {
+        std::string module_name;
+        usize capacity = 0;
+        std::vector<u8> bytes;
+    };
+
+    std::vector<ModuleState> modules;
+    std::vector<GeaiEvent> events;
 };
 
 class MultiModuleOrchestrator {
 public:
+    static constexpr usize kMaxEventsPerTick = 1024u;
+
     MultiModuleOrchestrator() noexcept = default;
     ~MultiModuleOrchestrator() noexcept;
 
@@ -123,8 +144,28 @@ public:
     // Combines state_hash() across all loaded modules using FNV-1a (64-bit).
     u64 combined_state_hash(const GeaiHostContext& base_ctx) const;
 
+    // Copies every loaded module's persistent_state arena bytes and the
+    // deterministic event bus state into `out`.
+    bool save_all_snapshots(MultiModuleSnapshot& out) const;
+
+    // Restores every loaded module's persistent_state arena bytes and the
+    // deterministic event bus state from `snap`. Fails without partial writes
+    // if module count or capacities do not match.
+    bool restore_all_snapshots(const MultiModuleSnapshot& snap);
+
+    // Analyzes schedule() and groups independent systems in the same phase with
+    // disjoint read/write masks (and no intra-batch dependency) into
+    // parallel-safe execution batches.
+    std::vector<ParallelBatch> compute_parallel_batches() const;
+
+    // Deterministic per-tick event bus helpers (cleared at start of tick_all,
+    // capped at kMaxEventsPerTick).
+    int publish_event(const GeaiEvent& ev) noexcept;
+    const std::vector<GeaiEvent>& events() const noexcept { return events_; }
+    void clear_events() noexcept { events_.clear(); }
+
     // Shuts down and unloads all modules (in reverse load order) and resets
-    // the LinearArena and schedule.
+    // the LinearArena, event bus, and schedule.
     void unload_all(GeaiHostContext* base_ctx = nullptr);
 
     const conflict::ConflictReport& schedule_report() const noexcept { return report_; }
@@ -140,10 +181,15 @@ private:
         bool has_per_system_tick = false;
     };
 
-    GeaiHostContext make_module_ctx(const GeaiHostContext& base_ctx, const ModuleSlot& slot) const noexcept;
+    static int cb_publish_event(void* user, const GeaiEvent* ev) noexcept;
+    static uint32_t cb_poll_events(void* user, const GeaiEvent** out_events) noexcept;
+
+    GeaiHostContext make_module_ctx(const GeaiHostContext& base_ctx, const ModuleSlot& slot) noexcept;
+    GeaiHostContext make_module_ctx_const(const GeaiHostContext& base_ctx, const ModuleSlot& slot) const noexcept;
 
     std::vector<ModuleSlot> modules_;
     std::vector<ScheduledSystem> schedule_;
+    std::vector<GeaiEvent> events_;
     conflict::ConflictReport report_;
     memory::LinearArena state_arena_;
 };

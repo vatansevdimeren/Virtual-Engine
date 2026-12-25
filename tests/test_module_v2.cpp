@@ -6,6 +6,9 @@
 #include "geai/module_host.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -243,6 +246,8 @@ void test_analyze_manifests_c_abi() {
             nullptr,
             "src/phys.cpp, src/phys.hpp",
             nullptr,
+            "collision",
+            nullptr,
         },
         {
             "collision_resolve",
@@ -253,6 +258,8 @@ void test_analyze_manifests_c_abi() {
             "physics_step",
             "src/col.cpp",
             nullptr,
+            nullptr,
+            "collision",
         },
     };
 
@@ -261,6 +268,10 @@ void test_analyze_manifests_c_abi() {
     CHECK(r.execution_order.size() == 2u);
     CHECK(r.execution_order[0] == "physics_step");
     CHECK(r.execution_order[1] == "collision_resolve");
+    CHECK(r.event_edges.size() == 1u);
+    CHECK(r.event_edges[0].event_name == "collision");
+    CHECK(r.event_edges[0].publisher == "physics_step");
+    CHECK(r.event_edges[0].subscriber == "collision_resolve");
 }
 
 void test_load_manifest_directory_and_strict_validation() {
@@ -406,7 +417,254 @@ void test_module_host_and_orchestrator() {
     CHECK(!orch.load_module("nonexistent_module_12345.dll", 1024u, err));
     CHECK(!err.empty());
     CHECK(orch.module_count() == 0u);
+
+    // Event bus cap (1024) and clearing behavior.
+    GeaiEvent ev{};
+    ev.type_id = 7u;
+    for (size_t i = 0; i < geai::module::MultiModuleOrchestrator::kMaxEventsPerTick; ++i) {
+        ev.payload = static_cast<uint64_t>(i);
+        CHECK(orch.publish_event(ev) == 0);
+    }
+    CHECK(orch.events().size() == geai::module::MultiModuleOrchestrator::kMaxEventsPerTick);
+    CHECK(orch.publish_event(ev) != 0);
+    CHECK(orch.tick_all(ctx) == 0);
+    CHECK(orch.events().empty());
+    CHECK(orch.compute_parallel_batches().empty());
 }
+
+void test_event_edges_json_and_manifests() {
+    const std::filesystem::path tmp_dir =
+        std::filesystem::temp_directory_path() / "geai_test_event_edges_v4";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+    CHECK(!ec);
+
+    {
+        std::ofstream f(tmp_dir / "pub.manifest.json");
+        f << R"({
+            "name": "combat_sys",
+            "owner_agent": "agent_combat",
+            "phase": "SIMULATION",
+            "reads": ["transform"],
+            "writes": ["health"],
+            "events_published": ["hit", "death"]
+        })";
+    }
+    {
+        std::ofstream f(tmp_dir / "sub.manifest.json");
+        f << R"({
+            "name": "audio_sys",
+            "owner_agent": "agent_audio",
+            "phase": "POST_PHYSICS",
+            "reads": ["health"],
+            "writes": ["audio"],
+            "events_subscribed": ["hit", "death"]
+        })";
+    }
+
+    std::vector<AgentSystemSpec> specs;
+    std::string err;
+    CHECK(geai::conflict::load_manifest_directory(tmp_dir.string(), specs, err));
+    CHECK(specs.size() == 2u);
+
+    const ConflictReport r = geai::conflict::analyze_systems(specs);
+    CHECK(r.ok);
+    CHECK(r.event_edges.size() == 2u);
+    CHECK(r.event_edges[0].event_name == "death");
+    CHECK(r.event_edges[0].publisher == "combat_sys");
+    CHECK(r.event_edges[0].subscriber == "audio_sys");
+    CHECK(r.event_edges[1].event_name == "hit");
+    CHECK(r.event_edges[1].publisher == "combat_sys");
+    CHECK(r.event_edges[1].subscriber == "audio_sys");
+
+    const std::string json_str = r.to_json();
+    geai::json::Value doc;
+    geai::json::ParseError perr;
+    CHECK(geai::json::parse(json_str, doc, perr));
+    const auto* edges = doc.find("event_edges");
+    CHECK(edges != nullptr && edges->is_array() && edges->size() == 2u);
+    CHECK(edges->items()[0].string_at("event") == "death");
+    CHECK(edges->items()[1].string_at("event") == "hit");
+
+    std::filesystem::remove_all(tmp_dir, ec);
+}
+
+#if defined(GEAI_TEST_MOD_A_PATH) && defined(GEAI_TEST_MOD_B_PATH)
+void test_two_dll_integration_snapshot_and_hot_reload() {
+    struct ModAStateMirror {
+        uint32_t magic;
+        uint32_t tick_count;
+        uint32_t reload_count;
+        uint32_t events_sent;
+        float pos_x;
+        float vel_x;
+    };
+    struct ModBStateMirror {
+        uint32_t magic;
+        uint32_t tick_count;
+        uint32_t received_count;
+        uint32_t reload_count;
+        uint64_t last_payload;
+        float accumulated_a;
+        float reserved_pad;
+    };
+
+    // 1. Load BOTH test_mod_a.dll and test_mod_b.dll into MultiModuleOrchestrator.
+    geai::module::MultiModuleOrchestrator orch;
+    std::string err;
+    CHECK(orch.load_module(GEAI_TEST_MOD_B_PATH, 256u, err));
+    CHECK(err.empty());
+    CHECK(orch.load_module(GEAI_TEST_MOD_A_PATH, 256u, err));
+    CHECK(err.empty());
+    CHECK(orch.module_count() == 2u);
+
+    // 2. Verify global topological schedule (mod_a_sim in SIMULATION before mod_b_post in POST_PHYSICS).
+    CHECK(orch.finalize_schedule(err));
+    CHECK(err.empty());
+    CHECK(orch.schedule().size() == 2u);
+    CHECK(orch.schedule()[0].name == "mod_a_sim");
+    CHECK(orch.schedule()[0].phase == GEAI_PHASE_SIMULATION);
+    CHECK(orch.schedule()[1].name == "mod_b_post");
+    CHECK(orch.schedule()[1].phase == GEAI_PHASE_POST_PHYSICS);
+
+    // Verify event edges summary.
+    CHECK(orch.schedule_report().event_edges.size() == 1u);
+    CHECK(orch.schedule_report().event_edges[0].event_name == "hit");
+    CHECK(orch.schedule_report().event_edges[0].publisher == "mod_a_sim");
+    CHECK(orch.schedule_report().event_edges[0].subscriber == "mod_b_post");
+
+    // Verify parallel batch computation.
+    const auto batches = orch.compute_parallel_batches();
+    CHECK(batches.size() == 2u);
+    CHECK(batches[0].phase == GEAI_PHASE_SIMULATION);
+    CHECK(batches[0].schedule_indices.size() == 1u);
+    CHECK(batches[1].phase == GEAI_PHASE_POST_PHYSICS);
+    CHECK(batches[1].schedule_indices.size() == 1u);
+
+    // 3. Init and step 20 ticks, verifying cross-DLL event bus delivery.
+    GeaiHostContext ctx{};
+    ctx.api_version = GEAI_MODULE_API_VERSION;
+    ctx.dt = 1.0f / 60.0f;
+    CHECK(orch.init_all(ctx) == 0);
+
+    for (uint64_t t = 1u; t <= 20u; ++t) {
+        ctx.tick = t;
+        CHECK(orch.tick_all(ctx) == 0);
+        CHECK(orch.events().size() == 1u);
+        CHECK(orch.events()[0].type_id == 1u);
+        CHECK(orch.events()[0].payload == t);
+    }
+
+    // 4. Snapshot at tick 20 and verify ModB received all 20 events from ModA.
+    geai::module::MultiModuleSnapshot snap20;
+    CHECK(orch.save_all_snapshots(snap20));
+    CHECK(snap20.modules.size() == 2u);
+    CHECK(snap20.events.size() == 1u);
+    CHECK(snap20.modules[0].bytes.size() >= sizeof(ModBStateMirror));
+    CHECK(snap20.modules[1].bytes.size() >= sizeof(ModAStateMirror));
+
+    ModBStateMirror mod_b_state{};
+    std::memcpy(&mod_b_state, snap20.modules[0].bytes.data(), sizeof(ModBStateMirror));
+    CHECK(mod_b_state.tick_count == 20u);
+    CHECK(mod_b_state.received_count == 20u);
+    CHECK(mod_b_state.last_payload == 20u);
+
+    ModAStateMirror mod_a_state{};
+    std::memcpy(&mod_a_state, snap20.modules[1].bytes.data(), sizeof(ModAStateMirror));
+    CHECK(mod_a_state.tick_count == 20u);
+    CHECK(mod_a_state.events_sent == 20u);
+
+    const uint64_t hash20 = orch.combined_state_hash(ctx);
+    CHECK(hash20 != 0ULL);
+
+    // 5. Step 10 more ticks -> record hash -> restore snapshot -> step 10 ticks -> bit-exact match.
+    for (uint64_t t = 21u; t <= 30u; ++t) {
+        ctx.tick = t;
+        CHECK(orch.tick_all(ctx) == 0);
+    }
+    const uint64_t hash30_run1 = orch.combined_state_hash(ctx);
+    CHECK(hash30_run1 != hash20);
+
+    CHECK(orch.restore_all_snapshots(snap20));
+    CHECK(orch.combined_state_hash(ctx) == hash20);
+    CHECK(orch.events().size() == 1u);
+
+    for (uint64_t t = 21u; t <= 30u; ++t) {
+        ctx.tick = t;
+        CHECK(orch.tick_all(ctx) == 0);
+    }
+    const uint64_t hash30_run2 = orch.combined_state_hash(ctx);
+    CHECK(hash30_run1 == hash30_run2);
+
+    orch.unload_all(&ctx);
+    CHECK(orch.module_count() == 0u);
+
+    // 6. Real live atomic hot-reload test with corrupt-DLL rollback.
+    std::error_code ec;
+    const std::filesystem::path src_dll(GEAI_TEST_MOD_A_PATH);
+    const std::filesystem::path tmp_dll =
+        std::filesystem::temp_directory_path(ec) / "geai_live_hot_reload_test_a.dll";
+    CHECK(!ec);
+    std::filesystem::copy_file(src_dll, tmp_dll, std::filesystem::copy_options::overwrite_existing, ec);
+    CHECK(!ec);
+
+    geai::module::ModuleHost host;
+    CHECK(host.load(tmp_dll.string(), err));
+    CHECK(err.empty());
+    CHECK(host.is_loaded());
+    CHECK(host.reload_count() == 0u);
+
+    alignas(64) uint8_t state_buf[256]{};
+    GeaiHostContext hr_ctx{};
+    hr_ctx.api_version = GEAI_MODULE_API_VERSION;
+    hr_ctx.dt = 1.0f / 60.0f;
+    hr_ctx.persistent_state = state_buf;
+    hr_ctx.persistent_capacity = sizeof(state_buf);
+
+    CHECK(host.exports()->on_init(&hr_ctx) == 0);
+    hr_ctx.tick = 1u;
+    CHECK(host.exports()->on_tick(&hr_ctx) == 0);
+
+    // Overwrite temp DLL with corrupt bytes and advance mtime so reload triggers.
+    const auto base_mtime = std::filesystem::last_write_time(tmp_dll, ec);
+    CHECK(!ec);
+    {
+        std::ofstream corrupt(tmp_dll, std::ios::binary | std::ios::trunc);
+        corrupt << "THIS_IS_NOT_A_VALID_PE_DLL_IMAGE_CORRUPT_BYTES";
+    }
+    std::filesystem::last_write_time(tmp_dll, base_mtime + std::chrono::seconds(2), ec);
+    CHECK(!ec);
+
+    CHECK(!host.check_and_reload(&hr_ctx, err));
+    CHECK(!err.empty());
+    CHECK(host.is_loaded());
+    CHECK(host.reload_count() == 0u);
+
+    // Live module must still function cleanly after failed reload rollback.
+    hr_ctx.tick = 2u;
+    CHECK(host.exports()->on_tick(&hr_ctx) == 0);
+
+    // Restore valid DLL and advance mtime further -> atomic reload must succeed!
+    std::filesystem::copy_file(src_dll, tmp_dll, std::filesystem::copy_options::overwrite_existing, ec);
+    CHECK(!ec);
+    std::filesystem::last_write_time(tmp_dll, base_mtime + std::chrono::seconds(5), ec);
+    CHECK(!ec);
+
+    CHECK(host.check_and_reload(&hr_ctx, err));
+    CHECK(err.empty());
+    CHECK(host.reload_count() == 1u);
+
+    // Verify persistent_state survived reload (tick_count == 2, reload_count == 1).
+    ModAStateMirror preserved{};
+    std::memcpy(&preserved, state_buf, sizeof(ModAStateMirror));
+    CHECK(preserved.tick_count == 2u);
+    CHECK(preserved.reload_count == 1u);
+
+    host.unload(&hr_ctx);
+    std::filesystem::remove(tmp_dll, ec);
+}
+#endif
 
 }  // namespace
 
@@ -417,5 +675,9 @@ int main() {
     test_analyze_manifests_c_abi();
     test_load_manifest_directory_and_strict_validation();
     test_module_host_and_orchestrator();
+    test_event_edges_json_and_manifests();
+#if defined(GEAI_TEST_MOD_A_PATH) && defined(GEAI_TEST_MOD_B_PATH)
+    test_two_dll_integration_snapshot_and_hot_reload();
+#endif
     return test::finish("test_module_v2");
 }

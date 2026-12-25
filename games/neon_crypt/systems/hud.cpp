@@ -48,15 +48,15 @@ int nc_tick_hud(GeaiHostContext* ctx) {
         const float px = hud_cx - 1.0f + static_cast<float>(i) * 0.5f;
         const bool lit = (i < pips);
         if (lit) {
-            emit_quad(ctx, px, bar_y, 0.34f, 0.34f, 0.785f,
-                      1.0f, 0.85f, 0.18f, 1.0f, 1.5f);
+            emit_quad(ctx, px, bar_y, 0.36f, 0.36f, 0.785f,
+                      1.0f, 0.85f, 0.18f, 1.0f, 1.5f, GEAI_BLEND_ADDITIVE);
         } else {
             emit_quad(ctx, px, bar_y, 0.28f, 0.28f, 0.785f,
-                      0.18f, 0.18f, 0.24f, 0.85f, 0.0f);
+                      0.18f, 0.18f, 0.24f, 0.85f, 0.0f, GEAI_BLEND_ALPHA);
         }
     }
 
-    // 2. Crisp GPU Bitmap Text Overlay (virtual pixel space [0..640] x [0..360])
+    // 2. Crisp GPU Bitmap Text Overlay (virtual pixel space [0..640] x [0..360], above HP bars)
     char buf[96];
     size_t pos = 0u;
 
@@ -64,7 +64,7 @@ int nc_tick_hud(GeaiHostContext* ctx) {
     pos = 0u;
     fmt_append_str(buf, sizeof(buf), &pos, "HP: ");
     fmt_append_u32(buf, sizeof(buf), &pos, static_cast<uint32_t>(clampf(s->player_hp, 0.0f, 9999.0f) + 0.5f));
-    emit_text(ctx, 18.0f, 10.0f, 1.0f, 0.32f, 0.98f, 1.0f, 1.0f, buf);
+    emit_text(ctx, 18.0f, 8.0f, 1.0f, 0.32f, 0.98f, 1.0f, 1.0f, buf);
 
     // Top-left-mid: "GOLD: 12  LV: 2"
     pos = 0u;
@@ -72,32 +72,40 @@ int nc_tick_hud(GeaiHostContext* ctx) {
     fmt_append_u32(buf, sizeof(buf), &pos, s->gold);
     fmt_append_str(buf, sizeof(buf), &pos, "  LV: ");
     fmt_append_u32(buf, sizeof(buf), &pos, s->upgrade_level);
-    emit_text(ctx, 118.0f, 10.0f, 1.0f, 1.0f, 0.86f, 0.26f, 1.0f, buf);
+    emit_text(ctx, 114.0f, 8.0f, 1.0f, 1.0f, 0.86f, 0.26f, 1.0f, buf);
 
     // Top-center: "SCORE: 1450"
     pos = 0u;
     fmt_append_str(buf, sizeof(buf), &pos, "SCORE: ");
     fmt_append_u32(buf, sizeof(buf), &pos, s->score);
-    emit_text(ctx, 272.0f, 10.0f, 1.0f, 0.96f, 0.96f, 1.0f, 1.0f, buf);
+    emit_text(ctx, 272.0f, 8.0f, 1.0f, 0.96f, 0.96f, 1.0f, 1.0f, buf);
 
-    // Top-right: "WAVE 1  BOSS: 85%"
+    // Top-right: "W1 P3  BOSS: 35%"
     const uint32_t boss_pct = static_cast<uint32_t>(b_frac * 100.0f + 0.5f);
+    const uint32_t phase_disp = (s->boss_phase >= 1u) ? s->boss_phase : 1u;
     pos = 0u;
-    fmt_append_str(buf, sizeof(buf), &pos, "WAVE ");
+    fmt_append_str(buf, sizeof(buf), &pos, "W");
     fmt_append_u32(buf, sizeof(buf), &pos, s->wave);
+    fmt_append_str(buf, sizeof(buf), &pos, " P");
+    fmt_append_u32(buf, sizeof(buf), &pos, phase_disp);
     fmt_append_str(buf, sizeof(buf), &pos, "  BOSS: ");
     fmt_append_u32(buf, sizeof(buf), &pos, boss_pct);
     fmt_append_str(buf, sizeof(buf), &pos, "%");
-    emit_text(ctx, 444.0f, 10.0f, 1.0f, 1.0f, 0.34f, 0.72f, 1.0f, buf);
+    emit_text(ctx, 436.0f, 8.0f, 1.0f, 1.0f, (phase_disp >= 3u) ? 0.22f : 0.34f,
+              (phase_disp >= 3u) ? 0.48f : 0.72f, 1.0f, buf);
 
-    // Wave / Boss Phase Banner
+    // Wave / Boss Phase Banner (below top HUD bars, never overlapping)
     if (s->game_over == 0u && s->boss_banner_timer > 0.0f) {
         pos = 0u;
-        fmt_append_str(buf, sizeof(buf), &pos, "WAVE ");
-        fmt_append_u32(buf, sizeof(buf), &pos, s->wave);
-        fmt_append_str(buf, sizeof(buf), &pos, " - NECROMANCER");
+        if (s->boss_phase >= 3u) {
+            fmt_append_str(buf, sizeof(buf), &pos, "PHASE 3 - ARCANE FURY");
+        } else {
+            fmt_append_str(buf, sizeof(buf), &pos, "WAVE ");
+            fmt_append_u32(buf, sizeof(buf), &pos, s->wave);
+            fmt_append_str(buf, sizeof(buf), &pos, " - NECROMANCER");
+        }
         const float alpha = clampf(s->boss_banner_timer, 0.0f, 1.0f);
-        emit_text(ctx, 212.0f, 44.0f, 1.5f, 1.0f, 0.28f, 0.78f, alpha, buf);
+        emit_text(ctx, 196.0f, 52.0f, 1.5f, 1.0f, 0.24f, 0.68f, alpha, buf);
     }
 
     // Upgrade Banner
@@ -106,12 +114,13 @@ int nc_tick_hud(GeaiHostContext* ctx) {
         fmt_append_str(buf, sizeof(buf), &pos, "LEVEL UP! LV ");
         fmt_append_u32(buf, sizeof(buf), &pos, s->upgrade_level);
         const float alpha = clampf(s->levelup_banner_timer, 0.0f, 1.0f);
-        emit_text(ctx, 232.0f, 68.0f, 1.25f, 1.0f, 0.88f, 0.24f, alpha, buf);
+        emit_text(ctx, 232.0f, 76.0f, 1.25f, 1.0f, 0.88f, 0.24f, alpha, buf);
     }
 
-    // Game Over Overlay
+    // Game Over Overlay (camera-locked)
     if (s->game_over != 0u) {
-        emit_quad(ctx, 0.0f, 0.0f, 34.0f, 20.0f, 0.0f, 0.04f, 0.01f, 0.02f, 0.52f, 0.0f);
+        emit_quad(ctx, s->cam_x, s->cam_y, 34.0f, 20.0f, 0.0f,
+                  0.04f, 0.01f, 0.02f, 0.52f, 0.0f, GEAI_BLEND_ALPHA);
         emit_text(ctx, 184.0f, 150.0f, 2.0f, 1.0f, 0.22f, 0.34f, 1.0f, "GAME OVER");
         emit_text(ctx, 118.0f, 194.0f, 1.0f, 1.0f, 0.90f, 0.42f, 1.0f,
                   "GAME OVER - PRESS ACTION TO RESTART");

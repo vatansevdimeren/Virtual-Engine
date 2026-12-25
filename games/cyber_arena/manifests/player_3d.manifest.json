@@ -1,0 +1,9 @@
+{
+  "name": "player_3d",
+  "owner_agent": "agent-player-3d",
+  "phase": "simulation",
+  "reads": ["transform", "velocity", "collider", "health", "ai"],
+  "writes": ["transform", "velocity", "audio"],
+  "after": [],
+  "owned_files": ["games/cyber_arena/systems/player_3d.cpp"]
+}

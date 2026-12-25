@@ -23,18 +23,22 @@
     #include <d3d11.h>
     #include <d3dcompiler.h>
     #include <dxgi.h>
+    #include <objbase.h>
+    #include <wincodec.h>
     #include <wrl/client.h>
 
     #pragma comment(lib, "d3d11.lib")
     #pragma comment(lib, "dxgi.lib")
     #pragma comment(lib, "d3dcompiler.lib")
+    #pragma comment(lib, "ole32.lib")
+    #pragma comment(lib, "windowscodecs.lib")
 #endif
 
 namespace geai::gpu {
 
 namespace {
 
-static_assert(sizeof(Quad2D) == 60, "Quad2D layout must match vertex input layout");
+static_assert(sizeof(Quad2D) == 64, "Quad2D layout must match vertex input layout");
 static_assert(offsetof(Quad2D, x) == 0, "Quad2D::x offset");
 static_assert(offsetof(Quad2D, w) == 8, "Quad2D::w offset");
 static_assert(offsetof(Quad2D, rotation) == 16, "Quad2D::rotation offset");
@@ -42,11 +46,13 @@ static_assert(offsetof(Quad2D, r) == 20, "Quad2D::r offset");
 static_assert(offsetof(Quad2D, emissive) == 36, "Quad2D::emissive offset");
 static_assert(offsetof(Quad2D, texture_id) == 40, "Quad2D::texture_id offset");
 static_assert(offsetof(Quad2D, u0) == 44, "Quad2D::u0 offset");
+static_assert(offsetof(Quad2D, blend) == 60, "Quad2D::blend offset");
 
-static_assert(sizeof(MeshVertex3D) == 40, "MeshVertex3D layout must match vertex input layout");
+static_assert(sizeof(MeshVertex3D) == 48, "MeshVertex3D layout must match vertex input layout");
 static_assert(offsetof(MeshVertex3D, px) == 0, "MeshVertex3D::px offset");
 static_assert(offsetof(MeshVertex3D, nx) == 12, "MeshVertex3D::nx offset");
 static_assert(offsetof(MeshVertex3D, r) == 24, "MeshVertex3D::r offset");
+static_assert(offsetof(MeshVertex3D, u) == 40, "MeshVertex3D::u offset");
 
 inline constexpr f32 kPi = 3.14159265358979323846f;
 inline constexpr u32 kStripDividerPx = 2u;
@@ -90,46 +96,28 @@ Vec3 vec3_normalize(Vec3 v) noexcept {
     return {v.x * inv_len, v.y * inv_len, v.z * inv_len};
 }
 
-struct Mat4 {
-    f32 m[4][4]{};
-};
-
-Mat4 mat4_mul(const Mat4& a, const Mat4& b) noexcept {
-    Mat4 out{};
-    for (u32 r = 0; r < 4; ++r) {
-        for (u32 c = 0; c < 4; ++c) {
-            f32 sum = 0.0f;
-            for (u32 k = 0; k < 4; ++k) {
-                sum += a.m[r][k] * b.m[k][c];
-            }
-            out.m[r][c] = sum;
-        }
-    }
-    return out;
-}
-
 Mat4 mat4_look_at_lh(Vec3 eye, Vec3 target, Vec3 up) noexcept {
     const Vec3 z_axis = vec3_normalize(vec3_sub(target, eye));
     const Vec3 x_axis = vec3_normalize(vec3_cross(up, z_axis));
     const Vec3 y_axis = vec3_cross(z_axis, x_axis);
 
     Mat4 out{};
-    out.m[0][0] = x_axis.x;
-    out.m[1][0] = x_axis.y;
-    out.m[2][0] = x_axis.z;
-    out.m[3][0] = -vec3_dot(x_axis, eye);
+    out.m[0] = x_axis.x;
+    out.m[4] = x_axis.y;
+    out.m[8] = x_axis.z;
+    out.m[12] = -vec3_dot(x_axis, eye);
 
-    out.m[0][1] = y_axis.x;
-    out.m[1][1] = y_axis.y;
-    out.m[2][1] = y_axis.z;
-    out.m[3][1] = -vec3_dot(y_axis, eye);
+    out.m[1] = y_axis.x;
+    out.m[5] = y_axis.y;
+    out.m[9] = y_axis.z;
+    out.m[13] = -vec3_dot(y_axis, eye);
 
-    out.m[0][2] = z_axis.x;
-    out.m[1][2] = z_axis.y;
-    out.m[2][2] = z_axis.z;
-    out.m[3][2] = -vec3_dot(z_axis, eye);
+    out.m[2] = z_axis.x;
+    out.m[6] = z_axis.y;
+    out.m[10] = z_axis.z;
+    out.m[14] = -vec3_dot(z_axis, eye);
 
-    out.m[3][3] = 1.0f;
+    out.m[15] = 1.0f;
     return out;
 }
 
@@ -141,20 +129,23 @@ Mat4 mat4_perspective_fov_lh(f32 fov_deg, f32 aspect, f32 near_z, f32 far_z) noe
     const f32 q = span > 1e-5f ? (far_z / span) : 1.0f;
 
     Mat4 out{};
-    out.m[0][0] = x_scale;
-    out.m[1][1] = y_scale;
-    out.m[2][2] = q;
-    out.m[2][3] = 1.0f;
-    out.m[3][2] = -q * near_z;
+    out.m[0] = x_scale;
+    out.m[5] = y_scale;
+    out.m[10] = q;
+    out.m[11] = 1.0f;
+    out.m[14] = -q * near_z;
     return out;
 }
 
 bool parse_obj_index(const std::string& token,
                      usize vert_count,
+                     usize uv_count,
                      usize norm_count,
                      i32& out_v,
+                     i32& out_vt,
                      i32& out_vn) {
     out_v = -1;
+    out_vt = -1;
     out_vn = -1;
     if (token.empty()) {
         return false;
@@ -180,6 +171,21 @@ bool parse_obj_index(const std::string& token,
 
     if (slash1 != std::string::npos) {
         const usize slash2 = token.find('/', slash1 + 1);
+        const std::string vt_str = (slash2 == std::string::npos)
+                                       ? token.substr(slash1 + 1)
+                                       : token.substr(slash1 + 1, slash2 - slash1 - 1);
+        if (!vt_str.empty()) {
+            end_ptr = nullptr;
+            const long vt_idx = std::strtol(vt_str.c_str(), &end_ptr, 10);
+            if (end_ptr != vt_str.c_str() && vt_idx != 0) {
+                const i64 resolved_vt = (vt_idx > 0)
+                                            ? (static_cast<i64>(vt_idx) - 1)
+                                            : (static_cast<i64>(uv_count) + static_cast<i64>(vt_idx));
+                if (resolved_vt >= 0 && static_cast<usize>(resolved_vt) < uv_count) {
+                    out_vt = static_cast<i32>(resolved_vt);
+                }
+            }
+        }
         if (slash2 != std::string::npos) {
             const std::string vn_str = token.substr(slash2 + 1);
             if (!vn_str.empty()) {
@@ -218,6 +224,13 @@ struct GpuPointLight {
     f32 pad = 0.0f;
 };
 
+struct GpuOccluder2D {
+    f32 min_x = 0.0f;
+    f32 min_y = 0.0f;
+    f32 max_x = 0.0f;
+    f32 max_y = 0.0f;
+};
+
 struct alignas(16) SceneCB {
     f32 cam_center_x = 0.0f;
     f32 cam_center_y = 0.0f;
@@ -230,6 +243,12 @@ struct alignas(16) SceneCB {
     f32 inv_height = 1.0f / 360.0f;
 
     GpuPointLight lights[kMaxPointLights]{};
+
+    f32 occluder_count = 0.0f;
+    f32 occ_pad0 = 0.0f;
+    f32 occ_pad1 = 0.0f;
+    f32 occ_pad2 = 0.0f;
+    GpuOccluder2D occluders[kMaxOccluders2D]{};
 };
 
 struct DebugVertex {
@@ -238,6 +257,26 @@ struct DebugVertex {
     f32 r = 0.0f;
     f32 g = 1.0f;
     f32 b = 0.0f;
+};
+
+struct DebugVertex3D {
+    f32 x = 0.0f;
+    f32 y = 0.0f;
+    f32 z = 0.0f;
+    f32 r = 0.0f;
+    f32 g = 1.0f;
+    f32 b = 0.0f;
+};
+
+struct UiRectDraw {
+    f32 x = 0.0f;
+    f32 y = 0.0f;
+    f32 w = 0.0f;
+    f32 h = 0.0f;
+    f32 r = 1.0f;
+    f32 g = 1.0f;
+    f32 b = 1.0f;
+    f32 a = 1.0f;
 };
 
 struct GpuPointLight3D {
@@ -252,15 +291,24 @@ struct GpuPointLight3D {
 };
 
 struct alignas(16) MeshCB {
+    Mat4 model{};
     Mat4 view_proj{};
     f32 light_dir_x = 0.4f;
     f32 light_dir_y = 0.8f;
     f32 light_dir_z = -0.4f;
     f32 ambient = 0.22f;
     f32 point_light_count = 0.0f;
+    f32 cam_pos_x = 0.0f;
+    f32 cam_pos_y = 0.0f;
+    f32 cam_pos_z = 0.0f;
+    f32 fog_r = 0.04f;
+    f32 fog_g = 0.05f;
+    f32 fog_b = 0.09f;
+    f32 fog_enabled = 0.0f;
+    f32 fog_start = 14.0f;
+    f32 fog_end = 55.0f;
     f32 pad0 = 0.0f;
     f32 pad1 = 0.0f;
-    f32 pad2 = 0.0f;
     GpuPointLight3D point_lights[kMaxPointLights3D]{};
 };
 
@@ -384,6 +432,8 @@ cbuffer SceneCB : register(b0) {
         float4 pos_radius_int;
         float4 color;
     } lights[64];
+    float4 occluder_params; // x = occluder_count
+    float4 occluders[32];   // xy = min_xy, zw = max_xy
 };
 
 Texture2D g_tex : register(t0);
@@ -397,22 +447,76 @@ struct PSIn {
     float  emissive  : TEXCOORD2;
 };
 
+bool segment_hits_aabb(float2 p0, float2 p1, float4 box) {
+    float2 bmin = box.xy;
+    float2 bmax = box.zw;
+    if (p0.x >= bmin.x && p0.x <= bmax.x && p0.y >= bmin.y && p0.y <= bmax.y) {
+        return false;
+    }
+    float2 d = p1 - p0;
+    float tmin = 0.0f;
+    float tmax = 1.0f;
+
+    if (abs(d.x) < 1e-6f) {
+        if (p0.x < bmin.x || p0.x > bmax.x) {
+            return false;
+        }
+    } else {
+        float inv_dx = 1.0f / d.x;
+        float tx1 = (bmin.x - p0.x) * inv_dx;
+        float tx2 = (bmax.x - p0.x) * inv_dx;
+        tmin = max(tmin, min(tx1, tx2));
+        tmax = min(tmax, max(tx1, tx2));
+    }
+
+    if (abs(d.y) < 1e-6f) {
+        if (p0.y < bmin.y || p0.y > bmax.y) {
+            return false;
+        }
+    } else {
+        float inv_dy = 1.0f / d.y;
+        float ty1 = (bmin.y - p0.y) * inv_dy;
+        float ty2 = (bmax.y - p0.y) * inv_dy;
+        tmin = max(tmin, min(ty1, ty2));
+        tmax = min(tmax, max(ty1, ty2));
+    }
+
+    return (tmax >= tmin) && (tmax > 0.001f) && (tmin < 0.999f);
+}
+
 float4 main(PSIn input) : SV_TARGET {
     float4 tex_sample = g_tex.Sample(g_samp, input.uv);
     float4 base = tex_sample * input.color;
 
     float3 accum = float3(light_params.x, light_params.x, light_params.x);
     uint count = (uint)light_params.y;
+    uint occ_count = (uint)occluder_params.x;
     for (uint i = 0u; i < 64u; ++i) {
         if (i >= count) {
             break;
         }
-        float2 delta = input.world_pos - lights[i].pos_radius_int.xy;
+        float2 light_pos = lights[i].pos_radius_int.xy;
+        float2 delta = input.world_pos - light_pos;
         float dist = length(delta);
         float radius = max(lights[i].pos_radius_int.z, 0.0001f);
+        if (dist >= radius) {
+            continue;
+        }
         float att = 1.0f - smoothstep(0.0f, radius, dist);
         att = att * att;
-        accum += lights[i].color.rgb * (lights[i].pos_radius_int.w * att);
+
+        float shadow = 1.0f;
+        for (uint j = 0u; j < 32u; ++j) {
+            if (j >= occ_count) {
+                break;
+            }
+            if (segment_hits_aabb(input.world_pos, light_pos, occluders[j])) {
+                shadow = 0.12f;
+                break;
+            }
+        }
+
+        accum += lights[i].color.rgb * (lights[i].pos_radius_int.w * att * shadow);
     }
 
     // Output HDR radiance without clamping so emissive surfaces bloom cleanly.
@@ -462,11 +566,38 @@ float4 main(PSIn input) : SV_TARGET {
 }
 )HLSL";
 
+constexpr const char* kDebug3DVS = R"HLSL(
+cbuffer MeshCB : register(b0) {
+    row_major float4x4 model;
+    row_major float4x4 view_proj;
+};
+
+struct VSIn {
+    float3 pos   : POSITION;
+    float3 color : COLOR0;
+};
+
+struct PSIn {
+    float4 sv_pos : SV_POSITION;
+    float3 color  : COLOR0;
+};
+
+PSIn main(VSIn input) {
+    PSIn o;
+    o.sv_pos = mul(float4(input.pos, 1.0f), view_proj);
+    o.color = input.color;
+    return o;
+}
+)HLSL";
+
 constexpr const char* kMesh3DVS = R"HLSL(
 cbuffer MeshCB : register(b0) {
+    row_major float4x4 model;
     row_major float4x4 view_proj;
-    float4 light_dir; // xyz = normalized dir toward light, w = ambient
-    float4 point_meta; // x = point_light_count
+    float4 light_dir;        // xyz = normalized dir toward light, w = ambient
+    float4 point_meta;       // x = point_light_count, yzw = cam_pos
+    float4 fog_color_enable; // xyz = fog_rgb, w = fog_enabled
+    float4 fog_range;        // x = fog_start, y = fog_end
     struct {
         float4 pos_radius;
         float4 color_int;
@@ -477,6 +608,7 @@ struct VSIn {
     float3 pos    : POSITION;
     float3 normal : NORMAL;
     float4 color  : COLOR0;
+    float2 uv     : TEXCOORD0;
 };
 
 struct PSIn {
@@ -484,37 +616,52 @@ struct PSIn {
     float3 world_pos : TEXCOORD0;
     float3 normal    : NORMAL;
     float4 color     : COLOR0;
+    float2 uv        : TEXCOORD1;
 };
 
 PSIn main(VSIn input) {
     PSIn o;
-    o.sv_pos = mul(float4(input.pos, 1.0f), view_proj);
-    o.world_pos = input.pos;
-    o.normal = input.normal;
+    float4 world = mul(float4(input.pos, 1.0f), model);
+    o.sv_pos = mul(world, view_proj);
+    o.world_pos = world.xyz;
+    float3 wn = mul(float4(input.normal, 0.0f), model).xyz;
+    float wn_len = length(wn);
+    o.normal = (wn_len > 1e-5f) ? (wn / wn_len) : float3(0.0f, 1.0f, 0.0f);
     o.color = input.color;
+    o.uv = input.uv;
     return o;
 }
 )HLSL";
 
 constexpr const char* kMesh3DPS = R"HLSL(
 cbuffer MeshCB : register(b0) {
+    row_major float4x4 model;
     row_major float4x4 view_proj;
-    float4 light_dir; // xyz = normalized dir toward light, w = ambient
-    float4 point_meta; // x = point_light_count
+    float4 light_dir;        // xyz = normalized dir toward light, w = ambient
+    float4 point_meta;       // x = point_light_count, yzw = cam_pos
+    float4 fog_color_enable; // xyz = fog_rgb, w = fog_enabled
+    float4 fog_range;        // x = fog_start, y = fog_end
     struct {
         float4 pos_radius;
         float4 color_int;
     } point_lights[8];
 };
 
+Texture2D g_mesh_tex : register(t0);
+SamplerState g_mesh_samp : register(s0);
+
 struct PSIn {
     float4 sv_pos    : SV_POSITION;
     float3 world_pos : TEXCOORD0;
     float3 normal    : NORMAL;
     float4 color     : COLOR0;
+    float2 uv        : TEXCOORD1;
 };
 
 float4 main(PSIn input) : SV_TARGET {
+    float4 tex_sample = g_mesh_tex.Sample(g_mesh_samp, input.uv);
+    float4 base = tex_sample * input.color;
+
     float3 n = normalize(input.normal);
     float3 l = normalize(light_dir.xyz);
     float ndl = max(dot(n, l), 0.0f);
@@ -537,8 +684,20 @@ float4 main(PSIn input) : SV_TARGET {
         light_accum += point_lights[i].color_int.rgb * (point_lights[i].color_int.w * att * (0.25f + 0.75f * pl_ndl));
     }
 
-    float3 lit = input.color.rgb * light_accum;
-    return float4(max(lit, 0.0f), input.color.a);
+    float3 lit = base.rgb * light_accum;
+
+    if (fog_color_enable.w > 0.5f) {
+        float cam_dist = length(input.world_pos - point_meta.yzw);
+        float fog_span = max(fog_range.y - fog_range.x, 0.001f);
+        float fog_t = saturate((cam_dist - fog_range.x) / fog_span);
+        float sky_blend = saturate(n.y * 0.5f + 0.5f);
+        float3 horizon_color = lerp(fog_color_enable.rgb,
+                                    fog_color_enable.rgb * 1.15f + float3(0.01f, 0.02f, 0.03f),
+                                    sky_blend);
+        lit = lerp(lit, horizon_color, fog_t);
+    }
+
+    return float4(max(lit, 0.0f), base.a);
 }
 )HLSL";
 
@@ -800,9 +959,163 @@ void build_font_atlas_rgba8(std::vector<u8>& out_rgba) {
     }
 }
 
+class ComInitGuard {
+public:
+    ComInitGuard() : hr_(CoInitializeEx(nullptr, COINIT_MULTITHREADED)) {}
+    ~ComInitGuard() {
+        if (SUCCEEDED(hr_)) {
+            CoUninitialize();
+        }
+    }
+    ComInitGuard(const ComInitGuard&) = delete;
+    ComInitGuard& operator=(const ComInitGuard&) = delete;
+    bool ok() const noexcept { return SUCCEEDED(hr_) || hr_ == RPC_E_CHANGED_MODE; }
+
+private:
+    HRESULT hr_;
+};
+
+bool decode_image_file_wic_rgba8(const std::string& path_utf8,
+                                 u32& out_width,
+                                 u32& out_height,
+                                 std::vector<u8>& out_rgba) {
+    out_width = 0u;
+    out_height = 0u;
+    out_rgba.clear();
+    if (path_utf8.empty()) {
+        return false;
+    }
+
+    const int bytes = static_cast<int>(path_utf8.size());
+    const int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path_utf8.data(), bytes, nullptr, 0);
+    if (n <= 0) {
+        return false;
+    }
+    std::wstring wpath(static_cast<usize>(n), L'\0');
+    (void)MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path_utf8.data(), bytes, wpath.data(), n);
+    if (wpath.find(L'\0') != std::wstring::npos) {
+        return false;
+    }
+
+    const ComInitGuard com;
+    if (!com.ok()) {
+        return false;
+    }
+
+    ComPtr<IWICImagingFactory> factory;
+    ComPtr<IWICBitmapDecoder> decoder;
+    ComPtr<IWICBitmapFrameDecode> frame;
+    ComPtr<IWICFormatConverter> converter;
+    UINT w = 0u;
+    UINT h = 0u;
+
+    constexpr UINT kMaxDim = 4096u;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(factory.GetAddressOf()))) ||
+        FAILED(factory->CreateDecoderFromFilename(wpath.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, decoder.GetAddressOf())) ||
+        FAILED(decoder->GetFrame(0u, frame.GetAddressOf())) ||
+        FAILED(frame->GetSize(&w, &h)) ||
+        w == 0u || h == 0u || w > kMaxDim || h > kMaxDim ||
+        FAILED(factory->CreateFormatConverter(converter.GetAddressOf())) ||
+        FAILED(converter->Initialize(frame.Get(),
+                                     GUID_WICPixelFormat32bppRGBA,
+                                     WICBitmapDitherTypeNone,
+                                     nullptr,
+                                     0.0,
+                                     WICBitmapPaletteTypeCustom))) {
+        return false;
+    }
+
+    const usize total_bytes = static_cast<usize>(w) * static_cast<usize>(h) * 4u;
+    out_rgba.resize(total_bytes);
+    if (FAILED(converter->CopyPixels(nullptr, w * 4u, static_cast<UINT>(total_bytes), out_rgba.data()))) {
+        out_rgba.clear();
+        return false;
+    }
+    out_width = static_cast<u32>(w);
+    out_height = static_cast<u32>(h);
+    return true;
+}
+
 #endif  // GEAI_PLATFORM_WINDOWS
 
 }  // namespace
+
+// ============================================================================
+// Mat4 (row-major 4x4, cross-platform)
+// ============================================================================
+
+Mat4 Mat4::identity() noexcept {
+    Mat4 out{};
+    out.m[0] = 1.0f;
+    out.m[5] = 1.0f;
+    out.m[10] = 1.0f;
+    out.m[15] = 1.0f;
+    return out;
+}
+
+Mat4 Mat4::translation(f32 x, f32 y, f32 z) noexcept {
+    Mat4 out = identity();
+    out.m[12] = x;
+    out.m[13] = y;
+    out.m[14] = z;
+    return out;
+}
+
+Mat4 Mat4::scale(f32 x, f32 y, f32 z) noexcept {
+    Mat4 out{};
+    out.m[0] = x;
+    out.m[5] = y;
+    out.m[10] = z;
+    out.m[15] = 1.0f;
+    return out;
+}
+
+Mat4 Mat4::rotation_x(f32 rad) noexcept {
+    const f32 c = std::cos(rad);
+    const f32 s = std::sin(rad);
+    Mat4 out = identity();
+    out.m[5] = c;
+    out.m[6] = s;
+    out.m[9] = -s;
+    out.m[10] = c;
+    return out;
+}
+
+Mat4 Mat4::rotation_y(f32 rad) noexcept {
+    const f32 c = std::cos(rad);
+    const f32 s = std::sin(rad);
+    Mat4 out = identity();
+    out.m[0] = c;
+    out.m[2] = -s;
+    out.m[8] = s;
+    out.m[10] = c;
+    return out;
+}
+
+Mat4 Mat4::rotation_z(f32 rad) noexcept {
+    const f32 c = std::cos(rad);
+    const f32 s = std::sin(rad);
+    Mat4 out = identity();
+    out.m[0] = c;
+    out.m[1] = s;
+    out.m[4] = -s;
+    out.m[5] = c;
+    return out;
+}
+
+Mat4 Mat4::multiply(const Mat4& a, const Mat4& b) noexcept {
+    Mat4 out{};
+    for (u32 r = 0u; r < 4u; ++r) {
+        for (u32 c = 0u; c < 4u; ++c) {
+            f32 sum = 0.0f;
+            for (u32 k = 0u; k < 4u; ++k) {
+                sum += a.m[r * 4u + k] * b.m[k * 4u + c];
+            }
+            out.m[r * 4u + c] = sum;
+        }
+    }
+    return out;
+}
 
 // ============================================================================
 // Procedural 3D Mesh Helpers & OBJ Loader (cross-platform)
@@ -840,6 +1153,9 @@ void build_cube_mesh(f32 size,
         {{0.0f, -1.0f, 0.0f}, {{-h, -h, h}, {-h, -h, -h}, {h, -h, -h}, {h, -h, h}}},
     };
 
+    static constexpr f32 kFaceU[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+    static constexpr f32 kFaceV[4] = {1.0f, 0.0f, 0.0f, 1.0f};
+
     for (u32 f = 0; f < 6u; ++f) {
         const u32 base = static_cast<u32>(out_v.size());
         const Face& face = faces[f];
@@ -855,6 +1171,8 @@ void build_cube_mesh(f32 size,
                 g,
                 b,
                 1.0f,
+                kFaceU[k],
+                kFaceV[k],
             });
         }
         out_i.push_back(base + 0u);
@@ -880,10 +1198,10 @@ void build_plane_mesh(f32 width,
 
     const f32 hw = width * 0.5f;
     const f32 hd = depth * 0.5f;
-    out_v.push_back(MeshVertex3D{-hw, 0.0f, -hd, 0.0f, 1.0f, 0.0f, r, g, b, 1.0f});
-    out_v.push_back(MeshVertex3D{-hw, 0.0f, hd, 0.0f, 1.0f, 0.0f, r, g, b, 1.0f});
-    out_v.push_back(MeshVertex3D{hw, 0.0f, hd, 0.0f, 1.0f, 0.0f, r, g, b, 1.0f});
-    out_v.push_back(MeshVertex3D{hw, 0.0f, -hd, 0.0f, 1.0f, 0.0f, r, g, b, 1.0f});
+    out_v.push_back(MeshVertex3D{-hw, 0.0f, -hd, 0.0f, 1.0f, 0.0f, r, g, b, 1.0f, 0.0f, 1.0f});
+    out_v.push_back(MeshVertex3D{-hw, 0.0f, hd, 0.0f, 1.0f, 0.0f, r, g, b, 1.0f, 0.0f, 0.0f});
+    out_v.push_back(MeshVertex3D{hw, 0.0f, hd, 0.0f, 1.0f, 0.0f, r, g, b, 1.0f, 1.0f, 0.0f});
+    out_v.push_back(MeshVertex3D{hw, 0.0f, -hd, 0.0f, 1.0f, 0.0f, r, g, b, 1.0f, 1.0f, 1.0f});
 
     out_i.push_back(0u);
     out_i.push_back(1u);
@@ -891,6 +1209,142 @@ void build_plane_mesh(f32 width,
     out_i.push_back(0u);
     out_i.push_back(2u);
     out_i.push_back(3u);
+}
+
+void build_sphere_mesh(f32 radius,
+                       u32 rings,
+                       u32 sectors,
+                       f32 r,
+                       f32 g,
+                       f32 b,
+                       std::vector<MeshVertex3D>& out_v,
+                       std::vector<u32>& out_i) {
+    out_v.clear();
+    out_i.clear();
+
+    const u32 n_rings = std::max(rings, 3u);
+    const u32 n_sectors = std::max(sectors, 3u);
+    const f32 rad = std::max(radius, 1e-4f);
+
+    out_v.reserve(static_cast<usize>(n_rings + 1u) * static_cast<usize>(n_sectors + 1u));
+    out_i.reserve(static_cast<usize>(n_rings) * static_cast<usize>(n_sectors) * 6u);
+
+    for (u32 ri = 0u; ri <= n_rings; ++ri) {
+        const f32 v = static_cast<f32>(ri) / static_cast<f32>(n_rings);
+        const f32 phi = kPi * v;
+        const f32 sin_phi = std::sin(phi);
+        const f32 cos_phi = std::cos(phi);
+
+        for (u32 si = 0u; si <= n_sectors; ++si) {
+            const f32 u = static_cast<f32>(si) / static_cast<f32>(n_sectors);
+            const f32 theta = 2.0f * kPi * u;
+            const f32 nx = sin_phi * std::cos(theta);
+            const f32 ny = cos_phi;
+            const f32 nz = sin_phi * std::sin(theta);
+
+            out_v.push_back(MeshVertex3D{
+                nx * rad,
+                ny * rad,
+                nz * rad,
+                nx,
+                ny,
+                nz,
+                r,
+                g,
+                b,
+                1.0f,
+                u,
+                v,
+            });
+        }
+    }
+
+    const u32 stride = n_sectors + 1u;
+    for (u32 ri = 0u; ri < n_rings; ++ri) {
+        for (u32 si = 0u; si < n_sectors; ++si) {
+            const u32 a = ri * stride + si;
+            const u32 b_idx = a + 1u;
+            const u32 c = (ri + 1u) * stride + si + 1u;
+            const u32 d = (ri + 1u) * stride + si;
+
+            out_i.push_back(a);
+            out_i.push_back(b_idx);
+            out_i.push_back(c);
+
+            out_i.push_back(a);
+            out_i.push_back(c);
+            out_i.push_back(d);
+        }
+    }
+}
+
+void build_cylinder_mesh(f32 radius,
+                         f32 height,
+                         u32 segments,
+                         f32 r,
+                         f32 g,
+                         f32 b,
+                         std::vector<MeshVertex3D>& out_v,
+                         std::vector<u32>& out_i) {
+    out_v.clear();
+    out_i.clear();
+
+    const u32 segs = std::max(segments, 3u);
+    const f32 rad = std::max(radius, 1e-4f);
+    const f32 hh = std::max(height, 1e-4f) * 0.5f;
+
+    // Side wall: 2 rows of (segs + 1) vertices
+    const u32 side_base = 0u;
+    for (u32 s = 0u; s <= segs; ++s) {
+        const f32 u = static_cast<f32>(s) / static_cast<f32>(segs);
+        const f32 theta = 2.0f * kPi * u;
+        const f32 nx = std::cos(theta);
+        const f32 nz = std::sin(theta);
+        out_v.push_back(MeshVertex3D{nx * rad, hh, nz * rad, nx, 0.0f, nz, r, g, b, 1.0f, u, 0.0f});
+        out_v.push_back(MeshVertex3D{nx * rad, -hh, nz * rad, nx, 0.0f, nz, r, g, b, 1.0f, u, 1.0f});
+    }
+    for (u32 s = 0u; s < segs; ++s) {
+        const u32 top0 = side_base + s * 2u;
+        const u32 bot0 = top0 + 1u;
+        const u32 top1 = top0 + 2u;
+        const u32 bot1 = top0 + 3u;
+        out_i.push_back(top0);
+        out_i.push_back(top1);
+        out_i.push_back(bot1);
+        out_i.push_back(top0);
+        out_i.push_back(bot1);
+        out_i.push_back(bot0);
+    }
+
+    // Top cap (+Y)
+    const u32 top_center = static_cast<u32>(out_v.size());
+    out_v.push_back(MeshVertex3D{0.0f, hh, 0.0f, 0.0f, 1.0f, 0.0f, r, g, b, 1.0f, 0.5f, 0.5f});
+    for (u32 s = 0u; s <= segs; ++s) {
+        const f32 theta = 2.0f * kPi * (static_cast<f32>(s) / static_cast<f32>(segs));
+        const f32 cx = std::cos(theta);
+        const f32 cz = std::sin(theta);
+        out_v.push_back(MeshVertex3D{cx * rad, hh, cz * rad, 0.0f, 1.0f, 0.0f, r, g, b, 1.0f, 0.5f + 0.5f * cx, 0.5f + 0.5f * cz});
+    }
+    for (u32 s = 0u; s < segs; ++s) {
+        out_i.push_back(top_center);
+        out_i.push_back(top_center + 1u + s + 1u);
+        out_i.push_back(top_center + 1u + s);
+    }
+
+    // Bottom cap (-Y)
+    const u32 bot_center = static_cast<u32>(out_v.size());
+    out_v.push_back(MeshVertex3D{0.0f, -hh, 0.0f, 0.0f, -1.0f, 0.0f, r, g, b, 1.0f, 0.5f, 0.5f});
+    for (u32 s = 0u; s <= segs; ++s) {
+        const f32 theta = 2.0f * kPi * (static_cast<f32>(s) / static_cast<f32>(segs));
+        const f32 cx = std::cos(theta);
+        const f32 cz = std::sin(theta);
+        out_v.push_back(MeshVertex3D{cx * rad, -hh, cz * rad, 0.0f, -1.0f, 0.0f, r, g, b, 1.0f, 0.5f + 0.5f * cx, 0.5f - 0.5f * cz});
+    }
+    for (u32 s = 0u; s < segs; ++s) {
+        out_i.push_back(bot_center);
+        out_i.push_back(bot_center + 1u + s);
+        out_i.push_back(bot_center + 1u + s + 1u);
+    }
 }
 
 bool load_obj_mesh(const std::string& obj_text,
@@ -904,9 +1358,16 @@ bool load_obj_mesh(const std::string& obj_text,
     out_i.clear();
     out_error.clear();
 
+    struct FaceRef {
+        i32 v = -1;
+        i32 vt = -1;
+        i32 vn = -1;
+    };
+
     std::vector<Vec3> positions;
+    std::vector<std::pair<f32, f32>> texcoords;
     std::vector<Vec3> normals;
-    std::vector<std::pair<i32, i32>> face_refs;
+    std::vector<FaceRef> face_refs;
     face_refs.reserve(8u);
 
     std::istringstream stream(obj_text);
@@ -933,6 +1394,16 @@ bool load_obj_mesh(const std::string& obj_text,
                 return false;
             }
             positions.push_back(p);
+        } else if (tag == "vt") {
+            f32 u = 0.0f;
+            f32 v = 0.0f;
+            if (!(ls >> u >> v)) {
+                out_error = "Invalid texcoord on OBJ line " + std::to_string(line_num);
+                out_v.clear();
+                out_i.clear();
+                return false;
+            }
+            texcoords.emplace_back(u, v);
         } else if (tag == "vn") {
             Vec3 n{};
             if (!(ls >> n.x >> n.y >> n.z)) {
@@ -947,14 +1418,15 @@ bool load_obj_mesh(const std::string& obj_text,
             std::string tok;
             while (ls >> tok) {
                 i32 v_idx = -1;
+                i32 vt_idx = -1;
                 i32 vn_idx = -1;
-                if (!parse_obj_index(tok, positions.size(), normals.size(), v_idx, vn_idx)) {
+                if (!parse_obj_index(tok, positions.size(), texcoords.size(), normals.size(), v_idx, vt_idx, vn_idx)) {
                     out_error = "Invalid face index '" + tok + "' on OBJ line " + std::to_string(line_num);
                     out_v.clear();
                     out_i.clear();
                     return false;
                 }
-                face_refs.emplace_back(v_idx, vn_idx);
+                face_refs.push_back(FaceRef{v_idx, vt_idx, vn_idx});
             }
             if (face_refs.size() < 3u) {
                 out_error = "Face has fewer than 3 vertices on OBJ line " + std::to_string(line_num);
@@ -965,23 +1437,27 @@ bool load_obj_mesh(const std::string& obj_text,
 
             // Fan-triangulate (handles triangles, quads, and convex n-gons).
             for (usize k = 1u; k + 1u < face_refs.size(); ++k) {
-                const auto& r0 = face_refs[0u];
-                const auto& r1 = face_refs[k];
-                const auto& r2 = face_refs[k + 1u];
+                const FaceRef& r0 = face_refs[0u];
+                const FaceRef& r1 = face_refs[k];
+                const FaceRef& r2 = face_refs[k + 1u];
 
-                const Vec3 p0 = positions[static_cast<usize>(r0.first)];
-                const Vec3 p1 = positions[static_cast<usize>(r1.first)];
-                const Vec3 p2 = positions[static_cast<usize>(r2.first)];
+                const Vec3 p0 = positions[static_cast<usize>(r0.v)];
+                const Vec3 p1 = positions[static_cast<usize>(r1.v)];
+                const Vec3 p2 = positions[static_cast<usize>(r2.v)];
 
                 const Vec3 flat_n = vec3_normalize(vec3_cross(vec3_sub(p1, p0), vec3_sub(p2, p0)));
-                const Vec3 n0 = (r0.second >= 0) ? normals[static_cast<usize>(r0.second)] : flat_n;
-                const Vec3 n1 = (r1.second >= 0) ? normals[static_cast<usize>(r1.second)] : flat_n;
-                const Vec3 n2 = (r2.second >= 0) ? normals[static_cast<usize>(r2.second)] : flat_n;
+                const Vec3 n0 = (r0.vn >= 0) ? normals[static_cast<usize>(r0.vn)] : flat_n;
+                const Vec3 n1 = (r1.vn >= 0) ? normals[static_cast<usize>(r1.vn)] : flat_n;
+                const Vec3 n2 = (r2.vn >= 0) ? normals[static_cast<usize>(r2.vn)] : flat_n;
+
+                const auto uv0 = (r0.vt >= 0) ? texcoords[static_cast<usize>(r0.vt)] : std::pair<f32, f32>{0.0f, 0.0f};
+                const auto uv1 = (r1.vt >= 0) ? texcoords[static_cast<usize>(r1.vt)] : std::pair<f32, f32>{0.0f, 0.0f};
+                const auto uv2 = (r2.vt >= 0) ? texcoords[static_cast<usize>(r2.vt)] : std::pair<f32, f32>{0.0f, 0.0f};
 
                 const u32 base = static_cast<u32>(out_v.size());
-                out_v.push_back(MeshVertex3D{p0.x, p0.y, p0.z, n0.x, n0.y, n0.z, r, g, b, 1.0f});
-                out_v.push_back(MeshVertex3D{p1.x, p1.y, p1.z, n1.x, n1.y, n1.z, r, g, b, 1.0f});
-                out_v.push_back(MeshVertex3D{p2.x, p2.y, p2.z, n2.x, n2.y, n2.z, r, g, b, 1.0f});
+                out_v.push_back(MeshVertex3D{p0.x, p0.y, p0.z, n0.x, n0.y, n0.z, r, g, b, 1.0f, uv0.first, uv0.second});
+                out_v.push_back(MeshVertex3D{p1.x, p1.y, p1.z, n1.x, n1.y, n1.z, r, g, b, 1.0f, uv1.first, uv1.second});
+                out_v.push_back(MeshVertex3D{p2.x, p2.y, p2.z, n2.x, n2.y, n2.z, r, g, b, 1.0f, uv2.first, uv2.second});
                 out_i.push_back(base + 0u);
                 out_i.push_back(base + 1u);
                 out_i.push_back(base + 2u);
@@ -1010,7 +1486,9 @@ struct Dx11Renderer::Impl {
     u32 bloom_height = 0;
     GpuFrameStats stats{};
     PostProcessConfig post_cfg{};
+    Fog3D fog_3d{};
     std::vector<TextDraw> pending_texts;
+    std::vector<UiRectDraw> pending_ui_rects;
 
 #if GEAI_PLATFORM_WINDOWS
     ComPtr<ID3D11Device> device;
@@ -1059,6 +1537,12 @@ struct Dx11Renderer::Impl {
     usize debug_vb_cap = 0;
     std::vector<DebugVertex> debug_verts;
 
+    // 3D debug line pipeline
+    ComPtr<ID3D11VertexShader> debug3d_vs;
+    ComPtr<ID3D11InputLayout> debug3d_layout;
+    ComPtr<ID3D11Buffer> debug3d_vb;
+    usize debug3d_vb_cap = 0;
+
     // 3D lit mesh pipeline
     ComPtr<ID3D11VertexShader> mesh_vs;
     ComPtr<ID3D11PixelShader> mesh_ps;
@@ -1089,11 +1573,18 @@ struct Dx11Renderer::Impl {
 
     // Shared pipeline states
     ComPtr<ID3D11BlendState> alpha_blend_state;
+    ComPtr<ID3D11BlendState> additive_blend_state;
     ComPtr<ID3D11BlendState> opaque_blend_state;
     ComPtr<ID3D11DepthStencilState> depth_disabled_state;
     ComPtr<ID3D11DepthStencilState> depth_enabled_state;
     ComPtr<ID3D11RasterizerState> rast_no_cull;
     ComPtr<ID3D11RasterizerState> rast_cull_back;
+
+    // GPU frame timer queries
+    ComPtr<ID3D11Query> query_disjoint;
+    ComPtr<ID3D11Query> query_ts_begin;
+    ComPtr<ID3D11Query> query_ts_end;
+    bool gpu_timer_active = false;
 
     void release_size_dependent_targets() {
         staging_tex.Reset();
@@ -1259,6 +1750,78 @@ struct Dx11Renderer::Impl {
         context->PSSetShaderResources(0u, 2u, nulls);
     }
 
+    void draw_pending_ui_rects() {
+        if (pending_ui_rects.empty() || !white_srv || !hud_vs || !hud_ps) {
+            pending_ui_rects.clear();
+            return;
+        }
+
+        hud_verts.clear();
+        hud_verts.reserve(pending_ui_rects.size() * 6u);
+        for (const UiRectDraw& rc : pending_ui_rects) {
+            const f32 x0 = rc.x;
+            const f32 y0 = rc.y;
+            const f32 x1 = rc.x + rc.w;
+            const f32 y1 = rc.y + rc.h;
+
+            hud_verts.push_back(TextVertex{x0, y0, 0.0f, 0.0f, rc.r, rc.g, rc.b, rc.a});
+            hud_verts.push_back(TextVertex{x1, y0, 1.0f, 0.0f, rc.r, rc.g, rc.b, rc.a});
+            hud_verts.push_back(TextVertex{x1, y1, 1.0f, 1.0f, rc.r, rc.g, rc.b, rc.a});
+
+            hud_verts.push_back(TextVertex{x0, y0, 0.0f, 0.0f, rc.r, rc.g, rc.b, rc.a});
+            hud_verts.push_back(TextVertex{x1, y1, 1.0f, 1.0f, rc.r, rc.g, rc.b, rc.a});
+            hud_verts.push_back(TextVertex{x0, y1, 0.0f, 1.0f, rc.r, rc.g, rc.b, rc.a});
+        }
+        pending_ui_rects.clear();
+
+        if (hud_verts.empty()) {
+            return;
+        }
+
+        const usize bytes = hud_verts.size() * sizeof(TextVertex);
+        if (!ensure_dynamic_buffer(device.Get(), hud_vb, hud_vb_cap, bytes, D3D11_BIND_VERTEX_BUFFER)) {
+            return;
+        }
+
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(context->Map(hud_vb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
+            return;
+        }
+        std::memcpy(mapped.pData, hud_verts.data(), bytes);
+        context->Unmap(hud_vb.Get(), 0u);
+
+        HudCB hcb{};
+        hcb.inv_width = 1.0f / static_cast<f32>(std::max(width, 1u));
+        hcb.inv_height = 1.0f / static_cast<f32>(std::max(height, 1u));
+        if (FAILED(context->Map(hud_cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
+            return;
+        }
+        std::memcpy(mapped.pData, &hcb, sizeof(hcb));
+        context->Unmap(hud_cb.Get(), 0u);
+
+        const f32 blend_factor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        context->OMSetBlendState(alpha_blend_state.Get(), blend_factor, 0xFFFFFFFFu);
+        context->OMSetDepthStencilState(depth_disabled_state.Get(), 0u);
+        context->RSSetState(rast_no_cull.Get());
+
+        const UINT stride = sizeof(TextVertex);
+        const UINT offset = 0u;
+        ID3D11Buffer* vbs[1] = {hud_vb.Get()};
+        ID3D11Buffer* cbs[1] = {hud_cb.Get()};
+        ID3D11ShaderResourceView* srvs[1] = {white_srv.Get()};
+        ID3D11SamplerState* samps[1] = {sampler_point_clamp.Get()};
+
+        context->IASetInputLayout(hud_layout.Get());
+        context->IASetVertexBuffers(0u, 1u, vbs, &stride, &offset);
+        context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        context->VSSetConstantBuffers(0u, 1u, cbs);
+        context->VSSetShader(hud_vs.Get(), nullptr, 0u);
+        context->PSSetShader(hud_ps.Get(), nullptr, 0u);
+        context->PSSetShaderResources(0u, 1u, srvs);
+        context->PSSetSamplers(0u, 1u, samps);
+        context->Draw(static_cast<UINT>(hud_verts.size()), 0u);
+    }
+
     void draw_pending_hud_text() {
         if (pending_texts.empty() || !font_srv || !hud_vs || !hud_ps) {
             pending_texts.clear();
@@ -1360,11 +1923,17 @@ struct Dx11Renderer::Impl {
     }
 
     void reset() {
+        query_ts_end.Reset();
+        query_ts_begin.Reset();
+        query_disjoint.Reset();
+        gpu_timer_active = false;
+
         rast_cull_back.Reset();
         rast_no_cull.Reset();
         depth_enabled_state.Reset();
         depth_disabled_state.Reset();
         opaque_blend_state.Reset();
+        additive_blend_state.Reset();
         alpha_blend_state.Reset();
 
         hud_vb.Reset();
@@ -1375,6 +1944,7 @@ struct Dx11Renderer::Impl {
         hud_vb_cap = 0;
         hud_verts.clear();
         pending_texts.clear();
+        pending_ui_rects.clear();
 
         blur_cb.Reset();
         post_cb.Reset();
@@ -1392,6 +1962,11 @@ struct Dx11Renderer::Impl {
         mesh_vs.Reset();
         mesh_ib_cap = 0;
         mesh_vb_cap = 0;
+
+        debug3d_vb.Reset();
+        debug3d_layout.Reset();
+        debug3d_vs.Reset();
+        debug3d_vb_cap = 0;
 
         debug_vb.Reset();
         debug_layout.Reset();
@@ -1475,6 +2050,17 @@ void Dx11Renderer::set_post_process(const PostProcessConfig& cfg) {
 const PostProcessConfig& Dx11Renderer::post_process() const noexcept {
     static const PostProcessConfig kDefault{};
     return impl_ ? impl_->post_cfg : kDefault;
+}
+
+void Dx11Renderer::set_fog_3d(const Fog3D& fog) {
+    if (impl_) {
+        impl_->fog_3d = fog;
+    }
+}
+
+const Fog3D& Dx11Renderer::fog_3d() const noexcept {
+    static const Fog3D kDefault{};
+    return impl_ ? impl_->fog_3d : kDefault;
 }
 
 #if GEAI_PLATFORM_WINDOWS
@@ -1758,6 +2344,7 @@ bool Dx11Renderer::init(const GpuConfig& config, std::string& out_error) {
         {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, static_cast<UINT>(offsetof(MeshVertex3D, px)), D3D11_INPUT_PER_VERTEX_DATA, 0},
         {"NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, static_cast<UINT>(offsetof(MeshVertex3D, nx)), D3D11_INPUT_PER_VERTEX_DATA, 0},
         {"COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, static_cast<UINT>(offsetof(MeshVertex3D, r)), D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, static_cast<UINT>(offsetof(MeshVertex3D, u)), D3D11_INPUT_PER_VERTEX_DATA, 0},
     };
     if (FAILED(impl_->device->CreateInputLayout(mesh_elems,
                                                 static_cast<UINT>(sizeof(mesh_elems) / sizeof(mesh_elems[0])),
@@ -1765,6 +2352,34 @@ bool Dx11Renderer::init(const GpuConfig& config, std::string& out_error) {
                                                 m_vs_blob->GetBufferSize(),
                                                 impl_->mesh_layout.GetAddressOf()))) {
         out_error = "Failed to create 3D mesh input layout.";
+        impl_->reset();
+        return false;
+    }
+
+    // Compile 3D debug wireframe vertex shader (shares debug_ps)
+    ComPtr<ID3DBlob> dbg3d_vs_blob;
+    if (!compile_hlsl_blob(kDebug3DVS, "main", "vs_4_0", dbg3d_vs_blob, out_error)) {
+        impl_->reset();
+        return false;
+    }
+    if (FAILED(impl_->device->CreateVertexShader(dbg3d_vs_blob->GetBufferPointer(),
+                                                 dbg3d_vs_blob->GetBufferSize(),
+                                                 nullptr,
+                                                 impl_->debug3d_vs.GetAddressOf()))) {
+        out_error = "Failed to create 3D debug vertex shader.";
+        impl_->reset();
+        return false;
+    }
+    const D3D11_INPUT_ELEMENT_DESC dbg3d_elems[] = {
+        {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"COLOR", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0},
+    };
+    if (FAILED(impl_->device->CreateInputLayout(dbg3d_elems,
+                                                static_cast<UINT>(sizeof(dbg3d_elems) / sizeof(dbg3d_elems[0])),
+                                                dbg3d_vs_blob->GetBufferPointer(),
+                                                dbg3d_vs_blob->GetBufferSize(),
+                                                impl_->debug3d_layout.GetAddressOf()))) {
+        out_error = "Failed to create 3D debug input layout.";
         impl_->reset();
         return false;
     }
@@ -1890,6 +2505,21 @@ bool Dx11Renderer::init(const GpuConfig& config, std::string& out_error) {
         return false;
     }
 
+    D3D11_BLEND_DESC add_blend{};
+    add_blend.RenderTarget[0].BlendEnable = TRUE;
+    add_blend.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
+    add_blend.RenderTarget[0].DestBlend = D3D11_BLEND_ONE;
+    add_blend.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+    add_blend.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+    add_blend.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
+    add_blend.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    add_blend.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    if (FAILED(impl_->device->CreateBlendState(&add_blend, impl_->additive_blend_state.GetAddressOf()))) {
+        out_error = "Failed to create additive blend state.";
+        impl_->reset();
+        return false;
+    }
+
     D3D11_BLEND_DESC opaque{};
     opaque.RenderTarget[0].BlendEnable = FALSE;
     opaque.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
@@ -1937,6 +2567,21 @@ bool Dx11Renderer::init(const GpuConfig& config, std::string& out_error) {
         out_error = "Failed to create back-cull rasterizer state.";
         impl_->reset();
         return false;
+    }
+
+    // Optional GPU timestamp queries (clean fallback if unsupported)
+    {
+        D3D11_QUERY_DESC qd{};
+        qd.Query = D3D11_QUERY_TIMESTAMP_DISJOINT;
+        (void)impl_->device->CreateQuery(&qd, impl_->query_disjoint.GetAddressOf());
+        qd.Query = D3D11_QUERY_TIMESTAMP;
+        (void)impl_->device->CreateQuery(&qd, impl_->query_ts_begin.GetAddressOf());
+        (void)impl_->device->CreateQuery(&qd, impl_->query_ts_end.GetAddressOf());
+        if (!impl_->query_disjoint || !impl_->query_ts_begin || !impl_->query_ts_end) {
+            impl_->query_disjoint.Reset();
+            impl_->query_ts_begin.Reset();
+            impl_->query_ts_end.Reset();
+        }
     }
 
     impl_->initialized = true;
@@ -2089,6 +2734,19 @@ u32 Dx11Renderer::create_texture_rgba8(u32 tex_w, u32 tex_h, const u8* rgba_pixe
     return static_cast<u32>(impl_->textures.size());
 }
 
+u32 Dx11Renderer::create_texture_from_png_file(const std::string& path_utf8, bool pixel_art) {
+    if (!is_initialized() || path_utf8.empty()) {
+        return 0u;
+    }
+    u32 tex_w = 0u;
+    u32 tex_h = 0u;
+    std::vector<u8> rgba;
+    if (!decode_image_file_wic_rgba8(path_utf8, tex_w, tex_h, rgba)) {
+        return 0u;
+    }
+    return create_texture_rgba8(tex_w, tex_h, rgba.data(), pixel_art);
+}
+
 void Dx11Renderer::destroy_texture(u32 texture_id) {
     if (!impl_ || texture_id == 0u) {
         return;
@@ -2108,6 +2766,18 @@ void Dx11Renderer::begin_frame(f32 clear_r, f32 clear_g, f32 clear_b) {
     }
     impl_->unbind_ps_srvs();
     impl_->pending_texts.clear();
+    impl_->pending_ui_rects.clear();
+
+    if (impl_->gpu_timer_active && impl_->query_disjoint && impl_->query_ts_end) {
+        impl_->context->End(impl_->query_ts_end.Get());
+        impl_->context->End(impl_->query_disjoint.Get());
+        impl_->gpu_timer_active = false;
+    }
+    if (impl_->query_disjoint && impl_->query_ts_begin && impl_->query_ts_end) {
+        impl_->context->Begin(impl_->query_disjoint.Get());
+        impl_->context->End(impl_->query_ts_begin.Get());
+        impl_->gpu_timer_active = true;
+    }
 
     const f32 clear_color[4] = {clear_r, clear_g, clear_b, 1.0f};
     ID3D11RenderTargetView* hdr_rtv = impl_->hdr_rtv.Get();
@@ -2135,7 +2805,9 @@ void Dx11Renderer::draw_2d_scene(const Camera2D& cam,
                                  u32 light_count,
                                  f32 ambient_intensity,
                                  const DebugBox2D* debug_boxes,
-                                 u32 debug_count) {
+                                 u32 debug_count,
+                                 const Occluder2D* occluders,
+                                 u32 occluder_count) {
     if (!is_initialized()) {
         return;
     }
@@ -2144,6 +2816,7 @@ void Dx11Renderer::draw_2d_scene(const Camera2D& cam,
     impl_->context->OMSetRenderTargets(1u, &hdr_rtv, impl_->dsv.Get());
 
     const u32 active_lights = (lights != nullptr) ? std::min(light_count, kMaxPointLights) : 0u;
+    const u32 active_occluders = (occluders != nullptr) ? std::min(occluder_count, kMaxOccluders2D) : 0u;
 
     SceneCB cb{};
     cb.cam_center_x = cam.center_x;
@@ -2166,6 +2839,14 @@ void Dx11Renderer::draw_2d_scene(const Camera2D& cam,
         cb.lights[i].pad = 0.0f;
     }
 
+    cb.occluder_count = static_cast<f32>(active_occluders);
+    for (u32 i = 0; i < active_occluders; ++i) {
+        cb.occluders[i].min_x = occluders[i].min_x;
+        cb.occluders[i].min_y = occluders[i].min_y;
+        cb.occluders[i].max_x = occluders[i].max_x;
+        cb.occluders[i].max_y = occluders[i].max_y;
+    }
+
     D3D11_MAPPED_SUBRESOURCE mapped{};
     if (FAILED(impl_->context->Map(impl_->scene_cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
         return;
@@ -2182,7 +2863,7 @@ void Dx11Renderer::draw_2d_scene(const Camera2D& cam,
     impl_->context->VSSetConstantBuffers(0u, 1u, cbs);
     impl_->context->PSSetConstantBuffers(0u, 1u, cbs);
 
-    // Draw instanced 2D quads batched by texture_id runs.
+    // Draw instanced 2D quads batched by (texture_id, blend) runs.
     if (quads != nullptr && quad_count > 0u) {
         const usize bytes = static_cast<usize>(quad_count) * sizeof(Quad2D);
         if (ensure_dynamic_buffer(impl_->device.Get(),
@@ -2209,14 +2890,22 @@ void Dx11Renderer::draw_2d_scene(const Camera2D& cam,
                 u32 run_start = 0u;
                 while (run_start < quad_count) {
                     const u32 tex_id = quads[run_start].texture_id;
+                    const BlendMode mode = quads[run_start].blend;
                     u32 run_end = run_start + 1u;
-                    while (run_end < quad_count && quads[run_end].texture_id == tex_id) {
+                    while (run_end < quad_count &&
+                           quads[run_end].texture_id == tex_id &&
+                           quads[run_end].blend == mode) {
                         ++run_end;
                     }
+                    ID3D11BlendState* bs = (mode == BlendMode::Additive)
+                                               ? impl_->additive_blend_state.Get()
+                                               : impl_->alpha_blend_state.Get();
+                    impl_->context->OMSetBlendState(bs, blend_factor, 0xFFFFFFFFu);
                     impl_->bind_quad_texture(tex_id);
                     impl_->context->DrawInstanced(4u, run_end - run_start, 0u, run_start);
                     run_start = run_end;
                 }
+                impl_->context->OMSetBlendState(impl_->alpha_blend_state.Get(), blend_factor, 0xFFFFFFFFu);
 
                 impl_->stats.quads_drawn += quad_count;
                 impl_->stats.lights_active = active_lights;
@@ -2280,7 +2969,9 @@ void Dx11Renderer::draw_3d_mesh(const Camera3D& cam,
                                 u32 index_count,
                                 Vec3 light_dir,
                                 const PointLight3D* lights,
-                                u32 light_count) {
+                                u32 light_count,
+                                const Mat4* model_matrix,
+                                u32 texture_id) {
     if (!is_initialized() || verts == nullptr || vert_count == 0u || indices == nullptr || index_count < 3u) {
         return;
     }
@@ -2320,12 +3011,22 @@ void Dx11Renderer::draw_3d_mesh(const Camera3D& cam,
 
     const u32 active_pl = (lights != nullptr) ? std::min(light_count, kMaxPointLights3D) : 0u;
     MeshCB cb{};
-    cb.view_proj = mat4_mul(view, proj);
+    cb.model = (model_matrix != nullptr) ? *model_matrix : Mat4::identity();
+    cb.view_proj = Mat4::multiply(view, proj);
     cb.light_dir_x = norm_light.x;
     cb.light_dir_y = norm_light.y;
     cb.light_dir_z = norm_light.z;
     cb.ambient = 0.22f;
     cb.point_light_count = static_cast<f32>(active_pl);
+    cb.cam_pos_x = cam.pos.x;
+    cb.cam_pos_y = cam.pos.y;
+    cb.cam_pos_z = cam.pos.z;
+    cb.fog_r = impl_->fog_3d.r;
+    cb.fog_g = impl_->fog_3d.g;
+    cb.fog_b = impl_->fog_3d.b;
+    cb.fog_enabled = impl_->fog_3d.enabled ? 1.0f : 0.0f;
+    cb.fog_start = impl_->fog_3d.start;
+    cb.fog_end = impl_->fog_3d.end;
     for (u32 i = 0; i < active_pl; ++i) {
         cb.point_lights[i].pos_x = lights[i].pos.x;
         cb.point_lights[i].pos_y = lights[i].pos.y;
@@ -2364,9 +3065,106 @@ void Dx11Renderer::draw_3d_mesh(const Camera3D& cam,
     impl_->context->PSSetConstantBuffers(0u, 1u, cbs);
     impl_->context->VSSetShader(impl_->mesh_vs.Get(), nullptr, 0u);
     impl_->context->PSSetShader(impl_->mesh_ps.Get(), nullptr, 0u);
+    impl_->bind_quad_texture(texture_id);
     impl_->context->DrawIndexed(index_count, 0u, 0);
 
     impl_->stats.triangles_3d += index_count / 3u;
+    impl_->frame_finalized = false;
+}
+
+void Dx11Renderer::draw_3d_debug_box(const Camera3D& cam,
+                                     Vec3 min_p,
+                                     Vec3 max_p,
+                                     f32 r,
+                                     f32 g,
+                                     f32 b) {
+    if (!is_initialized()) {
+        return;
+    }
+
+    const DebugVertex3D c000{min_p.x, min_p.y, min_p.z, r, g, b};
+    const DebugVertex3D c100{max_p.x, min_p.y, min_p.z, r, g, b};
+    const DebugVertex3D c110{max_p.x, max_p.y, min_p.z, r, g, b};
+    const DebugVertex3D c010{min_p.x, max_p.y, min_p.z, r, g, b};
+    const DebugVertex3D c001{min_p.x, min_p.y, max_p.z, r, g, b};
+    const DebugVertex3D c101{max_p.x, min_p.y, max_p.z, r, g, b};
+    const DebugVertex3D c111{max_p.x, max_p.y, max_p.z, r, g, b};
+    const DebugVertex3D c011{min_p.x, max_p.y, max_p.z, r, g, b};
+
+    const DebugVertex3D verts[24] = {
+        // Bottom face
+        c000, c100, c100, c101, c101, c001, c001, c000,
+        // Top face
+        c010, c110, c110, c111, c111, c011, c011, c010,
+        // Vertical pillars
+        c000, c010, c100, c110, c101, c111, c001, c011,
+    };
+
+    const usize vb_bytes = sizeof(verts);
+    if (!ensure_dynamic_buffer(impl_->device.Get(),
+                               impl_->debug3d_vb,
+                               impl_->debug3d_vb_cap,
+                               vb_bytes,
+                               D3D11_BIND_VERTEX_BUFFER)) {
+        return;
+    }
+
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(impl_->context->Map(impl_->debug3d_vb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
+        return;
+    }
+    std::memcpy(mapped.pData, verts, vb_bytes);
+    impl_->context->Unmap(impl_->debug3d_vb.Get(), 0u);
+
+    const f32 aspect = static_cast<f32>(impl_->width) / static_cast<f32>(std::max(impl_->height, 1u));
+    const Mat4 view = mat4_look_at_lh(cam.pos, cam.target, cam.up);
+    const Mat4 proj = mat4_perspective_fov_lh(cam.fov_deg, aspect, cam.near_z, cam.far_z);
+
+    MeshCB cb{};
+    cb.model = Mat4::identity();
+    cb.view_proj = Mat4::multiply(view, proj);
+    if (FAILED(impl_->context->Map(impl_->mesh_cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
+        return;
+    }
+    std::memcpy(mapped.pData, &cb, sizeof(cb));
+    impl_->context->Unmap(impl_->mesh_cb.Get(), 0u);
+
+    ID3D11RenderTargetView* hdr_rtv = impl_->hdr_rtv.Get();
+    impl_->context->OMSetRenderTargets(1u, &hdr_rtv, impl_->dsv.Get());
+
+    const f32 blend_factor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    impl_->context->OMSetBlendState(impl_->alpha_blend_state.Get(), blend_factor, 0xFFFFFFFFu);
+    impl_->context->OMSetDepthStencilState(impl_->depth_enabled_state.Get(), 0u);
+    impl_->context->RSSetState(impl_->rast_no_cull.Get());
+
+    const UINT stride = sizeof(DebugVertex3D);
+    const UINT offset = 0u;
+    ID3D11Buffer* vbs[1] = {impl_->debug3d_vb.Get()};
+    ID3D11Buffer* cbs[1] = {impl_->mesh_cb.Get()};
+
+    impl_->context->IASetInputLayout(impl_->debug3d_layout.Get());
+    impl_->context->IASetVertexBuffers(0u, 1u, vbs, &stride, &offset);
+    impl_->context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
+    impl_->context->VSSetConstantBuffers(0u, 1u, cbs);
+    impl_->context->VSSetShader(impl_->debug3d_vs.Get(), nullptr, 0u);
+    impl_->context->PSSetShader(impl_->debug_ps.Get(), nullptr, 0u);
+    impl_->context->Draw(24u, 0u);
+
+    impl_->frame_finalized = false;
+}
+
+void Dx11Renderer::draw_ui_rect_screen(f32 x_px,
+                                       f32 y_px,
+                                       f32 w_px,
+                                       f32 h_px,
+                                       f32 r,
+                                       f32 g,
+                                       f32 b,
+                                       f32 a) {
+    if (!is_initialized() || w_px <= 0.0f || h_px <= 0.0f) {
+        return;
+    }
+    impl_->pending_ui_rects.push_back(UiRectDraw{x_px, y_px, w_px, h_px, r, g, b, a});
     impl_->frame_finalized = false;
 }
 
@@ -2505,9 +3303,29 @@ void Dx11Renderer::end_frame() {
     ctx->Draw(3u, 0u);
     impl_->unbind_ps_srvs();
 
-    // Pass 5: Crisp HUD bitmap text overlay after tonemapping & bloom
+    // Pass 5: Crisp HUD UI rects + bitmap text overlay after tonemapping & bloom
+    impl_->draw_pending_ui_rects();
     impl_->draw_pending_hud_text();
     impl_->unbind_ps_srvs();
+
+    if (impl_->gpu_timer_active && impl_->query_disjoint && impl_->query_ts_begin && impl_->query_ts_end) {
+        ctx->End(impl_->query_ts_end.Get());
+        ctx->End(impl_->query_disjoint.Get());
+        impl_->gpu_timer_active = false;
+
+        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT disjoint_data{};
+        UINT64 ts_begin = 0u;
+        UINT64 ts_end = 0u;
+        if (ctx->GetData(impl_->query_disjoint.Get(), &disjoint_data, sizeof(disjoint_data), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK &&
+            !disjoint_data.Disjoint &&
+            disjoint_data.Frequency > 0u &&
+            ctx->GetData(impl_->query_ts_begin.Get(), &ts_begin, sizeof(ts_begin), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK &&
+            ctx->GetData(impl_->query_ts_end.Get(), &ts_end, sizeof(ts_end), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK &&
+            ts_end >= ts_begin) {
+            const f64 delta_ms = (static_cast<f64>(ts_end - ts_begin) * 1000.0) / static_cast<f64>(disjoint_data.Frequency);
+            impl_->stats.gpu_frame_ms = static_cast<f32>(delta_ms);
+        }
+    }
 
     impl_->frame_finalized = true;
 }
@@ -2607,6 +3425,10 @@ u32 Dx11Renderer::create_texture_rgba8(u32 /*width*/, u32 /*height*/, const u8* 
     return 0u;
 }
 
+u32 Dx11Renderer::create_texture_from_png_file(const std::string& /*path_utf8*/, bool /*pixel_art*/) {
+    return 0u;
+}
+
 void Dx11Renderer::destroy_texture(u32 /*texture_id*/) {}
 
 void Dx11Renderer::begin_frame(f32 /*clear_r*/, f32 /*clear_g*/, f32 /*clear_b*/) {}
@@ -2618,7 +3440,9 @@ void Dx11Renderer::draw_2d_scene(const Camera2D& /*cam*/,
                                  u32 /*light_count*/,
                                  f32 /*ambient_intensity*/,
                                  const DebugBox2D* /*debug_boxes*/,
-                                 u32 /*debug_count*/) {}
+                                 u32 /*debug_count*/,
+                                 const Occluder2D* /*occluders*/,
+                                 u32 /*occluder_count*/) {}
 
 void Dx11Renderer::draw_3d_mesh(const Camera3D& /*cam*/,
                                 const MeshVertex3D* /*verts*/,
@@ -2627,7 +3451,25 @@ void Dx11Renderer::draw_3d_mesh(const Camera3D& /*cam*/,
                                 u32 /*index_count*/,
                                 Vec3 /*light_dir*/,
                                 const PointLight3D* /*lights*/,
-                                u32 /*light_count*/) {}
+                                u32 /*light_count*/,
+                                const Mat4* /*model_matrix*/,
+                                u32 /*texture_id*/) {}
+
+void Dx11Renderer::draw_3d_debug_box(const Camera3D& /*cam*/,
+                                     Vec3 /*min_p*/,
+                                     Vec3 /*max_p*/,
+                                     f32 /*r*/,
+                                     f32 /*g*/,
+                                     f32 /*b*/) {}
+
+void Dx11Renderer::draw_ui_rect_screen(f32 /*x_px*/,
+                                       f32 /*y_px*/,
+                                       f32 /*w_px*/,
+                                       f32 /*h_px*/,
+                                       f32 /*r*/,
+                                       f32 /*g*/,
+                                       f32 /*b*/,
+                                       f32 /*a*/) {}
 
 void Dx11Renderer::draw_text_screen(f32 /*x_px*/,
                                     f32 /*y_px*/,

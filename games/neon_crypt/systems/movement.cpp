@@ -106,6 +106,18 @@ static void nc_compute_player_intent(NeonCryptState* s, const GeaiHostContext* c
         my += (bdy / bd) * (6.0f - bd) * 1.8f;
     }
 
+    // Steer smoothly around the 4 crypt stone pillars
+    for (uint32_t i = 0u; i < kPillarCount; ++i) {
+        const float pdx = s->player_x - kPillarPositions[i].x;
+        const float pdy = s->player_y - kPillarPositions[i].y;
+        const float pd = vec_len(pdx, pdy);
+        if (pd > 0.01f && pd < 2.5f) {
+            const float push = (2.5f - pd) * 2.6f;
+            mx += (pdx / pd) * push;
+            my += (pdy / pd) * push;
+        }
+    }
+
     const float mlen = vec_len(mx, my);
     if (mlen > 0.001f) {
         mx /= mlen;
@@ -163,7 +175,7 @@ static void nc_fire_weapon(NeonCryptState* s, const GeaiHostContext* ctx) {
     s->fire_cooldown = clampf(kPlayerFireCD - cd_reduction, 0.08f, kPlayerFireCD);
     const float pitch = 0.96f + rng_range(s, -0.06f, 0.10f) +
                         clampf(static_cast<float>(s->upgrade_level - 1u) * 0.03f, 0.0f, 0.18f);
-    emit_sfx(ctx, GEAI_SFX_SHOOT, 0.28f, pitch);
+    emit_sfx_spatial(ctx, GEAI_SFX_SHOOT, s->player_x, s->player_y, 0.28f, pitch);
 }
 
 int nc_tick_movement(GeaiHostContext* ctx) {
@@ -182,11 +194,11 @@ int nc_tick_movement(GeaiHostContext* ctx) {
             ++s->game_over_ticks;
             if (s->game_over_ticks >= kAutoRestartDelay) {
                 init_fresh_state(s);
-                emit_sfx(ctx, GEAI_SFX_BOSS_ROAR, 0.55f, 1.0f);
+                emit_sfx_spatial(ctx, GEAI_SFX_BOSS_ROAR, s->boss_x, s->boss_y, 0.55f, 1.0f);
             }
         } else if (action_edge || click_restart) {
             init_fresh_state(s);
-            emit_sfx(ctx, GEAI_SFX_LEVEL_UP, 0.65f, 1.0f);
+            emit_sfx_spatial(ctx, GEAI_SFX_LEVEL_UP, s->player_x, s->player_y, 0.65f, 1.0f);
         }
         return 0;
     }
@@ -214,7 +226,8 @@ int nc_tick_movement(GeaiHostContext* ctx) {
             s->dash_dir_y = s->player_aim_y;
         }
         add_screen_shake(s, 0.22f);
-        emit_sfx(ctx, GEAI_SFX_DASH, 0.55f, 1.05f + rng_range(s, -0.05f, 0.08f));
+        emit_sfx_spatial(ctx, GEAI_SFX_DASH, s->player_x, s->player_y,
+                         0.55f, 1.05f + rng_range(s, -0.05f, 0.08f));
         spawn_particle_burst(s, s->player_x, s->player_y, 14u, 2.0f, 6.5f, 0.16f,
                              0.2f, 0.95f, 1.0f, 0.18f, 0.42f);
     }
@@ -233,6 +246,9 @@ int nc_tick_movement(GeaiHostContext* ctx) {
 
     s->player_x = clampf(s->player_x + s->player_vx * dt, kArenaMinX + kPlayerRadius, kArenaMaxX - kPlayerRadius);
     s->player_y = clampf(s->player_y + s->player_vy * dt, kArenaMinY + kPlayerRadius, kArenaMaxY - kPlayerRadius);
+    resolve_all_pillars(&s->player_x, &s->player_y, kPlayerRadius);
+    s->player_x = clampf(s->player_x, kArenaMinX + kPlayerRadius, kArenaMaxX - kPlayerRadius);
+    s->player_y = clampf(s->player_y, kArenaMinY + kPlayerRadius, kArenaMaxY - kPlayerRadius);
 
     if (want_fire && s->fire_cooldown <= 0.0f) {
         nc_fire_weapon(s, ctx);
@@ -241,6 +257,9 @@ int nc_tick_movement(GeaiHostContext* ctx) {
     // Move boss
     s->boss_x = clampf(s->boss_x + s->boss_vx * dt, kArenaMinX + kBossRadius, kArenaMaxX - kBossRadius);
     s->boss_y = clampf(s->boss_y + s->boss_vy * dt, kArenaMinY + kBossRadius, kArenaMaxY - kBossRadius);
+    resolve_all_pillars(&s->boss_x, &s->boss_y, kBossRadius);
+    s->boss_x = clampf(s->boss_x, kArenaMinX + kBossRadius, kArenaMaxX - kBossRadius);
+    s->boss_y = clampf(s->boss_y, kArenaMinY + kBossRadius, kArenaMaxY - kBossRadius);
 
     // Move minions
     for (uint32_t i = 0u; i < kMaxMinions; ++i) {
@@ -249,6 +268,9 @@ int nc_tick_movement(GeaiHostContext* ctx) {
         if (m.hurt_flash > 0.0f) m.hurt_flash -= dt;
         m.x = clampf(m.x + m.vx * dt, kArenaMinX + kMinionRadius, kArenaMaxX - kMinionRadius);
         m.y = clampf(m.y + m.vy * dt, kArenaMinY + kMinionRadius, kArenaMaxY - kMinionRadius);
+        resolve_all_pillars(&m.x, &m.y, kMinionRadius);
+        m.x = clampf(m.x, kArenaMinX + kMinionRadius, kArenaMaxX - kMinionRadius);
+        m.y = clampf(m.y, kArenaMinY + kMinionRadius, kArenaMaxY - kMinionRadius);
     }
 
     // Move player plasma bolts
@@ -258,10 +280,14 @@ int nc_tick_movement(GeaiHostContext* ctx) {
         b.x += b.vx * dt;
         b.y += b.vy * dt;
         b.life -= dt;
-        if (b.life <= 0.0f || b.x < kArenaMinX || b.x > kArenaMaxX || b.y < kArenaMinY || b.y > kArenaMaxY) {
+        const bool hit_pillar = circle_hits_any_pillar(b.x, b.y, kBoltRadius);
+        if (hit_pillar || b.life <= 0.0f || b.x < kArenaMinX || b.x > kArenaMaxX || b.y < kArenaMinY || b.y > kArenaMaxY) {
             b.active = 0u;
             spawn_particle_burst(s, clampf(b.x, kArenaMinX, kArenaMaxX), clampf(b.y, kArenaMinY, kArenaMaxY),
-                                 4u, 1.0f, 3.2f, 0.11f, 0.25f, 0.95f, 1.0f, 0.12f, 0.24f);
+                                 hit_pillar ? 7u : 4u, 1.2f, 4.2f, 0.12f, 0.25f, 0.95f, 1.0f, 0.12f, 0.28f);
+            if (hit_pillar) {
+                emit_sfx_spatial(ctx, GEAI_SFX_HIT, b.x, b.y, 0.16f, 1.45f);
+            }
         }
     }
 
@@ -272,8 +298,13 @@ int nc_tick_movement(GeaiHostContext* ctx) {
         o.x += o.vx * dt;
         o.y += o.vy * dt;
         o.life -= dt;
-        if (o.life <= 0.0f || o.x < kArenaMinX || o.x > kArenaMaxX || o.y < kArenaMinY || o.y > kArenaMaxY) {
+        const bool hit_pillar = circle_hits_any_pillar(o.x, o.y, kOrbRadius);
+        if (hit_pillar || o.life <= 0.0f || o.x < kArenaMinX || o.x > kArenaMaxX || o.y < kArenaMinY || o.y > kArenaMaxY) {
             o.active = 0u;
+            if (hit_pillar) {
+                spawn_particle_burst(s, o.x, o.y, 6u, 1.2f, 4.0f, 0.13f,
+                                     1.0f, 0.24f, 0.42f, 0.14f, 0.30f);
+            }
         }
     }
 

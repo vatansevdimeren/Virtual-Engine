@@ -2,9 +2,13 @@
 #include "geai/audio_output.hpp"
 #include "geai/conflict_checker.hpp"
 #include "geai/gpu_renderer.hpp"
+#include "geai/image.hpp"
+#include "geai/memory.hpp"
 #include "geai/module_api.h"
 #include "geai/module_host.hpp"
+#include "geai/picture.hpp"
 #include "geai/types.hpp"
+#include "geai/window.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -104,6 +108,33 @@ bool parse_u32_arg(const char* text, u32& out_value) {
     return true;
 }
 
+bool parse_u64_arg(const char* text, u64& out_value) {
+    if (!text || text[0] == '\0' || text[0] == '-') {
+        return false;
+    }
+    char* end = nullptr;
+    const int base = (text[0] == '0' && (text[1] == 'x' || text[1] == 'X')) ? 16 : 10;
+    const unsigned long long parsed = std::strtoull(text, &end, base);
+    if (end == text || *end != '\0') {
+        return false;
+    }
+    out_value = static_cast<u64>(parsed);
+    return true;
+}
+
+bool parse_double_arg(const char* text, double& out_value) {
+    if (!text || text[0] == '\0') {
+        return false;
+    }
+    char* end = nullptr;
+    const double parsed = std::strtod(text, &end);
+    if (end == text || *end != '\0' || !std::isfinite(parsed)) {
+        return false;
+    }
+    out_value = parsed;
+    return true;
+}
+
 bool read_text_file(const std::string& path, std::string& out_text, std::string& out_error) {
     std::ifstream file(path, std::ios::binary);
     if (!file) {
@@ -160,17 +191,23 @@ std::string normalize_slashes(std::string path) {
 
 void print_usage() {
     std::cout
-        << "geai_agent - GameEngineForAI v3 CLI-First Agent Processor & Live DX11 Host\n"
+        << "geai_agent - GameEngineForAI v4 CLI-First Agent Processor & Live DX11 Host\n"
         << "\n"
         << "Usage:\n"
-        << "  geai_agent verify-conflicts <manifest_dir> [--check-files] [--repo-root <dir>]\n"
+        << "  geai_agent verify-conflicts <manifest_dir> [--check-files] [--repo-root <dir>] [--mermaid]\n"
         << "  geai_agent module-run <dll_path> [dll_path2 ...] [--ticks N] [--frames K]\n"
         << "                                   [--debug] [--out strip.png] [--width W] [--height H]\n"
         << "                                   [--shader file.hlsl] [--verify-determinism]\n"
-        << "                                   [--profile] [--window]\n"
+        << "                                   [--verify-snapshot] [--fuzz-ticks N] [--seed S]\n"
+        << "                                   [--record-inputs file.bin] [--replay-inputs file.bin]\n"
+        << "                                   [--export-wav file.wav] [--profile] [--window]\n"
         << "  geai_agent render-3d-demo [--out demo3d.png] [--width W] [--height H] [--obj mesh.obj]\n"
         << "  geai_agent check-shader <hlsl_file> [--entry main] [--profile ps_5_0]\n"
+        << "  geai_agent diff-png <a.png> <b.png> [--out diff.png] [--threshold T]\n"
+        << "  geai_agent inspect-dll <dll_path>\n"
+        << "  geai_agent benchmark <dll_path> [dll_path2 ...] [--ticks 3600]\n"
         << "  geai_agent scaffold <game_dir> <system_name> --phase <phase> --owner <agent>\n"
+        << "                                   [--3d] [--with-shader]\n"
         << "  geai_agent --help\n";
 }
 
@@ -220,7 +257,41 @@ std::vector<geai::audio::Sound> build_agent_sfx_bank() {
 }
 
 // ============================================================================
-// Frame Capture Callbacks (ABI v3)
+// Built-in Procedural 3D Mesh Cache (cube, plane, sphere, cylinder)
+// ============================================================================
+
+struct BuiltinMesh3D {
+    std::vector<geai::gpu::MeshVertex3D> verts;
+    std::vector<u32> indices;
+};
+
+struct BuiltinMeshCache {
+    BuiltinMesh3D meshes[4];  // 0=cube, 1=plane, 2=sphere, 3=cylinder
+    std::vector<geai::gpu::MeshVertex3D> tinted_scratch;
+    bool initialized = false;
+
+    void init() {
+        if (initialized) {
+            return;
+        }
+        geai::gpu::build_cube_mesh(
+            1.0f, 1.0f, 1.0f, 1.0f,
+            meshes[GEAI_MESH_CUBE].verts, meshes[GEAI_MESH_CUBE].indices);
+        geai::gpu::build_plane_mesh(
+            1.0f, 1.0f, 1.0f, 1.0f, 1.0f,
+            meshes[GEAI_MESH_PLANE].verts, meshes[GEAI_MESH_PLANE].indices);
+        geai::gpu::build_sphere_mesh(
+            0.5f, 12u, 16u, 1.0f, 1.0f, 1.0f,
+            meshes[GEAI_MESH_SPHERE].verts, meshes[GEAI_MESH_SPHERE].indices);
+        geai::gpu::build_cylinder_mesh(
+            0.5f, 1.0f, 16u, 1.0f, 1.0f, 1.0f,
+            meshes[GEAI_MESH_CYLINDER].verts, meshes[GEAI_MESH_CYLINDER].indices);
+        initialized = true;
+    }
+};
+
+// ============================================================================
+// Frame Capture Callbacks (ABI v4)
 // ============================================================================
 
 struct FrameCaptureBuffer {
@@ -228,17 +299,26 @@ struct FrameCaptureBuffer {
     std::vector<geai::gpu::PointLight2D> lights;
     std::vector<geai::gpu::DebugBox2D> debug_boxes;
     std::vector<geai::gpu::TextDraw> texts;
+    std::vector<GeaiMesh3DInstance> meshes_3d;
+    std::vector<geai::gpu::PointLight3D> lights_3d;
     geai::gpu::Camera2D camera{};
+    geai::gpu::Camera3D camera_3d{};
+    bool has_camera_3d = false;
     f32 ambient_intensity = 0.18f;
+    u32 music_track_id = geai::audio::Mixer::kNoMusic;
+    f32 music_intensity = 0.0f;
     u64 sfx_events = 0u;
     u64 anomalies = 0u;
-    geai::audio::Mixer* mixer = nullptr;  // Non-null only in --window mode
+    geai::audio::Mixer* mixer = nullptr;  // Non-null in --window or --export-wav mode
 
     void clear_frame() noexcept {
         quads.clear();
         lights.clear();
         debug_boxes.clear();
         texts.clear();
+        meshes_3d.clear();
+        lights_3d.clear();
+        has_camera_3d = false;
     }
 };
 
@@ -270,7 +350,8 @@ void cb_emit_quad(void* user, const GeaiDrawQuad* q) {
     auto* buf = static_cast<FrameCaptureBuffer*>(user);
     if (!finite_f32(q->x) || !finite_f32(q->y) || !finite_f32(q->w) || !finite_f32(q->h) ||
         !finite_f32(q->rot) || !finite_f32(q->r) || !finite_f32(q->g) || !finite_f32(q->b) ||
-        !finite_f32(q->a) || !finite_f32(q->emissive)) {
+        !finite_f32(q->a) || !finite_f32(q->emissive) ||
+        !finite_f32(q->u0) || !finite_f32(q->v0) || !finite_f32(q->u1) || !finite_f32(q->v1)) {
         ++buf->anomalies;
     }
     geai::gpu::Quad2D out{};
@@ -289,6 +370,9 @@ void cb_emit_quad(void* user, const GeaiDrawQuad* q) {
     out.v0 = q->v0;
     out.u1 = q->u1;
     out.v1 = q->v1;
+    out.blend = (q->blend_mode == static_cast<uint32_t>(GEAI_BLEND_ADDITIVE))
+                    ? geai::gpu::BlendMode::Additive
+                    : geai::gpu::BlendMode::Alpha;
     buf->quads.push_back(out);
 }
 
@@ -370,6 +454,115 @@ void cb_emit_sfx(void* user, GeaiSfxId sfx, float volume, float /*pitch*/) {
     }
 }
 
+void cb_emit_sfx_spatial(void* user, GeaiSfxId sfx, float world_x, float world_y, float volume, float pitch) {
+    if (!user) {
+        return;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (sfx == GEAI_SFX_NONE) {
+        return;
+    }
+    if (!finite_f32(world_x) || !finite_f32(world_y) || !finite_f32(volume) || !finite_f32(pitch)) {
+        ++buf->anomalies;
+        return;
+    }
+    ++buf->sfx_events;
+    if (buf->mixer) {
+        const u32 idx = static_cast<u32>(sfx);
+        if (idx >= 1u && idx <= 8u) {
+            const f32 base_vol = std::clamp(volume, 0.0f, 1.0f);
+            const geai::audio::SpatialParams sp = geai::audio::compute_spatial_2d(
+                buf->camera.center_x, buf->camera.center_y, world_x, world_y, 26.0f, base_vol);
+            if (sp.gain > 0.0f) {
+                buf->mixer->play_panned(idx, sp.gain, sp.pan);
+            }
+        }
+    }
+}
+
+void cb_set_music_state(void* user, uint32_t track_id, float intensity) {
+    if (!user) {
+        return;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(intensity)) {
+        ++buf->anomalies;
+        return;
+    }
+    buf->music_track_id = track_id;
+    buf->music_intensity = std::clamp(intensity, 0.0f, 1.0f);
+    if (buf->mixer) {
+        const auto builtin = geai::audio::builtin_music();
+        if (track_id == geai::audio::Mixer::kNoMusic || buf->music_intensity <= 0.0f || builtin.empty()) {
+            buf->mixer->set_music(geai::audio::Mixer::kNoMusic);
+        } else {
+            const u32 resolved = track_id % static_cast<u32>(builtin.size());
+            buf->mixer->set_music(resolved);
+        }
+    }
+}
+
+void cb_set_camera_3d(void* user, const GeaiCamera3D* cam) {
+    if (!user || !cam) {
+        return;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(cam->px) || !finite_f32(cam->py) || !finite_f32(cam->pz) ||
+        !finite_f32(cam->tx) || !finite_f32(cam->ty) || !finite_f32(cam->tz) ||
+        !finite_f32(cam->ux) || !finite_f32(cam->uy) || !finite_f32(cam->uz) ||
+        !finite_f32(cam->fov_deg) || !finite_f32(cam->near_z) || !finite_f32(cam->far_z) ||
+        cam->fov_deg <= 0.0f || cam->fov_deg >= 179.0f || cam->near_z <= 0.0f || cam->far_z <= cam->near_z) {
+        ++buf->anomalies;
+        return;
+    }
+    buf->camera_3d.pos = {cam->px, cam->py, cam->pz};
+    buf->camera_3d.target = {cam->tx, cam->ty, cam->tz};
+    buf->camera_3d.up = {cam->ux, cam->uy, cam->uz};
+    buf->camera_3d.fov_deg = cam->fov_deg;
+    buf->camera_3d.near_z = cam->near_z;
+    buf->camera_3d.far_z = cam->far_z;
+    buf->has_camera_3d = true;
+}
+
+void cb_emit_mesh_3d(void* user, const GeaiMesh3DInstance* mesh) {
+    if (!user || !mesh) {
+        return;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    bool ok = finite_f32(mesh->r) && finite_f32(mesh->g) && finite_f32(mesh->b) && finite_f32(mesh->a);
+    for (int i = 0; i < 16 && ok; ++i) {
+        if (!finite_f32(mesh->model_mat4[i])) {
+            ok = false;
+        }
+    }
+    if (!ok) {
+        ++buf->anomalies;
+        return;
+    }
+    buf->meshes_3d.push_back(*mesh);
+}
+
+void cb_emit_light_3d(void* user, const GeaiPointLight3D* light) {
+    if (!user || !light) {
+        return;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(light->x) || !finite_f32(light->y) || !finite_f32(light->z) ||
+        !finite_f32(light->radius) || !finite_f32(light->r) || !finite_f32(light->g) ||
+        !finite_f32(light->b) || !finite_f32(light->intensity)) {
+        ++buf->anomalies;
+        return;
+    }
+    geai::gpu::PointLight3D out{};
+    out.pos = {light->x, light->y, light->z};
+    out.radius = light->radius;
+    out.r = light->r;
+    out.g = light->g;
+    out.b = light->b;
+    out.intensity = light->intensity;
+    buf->lights_3d.push_back(out);
+}
+
 void cb_log_msg(void* /*user*/, const char* msg) {
     if (msg) {
         std::cerr << "[module] " << msg << '\n';
@@ -398,6 +591,11 @@ void init_host_context(GeaiHostContext& ctx, FrameCaptureBuffer& capture) noexce
     ctx.emit_sfx = &cb_emit_sfx;
     ctx.log_msg = &cb_log_msg;
     ctx.render_user = &capture;
+    ctx.set_camera_3d = &cb_set_camera_3d;
+    ctx.emit_mesh_3d = &cb_emit_mesh_3d;
+    ctx.emit_light_3d = &cb_emit_light_3d;
+    ctx.emit_sfx_spatial = &cb_emit_sfx_spatial;
+    ctx.set_music_state = &cb_set_music_state;
 }
 
 void draw_captured_texts(geai::gpu::Dx11Renderer& renderer, const std::vector<geai::gpu::TextDraw>& texts) {
@@ -406,9 +604,205 @@ void draw_captured_texts(geai::gpu::Dx11Renderer& renderer, const std::vector<ge
     }
 }
 
+void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
+                           const FrameCaptureBuffer& capture,
+                           BuiltinMeshCache& mesh_cache,
+                           bool debug,
+                           f32 sim_time_sec,
+                           bool call_end_frame = true) {
+    geai::gpu::PostProcessConfig pp = renderer.post_process();
+    pp.time_sec = sim_time_sec;
+    if (!capture.meshes_3d.empty()) {
+        pp.enable_bloom = true;
+    }
+    renderer.set_post_process(pp);
+
+    if (!capture.meshes_3d.empty()) {
+        geai::gpu::Fog3D fog{};
+        fog.enabled = true;
+        fog.start = 18.0f;
+        fog.end = 65.0f;
+        fog.r = 0.03f;
+        fog.g = 0.04f;
+        fog.b = 0.08f;
+        renderer.set_fog_3d(fog);
+    }
+
+    renderer.begin_frame();
+
+    if (!capture.meshes_3d.empty()) {
+        mesh_cache.init();
+        const geai::gpu::Camera3D cam3d = capture.has_camera_3d ? capture.camera_3d : geai::gpu::Camera3D{};
+        const geai::gpu::PointLight3D* l3d =
+            capture.lights_3d.empty() ? nullptr : capture.lights_3d.data();
+        const u32 l3d_count = static_cast<u32>(
+            std::min<usize>(capture.lights_3d.size(), geai::gpu::kMaxPointLights3D));
+
+        for (const auto& inst : capture.meshes_3d) {
+            const u32 mid = inst.mesh_id < 4u ? inst.mesh_id : 0u;
+            const auto& base = mesh_cache.meshes[mid];
+            geai::gpu::Mat4 model{};
+            std::memcpy(model.m, inst.model_mat4, sizeof(model.m));
+
+            const bool tinted = (inst.r != 1.0f || inst.g != 1.0f || inst.b != 1.0f || inst.a != 1.0f);
+            const geai::gpu::MeshVertex3D* vptr = base.verts.data();
+            if (tinted) {
+                mesh_cache.tinted_scratch = base.verts;
+                for (auto& v : mesh_cache.tinted_scratch) {
+                    v.r = inst.r;
+                    v.g = inst.g;
+                    v.b = inst.b;
+                    v.a = inst.a;
+                }
+                vptr = mesh_cache.tinted_scratch.data();
+            }
+
+            renderer.draw_3d_mesh(
+                cam3d,
+                vptr,
+                static_cast<u32>(base.verts.size()),
+                base.indices.data(),
+                static_cast<u32>(base.indices.size()),
+                {0.45f, 0.85f, -0.45f},
+                l3d,
+                l3d_count,
+                &model,
+                inst.texture_id);
+        }
+    }
+
+    if (!capture.quads.empty() || capture.meshes_3d.empty()) {
+        renderer.draw_2d_scene(
+            capture.camera,
+            capture.quads.empty() ? nullptr : capture.quads.data(),
+            static_cast<u32>(capture.quads.size()),
+            capture.lights.empty() ? nullptr : capture.lights.data(),
+            static_cast<u32>(capture.lights.size()),
+            capture.ambient_intensity,
+            (debug && !capture.debug_boxes.empty()) ? capture.debug_boxes.data() : nullptr,
+            debug ? static_cast<u32>(capture.debug_boxes.size()) : 0u);
+    }
+
+    draw_captured_texts(renderer, capture.texts);
+    if (call_end_frame) {
+        renderer.end_frame();
+    }
+}
+
+// ============================================================================
+// Binary Input Recording / Replay (Faz 6)
+// ============================================================================
+
+constexpr char kInputRecordMagic[8] = {'G', 'E', 'A', 'I', 'I', 'N', 'P', '1'};
+
+#pragma pack(push, 1)
+struct GeaiInputRecord {
+    u64 tick = 0u;
+    u32 buttons = 0u;
+    u32 mouse_buttons = 0u;
+    f32 mouse_world_x = 0.0f;
+    f32 mouse_world_y = 0.0f;
+};
+#pragma pack(pop)
+static_assert(sizeof(GeaiInputRecord) == 24, "GeaiInputRecord must be 24 bytes");
+
+bool write_input_records(const std::string& path,
+                         const std::vector<GeaiInputRecord>& records,
+                         std::string& out_error) {
+    std::ofstream file(path, std::ios::binary | std::ios::trunc);
+    if (!file) {
+        out_error = "Failed to open input recording file for writing: " + path;
+        return false;
+    }
+    file.write(kInputRecordMagic, sizeof(kInputRecordMagic));
+    if (!records.empty()) {
+        file.write(reinterpret_cast<const char*>(records.data()),
+                   static_cast<std::streamsize>(records.size() * sizeof(GeaiInputRecord)));
+    }
+    if (!file.good()) {
+        out_error = "Failed to write input recording file: " + path;
+        return false;
+    }
+    return true;
+}
+
+bool read_input_records(const std::string& path,
+                        std::vector<GeaiInputRecord>& out_records,
+                        std::string& out_error) {
+    std::ifstream file(path, std::ios::binary);
+    if (!file) {
+        out_error = "Failed to open input recording file: " + path;
+        return false;
+    }
+    char magic[8]{};
+    file.read(magic, sizeof(magic));
+    if (!file || std::memcmp(magic, kInputRecordMagic, sizeof(kInputRecordMagic)) != 0) {
+        out_error = "Invalid input recording header (expected GEAIINP1): " + path;
+        return false;
+    }
+    file.seekg(0, std::ios::end);
+    const std::streamoff total_size = file.tellg();
+    if (total_size < static_cast<std::streamoff>(sizeof(kInputRecordMagic))) {
+        out_error = "Truncated input recording file: " + path;
+        return false;
+    }
+    const usize payload_bytes = static_cast<usize>(total_size) - sizeof(kInputRecordMagic);
+    if ((payload_bytes % sizeof(GeaiInputRecord)) != 0u) {
+        out_error = "Corrupted input recording payload size: " + path;
+        return false;
+    }
+    const usize count = payload_bytes / sizeof(GeaiInputRecord);
+    out_records.resize(count);
+    file.seekg(static_cast<std::streamoff>(sizeof(kInputRecordMagic)), std::ios::beg);
+    if (count > 0u) {
+        file.read(reinterpret_cast<char*>(out_records.data()),
+                  static_cast<std::streamsize>(payload_bytes));
+        if (!file) {
+            out_error = "Failed to read input records: " + path;
+            return false;
+        }
+    }
+    return true;
+}
+
 // ============================================================================
 // Command 1: verify-conflicts
 // ============================================================================
+
+std::string mermaid_safe_id(std::string_view name) {
+    std::string id = "sys_";
+    id.reserve(name.size() + 4);
+    for (unsigned char ch : name) {
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+            (ch >= '0' && ch <= '9') || ch == '_') {
+            id.push_back(static_cast<char>(ch));
+        } else {
+            id.push_back('_');
+        }
+    }
+    return id;
+}
+
+void print_mermaid_dag(const std::vector<geai::conflict::AgentSystemSpec>& specs,
+                       const geai::conflict::ConflictReport& report) {
+    std::cout << "flowchart LR\n";
+    for (const auto& s : specs) {
+        const std::string id = mermaid_safe_id(s.name);
+        std::cout << "  " << id << "[\"" << s.name << " ("
+                  << geai::conflict::phase_name(s.phase) << ")\"]\n";
+    }
+    for (const auto& s : specs) {
+        const std::string dst = mermaid_safe_id(s.name);
+        for (const auto& dep : s.after) {
+            std::cout << "  " << mermaid_safe_id(dep) << " --> " << dst << '\n';
+        }
+    }
+    for (const auto& ev : report.event_edges) {
+        std::cout << "  " << mermaid_safe_id(ev.publisher)
+                  << " -. \"" << ev.event_name << "\" .-> "
+                  << mermaid_safe_id(ev.subscriber) << '\n';
+    }
+}
 
 int cmd_verify_conflicts(int argc, char** argv) {
     if (argc < 3) {
@@ -418,12 +812,15 @@ int cmd_verify_conflicts(int argc, char** argv) {
 
     const std::string dir = argv[2];
     bool check_files = false;
+    bool mermaid = false;
     std::string repo_root = ".";
 
     for (int i = 3; i < argc; ++i) {
         const std::string_view arg = argv[i];
         if (arg == "--check-files") {
             check_files = true;
+        } else if (arg == "--mermaid") {
+            mermaid = true;
         } else if (arg == "--repo-root" && i + 1 < argc) {
             repo_root = argv[++i];
         } else {
@@ -444,7 +841,11 @@ int cmd_verify_conflicts(int argc, char** argv) {
         geai::conflict::verify_owned_files_exist(specs, repo_root, report);
     }
 
-    std::cout << report.to_json() << '\n';
+    if (mermaid) {
+        print_mermaid_dag(specs, report);
+    } else {
+        std::cout << report.to_json() << '\n';
+    }
     return report.ok ? 0 : 1;
 }
 
@@ -477,9 +878,13 @@ struct WindowState {
     i32 mouse_x = 0;
     i32 mouse_y = 0;
     u32 mouse_buttons = 0u;
+    bool f1_pressed = false;
     bool f3_pressed = false;
     bool f12_pressed = false;
     bool esc_pressed = false;
+    bool m_pressed = false;
+    bool vol_up_pressed = false;
+    bool vol_down_pressed = false;
 };
 
 LRESULT CALLBACK agent_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -554,12 +959,20 @@ LRESULT CALLBACK agent_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_KEYDOWN: {
             const bool is_repeat = (lp & (1LL << 30)) != 0;
             if (!is_repeat) {
-                if (wp == VK_F3) {
+                if (wp == VK_F1) {
+                    state->f1_pressed = true;
+                } else if (wp == VK_F3) {
                     state->f3_pressed = true;
                 } else if (wp == VK_F12) {
                     state->f12_pressed = true;
                 } else if (wp == VK_ESCAPE) {
                     state->esc_pressed = true;
+                } else if (wp == 'M') {
+                    state->m_pressed = true;
+                } else if (wp == VK_OEM_PLUS || wp == VK_ADD) {
+                    state->vol_up_pressed = true;
+                } else if (wp == VK_OEM_MINUS || wp == VK_SUBTRACT) {
+                    state->vol_down_pressed = true;
                 }
             }
             return 0;
@@ -592,6 +1005,30 @@ u32 poll_win32_buttons(HWND hwnd) noexcept {
         buttons |= GEAI_BTN_ACTION;
     }
     if ((GetAsyncKeyState(VK_SHIFT) & 0x8000) || (GetAsyncKeyState('K') & 0x8000)) {
+        buttons |= GEAI_BTN_DASH;
+    }
+    return buttons;
+}
+
+u32 map_gamepad_buttons(const geai::platform::GamepadState& gp) noexcept {
+    constexpr i32 kDeadzone = 10000;
+    u32 buttons = 0u;
+    if ((gp.buttons & geai::platform::PAD_LEFT) || gp.left_x < -kDeadzone) {
+        buttons |= GEAI_BTN_LEFT;
+    }
+    if ((gp.buttons & geai::platform::PAD_RIGHT) || gp.left_x > kDeadzone) {
+        buttons |= GEAI_BTN_RIGHT;
+    }
+    if ((gp.buttons & geai::platform::PAD_UP) || gp.left_y > kDeadzone) {
+        buttons |= GEAI_BTN_UP;
+    }
+    if ((gp.buttons & geai::platform::PAD_DOWN) || gp.left_y < -kDeadzone) {
+        buttons |= GEAI_BTN_DOWN;
+    }
+    if ((gp.buttons & (geai::platform::PAD_A | geai::platform::PAD_X)) || gp.right_trigger > 64u) {
+        buttons |= GEAI_BTN_ACTION;
+    }
+    if (gp.buttons & (geai::platform::PAD_B | geai::platform::PAD_Y)) {
         buttons |= GEAI_BTN_DASH;
     }
     return buttons;
@@ -629,6 +1066,7 @@ ProfileStats compute_profile_stats(std::vector<double>& samples_us) {
 
 bool run_determinism_check(const std::vector<std::string>& dll_paths,
                            u32 ticks,
+                           const std::vector<GeaiInputRecord>& inputs,
                            u64 expected_hash,
                            std::string& out_error) {
     geai::module::MultiModuleOrchestrator check_orch;
@@ -650,7 +1088,17 @@ bool run_determinism_check(const std::vector<std::string>& dll_paths,
     }
     for (u32 t = 0u; t < ticks; ++t) {
         check_ctx.prev_buttons = check_ctx.buttons;
-        check_ctx.buttons = 0u;
+        if (t < inputs.size()) {
+            check_ctx.buttons = inputs[t].buttons;
+            check_ctx.mouse_buttons = inputs[t].mouse_buttons;
+            check_ctx.mouse_world_x = inputs[t].mouse_world_x;
+            check_ctx.mouse_world_y = inputs[t].mouse_world_y;
+        } else {
+            check_ctx.buttons = 0u;
+            check_ctx.mouse_buttons = 0u;
+            check_ctx.mouse_world_x = 0.0f;
+            check_ctx.mouse_world_y = 0.0f;
+        }
         check_ctx.tick = t;
         check_ctx.dt = 1.0f / 60.0f;
         check_buf.clear_frame();
@@ -679,9 +1127,15 @@ int cmd_module_run(int argc, char** argv) {
     bool debug = false;
     bool window_mode = false;
     bool verify_determinism = false;
+    bool verify_snapshot = false;
+    bool fuzz_mode = false;
+    u64 fuzz_seed = 0x1337C0DEULL;
     bool profile = false;
     std::string out_path = "strip.png";
     std::string shader_path;
+    std::string record_inputs_path;
+    std::string replay_inputs_path;
+    std::string export_wav_path;
 
     for (int i = 2; i < argc; ++i) {
         const std::string_view arg = argv[i];
@@ -705,16 +1159,35 @@ int cmd_module_run(int argc, char** argv) {
                 print_json_error("Invalid --height value (must be >= 1)");
                 return 1;
             }
+        } else if (arg == "--fuzz-ticks" && i + 1 < argc) {
+            if (!parse_u32_arg(argv[++i], ticks) || ticks == 0u) {
+                print_json_error("Invalid --fuzz-ticks value (must be >= 1)");
+                return 1;
+            }
+            fuzz_mode = true;
+        } else if (arg == "--seed" && i + 1 < argc) {
+            if (!parse_u64_arg(argv[++i], fuzz_seed)) {
+                print_json_error("Invalid --seed value");
+                return 1;
+            }
         } else if (arg == "--out" && i + 1 < argc) {
             out_path = argv[++i];
         } else if (arg == "--shader" && i + 1 < argc) {
             shader_path = argv[++i];
+        } else if (arg == "--record-inputs" && i + 1 < argc) {
+            record_inputs_path = argv[++i];
+        } else if (arg == "--replay-inputs" && i + 1 < argc) {
+            replay_inputs_path = argv[++i];
+        } else if (arg == "--export-wav" && i + 1 < argc) {
+            export_wav_path = argv[++i];
         } else if (arg == "--debug") {
             debug = true;
         } else if (arg == "--window") {
             window_mode = true;
         } else if (arg == "--verify-determinism") {
             verify_determinism = true;
+        } else if (arg == "--verify-snapshot") {
+            verify_snapshot = true;
         } else if (arg == "--profile") {
             profile = true;
         } else if (arg.size() >= 2 && arg[0] == '-' && arg[1] == '-') {
@@ -856,14 +1329,24 @@ int cmd_module_run(int argc, char** argv) {
             }
         }
 
-        // Open 44.1 kHz WASAPI procedural audio mixer
+        // Open 44.1 kHz WASAPI procedural audio mixer (SFX + built-in music)
         const auto sfx_bank = build_agent_sfx_bank();
         geai::audio::Mixer mixer;
-        mixer.load(sfx_bank, {});
+        mixer.load(sfx_bank, geai::audio::builtin_music());
+        f32 master_volume = 0.8f;
+        bool audio_muted = false;
+        mixer.set_volume(master_volume);
         geai::platform::AudioOutput audio_out;
         const bool audio_opened = audio_out.open(mixer);
         if (audio_opened) {
             capture.mixer = &mixer;
+        }
+
+        geai::platform::Gamepad gamepad;
+        BuiltinMeshCache mesh_cache;
+        std::vector<GeaiInputRecord> recorded_inputs;
+        if (!record_inputs_path.empty()) {
+            recorded_inputs.reserve(3600u);
         }
 
         LARGE_INTEGER freq{};
@@ -874,9 +1357,12 @@ int cmd_module_run(int argc, char** argv) {
         constexpr double kMaxAccumulator = 0.1;
         double accumulator = 0.0;
         double sim_time = 0.0;
+        double fps_smooth = 60.0;
+        double last_tick_ms = 0.0;
 
         u64 total_ticks = 0u;
         u32 total_reloads = 0u;
+        bool show_stats = false;
         bool running = true;
         int tick_error = 0;
 
@@ -894,9 +1380,30 @@ int cmd_module_run(int argc, char** argv) {
                 win_state.esc_pressed = false;
                 running = false;
             }
+            if (win_state.f1_pressed) {
+                win_state.f1_pressed = false;
+                show_stats = !show_stats;
+            }
             if (win_state.f3_pressed) {
                 win_state.f3_pressed = false;
                 debug = !debug;
+            }
+            if (win_state.m_pressed) {
+                win_state.m_pressed = false;
+                audio_muted = !audio_muted;
+                mixer.set_volume(audio_muted ? 0.0f : master_volume);
+            }
+            if (win_state.vol_up_pressed) {
+                win_state.vol_up_pressed = false;
+                master_volume = std::min(1.0f, master_volume + 0.1f);
+                audio_muted = false;
+                mixer.set_volume(master_volume);
+            }
+            if (win_state.vol_down_pressed) {
+                win_state.vol_down_pressed = false;
+                master_volume = std::max(0.0f, master_volume - 0.1f);
+                audio_muted = (master_volume <= 0.001f);
+                mixer.set_volume(audio_muted ? 0.0f : master_volume);
             }
             bool take_screenshot = false;
             if (win_state.f12_pressed) {
@@ -925,6 +1432,10 @@ int cmd_module_run(int argc, char** argv) {
             const double elapsed =
                 static_cast<double>(now.QuadPart - last_counter.QuadPart) / static_cast<double>(freq.QuadPart);
             last_counter = now;
+            if (elapsed > 1e-6) {
+                const double inst_fps = 1.0 / elapsed;
+                fps_smooth = fps_smooth * 0.9 + inst_fps * 0.1;
+            }
             accumulator = std::min(accumulator + elapsed, kMaxAccumulator);
 
             bool stepped = false;
@@ -969,8 +1480,17 @@ int cmd_module_run(int argc, char** argv) {
                 const f32 nx = (static_cast<f32>(win_state.mouse_x) / static_cast<f32>(cur_w)) - 0.5f;
                 const f32 ny = 0.5f - (static_cast<f32>(win_state.mouse_y) / static_cast<f32>(cur_h));
 
+                u32 buttons = poll_win32_buttons(hwnd);
+                if (GetForegroundWindow() == hwnd) {
+                    const u64 now_ms = static_cast<u64>(GetTickCount64());
+                    geai::platform::GamepadState gp{};
+                    if (gamepad.poll(now_ms, gp)) {
+                        buttons |= map_gamepad_buttons(gp);
+                    }
+                }
+
                 ctx.prev_buttons = ctx.buttons;
-                ctx.buttons = poll_win32_buttons(hwnd);
+                ctx.buttons = buttons;
                 ctx.mouse_buttons = (GetForegroundWindow() == hwnd) ? win_state.mouse_buttons : 0u;
                 ctx.mouse_x = static_cast<f32>(win_state.mouse_x);
                 ctx.mouse_y = static_cast<f32>(win_state.mouse_y);
@@ -980,7 +1500,21 @@ int cmd_module_run(int argc, char** argv) {
                 ctx.dt = static_cast<f32>(kDt);
                 capture.clear_frame();
 
+                if (!record_inputs_path.empty()) {
+                    recorded_inputs.push_back(GeaiInputRecord{
+                        ctx.tick,
+                        ctx.buttons,
+                        ctx.mouse_buttons,
+                        ctx.mouse_world_x,
+                        ctx.mouse_world_y,
+                    });
+                }
+
+                const auto t_start = std::chrono::steady_clock::now();
                 tick_error = orchestrator.tick_all(ctx);
+                const auto t_end = std::chrono::steady_clock::now();
+                last_tick_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
+
                 if (tick_error != 0) {
                     std::cerr << "[geai_agent] tick_all returned error: " << tick_error << '\n';
                     running = false;
@@ -992,21 +1526,38 @@ int cmd_module_run(int argc, char** argv) {
             }
 
             if (stepped && running) {
-                geai::gpu::PostProcessConfig pp = renderer.post_process();
-                pp.time_sec = static_cast<f32>(sim_time);
-                renderer.set_post_process(pp);
+                render_captured_frame(
+                    renderer,
+                    capture,
+                    mesh_cache,
+                    debug,
+                    static_cast<f32>(sim_time),
+                    false);
 
-                renderer.begin_frame();
-                renderer.draw_2d_scene(
-                    capture.camera,
-                    capture.quads.empty() ? nullptr : capture.quads.data(),
-                    static_cast<u32>(capture.quads.size()),
-                    capture.lights.empty() ? nullptr : capture.lights.data(),
-                    static_cast<u32>(capture.lights.size()),
-                    capture.ambient_intensity,
-                    (debug && !capture.debug_boxes.empty()) ? capture.debug_boxes.data() : nullptr,
-                    debug ? static_cast<u32>(capture.debug_boxes.size()) : 0u);
-                draw_captured_texts(renderer, capture.texts);
+                if (show_stats) {
+                    const auto& st = renderer.stats();
+                    renderer.draw_ui_rect_screen(8.0f, 8.0f, 410.0f, 62.0f, 0.04f, 0.06f, 0.11f, 0.82f);
+                    char line1[128];
+                    std::snprintf(line1, sizeof(line1),
+                                  "FPS: %.1f | TICK: %.2fms | GPU: %.2fms",
+                                  fps_smooth, last_tick_ms, static_cast<double>(st.gpu_frame_ms));
+                    char line2[128];
+                    std::snprintf(line2, sizeof(line2),
+                                  "QUADS:%u MESH3D:%u LIGHTS:%u RELOADS:%u",
+                                  static_cast<unsigned>(capture.quads.size()),
+                                  static_cast<unsigned>(capture.meshes_3d.size()),
+                                  static_cast<unsigned>(capture.lights.size() + capture.lights_3d.size()),
+                                  static_cast<unsigned>(total_reloads));
+                    char line3[128];
+                    std::snprintf(line3, sizeof(line3),
+                                  "VOL:%u%%%s | F1:STATS F3:DBG M:MUTE +/-:VOL",
+                                  static_cast<unsigned>(std::lround(master_volume * 100.0f)),
+                                  audio_muted ? " [MUTED]" : "");
+                    renderer.draw_text_screen(14.0f, 14.0f, 1.4f, 0.35f, 1.0f, 0.85f, 1.0f, line1);
+                    renderer.draw_text_screen(14.0f, 32.0f, 1.4f, 0.85f, 0.92f, 1.0f, 1.0f, line2);
+                    renderer.draw_text_screen(14.0f, 50.0f, 1.3f, 0.72f, 0.78f, 0.90f, 1.0f, line3);
+                }
+
                 renderer.end_frame();
 
                 if (take_screenshot) {
@@ -1024,6 +1575,13 @@ int cmd_module_run(int argc, char** argv) {
                 }
             } else {
                 Sleep(1);
+            }
+        }
+
+        if (!record_inputs_path.empty()) {
+            std::string rec_err;
+            if (!write_input_records(record_inputs_path, recorded_inputs, rec_err)) {
+                std::cerr << "[geai_agent] " << rec_err << '\n';
             }
         }
 
@@ -1066,6 +1624,27 @@ int cmd_module_run(int argc, char** argv) {
     // ------------------------------------------------------------------------
     // Headless Mode (default)
     // ------------------------------------------------------------------------
+    std::vector<GeaiInputRecord> scripted_inputs;
+    if (!replay_inputs_path.empty()) {
+        if (!read_input_records(replay_inputs_path, scripted_inputs, err)) {
+            orchestrator.unload_all(&ctx);
+            print_json_error(err);
+            return 1;
+        }
+    } else if (fuzz_mode) {
+        geai::PCG32 rng(fuzz_seed);
+        scripted_inputs.reserve(ticks);
+        for (u32 t = 0u; t < ticks; ++t) {
+            GeaiInputRecord rec{};
+            rec.tick = t;
+            rec.buttons = rng.next_u32() & 0x3Fu;
+            rec.mouse_buttons = rng.next_u32() & 0x3u;
+            rec.mouse_world_x = rng.range_f32(-16.0f, 16.0f);
+            rec.mouse_world_y = rng.range_f32(-9.0f, 9.0f);
+            scripted_inputs.push_back(rec);
+        }
+    }
+
     geai::gpu::Dx11Renderer renderer;
     geai::gpu::GpuConfig cfg{};
     cfg.width = width;
@@ -1089,6 +1668,21 @@ int cmd_module_run(int argc, char** argv) {
         }
     }
 
+    // Optional deterministic offline WAV audio mixer (--export-wav)
+    constexpr u32 kAudioFramesPerTick = geai::audio::kSampleRate / 60u;  // 735 stereo frames/tick
+    geai::audio::Mixer wav_mixer;
+    std::vector<geai::i16> wav_pcm;
+    std::vector<geai::i16> tick_pcm;
+    const bool export_wav = !export_wav_path.empty();
+    if (export_wav) {
+        const auto sfx_bank = build_agent_sfx_bank();
+        wav_mixer.load(sfx_bank, geai::audio::builtin_music());
+        wav_mixer.set_volume(0.85f);
+        capture.mixer = &wav_mixer;
+        wav_pcm.reserve(static_cast<usize>(ticks) * kAudioFramesPerTick * 2u);
+        tick_pcm.resize(static_cast<usize>(kAudioFramesPerTick) * 2u);
+    }
+
     const u32 capture_count = frames < ticks ? frames : ticks;
     std::vector<u32> capture_ticks;
     capture_ticks.reserve(capture_count);
@@ -1104,17 +1698,52 @@ int cmd_module_run(int argc, char** argv) {
 
     geai::gpu::KeyframeStrip strip;
     strip.init(width, height, capture_count);
+    BuiltinMeshCache mesh_cache;
     std::vector<u8> rgb24;
     std::vector<double> tick_times_us;
     tick_times_us.reserve(ticks);
+    std::vector<GeaiInputRecord> recorded_inputs;
+    if (!record_inputs_path.empty()) {
+        recorded_inputs.reserve(ticks);
+    }
+
+    const u32 snap_tick = ticks / 2u;
+    geai::module::MultiModuleSnapshot mid_snapshot;
+    u32 snap_prev_buttons = 0u;
+    bool mid_snapshot_saved = false;
     usize next_capture = 0u;
 
     for (u32 t = 0u; t < ticks; ++t) {
+        if (verify_snapshot && t == snap_tick) {
+            mid_snapshot_saved = orchestrator.save_all_snapshots(mid_snapshot);
+            snap_prev_buttons = ctx.buttons;
+        }
+
         ctx.prev_buttons = ctx.buttons;
-        ctx.buttons = 0u;
+        if (t < scripted_inputs.size()) {
+            ctx.buttons = scripted_inputs[t].buttons;
+            ctx.mouse_buttons = scripted_inputs[t].mouse_buttons;
+            ctx.mouse_world_x = scripted_inputs[t].mouse_world_x;
+            ctx.mouse_world_y = scripted_inputs[t].mouse_world_y;
+        } else {
+            ctx.buttons = 0u;
+            ctx.mouse_buttons = 0u;
+            ctx.mouse_world_x = 0.0f;
+            ctx.mouse_world_y = 0.0f;
+        }
         ctx.tick = t;
         ctx.dt = 1.0f / 60.0f;
         capture.clear_frame();
+
+        if (!record_inputs_path.empty()) {
+            recorded_inputs.push_back(GeaiInputRecord{
+                ctx.tick,
+                ctx.buttons,
+                ctx.mouse_buttons,
+                ctx.mouse_world_x,
+                ctx.mouse_world_y,
+            });
+        }
 
         const auto t0 = std::chrono::steady_clock::now();
         const int rc = orchestrator.tick_all(ctx);
@@ -1123,31 +1752,29 @@ int cmd_module_run(int argc, char** argv) {
         tick_times_us.push_back(us);
 
         if (rc != 0) {
+            capture.mixer = nullptr;
             renderer.shutdown();
             orchestrator.unload_all(&ctx);
             print_json_error("Module tick_all returned non-zero status: " + std::to_string(rc));
             return 1;
         }
 
-        if (next_capture < capture_ticks.size() && t == capture_ticks[next_capture]) {
-            geai::gpu::PostProcessConfig pp = renderer.post_process();
-            pp.time_sec = static_cast<f32>(t) * (1.0f / 60.0f);
-            renderer.set_post_process(pp);
+        if (export_wav) {
+            wav_mixer.render(tick_pcm);
+            wav_pcm.insert(wav_pcm.end(), tick_pcm.begin(), tick_pcm.end());
+        }
 
-            renderer.begin_frame();
-            renderer.draw_2d_scene(
-                capture.camera,
-                capture.quads.empty() ? nullptr : capture.quads.data(),
-                static_cast<u32>(capture.quads.size()),
-                capture.lights.empty() ? nullptr : capture.lights.data(),
-                static_cast<u32>(capture.lights.size()),
-                capture.ambient_intensity,
-                (debug && !capture.debug_boxes.empty()) ? capture.debug_boxes.data() : nullptr,
-                debug ? static_cast<u32>(capture.debug_boxes.size()) : 0u);
-            draw_captured_texts(renderer, capture.texts);
-            renderer.end_frame();
+        if (next_capture < capture_ticks.size() && t == capture_ticks[next_capture]) {
+            render_captured_frame(
+                renderer,
+                capture,
+                mesh_cache,
+                debug,
+                static_cast<f32>(t) * (1.0f / 60.0f),
+                true);
 
             if (!renderer.readback_rgb24(rgb24)) {
+                capture.mixer = nullptr;
                 renderer.shutdown();
                 orchestrator.unload_all(&ctx);
                 print_json_error("Failed to read back GPU frame");
@@ -1158,6 +1785,8 @@ int cmd_module_run(int argc, char** argv) {
         }
     }
 
+    capture.mixer = nullptr;
+
     if (!strip.save_png(out_path)) {
         renderer.shutdown();
         orchestrator.unload_all(&ctx);
@@ -1165,9 +1794,70 @@ int cmd_module_run(int argc, char** argv) {
         return 1;
     }
 
+    if (export_wav) {
+        if (!geai::audio::write_wav(export_wav_path.c_str(), wav_pcm)) {
+            renderer.shutdown();
+            orchestrator.unload_all(&ctx);
+            print_json_error("Failed to export WAV audio to: " + export_wav_path);
+            return 1;
+        }
+    }
+
+    if (!record_inputs_path.empty()) {
+        std::string rec_err;
+        if (!write_input_records(record_inputs_path, recorded_inputs, rec_err)) {
+            renderer.shutdown();
+            orchestrator.unload_all(&ctx);
+            print_json_error(rec_err);
+            return 1;
+        }
+    }
+
     const bool used_warp = renderer.stats().used_warp;
     const u64 state_hash = orchestrator.combined_state_hash(ctx);
     const ProfileStats prof = compute_profile_stats(tick_times_us);
+
+    bool snapshot_verified = true;
+    std::string snapshot_error;
+    if (verify_snapshot) {
+        if (!mid_snapshot_saved || !orchestrator.restore_all_snapshots(mid_snapshot)) {
+            snapshot_verified = false;
+            snapshot_error = "Failed to save or restore mid-run snapshot";
+        } else {
+            ctx.buttons = snap_prev_buttons;
+            for (u32 t = snap_tick; t < ticks; ++t) {
+                ctx.prev_buttons = ctx.buttons;
+                if (t < scripted_inputs.size()) {
+                    ctx.buttons = scripted_inputs[t].buttons;
+                    ctx.mouse_buttons = scripted_inputs[t].mouse_buttons;
+                    ctx.mouse_world_x = scripted_inputs[t].mouse_world_x;
+                    ctx.mouse_world_y = scripted_inputs[t].mouse_world_y;
+                } else {
+                    ctx.buttons = 0u;
+                    ctx.mouse_buttons = 0u;
+                    ctx.mouse_world_x = 0.0f;
+                    ctx.mouse_world_y = 0.0f;
+                }
+                ctx.tick = t;
+                ctx.dt = 1.0f / 60.0f;
+                capture.clear_frame();
+                const int rc = orchestrator.tick_all(ctx);
+                if (rc != 0) {
+                    snapshot_verified = false;
+                    snapshot_error = "Snapshot replay tick_all failed with status " + std::to_string(rc);
+                    break;
+                }
+            }
+            if (snapshot_verified) {
+                const u64 hash2 = orchestrator.combined_state_hash(ctx);
+                if (hash2 != state_hash) {
+                    snapshot_verified = false;
+                    snapshot_error = "Snapshot hash mismatch: hash1=" + format_hex_u64(state_hash) +
+                                     " hash2=" + format_hex_u64(hash2);
+                }
+            }
+        }
+    }
 
     renderer.shutdown();
     orchestrator.unload_all(&ctx);
@@ -1175,10 +1865,13 @@ int cmd_module_run(int argc, char** argv) {
     bool deterministic = true;
     std::string det_error;
     if (verify_determinism) {
-        deterministic = run_determinism_check(dll_paths, ticks, state_hash, det_error);
+        deterministic = run_determinism_check(dll_paths, ticks, scripted_inputs, state_hash, det_error);
     }
 
-    const bool overall_ok = !verify_determinism || deterministic;
+    const bool fuzz_ok = !fuzz_mode || (capture.anomalies == 0u);
+    const bool overall_ok = (!verify_determinism || deterministic) &&
+                            (!verify_snapshot || snapshot_verified) &&
+                            fuzz_ok;
 
     std::cout << "{\"ok\":" << (overall_ok ? "true" : "false")
               << ",\"modules\":[";
@@ -1198,6 +1891,25 @@ int cmd_module_run(int argc, char** argv) {
         if (!deterministic && !det_error.empty()) {
             std::cout << ",\"determinism_error\":\"" << json_escape(det_error) << "\"";
         }
+    }
+    if (verify_snapshot) {
+        std::cout << ",\"snapshot_verified\":" << (snapshot_verified ? "true" : "false");
+        if (!snapshot_verified && !snapshot_error.empty()) {
+            std::cout << ",\"snapshot_error\":\"" << json_escape(snapshot_error) << "\"";
+        }
+    }
+    if (fuzz_mode) {
+        std::cout << ",\"fuzz_seed\":" << fuzz_seed;
+    }
+    if (export_wav) {
+        std::cout << ",\"wav_out\":\"" << json_escape(export_wav_path) << "\""
+                  << ",\"wav_frames\":" << (wav_pcm.size() / 2u);
+    }
+    if (!record_inputs_path.empty()) {
+        std::cout << ",\"recorded_inputs\":\"" << json_escape(record_inputs_path) << "\"";
+    }
+    if (!replay_inputs_path.empty()) {
+        std::cout << ",\"replayed_inputs\":\"" << json_escape(replay_inputs_path) << "\"";
     }
     (void)profile;
     std::cout << ",\"profile_us\":{\"min\":" << format_double(prof.min_us)
@@ -1475,12 +2187,319 @@ int cmd_check_shader(int argc, char** argv) {
 }
 
 // ============================================================================
-// Command 5: scaffold
+// Command 5: diff-png (Vision-QA Visual Regression Diff)
+// ============================================================================
+
+int cmd_diff_png(int argc, char** argv) {
+    if (argc < 4) {
+        print_json_error("Usage: diff-png <a.png> <b.png> [--out diff.png] [--threshold T]");
+        return 1;
+    }
+
+    const std::string path_a = argv[2];
+    const std::string path_b = argv[3];
+    std::string out_diff_path;
+    double threshold = 0.0;
+
+    for (int i = 4; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--out" && i + 1 < argc) {
+            out_diff_path = argv[++i];
+        } else if (arg == "--threshold" && i + 1 < argc) {
+            if (!parse_double_arg(argv[++i], threshold) || threshold < 0.0) {
+                print_json_error("Invalid --threshold value (must be >= 0.0)");
+                return 1;
+            }
+        } else {
+            print_json_error("Unknown or incomplete argument: " + std::string(arg));
+            return 1;
+        }
+    }
+
+    geai::platform::Picture pic_a{};
+    geai::platform::Picture pic_b{};
+    if (!geai::platform::load_picture(path_a, pic_a)) {
+        print_json_error("Failed to load PNG: " + path_a);
+        return 1;
+    }
+    if (!geai::platform::load_picture(path_b, pic_b)) {
+        print_json_error("Failed to load PNG: " + path_b);
+        return 1;
+    }
+    if (pic_a.width == 0u || pic_a.height == 0u ||
+        pic_a.width != pic_b.width || pic_a.height != pic_b.height) {
+        print_json_error("Image dimensions mismatch: " +
+                         std::to_string(pic_a.width) + "x" + std::to_string(pic_a.height) +
+                         " vs " +
+                         std::to_string(pic_b.width) + "x" + std::to_string(pic_b.height));
+        return 1;
+    }
+
+    const u32 w = pic_a.width;
+    const u32 h = pic_a.height;
+    const usize pixel_count = static_cast<usize>(w) * static_cast<usize>(h);
+    std::vector<u8> diff_rgb;
+    if (!out_diff_path.empty()) {
+        diff_rgb.resize(pixel_count * 3u);
+    }
+
+    u64 diff_pixels = 0u;
+    u32 max_channel_diff = 0u;
+    double sum_abs = 0.0;
+    double sum_sq = 0.0;
+
+    for (usize i = 0u; i < pixel_count; ++i) {
+        const usize src = i * 4u;
+        const int dr = std::abs(static_cast<int>(pic_a.rgba[src + 0u]) - static_cast<int>(pic_b.rgba[src + 0u]));
+        const int dg = std::abs(static_cast<int>(pic_a.rgba[src + 1u]) - static_cast<int>(pic_b.rgba[src + 1u]));
+        const int db = std::abs(static_cast<int>(pic_a.rgba[src + 2u]) - static_cast<int>(pic_b.rgba[src + 2u]));
+        const u32 local_max = static_cast<u32>(std::max({dr, dg, db}));
+        if (local_max > 0u) {
+            ++diff_pixels;
+            if (local_max > max_channel_diff) {
+                max_channel_diff = local_max;
+            }
+        }
+        sum_abs += static_cast<double>(dr + dg + db);
+        sum_sq += static_cast<double>(dr * dr + dg * dg + db * db);
+
+        if (!out_diff_path.empty()) {
+            const usize dst = i * 3u;
+            if (local_max > 0u) {
+                const u32 intensity = std::min<u32>(255u, 110u + local_max);
+                diff_rgb[dst + 0u] = static_cast<u8>(intensity);
+                diff_rgb[dst + 1u] = 24u;
+                diff_rgb[dst + 2u] = 24u;
+            } else {
+                diff_rgb[dst + 0u] = static_cast<u8>(pic_a.rgba[src + 0u] / 4u);
+                diff_rgb[dst + 1u] = static_cast<u8>(std::min<u32>(255u, static_cast<u32>(pic_a.rgba[src + 1u]) / 4u + 44u));
+                diff_rgb[dst + 2u] = static_cast<u8>(pic_a.rgba[src + 2u] / 4u);
+            }
+        }
+    }
+
+    const double total_channels = static_cast<double>(pixel_count) * 3.0;
+    const double mae = sum_abs / total_channels;
+    const double mse = sum_sq / total_channels;
+    const double psnr_db = (mse <= 0.0) ? 99.99 : (10.0 * std::log10((255.0 * 255.0) / mse));
+
+    if (!out_diff_path.empty()) {
+        if (!geai::observer::write_png(out_diff_path.c_str(), diff_rgb.data(), w, h)) {
+            print_json_error("Failed to write diff PNG: " + out_diff_path);
+            return 1;
+        }
+    }
+
+    const bool ok = (mae <= threshold);
+    char mae_buf[32];
+    std::snprintf(mae_buf, sizeof(mae_buf), "%.4f", mae);
+
+    std::cout << "{\"ok\":" << (ok ? "true" : "false")
+              << ",\"width\":" << w
+              << ",\"height\":" << h
+              << ",\"diff_pixels\":" << diff_pixels
+              << ",\"max_channel_diff\":" << max_channel_diff
+              << ",\"mae\":" << mae_buf
+              << ",\"psnr_db\":" << format_double(psnr_db)
+              << ",\"threshold\":" << format_double(threshold);
+    if (!out_diff_path.empty()) {
+        std::cout << ",\"out\":\"" << json_escape(out_diff_path) << "\"";
+    }
+    std::cout << "}\n";
+    return ok ? 0 : 1;
+}
+
+// ============================================================================
+// Command 6: inspect-dll (ABI v4 Module Metadata & Conflict Inspector)
+// ============================================================================
+
+void write_csv_json_array(std::ostream& os, const char* csv) {
+    os << '[';
+    if (csv && csv[0] != '\0') {
+        std::string_view view(csv);
+        bool first = true;
+        usize pos = 0u;
+        while (pos < view.size()) {
+            const usize comma = view.find(',', pos);
+            const usize end = (comma == std::string_view::npos) ? view.size() : comma;
+            std::string_view token = view.substr(pos, end - pos);
+            while (!token.empty() && (token.front() == ' ' || token.front() == '\t')) {
+                token.remove_prefix(1u);
+            }
+            while (!token.empty() && (token.back() == ' ' || token.back() == '\t')) {
+                token.remove_suffix(1u);
+            }
+            if (!token.empty()) {
+                if (!first) os << ',';
+                os << '"' << json_escape(token) << '"';
+                first = false;
+            }
+            if (comma == std::string_view::npos) {
+                break;
+            }
+            pos = comma + 1u;
+        }
+    }
+    os << ']';
+}
+
+int cmd_inspect_dll(int argc, char** argv) {
+    if (argc < 3) {
+        print_json_error("Missing required argument: <dll_path>");
+        return 1;
+    }
+
+    const std::string dll_path = argv[2];
+    geai::module::ModuleHost host;
+    std::string err;
+    if (!host.load(dll_path, err)) {
+        print_json_error(err);
+        return 1;
+    }
+
+    const GeaiModuleExports* exp = host.exports();
+    const auto& manifests = host.manifests();
+    const geai::conflict::ConflictReport report = geai::conflict::analyze_manifests(
+        manifests.empty() ? nullptr : manifests.data(),
+        static_cast<u32>(manifests.size()));
+
+    std::cout << "{\"ok\":" << (report.ok ? "true" : "false")
+              << ",\"dll\":\"" << json_escape(dll_path) << "\""
+              << ",\"api_version\":" << (exp ? exp->api_version : 0u)
+              << ",\"module_name\":\"" << json_escape((exp && exp->module_name) ? exp->module_name : "") << "\""
+              << ",\"system_count\":" << (exp ? exp->system_count : 0u)
+              << ",\"manifests\":[";
+    for (usize i = 0u; i < manifests.size(); ++i) {
+        const auto& m = manifests[i];
+        if (i > 0u) std::cout << ',';
+        std::cout << "{\"name\":\"" << json_escape(m.name ? m.name : "") << "\""
+                  << ",\"owner_agent\":\"" << json_escape(m.owner_agent ? m.owner_agent : "") << "\""
+                  << ",\"phase\":\"" << geai::conflict::phase_name(m.phase) << "\""
+                  << ",\"reads_mask\":\"" << format_hex_u64(m.reads_mask) << "\""
+                  << ",\"writes_mask\":\"" << format_hex_u64(m.writes_mask) << "\""
+                  << ",\"after\":";
+        write_csv_json_array(std::cout, m.after_systems);
+        std::cout << ",\"events_published\":";
+        write_csv_json_array(std::cout, m.events_published);
+        std::cout << ",\"events_subscribed\":";
+        write_csv_json_array(std::cout, m.events_subscribed);
+        std::cout << ",\"owned_files\":";
+        write_csv_json_array(std::cout, m.owned_files);
+        std::cout << '}';
+    }
+    std::cout << "],\"conflicts\":" << report.to_json() << "}\n";
+
+    host.unload(nullptr);
+    return report.ok ? 0 : 1;
+}
+
+// ============================================================================
+// Command 7: benchmark (Headless Simulation Throughput & Memory Gate)
+// ============================================================================
+
+int cmd_benchmark(int argc, char** argv) {
+    std::vector<std::string> dll_paths;
+    u32 ticks = 3600u;
+
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--ticks" && i + 1 < argc) {
+            if (!parse_u32_arg(argv[++i], ticks) || ticks == 0u) {
+                print_json_error("Invalid --ticks value (must be >= 1)");
+                return 1;
+            }
+        } else if (arg.size() >= 2 && arg[0] == '-' && arg[1] == '-') {
+            print_json_error("Unknown or incomplete argument: " + std::string(arg));
+            return 1;
+        } else {
+            dll_paths.emplace_back(arg);
+        }
+    }
+
+    if (dll_paths.empty()) {
+        print_json_error("Missing required argument: <dll_path>");
+        return 1;
+    }
+
+    geai::module::MultiModuleOrchestrator orchestrator;
+    std::string err;
+    for (const auto& path : dll_paths) {
+        if (!orchestrator.load_module(path, kModulePersistentBytes, err)) {
+            orchestrator.unload_all(nullptr);
+            print_json_error(err);
+            return 1;
+        }
+    }
+
+    if (!orchestrator.finalize_schedule(err)) {
+        orchestrator.unload_all(nullptr);
+        print_json_error(err);
+        return 1;
+    }
+
+    FrameCaptureBuffer capture;
+    GeaiHostContext ctx{};
+    init_host_context(ctx, capture);
+
+    const int init_rc = orchestrator.init_all(ctx);
+    if (init_rc != 0) {
+        orchestrator.unload_all(&ctx);
+        print_json_error("Module init_all returned non-zero status: " + std::to_string(init_rc));
+        return 1;
+    }
+
+    std::vector<double> tick_times_us;
+    tick_times_us.reserve(ticks);
+
+    const auto wall_start = std::chrono::steady_clock::now();
+    for (u32 t = 0u; t < ticks; ++t) {
+        ctx.prev_buttons = ctx.buttons;
+        ctx.buttons = 0u;
+        ctx.tick = t;
+        ctx.dt = 1.0f / 60.0f;
+        capture.clear_frame();
+
+        const auto t0 = std::chrono::steady_clock::now();
+        const int rc = orchestrator.tick_all(ctx);
+        const auto t1 = std::chrono::steady_clock::now();
+        tick_times_us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+
+        if (rc != 0) {
+            orchestrator.unload_all(&ctx);
+            print_json_error("Module tick_all returned non-zero status: " + std::to_string(rc));
+            return 1;
+        }
+    }
+    const auto wall_end = std::chrono::steady_clock::now();
+    const double total_ms = std::chrono::duration<double, std::milli>(wall_end - wall_start).count();
+    const double ticks_per_sec = (total_ms > 1e-6) ? (static_cast<double>(ticks) * 1000.0 / total_ms) : 0.0;
+    const ProfileStats prof = compute_profile_stats(tick_times_us);
+    const u64 state_hash = orchestrator.combined_state_hash(ctx);
+    const std::string mem_json = geai::memory::MemoryTracker::instance().export_memory_stats_json();
+
+    orchestrator.unload_all(&ctx);
+
+    std::cout << "{\"ok\":true"
+              << ",\"command\":\"benchmark\""
+              << ",\"ticks\":" << ticks
+              << ",\"total_ms\":" << format_double(total_ms)
+              << ",\"avg_us\":" << format_double(prof.avg_us)
+              << ",\"p99_us\":" << format_double(prof.p99_us)
+              << ",\"ticks_per_sec\":" << format_double(ticks_per_sec)
+              << ",\"anomalies\":" << capture.anomalies
+              << ",\"state_hash\":\"" << format_hex_u64(state_hash) << "\""
+              << ",\"memory_stats\":" << mem_json
+              << "}\n";
+    return 0;
+}
+
+// ============================================================================
+// Command 8: scaffold
 // ============================================================================
 
 int cmd_scaffold(int argc, char** argv) {
     if (argc < 4) {
-        print_json_error("Usage: scaffold <game_dir> <system_name> --phase <phase> --owner <agent>");
+        print_json_error("Usage: scaffold <game_dir> <system_name> --phase <phase> --owner <agent> [--3d] [--with-shader]");
         return 1;
     }
 
@@ -1488,6 +2507,8 @@ int cmd_scaffold(int argc, char** argv) {
     const std::string system_name = argv[3];
     std::string phase_str = "simulation";
     std::string owner = "agent-" + system_name;
+    bool mode_3d = false;
+    bool with_shader = false;
 
     for (int i = 4; i < argc; ++i) {
         const std::string_view arg = argv[i];
@@ -1495,6 +2516,10 @@ int cmd_scaffold(int argc, char** argv) {
             phase_str = argv[++i];
         } else if (arg == "--owner" && i + 1 < argc) {
             owner = argv[++i];
+        } else if (arg == "--3d") {
+            mode_3d = true;
+        } else if (arg == "--with-shader") {
+            with_shader = true;
         } else {
             print_json_error("Unknown or incomplete argument: " + std::string(arg));
             return 1;
@@ -1516,8 +2541,10 @@ int cmd_scaffold(int argc, char** argv) {
     const fs::path base_dir(game_dir);
     const fs::path systems_dir = base_dir / "systems";
     const fs::path manifests_dir = base_dir / "manifests";
+    const fs::path shaders_dir = base_dir / "shaders";
     const fs::path cpp_path = systems_dir / (system_name + ".cpp");
     const fs::path manifest_path = manifests_dir / (system_name + ".manifest.json");
+    const fs::path shader_path = shaders_dir / (system_name + ".hlsl");
 
     std::error_code ec;
     if (fs::exists(cpp_path, ec)) {
@@ -1526,6 +2553,10 @@ int cmd_scaffold(int argc, char** argv) {
     }
     if (fs::exists(manifest_path, ec)) {
         print_json_error("Manifest file already exists (refusing to overwrite): " + manifest_path.string());
+        return 1;
+    }
+    if (with_shader && fs::exists(shader_path, ec)) {
+        print_json_error("Shader file already exists (refusing to overwrite): " + shader_path.string());
         return 1;
     }
 
@@ -1539,8 +2570,17 @@ int cmd_scaffold(int argc, char** argv) {
         print_json_error("Failed to create manifests directory: " + ec.message());
         return 1;
     }
+    if (with_shader) {
+        fs::create_directories(shaders_dir, ec);
+        if (ec) {
+            print_json_error("Failed to create shaders directory: " + ec.message());
+            return 1;
+        }
+    }
 
     const std::string owned_rel = normalize_slashes(cpp_path.string());
+    const std::string shader_rel = normalize_slashes(shader_path.string());
+    const std::string owned_csv = with_shader ? (owned_rel + "," + shader_rel) : owned_rel;
 
     std::string phase_enum_name = "GEAI_PHASE_SIMULATION";
     switch (phase) {
@@ -1556,12 +2596,14 @@ int cmd_scaffold(int argc, char** argv) {
     std::ostringstream cpp;
     cpp << "#include \"geai/module_api.h\"\n"
         << "\n"
+        << "#include <cmath>\n"
         << "#include <cstdint>\n"
         << "\n"
         << "namespace {\n"
         << "\n"
         << "struct SystemState {\n"
         << "    uint64_t ticks = 0u;\n"
+        << "    float angle = 0.0f;\n"
         << "};\n"
         << "\n"
         << "SystemState* get_state(GeaiHostContext* ctx) noexcept {\n"
@@ -1577,7 +2619,31 @@ int cmd_scaffold(int argc, char** argv) {
         << "        return -1;\n"
         << "    }\n"
         << "    ++state->ticks;\n"
-        << "    return 0;\n"
+        << "    state->angle += ctx->dt;\n";
+    if (mode_3d) {
+        cpp << "    if (ctx->set_camera_3d) {\n"
+            << "        const GeaiCamera3D cam{0.0f, 3.5f, -7.0f, 0.0f, 0.5f, 0.0f, 0.0f, 1.0f, 0.0f, 55.0f, 0.1f, 120.0f};\n"
+            << "        ctx->set_camera_3d(ctx->render_user, &cam);\n"
+            << "    }\n"
+            << "    if (ctx->emit_light_3d) {\n"
+            << "        const GeaiPointLight3D light{2.5f, 3.5f, -2.5f, 12.0f, 0.3f, 0.9f, 1.0f, 2.8f};\n"
+            << "        ctx->emit_light_3d(ctx->render_user, &light);\n"
+            << "    }\n"
+            << "    if (ctx->emit_mesh_3d) {\n"
+            << "        const float c = std::cos(state->angle);\n"
+            << "        const float s = std::sin(state->angle);\n"
+            << "        GeaiMesh3DInstance inst{};\n"
+            << "        inst.mesh_id = GEAI_MESH_CUBE;\n"
+            << "        inst.model_mat4[0] = c;  inst.model_mat4[2] = s;\n"
+            << "        inst.model_mat4[5] = 1.0f;\n"
+            << "        inst.model_mat4[8] = -s; inst.model_mat4[10] = c;\n"
+            << "        inst.model_mat4[13] = 0.5f;\n"
+            << "        inst.model_mat4[15] = 1.0f;\n"
+            << "        inst.r = 0.25f; inst.g = 0.85f; inst.b = 0.95f; inst.a = 1.0f;\n"
+            << "        ctx->emit_mesh_3d(ctx->render_user, &inst);\n"
+            << "    }\n";
+    }
+    cpp << "    return 0;\n"
         << "}\n"
         << "\n"
         << "int mod_init(GeaiHostContext* ctx) {\n"
@@ -1610,8 +2676,10 @@ int cmd_scaffold(int argc, char** argv) {
         << "    GEAI_COMP_TRANSFORM,\n"
         << "    GEAI_COMP_NONE,\n"
         << "    nullptr,\n"
-        << "    \"" << owned_rel << "\",\n"
-        << "    &sys_tick\n"
+        << "    \"" << owned_csv << "\",\n"
+        << "    &sys_tick,\n"
+        << "    nullptr,\n"
+        << "    nullptr\n"
         << "};\n"
         << "\n"
         << "const GeaiSystemManifest* get_manifest(uint32_t index) {\n"
@@ -1644,7 +2712,11 @@ int cmd_scaffold(int argc, char** argv) {
              << "  \"reads\": [\"transform\"],\n"
              << "  \"writes\": [],\n"
              << "  \"after\": [],\n"
-             << "  \"owned_files\": [\"" << json_escape(owned_rel) << "\"]\n"
+             << "  \"owned_files\": [\"" << json_escape(owned_rel) << "\"";
+    if (with_shader) {
+        manifest << ", \"" << json_escape(shader_rel) << "\"";
+    }
+    manifest << "]\n"
              << "}\n";
 
     std::string io_err;
@@ -1659,14 +2731,50 @@ int cmd_scaffold(int argc, char** argv) {
         return 1;
     }
 
+    if (with_shader) {
+        std::ostringstream hlsl;
+        hlsl << "// " << system_name << " HDR Post-Process Pixel Shader (ps_5_0)\n"
+             << "cbuffer PostCB : register(b0)\n"
+             << "{\n"
+             << "    float4 params0; // x = time_sec, y = exposure, z = bloom_intensity, w = vignette\n"
+             << "    float4 params1; // x = inv_width, y = inv_height, z = bloom_threshold, w = enable_bloom\n"
+             << "};\n"
+             << "Texture2D g_scene_tex : register(t0);\n"
+             << "Texture2D g_bloom_tex : register(t1);\n"
+             << "SamplerState g_linear_clamp : register(s0);\n"
+             << "struct PSIn { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };\n"
+             << "float4 main(PSIn input) : SV_TARGET\n"
+             << "{\n"
+             << "    float3 hdr = g_scene_tex.Sample(g_linear_clamp, input.uv).rgb;\n"
+             << "    float3 bloom = g_bloom_tex.Sample(g_linear_clamp, input.uv).rgb;\n"
+             << "    float3 color = (hdr + bloom * params0.z * params1.w) * max(params0.y, 0.001f);\n"
+             << "    float2 d = input.uv - float2(0.5f, 0.5f);\n"
+             << "    color *= saturate(1.0f - dot(d, d) * params0.w * 2.0f);\n"
+             << "    color = color / (1.0f + max(color, 0.0f));\n"
+             << "    color = pow(max(color, 0.0f), float3(1.0f / 2.2f, 1.0f / 2.2f, 1.0f / 2.2f));\n"
+             << "    return float4(saturate(color), 1.0f);\n"
+             << "}\n";
+        if (!write_text_file_exclusive(shader_path, hlsl.str(), io_err)) {
+            std::error_code rm_ec;
+            fs::remove(cpp_path, rm_ec);
+            fs::remove(manifest_path, rm_ec);
+            print_json_error(io_err);
+            return 1;
+        }
+    }
+
     std::cout << "{\"ok\":true"
               << ",\"command\":\"scaffold\""
               << ",\"system\":\"" << json_escape(system_name) << "\""
               << ",\"phase\":\"" << canonical_phase << "\""
               << ",\"owner\":\"" << json_escape(owner) << "\""
+              << ",\"mode_3d\":" << (mode_3d ? "true" : "false")
               << ",\"source\":\"" << json_escape(owned_rel) << "\""
-              << ",\"manifest\":\"" << json_escape(normalize_slashes(manifest_path.string())) << "\""
-              << "}\n";
+              << ",\"manifest\":\"" << json_escape(normalize_slashes(manifest_path.string())) << "\"";
+    if (with_shader) {
+        std::cout << ",\"shader\":\"" << json_escape(shader_rel) << "\"";
+    }
+    std::cout << "}\n";
     return 0;
 }
 
@@ -1694,6 +2802,15 @@ int main(int argc, char** argv) {
     }
     if (cmd == "check-shader") {
         return cmd_check_shader(argc, argv);
+    }
+    if (cmd == "diff-png") {
+        return cmd_diff_png(argc, argv);
+    }
+    if (cmd == "inspect-dll") {
+        return cmd_inspect_dll(argc, argv);
+    }
+    if (cmd == "benchmark") {
+        return cmd_benchmark(argc, argv);
     }
     if (cmd == "scaffold") {
         return cmd_scaffold(argc, argv);

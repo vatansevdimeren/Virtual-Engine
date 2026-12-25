@@ -44,11 +44,31 @@ int nc_tick_lighting(GeaiHostContext* ctx) {
         ++lights_emitted;
     }
 
-    // Priority 3: Necromancer Boss pulsing magenta aura (always kept)
+    // Priority 3: Necromancer Boss pulsing magenta/crimson aura (always kept)
     if (lights_emitted < kMaxGpuLights) {
-        const float boss_pulse = 0.9f + 0.15f * std::sin(s->elapsed * 4.5f);
-        emit_light(ctx, s->boss_x, s->boss_y, 9.2f * boss_pulse, 1.95f * boss_pulse, 0.96f, 0.16f, 0.82f);
+        const bool enraged = (s->boss_phase >= 3u);
+        const float boss_pulse = 0.9f + (enraged ? 0.22f : 0.15f) * std::sin(s->elapsed * (enraged ? 7.5f : 4.5f));
+        emit_light(ctx, s->boss_x, s->boss_y,
+                   (enraged ? 11.2f : 9.2f) * boss_pulse,
+                   (enraged ? 2.35f : 1.95f) * boss_pulse,
+                   1.0f, enraged ? 0.12f : 0.16f, enraged ? 0.45f : 0.82f);
         ++lights_emitted;
+    }
+
+    // Priority 3b: Boss Phase 3 Crimson Arcane Beam dynamic lights
+    if ((s->boss_beam_active > 0.0f || s->boss_beam_telegraph > 0.0f) && lights_emitted < kMaxGpuLights) {
+        const float bdx = std::cos(s->boss_beam_angle);
+        const float bdy = std::sin(s->boss_beam_angle);
+        const float beam_len = compute_beam_length(s->boss_x, s->boss_y, bdx, bdy, 32.0f);
+        const bool firing = (s->boss_beam_active > 0.0f);
+        const float beam_rad = firing ? 6.8f : 3.6f;
+        const float beam_int = firing ? 2.15f : 0.85f;
+        for (uint32_t bi = 1u; bi <= 4u && lights_emitted < kMaxGpuLights; ++bi) {
+            const float dist = beam_len * (static_cast<float>(bi) / 4.0f);
+            emit_light(ctx, s->boss_x + bdx * dist, s->boss_y + bdy * dist,
+                       beam_rad, beam_int, 1.0f, 0.14f, 0.36f);
+            ++lights_emitted;
+        }
     }
 
     // Priority 4: Active cyan plasma bolts (up to 24 newest/active)

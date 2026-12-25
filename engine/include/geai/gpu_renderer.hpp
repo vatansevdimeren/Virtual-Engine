@@ -15,15 +15,33 @@ namespace geai::gpu {
 
 inline constexpr u32 kMaxPointLights = 64u;
 inline constexpr u32 kMaxPointLights3D = 8u;
+inline constexpr u32 kMaxOccluders2D = 32u;
 
 // ============================================================================
 // Data Types
 // ============================================================================
 
+enum class BlendMode : u8 {
+    Alpha = 0,
+    Additive = 1,
+};
+
 struct Vec3 {
     f32 x = 0.0f;
     f32 y = 0.0f;
     f32 z = 0.0f;
+};
+
+struct Mat4 {
+    f32 m[16]{};
+
+    static Mat4 identity() noexcept;
+    static Mat4 translation(f32 x, f32 y, f32 z) noexcept;
+    static Mat4 scale(f32 x, f32 y, f32 z) noexcept;
+    static Mat4 rotation_x(f32 rad) noexcept;
+    static Mat4 rotation_y(f32 rad) noexcept;
+    static Mat4 rotation_z(f32 rad) noexcept;
+    static Mat4 multiply(const Mat4& a, const Mat4& b) noexcept;
 };
 
 struct Quad2D {
@@ -42,6 +60,14 @@ struct Quad2D {
     f32 v0 = 0.0f;
     f32 u1 = 1.0f;
     f32 v1 = 1.0f;
+    BlendMode blend = BlendMode::Alpha;
+};
+
+struct Occluder2D {
+    f32 min_x = 0.0f;
+    f32 min_y = 0.0f;
+    f32 max_x = 0.0f;
+    f32 max_y = 0.0f;
 };
 
 struct PointLight2D {
@@ -104,6 +130,17 @@ struct MeshVertex3D {
     f32 g = 1.0f;
     f32 b = 1.0f;
     f32 a = 1.0f;
+    f32 u = 0.0f;
+    f32 v = 0.0f;
+};
+
+struct Fog3D {
+    bool enabled = false;
+    f32 start = 14.0f;
+    f32 end = 55.0f;
+    f32 r = 0.04f;
+    f32 g = 0.05f;
+    f32 b = 0.09f;
 };
 
 struct Camera2D {
@@ -135,6 +172,7 @@ struct GpuFrameStats {
     u32 lights_active = 0;
     u32 triangles_3d = 0;
     bool used_warp = false;
+    f32 gpu_frame_ms = 0.0f;
 };
 
 // ============================================================================
@@ -155,6 +193,24 @@ void build_plane_mesh(f32 width,
                       f32 b,
                       std::vector<MeshVertex3D>& out_v,
                       std::vector<u32>& out_i);
+
+void build_sphere_mesh(f32 radius,
+                       u32 rings,
+                       u32 sectors,
+                       f32 r,
+                       f32 g,
+                       f32 b,
+                       std::vector<MeshVertex3D>& out_v,
+                       std::vector<u32>& out_i);
+
+void build_cylinder_mesh(f32 radius,
+                         f32 height,
+                         u32 segments,
+                         f32 r,
+                         f32 g,
+                         f32 b,
+                         std::vector<MeshVertex3D>& out_v,
+                         std::vector<u32>& out_i);
 
 bool load_obj_mesh(const std::string& obj_text,
                    f32 r,
@@ -190,6 +246,9 @@ public:
     void set_post_process(const PostProcessConfig& cfg);
     const PostProcessConfig& post_process() const noexcept;
 
+    void set_fog_3d(const Fog3D& fog);
+    const Fog3D& fog_3d() const noexcept;
+
     bool compile_custom_2d_shader(const std::string& hlsl_source, std::string& out_compiler_error);
     void reset_default_2d_shader();
 
@@ -202,6 +261,7 @@ public:
                                      std::string& out_error);
 
     u32 create_texture_rgba8(u32 width, u32 height, const u8* rgba_pixels, bool pixel_art = true);
+    u32 create_texture_from_png_file(const std::string& path_utf8, bool pixel_art = true);
     void destroy_texture(u32 texture_id);
 
     void begin_frame(f32 clear_r = 0.03f, f32 clear_g = 0.04f, f32 clear_b = 0.07f);
@@ -213,7 +273,9 @@ public:
                        u32 light_count,
                        f32 ambient_intensity = 0.18f,
                        const DebugBox2D* debug_boxes = nullptr,
-                       u32 debug_count = 0);
+                       u32 debug_count = 0,
+                       const Occluder2D* occluders = nullptr,
+                       u32 occluder_count = 0);
 
     void draw_3d_mesh(const Camera3D& cam,
                       const MeshVertex3D* verts,
@@ -222,7 +284,25 @@ public:
                       u32 index_count,
                       Vec3 light_dir = {0.4f, 0.8f, -0.4f},
                       const PointLight3D* lights = nullptr,
-                      u32 light_count = 0);
+                      u32 light_count = 0,
+                      const Mat4* model_matrix = nullptr,
+                      u32 texture_id = 0u);
+
+    void draw_3d_debug_box(const Camera3D& cam,
+                           Vec3 min_p,
+                           Vec3 max_p,
+                           f32 r,
+                           f32 g,
+                           f32 b);
+
+    void draw_ui_rect_screen(f32 x_px,
+                             f32 y_px,
+                             f32 w_px,
+                             f32 h_px,
+                             f32 r,
+                             f32 g,
+                             f32 b,
+                             f32 a);
 
     void draw_text_screen(f32 x_px,
                           f32 y_px,

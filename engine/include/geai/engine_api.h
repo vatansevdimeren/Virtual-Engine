@@ -339,6 +339,12 @@ GEAI_API GeaiResult geai_blueprint_validate(const char* json,
                                             size_t buffer_size,
                                             size_t* out_written);
 
+// Full blueprint format reference ("geai.blueprint/1") as UTF-8 text.
+GEAI_API GeaiResult geai_blueprint_reference(char* out_buffer, size_t buffer_size, size_t* out_written);
+
+// A small valid example blueprint ("geai.blueprint/1") as UTF-8 JSON text.
+GEAI_API GeaiResult geai_blueprint_example(char* out_buffer, size_t buffer_size, size_t* out_written);
+
 // Loads a blueprint and starts its first level. On success *out_game is the new game, otherwise NULL.
 // Returns GEAI_ERR_INVALID_BLUEPRINT if the blueprint has errors. In both cases the diagnostics (as
 // above; a valid blueprint can have warnings) are written to diagnostics_buffer, which may be NULL
@@ -352,8 +358,22 @@ GEAI_API GeaiResult geai_game_create(const char* json,
                                      size_t* out_diagnostics_size);
 GEAI_API void geai_game_destroy(GeaiGame* game);
 
+// Compiles a new blueprint and hot-reloads it into a running game, preserving live state (lives,
+// variables by name, and in-place entities where possible). Returns GEAI_ERR_INVALID_BLUEPRINT if
+// the blueprint has errors, leaving the running game unchanged. Diagnostics follow the same buffer
+// rules as geai_game_create().
+GEAI_API GeaiResult geai_game_hot_reload(GeaiGame* game,
+                                         const char* json,
+                                         size_t json_size,
+                                         char* diagnostics_buffer,
+                                         size_t diagnostics_buffer_size,
+                                         size_t* out_diagnostics_size);
+
 // Starts again from the first level, exactly as after geai_game_create(). Snapshots stay valid.
 GEAI_API GeaiResult geai_game_restart(GeaiGame* game);
+
+// Loads a level by 0-based index (0 <= level_index < info.level_count), keeping lives and variables.
+GEAI_API GeaiResult geai_game_load_level(GeaiGame* game, uint32_t level_index);
 
 // Plays up to num_ticks ticks with the same input: buttons is a mask of GeaiButton, the pointer is in
 // world coordinates (pass 0, 0 if the game does not use it). Stops when the game is won or lost, and
@@ -370,6 +390,15 @@ GEAI_API GeaiResult geai_game_info(const GeaiGame* game, GeaiGameInfo* out_info)
 // Value of one of the blueprint's variables, or of lives, level, time, time_left (whole seconds) or
 // health. GEAI_ERR_NOT_FOUND if there is no such variable.
 GEAI_API GeaiResult geai_game_variable(const GeaiGame* game, const char* name, int32_t* out_value);
+
+// Sets one of the blueprint's declared variables (and its level-start value). GEAI_ERR_NOT_FOUND if
+// there is no such blueprint variable.
+GEAI_API GeaiResult geai_game_set_variable(GeaiGame* game, const char* name, int32_t value);
+
+// Mixes pending sound effects and music from the game into an internal 44.1 kHz stereo synthesizer
+// and renders frame_count interleaved stereo int16 PCM frames (frame_count * 2 samples) into
+// out_stereo_pcm. Does not allocate memory.
+GEAI_API GeaiResult geai_game_poll_audio_pcm(GeaiGame* game, int16_t* out_stereo_pcm, uint32_t frame_count);
 
 // Hash of everything that decides how the game goes on. 0 if game is NULL.
 GEAI_API uint64_t geai_game_state_hash(const GeaiGame* game);

@@ -1,5 +1,6 @@
 #include "c_api_error.hpp"
 
+#include "geai/audio.hpp"
 #include "geai/blueprint.hpp"
 #include "geai/game.hpp"
 #include "geai/game_view.hpp"
@@ -11,6 +12,7 @@
 #include <charconv>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <new>
 #include <string>
@@ -21,6 +23,7 @@
 struct GeaiGame {
     geai::game::GameRuntime runtime;
     geai::observer::SoftwareRenderer canvas;
+    geai::audio::Mixer mixer;
     geai::game::GameSnapshot snapshots[GEAI_MAX_SNAPSHOT_SLOTS];
     std::string playtest_report;
 };
@@ -77,6 +80,46 @@ bool is_frame_valid(u32 width, u32 height) noexcept {
 }
 
 constexpr std::string_view kInvalidFrame = "width and height must be 1 to 65535, with at most 2^28 pixels";
+
+void enqueue_audio_effects(GeaiGame& game) noexcept {
+    const game::GameRuntime& rt = game.runtime;
+    for (const game::Effect& effect : rt.effects()) {
+        if (effect.type != game::EffectType::Sound) {
+            continue;
+        }
+        f32 pan = 0.0f;
+        if (effect.has_place) {
+            const AABB view = rt.view();
+            const f32 width = std::max(view.max.x - view.min.x, 1.0f);
+            pan = std::clamp((effect.at.x - (view.min.x + view.max.x) * 0.5f) / width * 1.2f, -0.8f, 0.8f);
+        }
+        game.mixer.play(effect.index, effect.amount, pan);
+    }
+    game.mixer.set_music(rt.music());
+}
+
+void write_diagnostics_buffer(const game::Diagnostics& diagnostics,
+                              char* diagnostics_buffer,
+                              size_t diagnostics_buffer_size,
+                              size_t* out_diagnostics_size) {
+    const std::string text = diagnostics.to_json();
+    if (text.size() < diagnostics_buffer_size) {
+        std::memcpy(diagnostics_buffer, text.c_str(), text.size() + 1u);
+    }
+    if (out_diagnostics_size != nullptr) {
+        *out_diagnostics_size = text.size() + 1u;
+    }
+}
+
+GeaiResult fail_invalid_blueprint(const game::Diagnostics& diagnostics) {
+    const auto first = std::find_if(diagnostics.items.begin(), diagnostics.items.end(),
+                                    [](const auto& d) { return d.severity == game::Severity::Error; });
+    std::string detail;
+    if (first != diagnostics.items.end()) {
+        detail = first->path.empty() ? first->message : first->path + ": " + first->message;
+    }
+    return fail(GEAI_ERR_INVALID_BLUEPRINT, "the blueprint has errors", detail);
+}
 
 void fill_info(const game::GameRuntime& game, GeaiGameInfo& out) noexcept {
     out = GeaiGameInfo{};
@@ -363,6 +406,22 @@ GeaiResult geai_blueprint_validate(const char* json,
     });
 }
 
+GeaiResult geai_blueprint_reference(char* out_buffer, size_t buffer_size, size_t* out_written) {
+    if (!is_buffer_valid(out_buffer, buffer_size)) {
+        return invalid_arg(kInvalidBuffer);
+    }
+    return guarded([&]() -> GeaiResult {
+        return write_text(game::blueprint_reference(), out_buffer, buffer_size, out_written);
+    });
+}
+
+GeaiResult geai_blueprint_example(char* out_buffer, size_t buffer_size, size_t* out_written) {
+    if (!is_buffer_valid(out_buffer, buffer_size)) {
+        return invalid_arg(kInvalidBuffer);
+    }
+    return write_text(game::blueprint_example(), out_buffer, buffer_size, out_written);
+}
+
 GeaiResult geai_game_create(const char* json,
                             size_t json_size,
                             GeaiGame** out_game,
@@ -395,22 +454,12 @@ GeaiResult geai_game_create(const char* json,
             if (!game->runtime.init(blueprint)) {
                 throw std::bad_alloc();
             }
+            game->mixer.load(game->runtime.blueprint().sounds, game->runtime.blueprint().music);
+            enqueue_audio_effects(*game);
         }
-        const std::string text = diagnostics.to_json();
-        if (text.size() < diagnostics_buffer_size) {
-            std::memcpy(diagnostics_buffer, text.c_str(), text.size() + 1u);
-        }
-        if (out_diagnostics_size != nullptr) {
-            *out_diagnostics_size = text.size() + 1u;
-        }
+        write_diagnostics_buffer(diagnostics, diagnostics_buffer, diagnostics_buffer_size, out_diagnostics_size);
         if (!valid) {
-            const auto first = std::find_if(diagnostics.items.begin(), diagnostics.items.end(),
-                                            [](const auto& d) { return d.severity == game::Severity::Error; });
-            std::string detail;
-            if (first != diagnostics.items.end()) {
-                detail = first->path.empty() ? first->message : first->path + ": " + first->message;
-            }
-            return fail(GEAI_ERR_INVALID_BLUEPRINT, "the blueprint has errors", detail);
+            return fail_invalid_blueprint(diagnostics);
         }
         *out_game = game.release();
         return GEAI_OK;
@@ -421,11 +470,68 @@ void geai_game_destroy(GeaiGame* game) {
     delete game;
 }
 
+GeaiResult geai_game_hot_reload(GeaiGame* game,
+                                const char* json,
+                                size_t json_size,
+                                char* diagnostics_buffer,
+                                size_t diagnostics_buffer_size,
+                                size_t* out_diagnostics_size) {
+    if (game == nullptr) {
+        return null_game();
+    }
+    if (json == nullptr) {
+        return invalid_arg("json is NULL");
+    }
+    if (!is_buffer_valid(diagnostics_buffer, diagnostics_buffer_size)) {
+        return invalid_arg(kInvalidBuffer);
+    }
+    if (diagnostics_buffer != nullptr && diagnostics_buffer_size > 0u) {
+        diagnostics_buffer[0] = '\0';
+    }
+    if (out_diagnostics_size != nullptr) {
+        *out_diagnostics_size = 0u;
+    }
+    return guarded([&]() -> GeaiResult {
+        game::Blueprint blueprint;
+        game::Diagnostics diagnostics;
+        const bool valid = game::load_blueprint({json, json_size}, blueprint, diagnostics);
+        write_diagnostics_buffer(diagnostics, diagnostics_buffer, diagnostics_buffer_size, out_diagnostics_size);
+        if (!valid) {
+            return fail_invalid_blueprint(diagnostics);
+        }
+        if (!game->runtime.hot_reload(blueprint)) {
+            throw std::bad_alloc();
+        }
+        game->mixer.load(game->runtime.blueprint().sounds, game->runtime.blueprint().music);
+        enqueue_audio_effects(*game);
+        game->playtest_report.clear();
+        for (auto& snap : game->snapshots) {
+            snap.release();
+        }
+        return GEAI_OK;
+    });
+}
+
 GeaiResult geai_game_restart(GeaiGame* game) {
     if (game == nullptr) {
         return null_game();
     }
     game->runtime.restart();
+    game->mixer.stop_all();
+    enqueue_audio_effects(*game);
+    return GEAI_OK;
+}
+
+GeaiResult geai_game_load_level(GeaiGame* game, uint32_t level_index) {
+    if (game == nullptr) {
+        return null_game();
+    }
+    if (level_index >= game->runtime.blueprint().levels.size()) {
+        return invalid_arg("level_index is out of range");
+    }
+    game->runtime.load_level(level_index);
+    game->mixer.stop_all();
+    enqueue_audio_effects(*game);
     return GEAI_OK;
 }
 
@@ -450,6 +556,7 @@ GeaiResult geai_game_step(GeaiGame* game,
     input.mouse = {pointer_x, pointer_y};
     for (uint32_t i = 0; i < num_ticks && game->runtime.status() == game::Status::Playing; ++i) {
         (void)game->runtime.tick(input);
+        enqueue_audio_effects(*game);
     }
     if (out_info != nullptr) {
         fill_info(game->runtime, *out_info);
@@ -487,6 +594,39 @@ GeaiResult geai_game_variable(const GeaiGame* game, const char* name, int32_t* o
         return fail(GEAI_ERR_NOT_FOUND, "no such variable", key);
     }
     *out_value = value;
+    return GEAI_OK;
+}
+
+GeaiResult geai_game_set_variable(GeaiGame* game, const char* name, int32_t value) {
+    if (game == nullptr || name == nullptr) {
+        return invalid_arg("game or name is NULL");
+    }
+    const std::string_view key(name);
+    const auto& names = game->runtime.blueprint().var_names;
+    for (u32 v = 0; v < names.size(); ++v) {
+        if (names[v] == key) {
+            game->runtime.set_variable(v, value);
+            return GEAI_OK;
+        }
+    }
+    return fail(GEAI_ERR_NOT_FOUND, "no such variable", key);
+}
+
+GeaiResult geai_game_poll_audio_pcm(GeaiGame* game, int16_t* out_stereo_pcm, uint32_t frame_count) {
+    if (game == nullptr) {
+        return null_game();
+    }
+    if (frame_count == 0u) {
+        return GEAI_OK;
+    }
+    if (out_stereo_pcm == nullptr) {
+        return invalid_arg("out_stereo_pcm is NULL");
+    }
+    const size_t max_frames = (std::numeric_limits<size_t>::max)() / 2u;
+    if (static_cast<size_t>(frame_count) > max_frames) {
+        return invalid_arg("frame_count is too large");
+    }
+    game->mixer.render({out_stereo_pcm, static_cast<size_t>(frame_count) * 2u});
     return GEAI_OK;
 }
 
@@ -582,6 +722,8 @@ GeaiResult geai_game_snapshot_restore(GeaiGame* game, uint32_t slot) {
     if (slot >= GEAI_MAX_SNAPSHOT_SLOTS || !game->runtime.restore_snapshot(game->snapshots[slot])) {
         return fail(GEAI_ERR_INVALID_SLOT, "the snapshot slot does not exist or is empty", {});
     }
+    game->mixer.stop_all();
+    game->mixer.set_music(game->runtime.music());
     return GEAI_OK;
 }
 

@@ -200,6 +200,13 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/games/neon_crypt/neon_crypt_module.cpp")
     set_target_properties(neon_crypt PROPERTIES PREFIX "")
 endif()
 
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/games/cyber_arena/cyber_arena_module.cpp")
+    add_library(cyber_arena SHARED "${CMAKE_CURRENT_SOURCE_DIR}/games/cyber_arena/cyber_arena_module.cpp")
+    target_include_directories(cyber_arena PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/engine/include")
+    target_link_libraries(cyber_arena PRIVATE geai_build_options)
+    set_target_properties(cyber_arena PROPERTIES PREFIX "")
+endif()
+
 # ============================================================================
 # Studio: geai_studio (interview, build, play, live changes)
 # ============================================================================
@@ -276,6 +283,23 @@ if(GEAI_BUILD_TESTS)
     target_link_libraries(test_platform PRIVATE geai_platform)
     geai_add_test(test_module_v2 "tests/test_module_v2.cpp")
     target_link_libraries(test_module_v2 PRIVATE geai_module)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mod_a.cpp" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mod_b.cpp")
+        add_library(test_mod_a SHARED "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mod_a.cpp")
+        target_include_directories(test_mod_a PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/engine/include")
+        target_link_libraries(test_mod_a PRIVATE geai_build_options)
+        set_target_properties(test_mod_a PROPERTIES PREFIX "")
+
+        add_library(test_mod_b SHARED "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mod_b.cpp")
+        target_include_directories(test_mod_b PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/engine/include")
+        target_link_libraries(test_mod_b PRIVATE geai_build_options)
+        set_target_properties(test_mod_b PROPERTIES PREFIX "")
+
+        add_dependencies(test_module_v2 test_mod_a test_mod_b)
+        target_compile_definitions(test_module_v2 PRIVATE
+            GEAI_TEST_MOD_A_PATH="$<TARGET_FILE:test_mod_a>"
+            GEAI_TEST_MOD_B_PATH="$<TARGET_FILE:test_mod_b>"
+        )
+    endif()
     geai_add_test(test_gpu_renderer "tests/test_gpu_renderer.cpp")
     target_link_libraries(test_gpu_renderer PRIVATE geai_gpu)
 
@@ -290,7 +314,19 @@ if(GEAI_BUILD_TESTS)
         endif()
         if(TARGET neon_crypt)
             add_test(NAME agent_run_neon_crypt
-                COMMAND geai_agent module-run $<TARGET_FILE:neon_crypt> --ticks 180 --frames 4 --debug --shader "${CMAKE_CURRENT_SOURCE_DIR}/games/neon_crypt/shaders/neon_crypt.hlsl" --verify-determinism --profile --out agent_neon_crypt_strip.png)
+                COMMAND geai_agent module-run $<TARGET_FILE:neon_crypt> --ticks 180 --frames 4 --debug --shader "${CMAKE_CURRENT_SOURCE_DIR}/games/neon_crypt/shaders/neon_crypt.hlsl" --verify-determinism --verify-snapshot --profile --out agent_neon_crypt_strip.png)
+            add_test(NAME agent_inspect_neon_crypt
+                COMMAND geai_agent inspect-dll $<TARGET_FILE:neon_crypt>)
+            add_test(NAME agent_benchmark_neon_crypt
+                COMMAND geai_agent benchmark $<TARGET_FILE:neon_crypt> --ticks 600)
+            add_test(NAME agent_fuzz_neon_crypt
+                COMMAND geai_agent module-run $<TARGET_FILE:neon_crypt> --fuzz-ticks 300 --seed 42 --out agent_neon_crypt_fuzz.png)
+        endif()
+        if(TARGET cyber_arena)
+            add_test(NAME agent_verify_cyber_arena_conflicts
+                COMMAND geai_agent verify-conflicts "${CMAKE_CURRENT_SOURCE_DIR}/games/cyber_arena/manifests" --check-files --repo-root "${CMAKE_CURRENT_SOURCE_DIR}")
+            add_test(NAME agent_run_cyber_arena
+                COMMAND geai_agent module-run $<TARGET_FILE:cyber_arena> --ticks 180 --frames 4 --verify-determinism --verify-snapshot --profile --out agent_cyber_arena_strip.png)
         endif()
     endif()
 

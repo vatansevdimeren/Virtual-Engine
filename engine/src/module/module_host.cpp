@@ -456,12 +456,67 @@ MultiModuleOrchestrator::~MultiModuleOrchestrator() noexcept {
     unload_all(nullptr);
 }
 
+int MultiModuleOrchestrator::cb_publish_event(void* user, const GeaiEvent* ev) noexcept {
+    if (user == nullptr || ev == nullptr) {
+        return -1;
+    }
+    auto* self = static_cast<MultiModuleOrchestrator*>(user);
+    return self->publish_event(*ev);
+}
+
+uint32_t MultiModuleOrchestrator::cb_poll_events(void* user, const GeaiEvent** out_events) noexcept {
+    if (out_events != nullptr) {
+        *out_events = nullptr;
+    }
+    if (user == nullptr) {
+        return 0u;
+    }
+    const auto* self = static_cast<const MultiModuleOrchestrator*>(user);
+    const u32 count = static_cast<u32>(self->events_.size());
+    if (out_events != nullptr && count > 0u) {
+        *out_events = self->events_.data();
+    }
+    return count;
+}
+
+int MultiModuleOrchestrator::publish_event(const GeaiEvent& ev) noexcept {
+    if (events_.size() >= kMaxEventsPerTick) {
+        return -2;
+    }
+    events_.push_back(ev);
+    return 0;
+}
+
 GeaiHostContext MultiModuleOrchestrator::make_module_ctx(
+    const GeaiHostContext& base_ctx, const ModuleSlot& slot) noexcept {
+    GeaiHostContext mod_ctx = base_ctx;
+    mod_ctx.api_version = GEAI_MODULE_API_VERSION;
+    mod_ctx.persistent_state = slot.state_ptr;
+    mod_ctx.persistent_capacity = slot.state_capacity;
+    if (mod_ctx.publish_event == nullptr) {
+        mod_ctx.publish_event = &MultiModuleOrchestrator::cb_publish_event;
+    }
+    if (mod_ctx.poll_events == nullptr) {
+        mod_ctx.poll_events = &MultiModuleOrchestrator::cb_poll_events;
+    }
+    if (mod_ctx.event_user == nullptr) {
+        mod_ctx.event_user = this;
+    }
+    return mod_ctx;
+}
+
+GeaiHostContext MultiModuleOrchestrator::make_module_ctx_const(
     const GeaiHostContext& base_ctx, const ModuleSlot& slot) const noexcept {
     GeaiHostContext mod_ctx = base_ctx;
     mod_ctx.api_version = GEAI_MODULE_API_VERSION;
     mod_ctx.persistent_state = slot.state_ptr;
     mod_ctx.persistent_capacity = slot.state_capacity;
+    if (mod_ctx.poll_events == nullptr) {
+        mod_ctx.poll_events = &MultiModuleOrchestrator::cb_poll_events;
+    }
+    if (mod_ctx.event_user == nullptr) {
+        mod_ctx.event_user = const_cast<MultiModuleOrchestrator*>(this);
+    }
     return mod_ctx;
 }
 
@@ -487,6 +542,9 @@ bool MultiModuleOrchestrator::finalize_schedule(std::string& out_error) {
         usize module_index = 0;
         u32 system_index = 0;
         GeaiSystemPhase phase = GEAI_PHASE_SIMULATION;
+        u64 reads_mask = 0;
+        u64 writes_mask = 0;
+        std::vector<std::string> after;
         GeaiSystemTickFn tick_fn = nullptr;
     };
 
@@ -507,13 +565,17 @@ bool MultiModuleOrchestrator::finalize_schedule(std::string& out_error) {
             spec.writes_mask = m.writes_mask;
             spec.after = split_csv(m.after_systems);
             spec.owned_files = split_csv(m.owned_files);
+            spec.events_published = split_csv(m.events_published);
+            spec.events_subscribed = split_csv(m.events_subscribed);
 
             if (m.tick_fn != nullptr) {
                 slot.has_per_system_tick = true;
             }
 
             if (origins.find(spec.name) == origins.end()) {
-                origins.emplace(spec.name, SystemOrigin{m_idx, s_idx, m.phase, m.tick_fn});
+                origins.emplace(spec.name, SystemOrigin{
+                    m_idx, s_idx, m.phase, m.reads_mask, m.writes_mask, spec.after, m.tick_fn
+                });
             }
             all_specs.push_back(std::move(spec));
         }
@@ -543,6 +605,9 @@ bool MultiModuleOrchestrator::finalize_schedule(std::string& out_error) {
         entry.system_index = it->second.system_index;
         entry.name = name;
         entry.phase = it->second.phase;
+        entry.reads_mask = it->second.reads_mask;
+        entry.writes_mask = it->second.writes_mask;
+        entry.after = it->second.after;
         entry.tick_fn = it->second.tick_fn;
         schedule_.push_back(std::move(entry));
     }
@@ -551,6 +616,9 @@ bool MultiModuleOrchestrator::finalize_schedule(std::string& out_error) {
 }
 
 int MultiModuleOrchestrator::init_all(GeaiHostContext& base_ctx) {
+    events_.clear();
+    events_.reserve(kMaxEventsPerTick);
+
     usize total_bytes = 0;
     for (const auto& slot : modules_) {
         if (slot.persistent_bytes > 0) {
@@ -591,6 +659,8 @@ int MultiModuleOrchestrator::init_all(GeaiHostContext& base_ctx) {
 }
 
 int MultiModuleOrchestrator::tick_all(GeaiHostContext& base_ctx) {
+    events_.clear();
+
     if (schedule_.empty()) {
         // Fallback when no manifests exist: tick loaded modules in load order.
         for (auto& slot : modules_) {
@@ -675,7 +745,7 @@ u64 MultiModuleOrchestrator::combined_state_hash(const GeaiHostContext& base_ctx
         const GeaiModuleExports* exp = slot.host.exports();
         u64 mod_hash = 0ULL;
         if (exp != nullptr && exp->state_hash != nullptr) {
-            GeaiHostContext mod_ctx = make_module_ctx(base_ctx, slot);
+            GeaiHostContext mod_ctx = make_module_ctx_const(base_ctx, slot);
             mod_hash = exp->state_hash(&mod_ctx);
         }
         for (u32 b = 0; b < 8u; ++b) {
@@ -685,6 +755,112 @@ u64 MultiModuleOrchestrator::combined_state_hash(const GeaiHostContext& base_ctx
         }
     }
     return hash;
+}
+
+bool MultiModuleOrchestrator::save_all_snapshots(MultiModuleSnapshot& out) const {
+    out.modules.clear();
+    out.events.clear();
+    out.modules.reserve(modules_.size());
+
+    for (const auto& slot : modules_) {
+        if (slot.persistent_bytes > 0 && slot.state_ptr == nullptr) {
+            out.modules.clear();
+            return false;
+        }
+        MultiModuleSnapshot::ModuleState ms;
+        const GeaiModuleExports* exp = slot.host.exports();
+        ms.module_name = (exp != nullptr && exp->module_name != nullptr) ? exp->module_name : "";
+        ms.capacity = slot.state_capacity;
+        if (slot.state_capacity > 0 && slot.state_ptr != nullptr) {
+            ms.bytes.resize(slot.state_capacity);
+            std::memcpy(ms.bytes.data(), slot.state_ptr, slot.state_capacity);
+        }
+        out.modules.push_back(std::move(ms));
+    }
+
+    out.events = events_;
+    return true;
+}
+
+bool MultiModuleOrchestrator::restore_all_snapshots(const MultiModuleSnapshot& snap) {
+    if (snap.modules.size() != modules_.size()) {
+        return false;
+    }
+    if (snap.events.size() > kMaxEventsPerTick) {
+        return false;
+    }
+
+    for (usize i = 0; i < modules_.size(); ++i) {
+        const auto& slot = modules_[i];
+        const auto& ms = snap.modules[i];
+        if (ms.capacity != slot.state_capacity || ms.bytes.size() != slot.state_capacity) {
+            return false;
+        }
+        if (slot.state_capacity > 0 && slot.state_ptr == nullptr) {
+            return false;
+        }
+    }
+
+    for (usize i = 0; i < modules_.size(); ++i) {
+        auto& slot = modules_[i];
+        const auto& ms = snap.modules[i];
+        if (slot.state_capacity > 0 && slot.state_ptr != nullptr) {
+            std::memcpy(slot.state_ptr, ms.bytes.data(), slot.state_capacity);
+        }
+    }
+
+    events_ = snap.events;
+    return true;
+}
+
+std::vector<ParallelBatch> MultiModuleOrchestrator::compute_parallel_batches() const {
+    std::vector<ParallelBatch> batches;
+    if (schedule_.empty()) {
+        return batches;
+    }
+
+    for (usize idx = 0; idx < schedule_.size(); ++idx) {
+        const ScheduledSystem& cur = schedule_[idx];
+        bool can_join = false;
+
+        if (!batches.empty() && batches.back().phase == cur.phase) {
+            can_join = true;
+            for (usize prev_idx : batches.back().schedule_indices) {
+                const ScheduledSystem& prev = schedule_[prev_idx];
+
+                // Explicit dependency on a system in the same batch forbids parallel execution.
+                for (const auto& dep_name : cur.after) {
+                    if (dep_name == prev.name) {
+                        can_join = false;
+                        break;
+                    }
+                }
+                if (!can_join) {
+                    break;
+                }
+
+                // Any W-W, W-R, or R-W component overlap forbids parallel execution.
+                const bool ww = (cur.writes_mask & prev.writes_mask) != 0ULL;
+                const bool wr = (cur.writes_mask & prev.reads_mask) != 0ULL;
+                const bool rw = (cur.reads_mask & prev.writes_mask) != 0ULL;
+                if (ww || wr || rw) {
+                    can_join = false;
+                    break;
+                }
+            }
+        }
+
+        if (can_join) {
+            batches.back().schedule_indices.push_back(idx);
+        } else {
+            ParallelBatch batch;
+            batch.phase = cur.phase;
+            batch.schedule_indices.push_back(idx);
+            batches.push_back(std::move(batch));
+        }
+    }
+
+    return batches;
 }
 
 void MultiModuleOrchestrator::unload_all(GeaiHostContext* base_ctx) {
@@ -699,6 +875,7 @@ void MultiModuleOrchestrator::unload_all(GeaiHostContext* base_ctx) {
     }
     modules_.clear();
     schedule_.clear();
+    events_.clear();
     report_ = conflict::ConflictReport{};
     state_arena_.shutdown();
 }

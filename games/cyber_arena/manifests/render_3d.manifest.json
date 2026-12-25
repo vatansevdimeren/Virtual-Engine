@@ -1,0 +1,9 @@
+{
+  "name": "render_3d",
+  "owner_agent": "agent-render-3d",
+  "phase": "render",
+  "reads": ["transform", "velocity", "health", "ai", "particles", "light", "camera", "ui"],
+  "writes": ["camera", "light", "ui"],
+  "after": ["player_3d", "enemies_3d"],
+  "owned_files": ["games/cyber_arena/systems/render_3d.cpp"]
+}

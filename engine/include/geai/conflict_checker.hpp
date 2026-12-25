@@ -25,6 +25,8 @@ struct AgentSystemSpec {
     bool has_invalid_phase = false;
     std::string invalid_phase_detail;
     std::vector<std::string> invalid_components;
+    std::vector<std::string> events_published;
+    std::vector<std::string> events_subscribed;
 };
 
 enum class HazardKind : u8 {
@@ -53,10 +55,17 @@ struct Hazard {
     std::string detail;
 };
 
+struct EventEdge {
+    std::string event_name;
+    std::string publisher;
+    std::string subscriber;
+};
+
 struct ConflictReport {
     bool ok = true;
     std::vector<std::string> execution_order;
     std::vector<Hazard> hazards;
+    std::vector<EventEdge> event_edges;
 
     std::string to_json() const;
 };

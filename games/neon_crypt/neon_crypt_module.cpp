@@ -1,5 +1,5 @@
 // ============================================================================
-// Neon Crypt — Showcase Action-Roguelike Hot-Reloadable C++20 Module (ABI v3)
+// Neon Crypt — Showcase Action-Roguelike Hot-Reloadable C++20 Module (ABI v4)
 // ============================================================================
 // Rules:
 // - Pure C++20, zero third-party dependencies, zero mutable global state.
@@ -41,7 +41,9 @@ static const GeaiSystemManifest kSystemManifests[kSystemCount] = {
         GEAI_COMP_AI | GEAI_COMP_VELOCITY,
         nullptr,
         "games/neon_crypt/systems/ai_boss.cpp",
-        &nc_tick_ai_boss
+        &nc_tick_ai_boss,
+        nullptr,
+        nullptr
     },
     {
         "movement",
@@ -51,7 +53,9 @@ static const GeaiSystemManifest kSystemManifests[kSystemCount] = {
         GEAI_COMP_TRANSFORM | GEAI_COMP_VELOCITY,
         "ai_boss",
         "games/neon_crypt/systems/movement.cpp",
-        &nc_tick_movement
+        &nc_tick_movement,
+        nullptr,
+        nullptr
     },
     {
         "combat",
@@ -61,7 +65,9 @@ static const GeaiSystemManifest kSystemManifests[kSystemCount] = {
         GEAI_COMP_HEALTH | GEAI_COMP_AUDIO,
         "movement,ai_boss",
         "games/neon_crypt/systems/combat.cpp",
-        &nc_tick_combat
+        &nc_tick_combat,
+        "boss_hit",
+        nullptr
     },
     {
         "inventory",
@@ -71,7 +77,9 @@ static const GeaiSystemManifest kSystemManifests[kSystemCount] = {
         GEAI_COMP_INVENTORY,
         "movement,combat",
         "games/neon_crypt/systems/inventory.cpp",
-        &nc_tick_inventory
+        &nc_tick_inventory,
+        nullptr,
+        nullptr
     },
     {
         "particles",
@@ -81,7 +89,9 @@ static const GeaiSystemManifest kSystemManifests[kSystemCount] = {
         GEAI_COMP_PARTICLES,
         "movement,combat",
         "games/neon_crypt/systems/particles.cpp",
-        &nc_tick_particles
+        &nc_tick_particles,
+        nullptr,
+        "boss_hit"
     },
     {
         "lighting",
@@ -91,7 +101,9 @@ static const GeaiSystemManifest kSystemManifests[kSystemCount] = {
         GEAI_COMP_LIGHT,
         "movement,particles",
         "games/neon_crypt/systems/lighting.cpp,games/neon_crypt/shaders/neon_crypt.hlsl",
-        &nc_tick_lighting
+        &nc_tick_lighting,
+        nullptr,
+        nullptr
     },
     {
         "hud",
@@ -101,7 +113,9 @@ static const GeaiSystemManifest kSystemManifests[kSystemCount] = {
         GEAI_COMP_UI,
         "combat,inventory,ai_boss",
         "games/neon_crypt/systems/hud.cpp",
-        &nc_tick_hud
+        &nc_tick_hud,
+        nullptr,
+        "boss_hit"
     }
 };
 
@@ -135,7 +149,7 @@ static int mod_on_init(GeaiHostContext* ctx) {
         return -1;
     }
     init_fresh_state(s);
-    log_line(ctx, "neon_crypt: initialized v3 action-roguelike state");
+    log_line(ctx, "neon_crypt: initialized v4 action-roguelike state");
     return 0;
 }
 

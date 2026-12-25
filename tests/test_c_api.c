@@ -686,6 +686,145 @@ static void test_playtest(void) {
     geai_game_destroy(game);
 }
 
+static void test_blueprint_docs(void) {
+    size_t size = 0;
+    size_t written = 0;
+    uint32_t errors = 99;
+    char* ref = NULL;
+    char* ex = NULL;
+    GeaiGame* game = NULL;
+
+    CHECK(geai_blueprint_reference(NULL, 5, &size) == GEAI_ERR_INVALID_ARG);
+    CHECK(geai_blueprint_reference(NULL, 0, &size) == GEAI_ERR_BUFFER_TOO_SMALL && size > 64);
+    ref = (char*)malloc(size);
+    if (ref == NULL) {
+        exit(1);
+    }
+    CHECK(geai_blueprint_reference(ref, size - 1, NULL) == GEAI_ERR_BUFFER_TOO_SMALL);
+    CHECK(geai_blueprint_reference(ref, size, &written) == GEAI_OK);
+    CHECK(written == size - 1 && strlen(ref) == written);
+    CHECK(strstr(ref, "geai.blueprint/1") != NULL);
+    free(ref);
+
+    CHECK(geai_blueprint_example(NULL, 5, &size) == GEAI_ERR_INVALID_ARG);
+    CHECK(geai_blueprint_example(NULL, 0, &size) == GEAI_ERR_BUFFER_TOO_SMALL && size > 32);
+    ex = (char*)malloc(size);
+    if (ex == NULL) {
+        exit(1);
+    }
+    CHECK(geai_blueprint_example(ex, size, &written) == GEAI_OK);
+    CHECK(written == size - 1 && strlen(ex) == written);
+    CHECK(geai_blueprint_validate(ex, written, &errors, NULL, 0, NULL) == GEAI_ERR_BUFFER_TOO_SMALL && errors == 0);
+    CHECK(geai_game_create(ex, written, &game, NULL, 0, NULL) == GEAI_OK && game != NULL);
+    geai_game_destroy(game);
+    free(ex);
+}
+
+static void test_level_var_and_hot_reload(void) {
+    static const char* const kUpdated =
+        "{\"format\":\"geai.blueprint/1\",\"title\":\"C2\",\"seed\":5,"
+        "\"settings\":{\"view\":\"side\",\"gravity\":30,\"lives\":2,\"view_size\":[20,10]},"
+        "\"vars\":{\"score\":0,\"clicks\":7,\"bonus\":99},"
+        "\"prefabs\":{"
+        "\"hero\":{\"size\":[0.8,1.2],\"controller\":{\"type\":\"platformer\",\"speed\":9}},"
+        "\"ground\":{\"tag\":\"wall\",\"color\":\"#6496c8\"},"
+        "\"coin\":{\"size\":[0.5,0.5],\"body\":\"sensor\"},"
+        "\"lamp\":{\"body\":\"sensor\"},"
+        "\"ghost\":{\"body\":\"sensor\",\"visible\":false},"
+        "\"lift\":{\"tag\":\"hazard\",\"body\":\"sensor\","
+        "\"behaviors\":[{\"type\":\"path\",\"points\":[[0,3]],\"speed\":3}]},"
+        "\"drop\":{\"tag\":\"projectile\",\"size\":[0.2,0.2],\"body\":\"sensor\","
+        "\"behaviors\":[{\"type\":\"linear\",\"velocity\":[0,-9]}]},"
+        "\"flag\":{\"tag\":\"goal\",\"body\":\"sensor\"}},"
+        "\"levels\":["
+        "{\"name\":\"One\",\"message\":\"Score \\\"{score}\\\"\",\"bounds\":[0,0,20,10],\"entities\":["
+        "{\"prefab\":\"hero\",\"at\":[2,1.6]},{\"prefab\":\"ground\",\"at\":[10,0.5],\"size\":[20,1]},"
+        "{\"prefab\":\"coin\",\"at\":[6,1.5]},{\"prefab\":\"lamp\",\"at\":[10,8]},{\"prefab\":\"ghost\",\"at\":[17,8]},"
+        "{\"prefab\":\"lift\",\"at\":[14,5]}]},"
+        "{\"name\":\"Two\",\"bounds\":[0,0,20,10],\"entities\":["
+        "{\"prefab\":\"hero\",\"at\":[2,1.6]},{\"prefab\":\"ground\",\"at\":[10,0.5],\"size\":[20,1]},"
+        "{\"prefab\":\"flag\",\"at\":[8,1.5]}]}],"
+        "\"rules\":["
+        "{\"id\":\"coin\",\"when\":{\"event\":\"touch\",\"a\":\"hero\",\"b\":\"coin\"},"
+        "\"do\":[{\"action\":\"add_var\",\"var\":\"score\",\"value\":1},{\"action\":\"next_level\"}]},"
+        "{\"id\":\"flag\",\"when\":{\"event\":\"touch\",\"a\":\"hero\",\"b\":\"flag\"},\"do\":[{\"action\":\"win\"}]}]}";
+    static const char* const kBroken = "{\"format\":\"geai.blueprint/1\",\"titel\":\"bad\"}";
+    GeaiGame* game = load_game();
+    GeaiGameInfo before;
+    GeaiGameInfo after;
+    char diag[4096];
+    size_t diag_size = 0;
+    int32_t value = 0;
+    uint64_t hash = 0;
+
+    /* Variable mutation */
+    CHECK(geai_game_set_variable(NULL, "score", 10) == GEAI_ERR_INVALID_ARG);
+    CHECK(geai_game_set_variable(game, NULL, 10) == GEAI_ERR_INVALID_ARG);
+    CHECK(geai_game_set_variable(game, "nonexistent", 10) == GEAI_ERR_NOT_FOUND);
+    CHECK(geai_game_set_variable(game, "lives", 10) == GEAI_ERR_NOT_FOUND);
+    CHECK(geai_game_set_variable(game, "score", 42) == GEAI_OK);
+    CHECK(geai_game_variable(game, "score", &value) == GEAI_OK && value == 42);
+
+    /* Step slightly, then hot-reload with invalid JSON: state must not change */
+    CHECK(geai_game_step(game, 15, GEAI_BUTTON_RIGHT, 0.0f, 0.0f, &before) == GEAI_OK);
+    hash = geai_game_state_hash(game);
+    CHECK(geai_game_hot_reload(NULL, kUpdated, strlen(kUpdated), NULL, 0, NULL) == GEAI_ERR_INVALID_ARG);
+    CHECK(geai_game_hot_reload(game, NULL, 0, NULL, 0, NULL) == GEAI_ERR_INVALID_ARG);
+    CHECK(geai_game_hot_reload(game, kUpdated, strlen(kUpdated), NULL, 8, NULL) == GEAI_ERR_INVALID_ARG);
+    CHECK(geai_game_hot_reload(game, kBroken, strlen(kBroken), diag, sizeof(diag), &diag_size) ==
+          GEAI_ERR_INVALID_BLUEPRINT);
+    CHECK(strstr(diag, "\"ok\":false") != NULL && diag_size == strlen(diag) + 1);
+    CHECK(geai_game_state_hash(game) == hash);
+
+    /* Valid hot-reload preserves live state (tick, score, player_x) and adds new variable */
+    CHECK(geai_game_hot_reload(game, kUpdated, strlen(kUpdated), diag, sizeof(diag), &diag_size) == GEAI_OK);
+    CHECK(strstr(diag, "\"ok\":true") != NULL && diag_size == strlen(diag) + 1);
+    CHECK(geai_game_info(game, &after) == GEAI_OK);
+    CHECK(after.tick == before.tick && fabsf(after.player_x - before.player_x) < 0.001f);
+    CHECK(geai_game_variable(game, "score", &value) == GEAI_OK && value == 42);
+    CHECK(geai_game_variable(game, "bonus", &value) == GEAI_OK && value == 99);
+
+    /* Load level (0-based) preserves variables */
+    CHECK(geai_game_load_level(NULL, 0) == GEAI_ERR_INVALID_ARG);
+    CHECK(geai_game_load_level(game, 2) == GEAI_ERR_INVALID_ARG);
+    CHECK(geai_game_load_level(game, 1) == GEAI_OK);
+    CHECK(geai_game_info(game, &after) == GEAI_OK && after.level == 2 && after.level_tick == 0);
+    CHECK(geai_game_variable(game, "score", &value) == GEAI_OK && value == 42);
+    geai_game_destroy(game);
+}
+
+static void test_audio_pcm(void) {
+    static const char* const kAudioGame =
+        "{\"format\":\"geai.blueprint/1\",\"title\":\"Audio\",\"seed\":1,"
+        "\"settings\":{\"view\":\"side\",\"gravity\":0,\"view_size\":[20,10]},"
+        "\"prefabs\":{"
+        "\"hero\":{\"size\":[1,1],\"controller\":{\"type\":\"topdown\",\"speed\":5}}},"
+        "\"levels\":[{\"name\":\"Room\",\"bounds\":[0,0,20,10],\"entities\":["
+        "{\"prefab\":\"hero\",\"at\":[10,5]}]}],"
+        "\"rules\":[{\"id\":\"beep\",\"when\":{\"event\":\"timer\",\"every\":0.05},"
+        "\"do\":[{\"action\":\"sound\",\"sound\":\"coin\"}]}]}";
+    GeaiGame* game = NULL;
+    int16_t pcm[735 * 2];
+    int i;
+    int non_zero = 0;
+
+    CHECK(geai_game_create(kAudioGame, strlen(kAudioGame), &game, NULL, 0, NULL) == GEAI_OK && game != NULL);
+    CHECK(geai_game_poll_audio_pcm(NULL, pcm, 735) == GEAI_ERR_INVALID_ARG);
+    CHECK(geai_game_poll_audio_pcm(game, NULL, 0) == GEAI_OK);
+    CHECK(geai_game_poll_audio_pcm(game, NULL, 16) == GEAI_ERR_INVALID_ARG);
+
+    CHECK(geai_game_step(game, 5, 0, 0.0f, 0.0f, NULL) == GEAI_OK);
+    memset(pcm, 0, sizeof(pcm));
+    CHECK(geai_game_poll_audio_pcm(game, pcm, 735) == GEAI_OK);
+    for (i = 0; i < 735 * 2; ++i) {
+        if (pcm[i] != 0) {
+            ++non_zero;
+        }
+    }
+    CHECK(non_zero > 100);
+    geai_game_destroy(game);
+}
+
 /* Counts the heap allocations of the whole process, the library included. Only debug builds can. */
 static long g_allocations = 0;
 
@@ -780,6 +919,9 @@ int main(void) {
     test_render_and_pointer();
     test_game_snapshots();
     test_playtest();
+    test_blueprint_docs();
+    test_level_var_and_hot_reload();
+    test_audio_pcm();
     test_agent_loop();
     if (g_failures == 0) {
         printf("[PASS] test_c_api: all checks passed\n");

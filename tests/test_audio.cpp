@@ -889,6 +889,95 @@ void test_cost() {
 #endif
 }
 
+void test_stereo_pan_and_play_panned() {
+    const auto m = mixer({tone(Wave::Sine, "A4:10", 1.0f)});
+    m->play_panned(0u, 1.0f, -1.0f);
+    const Audio left = render(*m, 8000u);
+    CHECK(left.rms(0u, 8000u, 0u) > 0.2);
+    CHECK(left.rms(0u, 8000u, 1u) < 0.0001);
+
+    m->stop_all();
+    (void)render(*m, 2048u);
+    m->play_panned(0u, 1.0f, 1.0f);
+    const Audio right = render(*m, 8000u);
+    CHECK(right.rms(0u, 8000u, 1u) > 0.2);
+    CHECK(right.rms(0u, 8000u, 0u) < 0.0001);
+
+    m->stop_all();
+    (void)render(*m, 2048u);
+    m->play_panned(0u, 1.0f, 0.0f);
+    const Audio center = render(*m, 8000u);
+    CHECK(center.rms(0u, 8000u, 0u) > 0.1);
+    CHECK(center.rms(0u, 8000u, 0u) == center.rms(0u, 8000u, 1u));
+}
+
+void test_spatial_2d() {
+    const SpatialParams at_origin = compute_spatial_2d(10.0f, 5.0f, 10.0f, 5.0f, 24.0f, 0.9f);
+    CHECK(close(at_origin.gain, 0.9, 1.0e-5) && close(at_origin.pan, 0.0, 1.0e-5));
+
+    const SpatialParams near_r = compute_spatial_2d(0.0f, 0.0f, 4.0f, 0.0f, 24.0f, 1.0f);
+    const SpatialParams mid_r = compute_spatial_2d(0.0f, 0.0f, 12.0f, 0.0f, 24.0f, 1.0f);
+    const SpatialParams far_r = compute_spatial_2d(0.0f, 0.0f, 24.0f, 0.0f, 24.0f, 1.0f);
+    const SpatialParams beyond = compute_spatial_2d(0.0f, 0.0f, 40.0f, 0.0f, 24.0f, 1.0f);
+    CHECK(near_r.gain > mid_r.gain && mid_r.gain > far_r.gain);
+    CHECK(far_r.gain == 0.0f && beyond.gain == 0.0f);
+    CHECK(close(near_r.pan, 1.0, 1.0e-5) && close(mid_r.pan, 1.0, 1.0e-5));
+
+    const SpatialParams left = compute_spatial_2d(0.0f, 0.0f, -6.0f, 0.0f, 24.0f, 1.0f);
+    const SpatialParams ahead = compute_spatial_2d(0.0f, 0.0f, 0.0f, 8.0f, 24.0f, 1.0f);
+    const SpatialParams diag = compute_spatial_2d(0.0f, 0.0f, 3.0f, 4.0f, 20.0f, 1.0f);
+    CHECK(close(left.pan, -1.0, 1.0e-5));
+    CHECK(close(ahead.pan, 0.0, 1.0e-5));
+    CHECK(close(diag.pan, 0.6, 1.0e-5));
+    CHECK(close(diag.gain, 0.75 * 0.75, 1.0e-5));
+
+    const SpatialParams bad_dist = compute_spatial_2d(0.0f, 0.0f, 1.0f, 0.0f, -5.0f, 1.0f);
+    const SpatialParams bad_nan = compute_spatial_2d(kNan, 0.0f, 1.0f, 0.0f, 24.0f, 1.0f);
+    CHECK(bad_dist.gain == 0.0f && bad_dist.pan == 0.0f);
+    CHECK(bad_nan.gain == 0.0f && bad_nan.pan == 0.0f);
+}
+
+void test_soft_limiter_12_voices() {
+    const std::vector<Sound> sounds(16u, tone(Wave::Square, "C4:10", 1.0f));
+    const auto m = mixer(sounds);
+    m->set_volume(1.0f);
+    for (u32 i = 0; i < 16u; ++i) {
+        m->play_panned(i, 1.0f, (i % 2u == 0u) ? -0.25f : 0.25f);
+    }
+    CHECK(m->active_voices() == 16u);
+    const Audio a = render(*m, 20000u);
+    bool no_hard_clip = true;
+    for (const i16 s : a.samples) {
+        if (s <= -32767 || s >= 32767) {
+            no_hard_clip = false;
+            break;
+        }
+    }
+    CHECK(no_hard_clip);
+    CHECK(a.peak() > 0.7 && a.peak() < 0.99);
+}
+
+void test_determinism_stereo_hash() {
+    const auto run_once = []() {
+        auto m = std::make_unique<Mixer>();
+        m->load(builtin_sounds(), builtin_music());
+        const SpatialParams s1 = compute_spatial_2d(0.0f, 0.0f, -5.0f, 2.0f, 24.0f, 0.9f);
+        const SpatialParams s2 = compute_spatial_2d(0.0f, 0.0f, 8.0f, 1.0f, 24.0f, 0.8f);
+        m->play_panned(0u, s1.gain, s1.pan);
+        Audio a = render(*m, 4096u);
+        m->play_panned(2u, s2.gain, s2.pan);
+        a.add(*m, 4096u);
+        u64 hash = 14695981039346656037ULL;
+        for (const i16 v : a.samples) {
+            hash = (hash ^ static_cast<u16>(v)) * 1099511628211ULL;
+        }
+        return hash;
+    };
+    const u64 h1 = run_once();
+    const u64 h2 = run_once();
+    CHECK(h1 != 0u && h1 == h2);
+}
+
 }  // namespace
 
 int main() {
@@ -908,5 +997,9 @@ int main() {
     test_two_threads();
     test_wav();
     test_cost();
+    test_stereo_pan_and_play_panned();
+    test_spatial_2d();
+    test_soft_limiter_12_voices();
+    test_determinism_stereo_hash();
     return test::finish("test_audio");
 }

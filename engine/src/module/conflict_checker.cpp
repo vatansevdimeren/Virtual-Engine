@@ -319,6 +319,8 @@ bool parse_spec_object(const geai::json::Value& obj, AgentSystemSpec& out, std::
     }
 
     out.owned_files = parse_string_list(obj.find("owned_files"));
+    out.events_published = parse_string_list(obj.find("events_published"));
+    out.events_subscribed = parse_string_list(obj.find("events_subscribed"));
     return true;
 }
 
@@ -469,6 +471,16 @@ std::string ConflictReport::to_json() const {
         hz_arr.push_back(std::move(item));
     }
     root.set("hazards", std::move(hz_arr));
+
+    Value edges_arr = Value::make_array();
+    for (const auto& edge : event_edges) {
+        Value item = Value::make_object();
+        item.set("event", Value::make_string(edge.event_name));
+        item.set("publisher", Value::make_string(edge.publisher));
+        item.set("subscriber", Value::make_string(edge.subscriber));
+        edges_arr.push_back(std::move(item));
+    }
+    root.set("event_edges", std::move(edges_arr));
 
     return geai::json::dump(root, 2);
 }
@@ -745,6 +757,54 @@ ConflictReport analyze_systems(const std::vector<AgentSystemSpec>& systems) {
         }
     }
 
+    // 8. Build deterministic publisher -> subscriber event edge summary.
+    {
+        std::unordered_map<std::string, std::vector<std::string>> publishers_by_event;
+        std::unordered_map<std::string, std::vector<std::string>> subscribers_by_event;
+        for (usize i = 0; i < n; ++i) {
+            const AgentSystemSpec& s = *unique_specs[i];
+            for (const auto& ev : s.events_published) {
+                if (!ev.empty()) {
+                    publishers_by_event[ev].push_back(s.name);
+                }
+            }
+            for (const auto& ev : s.events_subscribed) {
+                if (!ev.empty()) {
+                    subscribers_by_event[ev].push_back(s.name);
+                }
+            }
+        }
+        for (const auto& [ev_name, pubs] : publishers_by_event) {
+            auto sub_it = subscribers_by_event.find(ev_name);
+            if (sub_it == subscribers_by_event.end()) {
+                continue;
+            }
+            for (const auto& pub_name : pubs) {
+                for (const auto& sub_name : sub_it->second) {
+                    report.event_edges.push_back(EventEdge{ev_name, pub_name, sub_name});
+                }
+            }
+        }
+        std::sort(report.event_edges.begin(), report.event_edges.end(),
+                  [](const EventEdge& a, const EventEdge& b) {
+                      if (a.event_name != b.event_name) {
+                          return a.event_name < b.event_name;
+                      }
+                      if (a.publisher != b.publisher) {
+                          return a.publisher < b.publisher;
+                      }
+                      return a.subscriber < b.subscriber;
+                  });
+        report.event_edges.erase(
+            std::unique(report.event_edges.begin(), report.event_edges.end(),
+                        [](const EventEdge& a, const EventEdge& b) {
+                            return a.event_name == b.event_name &&
+                                   a.publisher == b.publisher &&
+                                   a.subscriber == b.subscriber;
+                        }),
+            report.event_edges.end());
+    }
+
     report.ok = report.hazards.empty();
     return report;
 }
@@ -763,6 +823,8 @@ ConflictReport analyze_manifests(const GeaiSystemManifest* manifests, u32 count)
             s.writes_mask = m.writes_mask;
             s.after = split_csv(m.after_systems);
             s.owned_files = split_csv(m.owned_files);
+            s.events_published = split_csv(m.events_published);
+            s.events_subscribed = split_csv(m.events_subscribed);
             specs.push_back(std::move(s));
         }
     }

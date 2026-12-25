@@ -1,0 +1,9 @@
+{
+  "name": "enemies_3d",
+  "owner_agent": "agent-enemies-3d",
+  "phase": "post_physics",
+  "reads": ["transform", "velocity", "collider", "health", "ai", "particles"],
+  "writes": ["ai", "health", "particles", "audio"],
+  "after": ["player_3d"],
+  "owned_files": ["games/cyber_arena/systems/enemies_3d.cpp"]
+}

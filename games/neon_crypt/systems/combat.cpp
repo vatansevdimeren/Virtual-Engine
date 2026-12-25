@@ -27,7 +27,8 @@ int nc_tick_combat(GeaiHostContext* ctx) {
             ++s->hits_landed;
             s->score += 25u;
             add_screen_shake(s, 0.08f);
-            emit_sfx(ctx, GEAI_SFX_HIT, 0.35f, 1.0f + rng_range(s, -0.06f, 0.10f));
+            emit_sfx_spatial(ctx, GEAI_SFX_HIT, b.x, b.y, 0.35f, 1.0f + rng_range(s, -0.06f, 0.10f));
+            publish_event(ctx, kEventBossHit, 1u, b.x, b.y, bolt_damage, s->boss_hp);
             spawn_particle_burst(s, b.x, b.y, 10u, 1.8f, 6.2f, 0.15f,
                                  0.95f, 0.28f, 0.98f, 0.18f, 0.42f);
 
@@ -47,10 +48,14 @@ int nc_tick_combat(GeaiHostContext* ctx) {
                 s->boss_banner_timer = 2.6f;
                 s->boss_pattern = 0u;
                 s->boss_orb_timer = 0.65f;
+                s->boss_phase = 1u;
+                s->boss_beam_telegraph = 0.0f;
+                s->boss_beam_active = 0.0f;
+                s->boss_teleport_timer = 2.6f;
 
                 add_screen_shake(s, 0.92f);
-                emit_sfx(ctx, GEAI_SFX_EXPLOSION, 0.90f, 0.85f);
-                emit_sfx(ctx, GEAI_SFX_BOSS_ROAR, 0.85f, 0.95f);
+                emit_sfx_spatial(ctx, GEAI_SFX_EXPLOSION, s->boss_x, s->boss_y, 0.90f, 0.85f);
+                emit_sfx_spatial(ctx, GEAI_SFX_BOSS_ROAR, s->boss_x, s->boss_y, 0.85f, 0.95f);
 
                 // Clear active boss orbs for clean wave transition breathing room
                 for (uint32_t oi = 0u; oi < kMaxBossOrbs; ++oi) {
@@ -87,12 +92,13 @@ int nc_tick_combat(GeaiHostContext* ctx) {
                     ++s->kills;
                     s->score += 120u;
                     add_screen_shake(s, 0.16f);
-                    emit_sfx(ctx, GEAI_SFX_EXPLOSION, 0.45f, 1.15f + rng_range(s, -0.05f, 0.10f));
+                    emit_sfx_spatial(ctx, GEAI_SFX_EXPLOSION, m.x, m.y,
+                                     0.45f, 1.15f + rng_range(s, -0.05f, 0.10f));
                     spawn_relic(s, m.x, m.y, (s->kills % 2u) == 0u ? 1u : 0u);
                     spawn_particle_burst(s, m.x, m.y, 16u, 2.0f, 7.0f, 0.18f,
                                          1.0f, 0.82f, 0.25f, 0.25f, 0.55f);
                 } else {
-                    emit_sfx(ctx, GEAI_SFX_HIT, 0.28f, 1.18f);
+                    emit_sfx_spatial(ctx, GEAI_SFX_HIT, m.x, m.y, 0.28f, 1.18f);
                 }
                 break;
             }
@@ -109,7 +115,7 @@ int nc_tick_combat(GeaiHostContext* ctx) {
                 s->player_hp -= 10.0f;
                 s->player_hurt_flash = 0.20f;
                 add_screen_shake(s, 0.48f);
-                emit_sfx(ctx, GEAI_SFX_HIT, 0.72f, 0.72f);
+                emit_sfx_spatial(ctx, GEAI_SFX_HIT, s->player_x, s->player_y, 0.72f, 0.72f);
                 spawn_particle_burst(s, s->player_x, s->player_y, 12u, 1.8f, 5.8f, 0.15f,
                                      1.0f, 0.22f, 0.32f, 0.18f, 0.42f);
 
@@ -118,13 +124,46 @@ int nc_tick_combat(GeaiHostContext* ctx) {
                     s->game_over = 1u;
                     s->game_over_ticks = 0u;
                     add_screen_shake(s, 1.0f);
-                    emit_sfx(ctx, GEAI_SFX_GAME_OVER, 0.95f, 1.0f);
+                    emit_sfx_spatial(ctx, GEAI_SFX_GAME_OVER, s->player_x, s->player_y, 0.95f, 1.0f);
                     for (uint32_t oi = 0u; oi < kMaxBossOrbs; ++oi) {
                         s->orbs[oi].active = 0u;
                     }
                     spawn_particle_burst(s, s->player_x, s->player_y, 28u, 2.0f, 8.0f, 0.22f,
                                          0.25f, 0.95f, 1.0f, 0.35f, 0.75f);
                     break;
+                }
+            }
+        }
+
+        // Boss Phase 3 active crimson arcane laser beam vs Player (blocked by stone pillars)
+        if (s->game_over == 0u && s->boss_beam_active > 0.0f && s->boss_beam_hit_cd <= 0.0f) {
+            const float dx = std::cos(s->boss_beam_angle);
+            const float dy = std::sin(s->boss_beam_angle);
+            const float beam_len = compute_beam_length(s->boss_x, s->boss_y, dx, dy, 36.0f);
+            const float rel_x = s->player_x - s->boss_x;
+            const float rel_y = s->player_y - s->boss_y;
+            const float proj = clampf(rel_x * dx + rel_y * dy, 0.0f, beam_len);
+            const float cx = s->boss_x + dx * proj;
+            const float cy = s->boss_y + dy * proj;
+            if (circles_overlap(cx, cy, 0.38f, s->player_x, s->player_y, kPlayerRadius)) {
+                s->player_hp -= 14.0f;
+                s->boss_beam_hit_cd = 0.28f;
+                s->player_hurt_flash = 0.22f;
+                add_screen_shake(s, 0.54f);
+                emit_sfx_spatial(ctx, GEAI_SFX_HIT, s->player_x, s->player_y, 0.78f, 0.65f);
+                spawn_particle_burst(s, s->player_x, s->player_y, 16u, 2.0f, 6.4f, 0.17f,
+                                     1.0f, 0.16f, 0.42f, 0.20f, 0.45f);
+                if (s->player_hp <= 0.0f) {
+                    s->player_hp = 0.0f;
+                    s->game_over = 1u;
+                    s->game_over_ticks = 0u;
+                    add_screen_shake(s, 1.0f);
+                    emit_sfx_spatial(ctx, GEAI_SFX_GAME_OVER, s->player_x, s->player_y, 0.95f, 1.0f);
+                    for (uint32_t oi = 0u; oi < kMaxBossOrbs; ++oi) {
+                        s->orbs[oi].active = 0u;
+                    }
+                    spawn_particle_burst(s, s->player_x, s->player_y, 28u, 2.0f, 8.0f, 0.22f,
+                                         0.25f, 0.95f, 1.0f, 0.35f, 0.75f);
                 }
             }
         }

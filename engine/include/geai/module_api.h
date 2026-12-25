@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define GEAI_MODULE_API_VERSION 3u
+#define GEAI_MODULE_API_VERSION 4u
 
 #if defined(_WIN32) || defined(_WIN64)
 #define GEAI_MODULE_EXPORT __declspec(dllexport)
@@ -84,14 +84,35 @@ typedef struct GeaiSystemManifest {
     GeaiSystemPhase phase;
     uint64_t reads_mask;
     uint64_t writes_mask;
-    const char* after_systems; /* Comma-separated dependency system names, nullable */
-    const char* owned_files;   /* Comma-separated relative file paths, nullable */
-    GeaiSystemTickFn tick_fn;  /* Optional per-system tick entry point for global scheduling */
+    const char* after_systems;     /* Comma-separated dependency system names, nullable */
+    const char* owned_files;       /* Comma-separated relative file paths, nullable */
+    GeaiSystemTickFn tick_fn;      /* Optional per-system tick entry point for global scheduling */
+    const char* events_published;  /* Comma-separated published event names, nullable */
+    const char* events_subscribed; /* Comma-separated subscribed event names, nullable */
 } GeaiSystemManifest;
+
+/* ============================================================================
+ * Deterministic Inter-Module Event Primitive
+ * ============================================================================ */
+
+typedef struct GeaiEvent {
+    uint32_t type_id;
+    uint32_t sender_id;
+    float a;
+    float b;
+    float c;
+    float d;
+    uint64_t payload;
+} GeaiEvent;
 
 /* ============================================================================
  * Host Render / Debug Primitives
  * ============================================================================ */
+
+typedef enum GeaiBlendMode {
+    GEAI_BLEND_ALPHA    = 0,
+    GEAI_BLEND_ADDITIVE = 1
+} GeaiBlendMode;
 
 typedef struct GeaiDrawQuad {
     float x;
@@ -109,7 +130,52 @@ typedef struct GeaiDrawQuad {
     float v0;
     float u1;
     float v1;
+    uint32_t blend_mode; /* GeaiBlendMode: 0 = alpha, 1 = additive */
 } GeaiDrawQuad;
+
+/* Built-in 3D mesh_id values: 0 = cube, 1 = plane, 2 = sphere, 3 = cylinder */
+enum GeaiBuiltinMeshId {
+    GEAI_MESH_CUBE     = 0,
+    GEAI_MESH_PLANE    = 1,
+    GEAI_MESH_SPHERE   = 2,
+    GEAI_MESH_CYLINDER = 3
+};
+
+typedef struct GeaiMesh3DInstance {
+    uint32_t mesh_id;
+    float model_mat4[16];
+    float r;
+    float g;
+    float b;
+    float a;
+    uint32_t texture_id;
+} GeaiMesh3DInstance;
+
+typedef struct GeaiCamera3D {
+    float px;
+    float py;
+    float pz;
+    float tx;
+    float ty;
+    float tz;
+    float ux;
+    float uy;
+    float uz;
+    float fov_deg;
+    float near_z;
+    float far_z;
+} GeaiCamera3D;
+
+typedef struct GeaiPointLight3D {
+    float x;
+    float y;
+    float z;
+    float radius;
+    float r;
+    float g;
+    float b;
+    float intensity;
+} GeaiPointLight3D;
 
 typedef struct GeaiPointLight {
     float x;
@@ -186,6 +252,15 @@ typedef struct GeaiHostContext {
     void (*emit_sfx)(void* user, GeaiSfxId sfx, float volume, float pitch);
     void (*log_msg)(void* user, const char* msg);
     void* render_user;
+    /* v4 callbacks (all nullable; modules must null-check before invoking). */
+    int (*publish_event)(void* user, const GeaiEvent* ev);
+    uint32_t (*poll_events)(void* user, const GeaiEvent** out_events);
+    void (*set_camera_3d)(void* user, const GeaiCamera3D* cam);
+    void (*emit_mesh_3d)(void* user, const GeaiMesh3DInstance* mesh);
+    void (*emit_light_3d)(void* user, const GeaiPointLight3D* light);
+    void (*emit_sfx_spatial)(void* user, GeaiSfxId sfx, float world_x, float world_y, float volume, float pitch);
+    void (*set_music_state)(void* user, uint32_t track_id, float intensity);
+    void* event_user; /* Opaque pointer passed to publish_event / poll_events */
 } GeaiHostContext;
 
 /* ============================================================================

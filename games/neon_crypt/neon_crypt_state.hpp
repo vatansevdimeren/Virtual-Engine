@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-// Neon Crypt — Shared POD Persistent State & Helpers (Module ABI v3)
+// Neon Crypt — Shared POD Persistent State & Helpers (Module ABI v4)
 // ============================================================================
 // Pure C++20, zero heap allocations, zero mutable globals, zero dependencies.
 // Entire state lives inside ctx->persistent_state and survives hot-reloads.
@@ -20,7 +20,9 @@ namespace neon_crypt {
 // ----------------------------------------------------------------------------
 
 constexpr uint32_t kStateMagic   = 0x4E435259u; // 'NCRY'
-constexpr uint32_t kStateVersion = 2u;
+constexpr uint32_t kStateVersion = 3u;
+
+constexpr uint32_t kEventBossHit = 1u;
 
 constexpr float kPi    = 3.14159265358979323846f;
 constexpr float kTwoPi = 6.28318530717958647692f;
@@ -39,7 +41,11 @@ constexpr uint32_t kMaxMinions     = 6u;
 constexpr uint32_t kMaxRelics      = 16u;
 constexpr uint32_t kMaxParticles   = 128u;
 constexpr uint32_t kBrazierCount   = 4u;
+constexpr uint32_t kPillarCount    = 4u;
 constexpr uint32_t kMaxGpuLights   = 64u;
+
+constexpr float kPillarHalfW     = 0.95f;
+constexpr float kPillarHalfH     = 0.95f;
 
 constexpr float kPlayerSpeed     = 9.4f;
 constexpr float kPlayerDashSpeed = 24.5f;
@@ -67,6 +73,13 @@ constexpr Vec2 kBrazierPositions[kBrazierCount] = {
     {  13.6f,  5.6f },
     { -13.6f, -6.6f },
     {  13.6f, -6.6f }
+};
+
+constexpr Vec2 kPillarPositions[kPillarCount] = {
+    { -6.0f, -3.5f },
+    { -6.0f,  3.5f },
+    {  6.0f, -3.5f },
+    {  6.0f,  3.5f }
 };
 
 // ----------------------------------------------------------------------------
@@ -181,6 +194,12 @@ struct NeonCryptState {
     float boss_hurt_flash;
     uint32_t boss_pattern;
     uint32_t boss_defeats;
+    uint32_t boss_phase;          // 1 = normal, 2 = <70% HP, 3 = enraged (<40% HP or wave >= 2)
+    float boss_teleport_timer;
+    float boss_beam_telegraph;
+    float boss_beam_active;
+    float boss_beam_angle;
+    float boss_beam_hit_cd;
 
     // Dynamic fixed pools
     PlayerBolt bolts[kMaxPlayerBolts];
@@ -238,6 +257,91 @@ inline bool circles_overlap(float ax, float ay, float ar, float bx, float by, fl
     return dist_sq(ax, ay, bx, by) <= (rr * rr);
 }
 
+inline void resolve_circle_pillar(float* cx, float* cy, float radius,
+                                  float px, float py, float half_w, float half_h) {
+    const float closest_x = clampf(*cx, px - half_w, px + half_w);
+    const float closest_y = clampf(*cy, py - half_h, py + half_h);
+    const float dx = *cx - closest_x;
+    const float dy = *cy - closest_y;
+    const float d2 = dx * dx + dy * dy;
+    if (d2 >= radius * radius) return;
+    if (d2 > 1e-6f) {
+        const float d = std::sqrt(d2);
+        const float push = radius - d;
+        *cx += (dx / d) * push;
+        *cy += (dy / d) * push;
+    } else {
+        const float pen_x = (half_w + radius) - std::fabs(*cx - px);
+        const float pen_y = (half_h + radius) - std::fabs(*cy - py);
+        if (pen_x < pen_y) {
+            *cx += (*cx >= px) ? pen_x : -pen_x;
+        } else {
+            *cy += (*cy >= py) ? pen_y : -pen_y;
+        }
+    }
+}
+
+inline void resolve_all_pillars(float* cx, float* cy, float radius) {
+    for (uint32_t i = 0u; i < kPillarCount; ++i) {
+        resolve_circle_pillar(cx, cy, radius,
+                              kPillarPositions[i].x, kPillarPositions[i].y,
+                              kPillarHalfW, kPillarHalfH);
+    }
+}
+
+inline bool circle_hits_any_pillar(float cx, float cy, float radius) {
+    for (uint32_t i = 0u; i < kPillarCount; ++i) {
+        const float px = kPillarPositions[i].x;
+        const float py = kPillarPositions[i].y;
+        const float closest_x = clampf(cx, px - kPillarHalfW, px + kPillarHalfW);
+        const float closest_y = clampf(cy, py - kPillarHalfH, py + kPillarHalfH);
+        const float dx = cx - closest_x;
+        const float dy = cy - closest_y;
+        if (dx * dx + dy * dy <= radius * radius) {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline float compute_beam_length(float ox, float oy, float dir_x, float dir_y, float max_len) {
+    float best_t = max_len;
+    for (uint32_t i = 0u; i < kPillarCount; ++i) {
+        const float min_x = kPillarPositions[i].x - kPillarHalfW;
+        const float max_x = kPillarPositions[i].x + kPillarHalfW;
+        const float min_y = kPillarPositions[i].y - kPillarHalfH;
+        const float max_y = kPillarPositions[i].y + kPillarHalfH;
+
+        float tmin = 0.0f;
+        float tmax = best_t;
+
+        if (std::fabs(dir_x) > 1e-6f) {
+            float t1 = (min_x - ox) / dir_x;
+            float t2 = (max_x - ox) / dir_x;
+            if (t1 > t2) { const float tmp = t1; t1 = t2; t2 = tmp; }
+            if (t1 > tmin) tmin = t1;
+            if (t2 < tmax) tmax = t2;
+        } else if (ox < min_x || ox > max_x) {
+            continue;
+        }
+
+        if (std::fabs(dir_y) > 1e-6f) {
+            float t1 = (min_y - oy) / dir_y;
+            float t2 = (max_y - oy) / dir_y;
+            if (t1 > t2) { const float tmp = t1; t1 = t2; t2 = tmp; }
+            if (t1 > tmin) tmin = t1;
+            if (t2 < tmax) tmax = t2;
+        } else if (oy < min_y || oy > max_y) {
+            continue;
+        }
+
+        if (tmax >= tmin && tmin >= 0.0f && tmin < best_t) {
+            best_t = tmin;
+        }
+    }
+    return best_t;
+}
+
 inline void add_screen_shake(NeonCryptState* s, float amount) {
     s->cam_shake = clampf(s->cam_shake + amount, 0.0f, 1.2f);
 }
@@ -284,7 +388,8 @@ inline void set_camera_2d(const GeaiHostContext* ctx,
 
 inline void emit_quad(const GeaiHostContext* ctx,
                       float x, float y, float w, float h, float rot,
-                      float r, float g, float b, float a, float emissive) {
+                      float r, float g, float b, float a, float emissive,
+                      uint32_t blend_mode = GEAI_BLEND_ALPHA) {
     if (!ctx || !ctx->emit_quad) return;
     GeaiDrawQuad q{};
     q.x = x;
@@ -302,6 +407,7 @@ inline void emit_quad(const GeaiHostContext* ctx,
     q.v0 = 0.0f;
     q.u1 = 1.0f;
     q.v1 = 1.0f;
+    q.blend_mode = blend_mode;
     ctx->emit_quad(ctx->render_user, &q);
 }
 
@@ -357,6 +463,38 @@ inline void emit_sfx(const GeaiHostContext* ctx, GeaiSfxId sfx, float volume, fl
     ctx->emit_sfx(ctx->render_user, sfx, volume, pitch);
 }
 
+inline void emit_sfx_spatial(const GeaiHostContext* ctx,
+                             GeaiSfxId sfx, float wx, float wy,
+                             float volume, float pitch) {
+    if (!ctx) return;
+    if (ctx->emit_sfx_spatial) {
+        ctx->emit_sfx_spatial(ctx->render_user, sfx, wx, wy, volume, pitch);
+    } else if (ctx->emit_sfx) {
+        ctx->emit_sfx(ctx->render_user, sfx, volume, pitch);
+    }
+}
+
+inline void set_music_state(const GeaiHostContext* ctx, uint32_t track_id, float intensity) {
+    if (!ctx || !ctx->set_music_state) return;
+    ctx->set_music_state(ctx->render_user, track_id, clampf(intensity, 0.0f, 1.0f));
+}
+
+inline void publish_event(const GeaiHostContext* ctx,
+                          uint32_t type_id, uint32_t sender_id,
+                          float a, float b, float c, float d,
+                          uint64_t payload = 0ULL) {
+    if (!ctx || !ctx->publish_event) return;
+    GeaiEvent ev{};
+    ev.type_id = type_id;
+    ev.sender_id = sender_id;
+    ev.a = a;
+    ev.b = b;
+    ev.c = c;
+    ev.d = d;
+    ev.payload = payload;
+    ctx->publish_event(ctx->event_user, &ev);
+}
+
 inline void log_line(const GeaiHostContext* ctx, const char* msg) {
     if (ctx && ctx->log_msg && msg) {
         ctx->log_msg(ctx->render_user, msg);
@@ -387,6 +525,32 @@ inline void spawn_particle_burst(NeonCryptState* s,
         p.life = life;
         p.max_life = life;
         p.size = size * rng_range(s, 0.65f, 1.35f);
+        p.r = r;
+        p.g = g;
+        p.b = b;
+        p.active = 1u;
+    }
+}
+
+inline void spawn_particle_ring(NeonCryptState* s,
+                                float x, float y,
+                                uint32_t count,
+                                float speed,
+                                float size,
+                                float r, float g, float b,
+                                float life) {
+    if (count == 0u) return;
+    for (uint32_t i = 0u; i < count; ++i) {
+        Particle& p = s->particles[s->particle_cursor];
+        s->particle_cursor = (s->particle_cursor + 1u) % kMaxParticles;
+        const float angle = static_cast<float>(i) * (kTwoPi / static_cast<float>(count));
+        p.x = x + std::cos(angle) * 0.45f;
+        p.y = y + std::sin(angle) * 0.45f;
+        p.vx = std::cos(angle) * speed;
+        p.vy = std::sin(angle) * speed;
+        p.life = life;
+        p.max_life = life;
+        p.size = size;
         p.r = r;
         p.g = g;
         p.b = b;
@@ -436,6 +600,7 @@ inline void spawn_minion(NeonCryptState* s, float x, float y) {
         if (!m.active) {
             m.x = clampf(x, kArenaMinX + 1.0f, kArenaMaxX - 1.0f);
             m.y = clampf(y, kArenaMinY + 1.0f, kArenaMaxY - 1.0f);
+            resolve_all_pillars(&m.x, &m.y, kMinionRadius + 0.1f);
             m.vx = 0.0f;
             m.vy = 0.0f;
             m.max_hp = 32.0f + static_cast<float>((s->wave > 0u ? s->wave - 1u : 0u) * 8u);
@@ -455,6 +620,7 @@ inline void spawn_relic(NeonCryptState* s, float x, float y, uint32_t kind) {
         if (!r.active) {
             r.x = clampf(x, kArenaMinX + 0.8f, kArenaMaxX - 0.8f);
             r.y = clampf(y, kArenaMinY + 0.8f, kArenaMaxY - 0.8f);
+            resolve_all_pillars(&r.x, &r.y, kRelicRadius + 0.1f);
             r.bob_phase = rng_range(s, 0.0f, kTwoPi);
             r.life = 15.0f;
             r.kind = kind;
@@ -514,6 +680,12 @@ inline void init_fresh_state(NeonCryptState* s) {
     s->boss_hp = s->boss_max_hp;
     s->boss_orb_timer = 0.25f;
     s->boss_minion_timer = 2.8f;
+    s->boss_phase = 1u;
+    s->boss_teleport_timer = 2.8f;
+    s->boss_beam_telegraph = 0.0f;
+    s->boss_beam_active = 0.0f;
+    s->boss_beam_angle = kPi;
+    s->boss_beam_hit_cd = 0.0f;
 
     // Seed initial arena life so frame 1 is immediately dynamic & readable
     spawn_minion(s, 2.2f,  3.2f);

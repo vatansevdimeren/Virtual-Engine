@@ -43,14 +43,15 @@ int nc_tick_inventory(GeaiHostContext* ctx) {
             if (r.kind == 0u) {
                 s->gold += 1u;
                 s->score += 75u;
-                emit_sfx(ctx, GEAI_SFX_PICKUP, 0.55f, 1.05f + rng_range(s, -0.05f, 0.12f));
+                emit_sfx_spatial(ctx, GEAI_SFX_PICKUP, r.x, r.y,
+                                 0.55f, 1.05f + rng_range(s, -0.05f, 0.12f));
                 spawn_particle_burst(s, r.x, r.y, 10u, 1.4f, 4.5f, 0.13f,
                                      1.0f, 0.85f, 0.22f, 0.18f, 0.38f);
             } else {
                 s->gold += 2u;
                 s->score += 150u;
                 s->player_hp = clampf(s->player_hp + 15.0f, 0.0f, s->player_max_hp);
-                emit_sfx(ctx, GEAI_SFX_PICKUP, 0.65f, 1.24f);
+                emit_sfx_spatial(ctx, GEAI_SFX_PICKUP, r.x, r.y, 0.65f, 1.24f);
                 spawn_particle_burst(s, r.x, r.y, 12u, 1.4f, 4.8f, 0.14f,
                                      0.22f, 1.0f, 0.58f, 0.2f, 0.42f);
             }
@@ -62,7 +63,7 @@ int nc_tick_inventory(GeaiHostContext* ctx) {
                 s->levelup_banner_timer = 2.2f;
                 s->player_hp = clampf(s->player_hp + 20.0f, 0.0f, s->player_max_hp);
                 const float pitch = 1.0f + clampf(static_cast<float>(new_level - 1u) * 0.05f, 0.0f, 0.35f);
-                emit_sfx(ctx, GEAI_SFX_LEVEL_UP, 0.90f, pitch);
+                emit_sfx_spatial(ctx, GEAI_SFX_LEVEL_UP, s->player_x, s->player_y, 0.90f, pitch);
                 spawn_particle_burst(s, s->player_x, s->player_y, 20u, 2.2f, 7.2f, 0.17f,
                                      1.0f, 0.88f, 0.28f, 0.3f, 0.65f);
             }

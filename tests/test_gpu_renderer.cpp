@@ -1,7 +1,9 @@
 #include "test_support.hpp"
 
 #include "geai/gpu_renderer.hpp"
+#include "geai/sprite_atlas.hpp"
 
+#include <cmath>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -558,6 +560,410 @@ void test_3d_mesh_and_keyframe_strip() {
     renderer.shutdown();
 }
 
+void test_additive_blend_and_flip_uv() {
+    constexpr geai::u32 kW = 160u;
+    constexpr geai::u32 kH = 90u;
+
+    geai::gpu::Dx11Renderer renderer;
+    geai::gpu::GpuConfig cfg{};
+    cfg.width = kW;
+    cfg.height = kH;
+    cfg.headless = true;
+
+    std::string err;
+    CHECK(renderer.init(cfg, err));
+    if (!renderer.is_initialized()) {
+        return;
+    }
+
+    geai::gpu::PostProcessConfig pp{};
+    pp.enable_bloom = false;
+    pp.vignette = 0.0f;
+    renderer.set_post_process(pp);
+
+    const geai::gpu::Camera2D cam{0.0f, 0.0f, 10.0f, 10.0f};
+
+    // Additive blend: red base quad + additive blue quad => magenta (both R and B high)
+    geai::gpu::Quad2D quads[2]{};
+    quads[0].w = 10.0f;
+    quads[0].h = 10.0f;
+    quads[0].r = 0.9f;
+    quads[0].g = 0.0f;
+    quads[0].b = 0.0f;
+    quads[0].a = 1.0f;
+    quads[0].blend = geai::gpu::BlendMode::Alpha;
+
+    quads[1].w = 10.0f;
+    quads[1].h = 10.0f;
+    quads[1].r = 0.0f;
+    quads[1].g = 0.0f;
+    quads[1].b = 0.9f;
+    quads[1].a = 1.0f;
+    quads[1].blend = geai::gpu::BlendMode::Additive;
+
+    renderer.begin_frame(0.0f, 0.0f, 0.0f);
+    renderer.draw_2d_scene(cam, quads, 2u, nullptr, 0u, 1.0f);
+
+    std::vector<geai::u8> rgb;
+    CHECK(renderer.readback_rgb24(rgb));
+    const geai::usize mid = (static_cast<geai::usize>(kH / 2u) * kW + kW / 2u) * 3u;
+    CHECK(rgb[mid + 0u] > 170u);
+    CHECK(rgb[mid + 1u] < 30u);
+    CHECK(rgb[mid + 2u] > 170u);
+
+    // Flip UV test: 2x1 texture (left = Red, right = Green), draw with u0=1, u1=0
+    const geai::u8 lr_pixels[8] = {
+        255u, 0u, 0u, 255u,
+        0u, 255u, 0u, 255u,
+    };
+    const geai::u32 tex_id = renderer.create_texture_rgba8(2u, 1u, lr_pixels, true);
+    CHECK(tex_id != 0u);
+
+    geai::gpu::Quad2D flipped{};
+    flipped.w = 10.0f;
+    flipped.h = 10.0f;
+    flipped.texture_id = tex_id;
+    flipped.u0 = 1.0f;
+    flipped.v0 = 0.0f;
+    flipped.u1 = 0.0f;
+    flipped.v1 = 1.0f;
+
+    renderer.begin_frame(0.0f, 0.0f, 0.0f);
+    renderer.draw_2d_scene(cam, &flipped, 1u, nullptr, 0u, 1.0f);
+    CHECK(renderer.readback_rgb24(rgb));
+
+    const geai::usize left_px = (static_cast<geai::usize>(kH / 2u) * kW + 20u) * 3u;
+    const geai::usize right_px = (static_cast<geai::usize>(kH / 2u) * kW + 140u) * 3u;
+    // Left side should now be Green, right side should now be Red
+    CHECK(rgb[left_px + 1u] > 170u && rgb[left_px + 0u] < 30u);
+    CHECK(rgb[right_px + 0u] > 170u && rgb[right_px + 1u] < 30u);
+
+    renderer.destroy_texture(tex_id);
+    renderer.shutdown();
+}
+
+void test_sprite_atlas_and_png_load() {
+    geai::gpu::SpriteAtlasBuilder builder(4u, 4u);
+    const char* red_rows[4] = {
+        "RRRR",
+        "RRRR",
+        "RRRR",
+        "RRRR",
+    };
+    const char* cyan_rows[4] = {
+        "CCCC",
+        "CCCC",
+        "CCCC",
+        "CCCC",
+    };
+    auto palette = [](char ch) -> geai::gpu::Rgba8 {
+        if (ch == 'R') {
+            return {255u, 0u, 0u, 255u};
+        }
+        if (ch == 'C') {
+            return {0u, 240u, 255u, 255u};
+        }
+        return {0u, 0u, 0u, 0u};
+    };
+
+    const geai::u32 idx_red = builder.add_from_ascii(4u, 4u, red_rows, palette);
+    const geai::u32 idx_cyan = builder.add_from_ascii(4u, 4u, cyan_rows, palette);
+    CHECK(idx_red == 0u);
+    CHECK(idx_cyan == 1u);
+    CHECK(builder.sprite_count() == 2u);
+
+    const geai::gpu::BuiltAtlas atlas = builder.build();
+    CHECK(atlas.width == 8u);
+    CHECK(atlas.height == 4u);
+    CHECK(atlas.rgba.size() == 8u * 4u * 4u);
+    CHECK(atlas.uvs.size() == 2u);
+    CHECK(atlas.uvs[idx_red].u0 == 0.0f && atlas.uvs[idx_red].u1 == 0.5f);
+    CHECK(atlas.uvs[idx_cyan].u0 == 0.5f && atlas.uvs[idx_cyan].u1 == 1.0f);
+
+    constexpr geai::u32 kW = 160u;
+    constexpr geai::u32 kH = 90u;
+    geai::gpu::Dx11Renderer renderer;
+    geai::gpu::GpuConfig cfg{};
+    cfg.width = kW;
+    cfg.height = kH;
+    cfg.headless = true;
+
+    std::string err;
+    CHECK(renderer.init(cfg, err));
+    if (!renderer.is_initialized()) {
+        return;
+    }
+
+    geai::gpu::PostProcessConfig pp{};
+    pp.enable_bloom = false;
+    pp.vignette = 0.0f;
+    renderer.set_post_process(pp);
+
+    const geai::u32 atlas_tex = renderer.create_texture_rgba8(atlas.width, atlas.height, atlas.rgba.data(), true);
+    CHECK(atlas_tex != 0u);
+
+    const geai::gpu::Camera2D cam{0.0f, 0.0f, 10.0f, 10.0f};
+    geai::gpu::Quad2D q{};
+    q.w = 10.0f;
+    q.h = 10.0f;
+    q.texture_id = atlas_tex;
+    q.u0 = atlas.uvs[idx_cyan].u0;
+    q.v0 = atlas.uvs[idx_cyan].v0;
+    q.u1 = atlas.uvs[idx_cyan].u1;
+    q.v1 = atlas.uvs[idx_cyan].v1;
+
+    renderer.begin_frame(0.0f, 0.0f, 0.0f);
+    renderer.draw_2d_scene(cam, &q, 1u, nullptr, 0u, 1.0f);
+
+    std::vector<geai::u8> rgb;
+    CHECK(renderer.readback_rgb24(rgb));
+    const geai::usize mid = (static_cast<geai::usize>(kH / 2u) * kW + kW / 2u) * 3u;
+    CHECK(rgb[mid + 0u] < 80u && rgb[mid + 1u] > 180u && rgb[mid + 2u] > 180u);
+
+    // Round-trip save_png -> create_texture_from_png_file
+    const char* tmp_png = "test_gpu_atlas_roundtrip.png";
+    CHECK(renderer.save_png(tmp_png));
+    const geai::u32 loaded_tex = renderer.create_texture_from_png_file(tmp_png, true);
+    CHECK(loaded_tex != 0u);
+    std::remove(tmp_png);
+
+    // Missing file must return 0 cleanly
+    CHECK(renderer.create_texture_from_png_file("does_not_exist_geai_12345.png", true) == 0u);
+
+    renderer.destroy_texture(loaded_tex);
+    renderer.destroy_texture(atlas_tex);
+    renderer.shutdown();
+}
+
+void test_2d_shadow_occlusion_and_ui_rect() {
+    constexpr geai::u32 kW = 320u;
+    constexpr geai::u32 kH = 180u;
+
+    geai::gpu::Dx11Renderer renderer;
+    geai::gpu::GpuConfig cfg{};
+    cfg.width = kW;
+    cfg.height = kH;
+    cfg.headless = true;
+
+    std::string err;
+    CHECK(renderer.init(cfg, err));
+    if (!renderer.is_initialized()) {
+        return;
+    }
+
+    geai::gpu::PostProcessConfig pp{};
+    pp.enable_bloom = false;
+    pp.vignette = 0.0f;
+    renderer.set_post_process(pp);
+
+    const geai::gpu::Camera2D cam{0.0f, 0.0f, 32.0f, 18.0f};
+    const geai::gpu::Quad2D floor_quad{0.0f, 0.0f, 32.0f, 18.0f, 0.0f, 0.9f, 0.9f, 0.9f, 1.0f, 0.0f};
+    const geai::gpu::PointLight2D light{0.0f, 0.0f, 14.0f, 2.0f, 1.0f, 0.95f, 0.85f};
+    // Occluder wall on the right of the light (x in [2, 3], y in [-3, 3])
+    const geai::gpu::Occluder2D occ{2.0f, -3.0f, 3.0f, 3.0f};
+
+    renderer.begin_frame(0.0f, 0.0f, 0.0f);
+    renderer.draw_2d_scene(cam, &floor_quad, 1u, &light, 1u, 0.08f, nullptr, 0u, &occ, 1u);
+    // Crisp post-tonemap UI bar at top-left (x in [8..68], y in [8..20])
+    renderer.draw_ui_rect_screen(8.0f, 8.0f, 60.0f, 12.0f, 0.1f, 0.95f, 0.25f, 1.0f);
+    renderer.end_frame();
+
+    CHECK(renderer.stats().gpu_frame_ms >= 0.0f);
+
+    std::vector<geai::u8> rgb;
+    CHECK(renderer.readback_rgb24(rgb));
+    auto at = [&](geai::u32 x, geai::u32 y) -> const geai::u8* {
+        return rgb.data() + (static_cast<geai::usize>(y) * kW + x) * 3u;
+    };
+
+    // World x = -5 -> pixel x = 160 - 50 = 110 (unshadowed, dist = 5)
+    // World x = +5 -> pixel x = 160 + 50 = 210 (shadowed behind occluder, dist = 5)
+    const geai::u8* unshadowed = at(110u, 90u);
+    const geai::u8* shadowed = at(210u, 90u);
+    const int unshadowed_sum = unshadowed[0] + unshadowed[1] + unshadowed[2];
+    const int shadowed_sum = shadowed[0] + shadowed[1] + shadowed[2];
+    CHECK(unshadowed_sum > shadowed_sum + 120);
+
+    // UI rect interior pixel at (30, 14) must be bright green
+    const geai::u8* ui_px = at(30u, 14u);
+    CHECK(ui_px[1] > 200u && ui_px[0] < 60u && ui_px[2] < 90u);
+
+    renderer.shutdown();
+}
+
+void test_mat4_and_3d_pipeline_extensions() {
+    // 1. Mat4 math checks
+    const geai::gpu::Mat4 id = geai::gpu::Mat4::identity();
+    CHECK(id.m[0] == 1.0f && id.m[5] == 1.0f && id.m[10] == 1.0f && id.m[15] == 1.0f);
+
+    const geai::gpu::Mat4 tr = geai::gpu::Mat4::translation(3.0f, -2.0f, 5.0f);
+    CHECK(tr.m[12] == 3.0f && tr.m[13] == -2.0f && tr.m[14] == 5.0f);
+
+    const geai::gpu::Mat4 sc = geai::gpu::Mat4::scale(2.0f, 3.0f, 4.0f);
+    const geai::gpu::Mat4 srt = geai::gpu::Mat4::multiply(sc, tr);
+    CHECK(srt.m[0] == 2.0f && srt.m[5] == 3.0f && srt.m[10] == 4.0f);
+    CHECK(srt.m[12] == 3.0f && srt.m[13] == -2.0f && srt.m[14] == 5.0f);
+
+    const geai::gpu::Mat4 rx = geai::gpu::Mat4::rotation_x(0.0f);
+    const geai::gpu::Mat4 ry = geai::gpu::Mat4::rotation_y(0.0f);
+    const geai::gpu::Mat4 rz = geai::gpu::Mat4::rotation_z(0.0f);
+    CHECK(std::fabs(rx.m[5] - 1.0f) < 1e-5f);
+    CHECK(std::fabs(ry.m[0] - 1.0f) < 1e-5f);
+    CHECK(std::fabs(rz.m[0] - 1.0f) < 1e-5f);
+
+    // 2. Sphere & cylinder builders
+    std::vector<geai::gpu::MeshVertex3D> sphere_v;
+    std::vector<geai::u32> sphere_i;
+    geai::gpu::build_sphere_mesh(1.5f, 8u, 12u, 0.9f, 0.3f, 0.2f, sphere_v, sphere_i);
+    CHECK(sphere_v.size() == 9u * 13u);
+    CHECK(sphere_i.size() == 8u * 12u * 6u);
+
+    std::vector<geai::gpu::MeshVertex3D> cyl_v;
+    std::vector<geai::u32> cyl_i;
+    geai::gpu::build_cylinder_mesh(1.0f, 2.5f, 12u, 0.2f, 0.8f, 0.9f, cyl_v, cyl_i);
+    CHECK(!cyl_v.empty());
+    CHECK(!cyl_i.empty());
+
+    // 3. OBJ loader with vt UVs
+    const std::string obj_uv = R"OBJ(
+v -2.0 -2.0 0.0
+v -2.0  2.0 0.0
+v  2.0  2.0 0.0
+v  2.0 -2.0 0.0
+vt 0.0 1.0
+vt 0.0 0.0
+vt 1.0 0.0
+vt 1.0 1.0
+f 1/1 2/2 3/3 4/4
+)OBJ";
+    std::vector<geai::gpu::MeshVertex3D> uv_v;
+    std::vector<geai::u32> uv_i;
+    std::string err;
+    CHECK(geai::gpu::load_obj_mesh(obj_uv, 1.0f, 1.0f, 1.0f, uv_v, uv_i, err));
+    CHECK(uv_v.size() == 6u);
+    CHECK(std::fabs(uv_v[0].u - 0.0f) < 1e-5f && std::fabs(uv_v[0].v - 1.0f) < 1e-5f);
+    CHECK(std::fabs(uv_v[2].u - 1.0f) < 1e-5f && std::fabs(uv_v[2].v - 0.0f) < 1e-5f);
+
+    // 4. GPU render: model_matrix + texture + Fog3D + draw_3d_debug_box
+    constexpr geai::u32 kW = 160u;
+    constexpr geai::u32 kH = 90u;
+    geai::gpu::Dx11Renderer renderer;
+    geai::gpu::GpuConfig cfg{};
+    cfg.width = kW;
+    cfg.height = kH;
+    cfg.headless = true;
+    CHECK(renderer.init(cfg, err));
+    if (!renderer.is_initialized()) {
+        return;
+    }
+
+    geai::gpu::PostProcessConfig pp{};
+    pp.enable_bloom = false;
+    pp.vignette = 0.0f;
+    renderer.set_post_process(pp);
+
+    // Solid yellow 2x2 texture
+    const geai::u8 yellow_px[16] = {
+        255u, 240u, 20u, 255u,  255u, 240u, 20u, 255u,
+        255u, 240u, 20u, 255u,  255u, 240u, 20u, 255u,
+    };
+    const geai::u32 yellow_tex = renderer.create_texture_rgba8(2u, 2u, yellow_px, true);
+    CHECK(yellow_tex != 0u);
+
+    geai::gpu::Camera3D cam{};
+    cam.pos = {0.0f, 0.0f, -10.0f};
+    cam.target = {0.0f, 0.0f, 0.0f};
+    cam.up = {0.0f, 1.0f, 0.0f};
+
+    // Draw textured sphere translated to z = +10 (distance 20 from camera) with fog OFF
+    const geai::gpu::Mat4 far_model = geai::gpu::Mat4::multiply(
+        geai::gpu::Mat4::scale(3.0f, 3.0f, 3.0f),
+        geai::gpu::Mat4::translation(0.0f, 0.0f, 10.0f));
+
+    geai::gpu::Fog3D fog_off{};
+    fog_off.enabled = false;
+    renderer.set_fog_3d(fog_off);
+
+    renderer.begin_frame(0.0f, 0.0f, 0.0f);
+    renderer.draw_3d_mesh(cam,
+                          sphere_v.data(),
+                          static_cast<geai::u32>(sphere_v.size()),
+                          sphere_i.data(),
+                          static_cast<geai::u32>(sphere_i.size()),
+                          {0.0f, 0.2f, -1.0f},
+                          nullptr,
+                          0u,
+                          &far_model,
+                          yellow_tex);
+    std::vector<geai::u8> rgb_no_fog;
+    CHECK(renderer.readback_rgb24(rgb_no_fog));
+
+    // Same draw with strong blue fog enabled (start=5, end=15 -> 100% fogged at dist=17..20)
+    geai::gpu::Fog3D fog_on{};
+    fog_on.enabled = true;
+    fog_on.start = 5.0f;
+    fog_on.end = 15.0f;
+    fog_on.r = 0.05f;
+    fog_on.g = 0.15f;
+    fog_on.b = 0.95f;
+    renderer.set_fog_3d(fog_on);
+
+    renderer.begin_frame(0.0f, 0.0f, 0.0f);
+    renderer.draw_3d_mesh(cam,
+                          sphere_v.data(),
+                          static_cast<geai::u32>(sphere_v.size()),
+                          sphere_i.data(),
+                          static_cast<geai::u32>(sphere_i.size()),
+                          {0.0f, 0.2f, -1.0f},
+                          nullptr,
+                          0u,
+                          &far_model,
+                          yellow_tex);
+    std::vector<geai::u8> rgb_fog;
+    CHECK(renderer.readback_rgb24(rgb_fog));
+
+    const geai::usize mid = (static_cast<geai::usize>(kH / 2u) * kW + kW / 2u) * 3u;
+    // Without fog: red-tinted sphere * yellow texture -> R dominates B
+    CHECK(rgb_no_fog[mid + 0u] > rgb_no_fog[mid + 2u] + 50);
+    // With blue fog: B dominates R
+    CHECK(rgb_fog[mid + 2u] > rgb_fog[mid + 0u] + 50);
+
+    // 5. draw_3d_debug_box + cylinder render check
+    renderer.set_fog_3d(fog_off);
+    renderer.begin_frame(0.0f, 0.0f, 0.0f);
+    renderer.draw_3d_debug_box(cam, {-2.0f, -2.0f, -2.0f}, {2.0f, 2.0f, 2.0f}, 0.0f, 1.0f, 0.1f);
+    std::vector<geai::u8> rgb_box;
+    CHECK(renderer.readback_rgb24(rgb_box));
+
+    geai::u32 green_pixels = 0u;
+    for (geai::usize i = 0u; i + 2u < rgb_box.size(); i += 3u) {
+        if (rgb_box[i + 1u] > 150u && rgb_box[i + 0u] < 40u) {
+            ++green_pixels;
+        }
+    }
+    CHECK(green_pixels > 40u);
+
+    // Cylinder draw check
+    const geai::gpu::Mat4 cyl_model = geai::gpu::Mat4::rotation_y(0.5f);
+    renderer.begin_frame(0.0f, 0.0f, 0.0f);
+    renderer.draw_3d_mesh(cam,
+                          cyl_v.data(),
+                          static_cast<geai::u32>(cyl_v.size()),
+                          cyl_i.data(),
+                          static_cast<geai::u32>(cyl_i.size()),
+                          {0.0f, 0.4f, -1.0f},
+                          nullptr,
+                          0u,
+                          &cyl_model,
+                          0u);
+    std::vector<geai::u8> rgb_cyl;
+    CHECK(renderer.readback_rgb24(rgb_cyl));
+    CHECK(rgb_cyl[mid + 2u] > 80u);
+
+    renderer.destroy_texture(yellow_tex);
+    renderer.shutdown();
+}
+
 }  // namespace
 
 int main() {
@@ -571,6 +977,10 @@ int main() {
     test_custom_post_shader_hot_reload();
     test_obj_loader_and_3d_multilight();
     test_3d_mesh_and_keyframe_strip();
+    test_additive_blend_and_flip_uv();
+    test_sprite_atlas_and_png_load();
+    test_2d_shadow_occlusion_and_ui_rect();
+    test_mat4_and_3d_pipeline_extensions();
 #else
     geai::gpu::Dx11Renderer renderer;
     geai::gpu::GpuConfig cfg{};

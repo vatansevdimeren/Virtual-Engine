@@ -62,6 +62,18 @@ bool parse_notes(std::string_view text, std::vector<Note>& out, std::string& err
 std::span<const Sound> builtin_sounds();
 std::span<const Music> builtin_music();
 
+struct SpatialParams {
+    f32 gain = 0.0f;
+    f32 pan = 0.0f;
+};
+
+// Smooth 2D distance attenuation and horizontal stereo pan.
+// gain is in [0, clamp(base_gain, 0, 1)]; pan is in [-1, 1] (-1 = left, 0 = center, 1 = right).
+SpatialParams compute_spatial_2d(f32 listener_x, f32 listener_y,
+                                 f32 source_x, f32 source_y,
+                                 f32 max_distance = 24.0f,
+                                 f32 base_gain = 1.0f) noexcept;
+
 // Thread-safe: the game thread gives orders while the device thread renders. Nothing allocates after
 // load(), which copies its arguments and stops everything that plays (music that is still there
 // under the same name and with the same content goes on).
@@ -72,6 +84,7 @@ public:
 
     // pan: -1 = left, 0 = center, 1 = right. An index out of range does nothing.
     void play(u32 sound, f32 volume = 1.0f, f32 pan = 0.0f) noexcept;
+    void play_panned(u32 sound, f32 gain, f32 pan) noexcept;
     static constexpr u32 kNoMusic = 0xFFFFFFFFu;
     // Playing the current piece again does nothing, even if it does not loop and is over; another one
     // replaces it. The longest track ends the piece: then all of them stop or start again together.

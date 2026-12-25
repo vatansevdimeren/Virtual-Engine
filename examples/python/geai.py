@@ -17,7 +17,7 @@ import ctypes
 import json
 import math
 import os
-from ctypes import POINTER, byref, c_char_p, c_float, c_int32, c_size_t, c_uint8, c_uint32, c_uint64, c_void_p
+from ctypes import POINTER, byref, c_char_p, c_float, c_int16, c_int32, c_size_t, c_uint8, c_uint32, c_uint64, c_void_p
 from pathlib import Path
 
 # Result codes
@@ -133,11 +133,17 @@ _RESULT_FUNCTIONS = {
     "geai_observe_json": [_World, c_char_p, c_size_t, _Size],
     "geai_render_ppm": [_World, c_void_p, c_char_p],
     "geai_blueprint_validate": [c_char_p, c_size_t, _Count, c_char_p, c_size_t, _Size],
+    "geai_blueprint_reference": [c_char_p, c_size_t, _Size],
+    "geai_blueprint_example": [c_char_p, c_size_t, _Size],
     "geai_game_create": [c_char_p, c_size_t, POINTER(_Game), c_char_p, c_size_t, _Size],
+    "geai_game_hot_reload": [_Game, c_char_p, c_size_t, c_char_p, c_size_t, _Size],
     "geai_game_restart": [_Game],
+    "geai_game_load_level": [_Game, c_uint32],
     "geai_game_step": [_Game, c_uint32, c_uint32, c_float, c_float, POINTER(GameInfo)],
     "geai_game_info": [_Game, POINTER(GameInfo)],
     "geai_game_variable": [_Game, c_char_p, POINTER(c_int32)],
+    "geai_game_set_variable": [_Game, c_char_p, c_int32],
+    "geai_game_poll_audio_pcm": [_Game, POINTER(c_int16), c_uint32],
     "geai_game_observe_json": [_Game, c_float, c_uint32, c_char_p, c_size_t, _Size],
     "geai_game_render": [_Game, c_uint32, c_uint32, c_void_p, c_size_t],
     "geai_game_pixel_to_world": [_Game, c_uint32, c_uint32, c_float, c_float, POINTER(c_float), POINTER(c_float)],
@@ -369,6 +375,18 @@ def validate(blueprint):
     return json.loads(_read_text(lambda *buffer: lib.geai_blueprint_validate(data, len(data), None, *buffer)))
 
 
+def blueprint_reference():
+    """Returns the full geai.blueprint/1 format reference text."""
+    lib = load()
+    return _read_text(lambda *buffer: lib.geai_blueprint_reference(*buffer))
+
+
+def blueprint_example():
+    """Returns a small valid geai.blueprint/1 example JSON string."""
+    lib = load()
+    return _read_text(lambda *buffer: lib.geai_blueprint_example(*buffer))
+
+
 class Game(_Handle):
     _destroy = "geai_game_destroy"
 
@@ -396,8 +414,26 @@ class Game(_Handle):
         _check(self._lib.geai_game_info(self._handle, byref(self.info)))
         return self.info
 
+    def hot_reload(self, blueprint):
+        """Compiles and hot-reloads a new blueprint into this running game, preserving live state."""
+        data = _blueprint_bytes(blueprint)
+        diag_buf = ctypes.create_string_buffer(16384)
+        diag_size = c_size_t()
+        code = self._lib.geai_game_hot_reload(self._handle, data, len(data), diag_buf, len(diag_buf), byref(diag_size))
+        if code == INVALID_BLUEPRINT:
+            diag = json.loads(diag_buf.value.decode("utf-8")) if diag_buf.value else validate(data)
+            raise BlueprintError(last_error(), diag)
+        _check(code)
+        self._update()
+        return json.loads(diag_buf.value.decode("utf-8")) if diag_buf.value else {"ok": True}
+
     def restart(self):
         _check(self._lib.geai_game_restart(self._handle))
+        return self._update()
+
+    def load_level(self, level_index):
+        """Loads a level by 0-based index, keeping lives and variables."""
+        _check(self._lib.geai_game_load_level(self._handle, level_index))
         return self._update()
 
     def step(self, buttons=0, ticks=1, pointer=(0.0, 0.0), buttons2=0):
@@ -410,6 +446,22 @@ class Game(_Handle):
         value = c_int32()
         _check(self._lib.geai_game_variable(self._handle, name.encode("utf-8"), byref(value)))
         return value.value
+
+    def set_variable(self, name, value):
+        """Sets one of the blueprint's declared variables (and its level-start value)."""
+        _check(self._lib.geai_game_set_variable(self._handle, name.encode("utf-8"), value))
+
+    def poll_audio_pcm(self, frame_count=735, buffer=None):
+        """Renders frame_count stereo 44.1 kHz int16 PCM frames (frame_count * 4 bytes)."""
+        byte_len = frame_count * 4
+        if buffer is None:
+            buffer = bytearray(byte_len)
+        elif len(buffer) < byte_len:
+            raise ValueError(f"buffer must be at least {byte_len} bytes for {frame_count} stereo frames")
+        if frame_count > 0:
+            view = (c_int16 * (frame_count * 2)).from_buffer(buffer)
+            _check(self._lib.geai_game_poll_audio_pcm(self._handle, view, frame_count))
+        return buffer
 
     def observe_text(self, radius=0.0, max_things=0):
         """The state as compact JSON, e.g. for a language model. See geai_game_observe_json()."""

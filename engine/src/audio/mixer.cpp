@@ -559,6 +559,41 @@ void Mixer::play(u32 sound, f32 volume, f32 pan) noexcept {
     voice->right = loudness * sine(angle);
 }
 
+void Mixer::play_panned(u32 sound, f32 gain, f32 pan) noexcept {
+    play(sound, gain, pan);
+}
+
+SpatialParams compute_spatial_2d(f32 listener_x, f32 listener_y,
+                                 f32 source_x, f32 source_y,
+                                 f32 max_distance,
+                                 f32 base_gain) noexcept {
+    SpatialParams out{};
+    if (!std::isfinite(listener_x) || !std::isfinite(listener_y) ||
+        !std::isfinite(source_x) || !std::isfinite(source_y) ||
+        !std::isfinite(max_distance) || max_distance <= 0.0f) {
+        return out;
+    }
+    const f32 base = limited(base_gain, 0.0f, 1.0f, 0.0f);
+    if (base == 0.0f) {
+        return out;
+    }
+    const f32 dx = source_x - listener_x;
+    const f32 dy = source_y - listener_y;
+    const f32 dist_sq = dx * dx + dy * dy;
+    if (!std::isfinite(dist_sq)) {
+        return out;
+    }
+    const f32 dist = std::sqrt(dist_sq);
+    if (dist >= max_distance) {
+        return out;
+    }
+    const f32 t = dist / max_distance;
+    const f32 falloff = 1.0f - t;
+    out.gain = base * falloff * falloff;
+    out.pan = dist > 1.0e-5f ? std::clamp(dx / dist, -1.0f, 1.0f) : 0.0f;
+    return out;
+}
+
 void Mixer::set_music(u32 music) noexcept {
     const std::lock_guard lock(mutex_);
     if (music == current_music_ || (music != kNoMusic && music >= music_.size())) {
