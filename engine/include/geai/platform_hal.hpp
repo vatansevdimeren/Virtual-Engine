@@ -297,8 +297,20 @@ struct PlatformPaths {
     static std::string normalize_separators(std::string_view input) {
         std::string out;
         out.reserve(input.size());
-        for (char c : input) {
-            const char norm = (c == '\\') ? '/' : c;
+        const bool has_unc_prefix =
+            input.size() >= 2u &&
+            (input[0] == '/' || input[0] == '\\') &&
+            (input[1] == '/' || input[1] == '\\');
+        size_t start = 0u;
+        if (has_unc_prefix) {
+            out.append("//");
+            start = 2u;
+            while (start < input.size() && (input[start] == '/' || input[start] == '\\')) {
+                ++start;
+            }
+        }
+        for (size_t i = start; i < input.size(); ++i) {
+            const char norm = (input[i] == '\\') ? '/' : input[i];
             if (norm == '/' && !out.empty() && out.back() == '/') {
                 continue;
             }

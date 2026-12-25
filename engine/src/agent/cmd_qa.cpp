@@ -520,8 +520,8 @@ int cmd_qa_gate(int argc, char** argv) {
             print_json_error("qa-gate tick_all failed");
             return 1;
         }
-        max_quads = std::max<u32>(max_quads, static_cast<u32>(capture.quads.size()));
-        max_meshes = std::max<u32>(max_meshes, static_cast<u32>(capture.meshes_3d.size()));
+        max_quads = std::max<u32>(max_quads, static_cast<u32>(capture.quads.size() + capture.billboards_3d.size()));
+        max_meshes = std::max<u32>(max_meshes, static_cast<u32>(capture.meshes_3d.size() + capture.meshes_3d_pbr.size()));
         max_lights = std::max<u32>(max_lights, static_cast<u32>(capture.lights.size() + capture.lights_3d.size()));
         if (strip.frame_count() < 4u && (t == 0u || ((t + 1u) % stride == 0u))) {
             render_captured_frame(renderer, capture, mesh_cache, false, static_cast<f32>(t) / 60.0f);
@@ -790,8 +790,8 @@ int cmd_test_scenario(int argc, char** argv) {
             print_json_error("Scenario tick_all failed at tick " + std::to_string(t));
             return 1;
         }
-        max_quads = std::max<u32>(max_quads, static_cast<u32>(capture.quads.size()));
-        max_meshes = std::max<u32>(max_meshes, static_cast<u32>(capture.meshes_3d.size()));
+        max_quads = std::max<u32>(max_quads, static_cast<u32>(capture.quads.size() + capture.billboards_3d.size()));
+        max_meshes = std::max<u32>(max_meshes, static_cast<u32>(capture.meshes_3d.size() + capture.meshes_3d_pbr.size()));
         max_lights = std::max<u32>(max_lights, static_cast<u32>(capture.lights.size() + capture.lights_3d.size()));
     }
 

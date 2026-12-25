@@ -376,6 +376,10 @@ private:
             if (age > config_.max_rollback_frames) {
                 return false;
             }
+        } else if ((target_frame - current_frame_) >= ring_size_) {
+            // Reject far-future inputs that would alias modulo ring_size_ and
+            // overwrite active rollback window slots.
+            return false;
         }
 
         FrameInputSlot& slot = get_or_reset_input_slot(target_frame);

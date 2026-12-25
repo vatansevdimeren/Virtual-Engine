@@ -685,6 +685,22 @@ struct Dx11Renderer::Impl {
         return true;
     }
 
+    bool is_texture_valid(u32 tex_id) const noexcept {
+        if (tex_id == 0u) {
+            return false;
+        }
+        const usize idx = static_cast<usize>(tex_id - 1u);
+        return idx < textures.size() && textures[idx].alive && textures[idx].srv != nullptr;
+    }
+
+    ID3D11SamplerState* resolve_texture_sampler(u32 tex_id) const noexcept {
+        if (is_texture_valid(tex_id)) {
+            const usize idx = static_cast<usize>(tex_id - 1u);
+            return textures[idx].pixel_art ? sampler_point_clamp.Get() : sampler_linear_clamp.Get();
+        }
+        return sampler_linear_clamp.Get();
+    }
+
     void bind_quad_texture(u32 texture_id) {
         ID3D11ShaderResourceView* srv = white_srv.Get();
         ID3D11SamplerState* samp = sampler_point_clamp.Get();
@@ -2339,8 +2355,8 @@ void Dx11Renderer::draw_3d_mesh_pbr(const Camera3D& cam,
     cb.pbr_metallic = material.metallic;
     cb.pbr_emissive = material.emissive;
     cb.pbr_normal_scale = material.normal_scale;
-    cb.has_normal_map = (material.normal_tex_id != 0u) ? 1.0f : 0.0f;
-    cb.has_orm_map = (material.orm_tex_id != 0u) ? 1.0f : 0.0f;
+    cb.has_normal_map = impl_->is_texture_valid(material.normal_tex_id) ? 1.0f : 0.0f;
+    cb.has_orm_map = impl_->is_texture_valid(material.orm_tex_id) ? 1.0f : 0.0f;
     cb.shadow_enabled = impl_->shadow_map_valid ? 1.0f : 0.0f;
     cb.shadow_bias = impl_->shadow_cfg.bias;
     cb.shadow_strength = impl_->shadow_cfg.strength;
@@ -2379,7 +2395,7 @@ void Dx11Renderer::draw_3d_mesh_pbr(const Camera3D& cam,
         impl_->shadow_srv.Get(),
     };
     ID3D11SamplerState* samps[2] = {
-        impl_->sampler_linear_clamp.Get(),
+        impl_->resolve_texture_sampler(material.albedo_tex_id),
         impl_->sampler_shadow_pcf.Get(),
     };
 
@@ -2475,8 +2491,8 @@ void Dx11Renderer::draw_3d_mesh_instanced(const Camera3D& cam,
     cb.pbr_metallic = material.metallic;
     cb.pbr_emissive = material.emissive;
     cb.pbr_normal_scale = material.normal_scale;
-    cb.has_normal_map = (material.normal_tex_id != 0u) ? 1.0f : 0.0f;
-    cb.has_orm_map = (material.orm_tex_id != 0u) ? 1.0f : 0.0f;
+    cb.has_normal_map = impl_->is_texture_valid(material.normal_tex_id) ? 1.0f : 0.0f;
+    cb.has_orm_map = impl_->is_texture_valid(material.orm_tex_id) ? 1.0f : 0.0f;
     cb.shadow_enabled = impl_->shadow_map_valid ? 1.0f : 0.0f;
     cb.shadow_bias = impl_->shadow_cfg.bias;
     cb.shadow_strength = impl_->shadow_cfg.strength;
@@ -2515,7 +2531,7 @@ void Dx11Renderer::draw_3d_mesh_instanced(const Camera3D& cam,
         impl_->shadow_srv.Get(),
     };
     ID3D11SamplerState* samps[2] = {
-        impl_->sampler_linear_clamp.Get(),
+        impl_->resolve_texture_sampler(material.albedo_tex_id),
         impl_->sampler_shadow_pcf.Get(),
     };
 
@@ -2608,6 +2624,8 @@ void Dx11Renderer::draw_3d_billboards(const Camera3D& cam,
         run_start = run_end;
     }
     impl_->context->OMSetBlendState(impl_->alpha_blend_state.Get(), blend_factor, 0xFFFFFFFFu);
+    impl_->context->OMSetDepthStencilState(impl_->depth_enabled_state.Get(), 0u);
+    impl_->context->RSSetState(impl_->rast_cull_back.Get());
     impl_->stats.quads_drawn += count;
     impl_->frame_finalized = false;
 }
@@ -2828,6 +2846,9 @@ void Dx11Renderer::end_frame() {
         ctx->PSSetShaderResources(0u, 1u, &bloom_b_srv);
         ctx->Draw(3u, 0u);
         impl_->unbind_ps_srvs();
+    } else if (impl_->bloom_a_rtv) {
+        const f32 black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        ctx->ClearRenderTargetView(impl_->bloom_a_rtv.Get(), black);
     }
 
     // Pass 4: Post-Process Composite -> Final R8G8B8A8_UNORM RT

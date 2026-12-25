@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
+#include <type_traits>
 #include <vector>
 
 namespace geai::phys_adv {
@@ -416,7 +418,11 @@ inline Vec3f closest_point_on_triangle(Vec3f p, const Triangle3D& t) noexcept {
         return t.b + (t.c - t.b) * w;  // Edge BC
     }
 
-    const f32 denom = 1.0f / (va + vb + vc);
+    const f32 sum = va + vb + vc;
+    if (sum <= 1e-12f) {
+        return t.a;
+    }
+    const f32 denom = 1.0f / sum;
     const f32 v = vb * denom;
     const f32 w = vc * denom;
     return t.a + ab * v + ac * w;  // Interior face region
@@ -714,15 +720,19 @@ inline SweepResult sweep_sphere_triangle(Vec3f start, Vec3f delta, f32 radius, c
     // 3. Find the earliest contact inside [t_lo, t_hi].
     // Sample inside the slab interval (guarantees no tunneling through thin triangles even for huge delta),
     // then refine with binary search.
-    constexpr i32 kSamples = 16;
+    const f32 seg_len = delta.length() * (t_hi - t_lo);
+    const u32 samples = std::clamp(
+        static_cast<u32>(std::ceil(seg_len / std::max(radius * 0.25f, 1e-3f))),
+        16u,
+        128u);
     f32 hit_hi = -1.0f;
     f32 prev_t = t_lo;
 
     if (distance_at(t_lo) <= 0.0f) {
         hit_hi = t_lo;
     } else {
-        for (i32 i = 1; i <= kSamples; ++i) {
-            const f32 alpha = static_cast<f32>(i) / static_cast<f32>(kSamples);
+        for (u32 i = 1; i <= samples; ++i) {
+            const f32 alpha = static_cast<f32>(i) / static_cast<f32>(samples);
             const f32 t = t_lo + (t_hi - t_lo) * alpha;
             if (distance_at(t) <= 0.0f) {
                 hit_hi = t;

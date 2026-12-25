@@ -444,6 +444,15 @@ void cb_set_skybox_3d(void* user, const GeaiSkybox3D* sky) {
         return;
     }
     auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(sky->zenith_r) || !finite_f32(sky->zenith_g) || !finite_f32(sky->zenith_b) ||
+        !finite_f32(sky->horizon_r) || !finite_f32(sky->horizon_g) || !finite_f32(sky->horizon_b) ||
+        !finite_f32(sky->ground_r) || !finite_f32(sky->ground_g) || !finite_f32(sky->ground_b) ||
+        !finite_f32(sky->sun_dir_x) || !finite_f32(sky->sun_dir_y) || !finite_f32(sky->sun_dir_z) ||
+        !finite_f32(sky->sun_r) || !finite_f32(sky->sun_g) || !finite_f32(sky->sun_b) ||
+        !finite_f32(sky->sun_intensity)) {
+        ++buf->anomalies;
+        return;
+    }
     buf->skybox_3d_override.enabled = (sky->enabled != 0u);
     buf->skybox_3d_override.zenith_r = std::clamp(sky->zenith_r, 0.0f, 4.0f);
     buf->skybox_3d_override.zenith_g = std::clamp(sky->zenith_g, 0.0f, 4.0f);
@@ -467,6 +476,18 @@ void cb_emit_mesh_3d_pbr(void* user, const GeaiMesh3DPbrInstance* mesh) {
         return;
     }
     auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    bool ok = finite_f32(mesh->r) && finite_f32(mesh->g) && finite_f32(mesh->b) && finite_f32(mesh->a) &&
+              finite_f32(mesh->roughness) && finite_f32(mesh->metallic) &&
+              finite_f32(mesh->emissive) && finite_f32(mesh->normal_scale);
+    for (int i = 0; i < 16 && ok; ++i) {
+        if (!finite_f32(mesh->model_mat4[i])) {
+            ok = false;
+        }
+    }
+    if (!ok) {
+        ++buf->anomalies;
+        return;
+    }
     if (buf->meshes_3d_pbr.size() >= kMaxFrameMeshes3D * 4u) {
         ++buf->anomalies;
         return;
@@ -479,6 +500,13 @@ void cb_emit_billboard_3d(void* user, const GeaiBillboard3D* bb) {
         return;
     }
     auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(bb->x) || !finite_f32(bb->y) || !finite_f32(bb->z) ||
+        !finite_f32(bb->size) || bb->size <= 0.0f ||
+        !finite_f32(bb->r) || !finite_f32(bb->g) || !finite_f32(bb->b) || !finite_f32(bb->a) ||
+        !finite_f32(bb->emissive)) {
+        ++buf->anomalies;
+        return;
+    }
     if (buf->billboards_3d.size() >= kMaxFrameQuads) {
         ++buf->anomalies;
         return;
@@ -506,13 +534,20 @@ uint32_t cb_create_mesh_3d(void* user,
                            uint32_t vert_count,
                            const uint32_t* indices,
                            uint32_t index_count) {
-    if (!user || !pos_xyz || !indices || vert_count == 0u || index_count < 3u || vert_count > 500000u) {
+    if (!user || !pos_xyz || !indices || vert_count == 0u || index_count < 3u ||
+        (index_count % 3u) != 0u || vert_count > 500000u || index_count > 3000000u) {
         return 0u;
     }
     auto* buf = static_cast<FrameCaptureBuffer*>(user);
     if (buf->custom_meshes.size() >= 128u) {
         ++buf->anomalies;
         return 0u;
+    }
+    for (uint32_t i = 0u; i < index_count; ++i) {
+        if (indices[i] >= vert_count) {
+            ++buf->anomalies;
+            return 0u;
+        }
     }
     BuiltinMesh3D mesh{};
     mesh.verts.resize(vert_count);
@@ -530,6 +565,13 @@ uint32_t cb_create_mesh_3d(void* user,
         v.a = col_rgba ? col_rgba[i * 4u + 3u] : 1.0f;
         v.u = uv_xy ? uv_xy[i * 2u + 0u] : 0.0f;
         v.v = uv_xy ? uv_xy[i * 2u + 1u] : 0.0f;
+        if (!finite_f32(v.px) || !finite_f32(v.py) || !finite_f32(v.pz) ||
+            !finite_f32(v.nx) || !finite_f32(v.ny) || !finite_f32(v.nz) ||
+            !finite_f32(v.r) || !finite_f32(v.g) || !finite_f32(v.b) || !finite_f32(v.a) ||
+            !finite_f32(v.u) || !finite_f32(v.v)) {
+            ++buf->anomalies;
+            return 0u;
+        }
     }
     mesh.indices.assign(indices, indices + index_count);
     buf->custom_meshes.push_back(std::move(mesh));
@@ -557,12 +599,24 @@ uint32_t cb_load_wav_clip(void* user, const char* path_utf8) {
 }
 
 void cb_play_wav_clip(void* user, uint32_t clip_id, float volume, float pan) {
-    if (!user || clip_id == 0u) {
+    if (!user || clip_id == 0u || !finite_f32(volume) || !finite_f32(pan)) {
         return;
     }
     auto* buf = static_cast<FrameCaptureBuffer*>(user);
     if (buf->wav_mixer.play(clip_id - 1u, std::clamp(volume, 0.0f, 2.0f), std::clamp(pan, -1.0f, 1.0f), 1.0f, false)) {
         ++buf->sfx_events;
+    }
+}
+
+void mix_wav_clips_into_pcm(FrameCaptureBuffer& capture, std::span<i16> stereo_pcm) noexcept {
+    if (stereo_pcm.empty() || capture.wav_mixer.active_voices() == 0u) {
+        return;
+    }
+    std::vector<i16> wav_buf(stereo_pcm.size(), 0);
+    capture.wav_mixer.render(wav_buf);
+    for (usize i = 0u; i < stereo_pcm.size(); ++i) {
+        const i32 mixed = static_cast<i32>(stereo_pcm[i]) + static_cast<i32>(wav_buf[i]);
+        stereo_pcm[i] = static_cast<i16>(std::clamp(mixed, -32768, 32767));
     }
 }
 
@@ -652,13 +706,13 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
                            bool auto_3d_bloom) {
     geai::gpu::PostProcessConfig pp =
         capture.has_post_process_override ? capture.post_process_override : renderer.post_process();
+    const bool has_any_3d = !capture.meshes_3d.empty() || !capture.meshes_3d_pbr.empty() || !capture.billboards_3d.empty();
+
     pp.time_sec = sim_time_sec;
-    if (auto_3d_bloom && !capture.meshes_3d.empty() && !capture.has_post_process_override) {
+    if (auto_3d_bloom && has_any_3d && !capture.has_post_process_override) {
         pp.enable_bloom = true;
     }
     renderer.set_post_process(pp);
-
-    const bool has_any_3d = !capture.meshes_3d.empty() || !capture.meshes_3d_pbr.empty() || !capture.billboards_3d.empty();
 
     if (capture.has_fog_3d_override) {
         renderer.set_fog_3d(capture.fog_3d_override);

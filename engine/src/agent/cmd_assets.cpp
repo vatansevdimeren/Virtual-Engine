@@ -18,6 +18,16 @@
 #include <string_view>
 #include <vector>
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 namespace geai::agent {
 
 // Command 8: scaffold
@@ -321,12 +331,12 @@ int cmd_capabilities() {
         << "{"
         << "\"ok\":true,"
         << "\"engine\":\"Virtual Engine (GameEngineForAI)\","
-        << "\"version\":\"2.3.0\","
+        << "\"version\":\"3.1.0\","
         << "\"module_abi_version\":" << GEAI_MODULE_API_VERSION << ","
         << "\"zero_mcp\":true,"
         << "\"zero_third_party_deps\":true,"
         << "\"cli_commands\":["
-        << "\"capabilities\",\"style-init\",\"asset-gen\",\"asset-cook\",\"asset-verify\",\"audit-visual\",\"new-game\",\"qa-gate\","
+        << "\"capabilities\",\"style-init\",\"asset-gen\",\"asset-cook\",\"asset-verify\",\"audit-visual\",\"new-game\",\"qa-gate\",\"package\","
         << "\"scene-validate\",\"scene-patch\",\"input-validate\",\"level-validate\",\"test-scenario\","
         << "\"verify-conflicts\",\"module-run\",\"context-dump\",\"render-3d-demo\","
         << "\"check-shader\",\"diff-png\",\"inspect-dll\",\"benchmark\",\"scaffold\""
@@ -343,8 +353,8 @@ int cmd_capabilities() {
         << "\"emit_sfx\",\"emit_sfx_spatial\",\"set_music_state\","
         << "\"publish_event\",\"poll_events\",\"art_style\""
         << "],"
-        << "\"render_features\":[\"dx11_2d\",\"dx11_3d\",\"fxaa\",\"hd_truetype_font\",\"cook_torrance_ggx_pbr\",\"dynamic_2d_shadows\",\"hdr_bloom\",\"custom_hlsl\",\"hd_vector_sdf_4x_ssaa\",\"sprite_atlas\",\"obj_meshes\",\"gltf_2_0_glb\",\"skeletal_animation_lbs\",\"fog_3d\",\"headless_png_strip\",\"live_context_window\"],"
-        << "\"engine_pillars\":[\"behavior_tree_utility_ai\",\"boids_steering\",\"skeletal_skinning\",\"ik_two_bone_fabrik\",\"gltf_2_0_glb\",\"audio_dsp_reverb_fm\",\"wav_sample_loader\",\"rpg_dialogue_quest_loot\",\"cinemachine_camera_rig\",\"i18n_localization\",\"chrome_trace_profiler\",\"heightmap_terrain_biomes\",\"splines_3d_triggers\",\"quadtree_2d_bvh_3d\",\"character_controller_3d_verlet_joints\",\"vehicle_4wheel_physics\",\"time_of_day_weather\",\"inventory_crafting_skilltree\",\"combat_frame_data_parry\",\"playtest_telemetry_heatmap\",\"udp_winsock2_transport\",\"asset_cook_pipeline\",\"zero_slop_genre_templates\"],"
+        << "\"render_features\":[\"dx11_2d\",\"dx11_3d\",\"fxaa\",\"hd_truetype_font\",\"cook_torrance_ggx_pbr\",\"directional_3d_shadow_map_pcf\",\"procedural_3d_skybox\",\"pbr_normal_orm_maps\",\"gpu_instancing_3d\",\"billboards_3d\",\"dynamic_2d_shadows\",\"hdr_bloom\",\"custom_hlsl\",\"hd_vector_sdf_4x_ssaa\",\"sprite_atlas\",\"obj_meshes\",\"gltf_2_0_glb\",\"skeletal_animation_lbs\",\"fog_3d\",\"headless_png_strip\",\"live_context_window\"],"
+        << "\"engine_pillars\":[\"behavior_tree_utility_ai\",\"boids_steering\",\"skeletal_skinning\",\"ik_two_bone_fabrik\",\"gltf_2_0_glb\",\"audio_dsp_reverb_fm\",\"wav_sample_loader\",\"rpg_dialogue_quest_loot\",\"cinemachine_camera_rig\",\"i18n_localization\",\"chrome_trace_profiler\",\"heightmap_terrain_biomes\",\"splines_3d_triggers\",\"quadtree_2d_bvh_3d\",\"character_controller_3d_verlet_joints\",\"vehicle_4wheel_physics\",\"time_of_day_weather\",\"inventory_crafting_skilltree\",\"combat_frame_data_parry\",\"playtest_telemetry_heatmap\",\"udp_winsock2_transport\",\"rollback_netcode_interpolator\",\"obb_mesh_ccd_physics\",\"hd_ui_flex_grid_layout\",\"gpak_asset_packer\",\"cross_platform_hal\",\"asset_cook_pipeline\",\"zero_slop_genre_templates\"],"
         << "\"anti_slop_gates\":[\"BLACK_SCREEN\",\"LOW_COLOR_VARIETY\",\"MONOCHROME_SLOP\",\"LOW_CONTRAST\",\"LOW_DETAIL_PRIMITIVES\",\"FROZEN_FRAMES\"]"
         << "}\n";
     return 0;
@@ -784,6 +794,9 @@ int cmd_package(int argc, char** argv) {
             assets_dir = argv[++i];
         } else if (a == "--name" && i + 1 < argc) {
             game_name = argv[++i];
+        } else {
+            print_json_error("Unknown or incomplete flag for package: " + std::string(a));
+            return 1;
         }
     }
     if (out_dir.empty() || !std::filesystem::exists(dll_path)) {
@@ -802,9 +815,18 @@ int cmd_package(int argc, char** argv) {
         print_json_error("Failed to copy DLL: " + ec.message());
         return 1;
     }
-    // Copy host runner executable if accessible
+    // Resolve host runner executable reliably (GetModuleFileNameA on Windows, fallback argv[0])
     std::filesystem::path exe_path = argv[0];
+#if defined(_WIN32)
+    char mod_buf[MAX_PATH]{};
+    const DWORD mod_len = GetModuleFileNameA(nullptr, mod_buf, MAX_PATH);
+    if (mod_len > 0u && mod_len < MAX_PATH) {
+        exe_path = std::string(mod_buf, mod_len);
+    }
+#endif
+    std::string runner_name = "geai_agent.exe";
     if (std::filesystem::exists(exe_path)) {
+        runner_name = exe_path.filename().string();
         std::filesystem::copy_file(exe_path, out_dir / exe_path.filename(),
                                    std::filesystem::copy_options::overwrite_existing, ec);
     }
@@ -825,7 +847,7 @@ int cmd_package(int argc, char** argv) {
         std::ofstream bat(out_dir / "play.bat", std::ios::binary);
         bat << "@echo off\r\n"
             << "cd /d \"%~dp0\"\r\n"
-            << "geai_agent.exe module-run \"" << dll_path.filename().string() << "\" --window\r\n";
+            << "\"" << runner_name << "\" module-run \"" << dll_path.filename().string() << "\" --window\r\n";
     }
     std::cout << "{\"ok\":true,\"game\":\"" << json_escape(game_name)
               << "\",\"out_dir\":\"" << json_escape(out_dir.generic_string())

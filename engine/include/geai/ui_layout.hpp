@@ -180,7 +180,7 @@ inline std::vector<Rect> resolve_layout(const Rect& bounds, FlexContainer& conta
 
         f32 cross_size = cross_avail;
         if (container.align_items == Align::Stretch) {
-            cross_size = base_cross > 0.0f ? base_cross : cross_avail;
+            cross_size = std::max(base_cross, cross_avail);
         } else {
             cross_size = base_cross > 0.0f ? std::min(base_cross, cross_avail) : cross_avail;
         }
@@ -468,7 +468,7 @@ public:
             }
 
             const bool item_hovered = hovered && item_rect.contains(m_input.mouse_x, m_input.mouse_y);
-            if (item_hovered && m_input.mouse_pressed) {
+            if (item_hovered && m_input.mouse_pressed && (m_active_id == 0u || m_active_id == id)) {
                 selected_index = static_cast<i32>(i);
                 changed = true;
             }

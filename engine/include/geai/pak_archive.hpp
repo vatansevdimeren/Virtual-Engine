@@ -5,8 +5,10 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -114,12 +116,36 @@ inline bool normalize_virtual_path(std::string_view raw, std::string& out_normal
         return false;
     }
 
-    // Reject null bytes or drive-letter / stream specifiers.
+    // Reject control characters (including null byte) and drive-letter / stream specifiers.
     for (char ch : raw) {
-        if (ch == '\0' || ch == ':') {
+        if (static_cast<unsigned char>(ch) < 0x20u || ch == ':') {
             return false;
         }
     }
+
+    auto is_windows_reserved_name = [](std::string_view segment) noexcept -> bool {
+        const size_t dot = segment.find('.');
+        const std::string_view stem = (dot == std::string_view::npos) ? segment : segment.substr(0, dot);
+        if (stem.size() == 3u) {
+            char u[3]{};
+            for (size_t i = 0; i < 3u; ++i) {
+                const char c = stem[i];
+                u[i] = (c >= 'a' && c <= 'z') ? static_cast<char>(c - ('a' - 'A')) : c;
+            }
+            const std::string_view up(u, 3u);
+            return up == "CON" || up == "PRN" || up == "AUX" || up == "NUL";
+        }
+        if (stem.size() == 4u && stem[3] >= '1' && stem[3] <= '9') {
+            char u[3]{};
+            for (size_t i = 0; i < 3u; ++i) {
+                const char c = stem[i];
+                u[i] = (c >= 'a' && c <= 'z') ? static_cast<char>(c - ('a' - 'A')) : c;
+            }
+            const std::string_view up(u, 3u);
+            return up == "COM" || up == "LPT";
+        }
+        return false;
+    };
 
     std::string temp;
     temp.reserve(raw.size());
@@ -135,7 +161,7 @@ inline bool normalize_virtual_path(std::string_view raw, std::string& out_normal
         const std::string_view segment(temp.data() + pos, end - pos);
 
         if (!segment.empty() && segment != ".") {
-            if (segment == "..") {
+            if (segment == ".." || is_windows_reserved_name(segment)) {
                 out_normalized.clear();
                 return false;
             }

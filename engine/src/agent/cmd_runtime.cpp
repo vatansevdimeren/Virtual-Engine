@@ -932,8 +932,8 @@ int cmd_module_run(int argc, char** argv) {
                     char line2[128];
                     std::snprintf(line2, sizeof(line2),
                                   "QUADS:%u MESH3D:%u LIGHTS:%u RELOADS:%u",
-                                  static_cast<unsigned>(capture.quads.size()),
-                                  static_cast<unsigned>(capture.meshes_3d.size()),
+                                  static_cast<unsigned>(capture.quads.size() + capture.billboards_3d.size()),
+                                  static_cast<unsigned>(capture.meshes_3d.size() + capture.meshes_3d_pbr.size()),
                                   static_cast<unsigned>(capture.lights.size() + capture.lights_3d.size()),
                                   static_cast<unsigned>(total_reloads));
                     char line3[128];
@@ -959,8 +959,8 @@ int cmd_module_run(int argc, char** argv) {
                     cwp.fps = fps_smooth;
                     cwp.cpu_ms = last_tick_ms;
                     cwp.gpu_ms = static_cast<double>(renderer.stats().gpu_frame_ms);
-                    cwp.quads = static_cast<u32>(capture.quads.size());
-                    cwp.meshes_3d = static_cast<u32>(capture.meshes_3d.size());
+                    cwp.quads = static_cast<u32>(capture.quads.size() + capture.billboards_3d.size());
+                    cwp.meshes_3d = static_cast<u32>(capture.meshes_3d.size() + capture.meshes_3d_pbr.size());
                     cwp.lights = static_cast<u32>(capture.lights.size() + capture.lights_3d.size());
                     cwp.events = static_cast<u32>(orchestrator.events().size());
                     cwp.anomalies = capture.anomalies;
@@ -1227,6 +1227,7 @@ int cmd_module_run(int argc, char** argv) {
 
         if (export_wav) {
             wav_mixer.render(tick_pcm);
+            mix_wav_clips_into_pcm(capture, tick_pcm);
             wav_pcm.insert(wav_pcm.end(), tick_pcm.begin(), tick_pcm.end());
         }
 
@@ -1247,8 +1248,8 @@ int cmd_module_run(int argc, char** argv) {
                 cwp.fps = 60.0;
                 cwp.cpu_ms = us * 0.001;
                 cwp.gpu_ms = static_cast<double>(renderer.stats().gpu_frame_ms);
-                cwp.quads = static_cast<u32>(capture.quads.size());
-                cwp.meshes_3d = static_cast<u32>(capture.meshes_3d.size());
+                cwp.quads = static_cast<u32>(capture.quads.size() + capture.billboards_3d.size());
+                cwp.meshes_3d = static_cast<u32>(capture.meshes_3d.size() + capture.meshes_3d_pbr.size());
                 cwp.lights = static_cast<u32>(capture.lights.size() + capture.lights_3d.size());
                 cwp.events = static_cast<u32>(orchestrator.events().size());
                 cwp.anomalies = capture.anomalies;
@@ -1842,8 +1843,9 @@ int cmd_context_dump(int argc, char** argv) {
               << ",\"events_last_tick\":" << events_last_tick
               << ",\"sfx_events\":" << capture.sfx_events
               << ",\"draw_stats\":{"
-              << "\"quads\":" << capture.quads.size()
-              << ",\"meshes_3d\":" << capture.meshes_3d.size()
+              << "\"quads\":" << (capture.quads.size() + capture.billboards_3d.size())
+              << ",\"meshes_3d\":" << (capture.meshes_3d.size() + capture.meshes_3d_pbr.size())
+              << ",\"billboards_3d\":" << capture.billboards_3d.size()
               << ",\"lights_2d\":" << capture.lights.size()
               << ",\"lights_3d\":" << capture.lights_3d.size()
               << ",\"texts\":" << capture.texts.size()

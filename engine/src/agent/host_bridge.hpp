@@ -133,15 +133,18 @@ void cb_set_skybox_3d(void* user, const GeaiSkybox3D* sky);
 void cb_emit_mesh_3d_pbr(void* user, const GeaiMesh3DPbrInstance* mesh);
 void cb_emit_billboard_3d(void* user, const GeaiBillboard3D* bb);
 uint32_t cb_create_mesh_3d(void* user,
-                           const float* positions,
-                           const float* normals,
-                           const float* uvs,
-                           uint32_t vertex_count,
+                           const float* pos_xyz,
+                           const float* norm_xyz,
+                           const float* uv_xy,
+                           const float* col_rgba,
+                           uint32_t vert_count,
                            const uint32_t* indices,
                            uint32_t index_count);
 uint32_t cb_load_mesh_glb(void* user, const char* path_utf8);
 uint32_t cb_load_wav_clip(void* user, const char* path_utf8);
 void cb_play_wav_clip(void* user, uint32_t clip_id, float volume, float pan);
+
+void mix_wav_clips_into_pcm(FrameCaptureBuffer& capture, std::span<i16> stereo_pcm) noexcept;
 
 void init_host_context(GeaiHostContext& ctx, FrameCaptureBuffer& capture) noexcept;
 
