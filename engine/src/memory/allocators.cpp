@@ -130,6 +130,50 @@ usize MemoryTracker::active_allocations() const noexcept {
     return total_.active_allocations.load(std::memory_order_relaxed);
 }
 
+std::string MemoryTracker::export_memory_stats_json() const {
+    static constexpr const char* kTagKeys[MEM_COUNT] = {
+        "ecs",
+        "physics",
+        "render",
+        "ipc",
+        "general",
+    };
+
+    const MemoryTagStats total = get_total_stats();
+    std::string out;
+    out.reserve(512);
+    out += "{\"total_current_bytes\":";
+    out += std::to_string(total.current_bytes);
+    out += ",\"total_peak_bytes\":";
+    out += std::to_string(total.peak_bytes);
+    out += ",\"active_allocations\":";
+    out += std::to_string(total.active_allocations);
+    out += ",\"tags\":{";
+
+    for (usize i = 0; i < static_cast<usize>(MEM_COUNT); ++i) {
+        if (i > 0) {
+            out += ',';
+        }
+        const MemoryTagStats s = get_stats(static_cast<MemoryTag>(i));
+        out += '"';
+        out += kTagKeys[i];
+        out += "\":{\"current_bytes\":";
+        out += std::to_string(s.current_bytes);
+        out += ",\"peak_bytes\":";
+        out += std::to_string(s.peak_bytes);
+        out += ",\"total_allocations\":";
+        out += std::to_string(s.total_allocations);
+        out += ",\"total_frees\":";
+        out += std::to_string(s.total_frees);
+        out += ",\"active_allocations\":";
+        out += std::to_string(s.active_allocations);
+        out += '}';
+    }
+
+    out += "}}";
+    return out;
+}
+
 void MemoryTracker::reset() noexcept {
     for (usize i = 0; i < static_cast<usize>(MEM_COUNT); ++i) {
         tags_[i].current_bytes.store(0, std::memory_order_relaxed);
@@ -193,12 +237,16 @@ LinearArena::LinearArena(LinearArena&& other) noexcept
       initial_commit_bytes_(other.initial_commit_bytes_),
       commit_granularity_(other.commit_granularity_),
       used_bytes_(other.used_bytes_),
+      peak_used_bytes_(other.peak_used_bytes_),
+      allocation_count_(other.allocation_count_),
       tag_(other.tag_) {
     other.base_ = nullptr;
     other.reserved_bytes_ = 0;
     other.committed_bytes_ = 0;
     other.initial_commit_bytes_ = 0;
     other.used_bytes_ = 0;
+    other.peak_used_bytes_ = 0;
+    other.allocation_count_ = 0;
 }
 
 LinearArena& LinearArena::operator=(LinearArena&& other) noexcept {
@@ -210,6 +258,8 @@ LinearArena& LinearArena::operator=(LinearArena&& other) noexcept {
         initial_commit_bytes_ = other.initial_commit_bytes_;
         commit_granularity_ = other.commit_granularity_;
         used_bytes_ = other.used_bytes_;
+        peak_used_bytes_ = other.peak_used_bytes_;
+        allocation_count_ = other.allocation_count_;
         tag_ = other.tag_;
 
         other.base_ = nullptr;
@@ -217,6 +267,8 @@ LinearArena& LinearArena::operator=(LinearArena&& other) noexcept {
         other.committed_bytes_ = 0;
         other.initial_commit_bytes_ = 0;
         other.used_bytes_ = 0;
+        other.peak_used_bytes_ = 0;
+        other.allocation_count_ = 0;
     }
     return *this;
 }
@@ -261,6 +313,8 @@ bool LinearArena::init(usize reserve_bytes,
     initial_commit_bytes_ = aligned_initial;
     commit_granularity_ = aligned_granularity;
     used_bytes_ = 0;
+    peak_used_bytes_ = 0;
+    allocation_count_ = 0;
     tag_ = tag;
 
     MemoryTracker::instance().record_alloc(tag_, committed_bytes_);
@@ -276,6 +330,8 @@ void LinearArena::shutdown() noexcept {
         committed_bytes_ = 0;
         initial_commit_bytes_ = 0;
         used_bytes_ = 0;
+        peak_used_bytes_ = 0;
+        allocation_count_ = 0;
     }
 }
 
@@ -323,6 +379,10 @@ void* LinearArena::alloc(usize size, usize alignment) noexcept {
     }
 
     used_bytes_ = new_used;
+    if (used_bytes_ > peak_used_bytes_) {
+        peak_used_bytes_ = used_bytes_;
+    }
+    ++allocation_count_;
     return base_ + aligned_offset;
 }
 
@@ -334,11 +394,15 @@ bool LinearArena::set_used_bytes(usize new_used_bytes) noexcept {
         return false;
     }
     used_bytes_ = new_used_bytes;
+    if (used_bytes_ > peak_used_bytes_) {
+        peak_used_bytes_ = used_bytes_;
+    }
     return true;
 }
 
 void LinearArena::reset(bool decommit_excess) noexcept {
     used_bytes_ = 0;
+    allocation_count_ = 0;
     if (decommit_excess && base_ != nullptr && committed_bytes_ > initial_commit_bytes_) {
         const usize excess = committed_bytes_ - initial_commit_bytes_;
         if (platform::virtual_decommit(base_ + initial_commit_bytes_, excess)) {

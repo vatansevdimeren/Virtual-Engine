@@ -92,7 +92,7 @@ endif()
 # Portable, no OS dependencies beyond virtual memory. New modules in these folders are picked up
 # automatically.
 set(GEAI_CORE_SOURCES)
-foreach(module memory ecs physics observer audio ipc json game)
+foreach(module memory jobs ecs physics observer audio ipc json game)
     file(GLOB module_sources CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/${module}/*.cpp")
     list(APPEND GEAI_CORE_SOURCES ${module_sources})
 endforeach()
@@ -245,6 +245,7 @@ if(GEAI_BUILD_TESTS)
     endfunction()
 
     geai_add_test(test_memory   "tests/test_memory.cpp")
+    geai_add_test(test_jobs     "tests/test_jobs.cpp")
     geai_add_test(test_ecs      "tests/test_ecs.cpp")
     geai_add_test(test_physics  "tests/test_physics.cpp")
     geai_add_test(test_observer "tests/test_observer.cpp")

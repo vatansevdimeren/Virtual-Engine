@@ -1,3 +1,4 @@
+#include "geai/json.hpp"
 #include "geai/memory.hpp"
 #include "heap_check.hpp"
 
@@ -302,6 +303,123 @@ void test_memory_tracker_categories_and_zero_leak() {
     CHECK(MemoryTracker::instance().get_total_stats().total_frees == 4);
 }
 
+void test_linear_arena_peak_and_allocation_count() {
+    MemoryTracker::instance().reset();
+
+    LinearArena arena;
+    CHECK(arena.init(1024ULL * 1024ULL, 4096ULL, MEM_ECS));
+    CHECK(arena.peak_used_bytes() == 0);
+    CHECK(arena.allocation_count() == 0);
+
+    // Failed allocations must not change count or peak.
+    CHECK(arena.alloc(0) == nullptr);
+    CHECK(arena.alloc(64, 3) == nullptr);
+    CHECK(arena.allocation_count() == 0);
+    CHECK(arena.peak_used_bytes() == 0);
+
+    void* a = arena.alloc(100, kCacheLineSize);
+    void* b = arena.alloc(2048, kCacheLineSize);
+    CHECK(a != nullptr && b != nullptr);
+    CHECK(arena.allocation_count() == 2);
+    const usize first_peak = arena.used_bytes();
+    CHECK(arena.peak_used_bytes() == first_peak);
+    CHECK(first_peak >= 2148);
+
+    // Reset clears used_bytes and allocation_count, preserves peak_used_bytes.
+    arena.reset();
+    CHECK(arena.used_bytes() == 0);
+    CHECK(arena.allocation_count() == 0);
+    CHECK(arena.peak_used_bytes() == first_peak);
+
+    // Smaller re-allocation must not lower peak_used_bytes.
+    void* c = arena.alloc(64, kCacheLineSize);
+    CHECK(c != nullptr);
+    CHECK(arena.used_bytes() < first_peak);
+    CHECK(arena.peak_used_bytes() == first_peak);
+    CHECK(arena.allocation_count() == 1);
+
+    // set_used_bytes updates peak_used_bytes when exceeding prior high-water mark,
+    // without incrementing allocation_count.
+    const usize higher_mark = first_peak + 4096;
+    CHECK(arena.set_used_bytes(higher_mark));
+    CHECK(arena.peak_used_bytes() == higher_mark);
+    CHECK(arena.allocation_count() == 1);
+
+    // Re-init clears peak_used_bytes and allocation_count.
+    CHECK(arena.init(512ULL * 1024ULL, 4096ULL, MEM_ECS));
+    CHECK(arena.peak_used_bytes() == 0);
+    CHECK(arena.allocation_count() == 0);
+
+    arena.shutdown();
+    CHECK(arena.peak_used_bytes() == 0);
+    CHECK(arena.allocation_count() == 0);
+    CHECK(MemoryTracker::instance().current_bytes() == 0);
+    CHECK(MemoryTracker::instance().active_allocations() == 0);
+}
+
+void test_memory_tracker_export_json() {
+    MemoryTracker::instance().reset();
+
+    {
+        LinearArena ecs_arena;
+        FrameStackAllocator phys_frame;
+        CHECK(ecs_arena.init(256ULL * 1024ULL, 4096ULL, MEM_ECS));
+        CHECK(phys_frame.init(16ULL * 1024ULL, MEM_PHYSICS));
+
+        const std::string telemetry = MemoryTracker::instance().export_memory_stats_json();
+        CHECK(!telemetry.empty());
+        CHECK(telemetry.find('\n') == std::string::npos);  // compact JSON
+
+        json::Value doc;
+        json::ParseError err;
+        CHECK(json::parse(telemetry, doc, err));
+        CHECK(doc.is_object());
+
+        const MemoryTagStats total = MemoryTracker::instance().get_total_stats();
+        const json::Value* total_cur = doc.find("total_current_bytes");
+        const json::Value* total_peak = doc.find("total_peak_bytes");
+        const json::Value* total_active = doc.find("active_allocations");
+        CHECK(total_cur != nullptr && total_cur->as_number() == static_cast<f64>(total.current_bytes));
+        CHECK(total_peak != nullptr && total_peak->as_number() == static_cast<f64>(total.peak_bytes));
+        CHECK(total_active != nullptr && total_active->as_number() == static_cast<f64>(total.active_allocations));
+
+        const json::Value* tags = doc.find("tags");
+        CHECK(tags != nullptr && tags->is_object());
+        if (tags != nullptr && tags->is_object()) {
+            const char* kKeys[MEM_COUNT] = {"ecs", "physics", "render", "ipc", "general"};
+            for (usize i = 0; i < static_cast<usize>(MEM_COUNT); ++i) {
+                const MemoryTagStats expected = MemoryTracker::instance().get_stats(static_cast<MemoryTag>(i));
+                const json::Value* entry = tags->find(kKeys[i]);
+                CHECK(entry != nullptr && entry->is_object());
+                if (entry != nullptr && entry->is_object()) {
+                    CHECK(entry->find("current_bytes") != nullptr &&
+                          entry->find("current_bytes")->as_number() == static_cast<f64>(expected.current_bytes));
+                    CHECK(entry->find("peak_bytes") != nullptr &&
+                          entry->find("peak_bytes")->as_number() == static_cast<f64>(expected.peak_bytes));
+                    CHECK(entry->find("total_allocations") != nullptr &&
+                          entry->find("total_allocations")->as_number() ==
+                              static_cast<f64>(expected.total_allocations));
+                    CHECK(entry->find("total_frees") != nullptr &&
+                          entry->find("total_frees")->as_number() == static_cast<f64>(expected.total_frees));
+                    CHECK(entry->find("active_allocations") != nullptr &&
+                          entry->find("active_allocations")->as_number() ==
+                              static_cast<f64>(expected.active_allocations));
+                }
+            }
+        }
+    }
+
+    // After scopes exit, exported JSON reports zero leaks.
+    const std::string after = MemoryTracker::instance().export_memory_stats_json();
+    json::Value doc_after;
+    json::ParseError err_after;
+    CHECK(json::parse(after, doc_after, err_after));
+    CHECK(doc_after.find("total_current_bytes") != nullptr &&
+          doc_after.find("total_current_bytes")->as_number() == 0.0);
+    CHECK(doc_after.find("active_allocations") != nullptr &&
+          doc_after.find("active_allocations")->as_number() == 0.0);
+}
+
 }  // namespace
 
 int main() {
@@ -311,6 +429,8 @@ int main() {
     test_pool_allocator_stress_1m();
     test_allocator_misuse_is_rejected();
     test_memory_tracker_categories_and_zero_leak();
+    test_linear_arena_peak_and_allocation_count();
+    test_memory_tracker_export_json();
 
     if (g_failures == 0) {
         std::printf("[PASS] test_memory: all checks passed (0 leaks, 1M stress ok)\n");

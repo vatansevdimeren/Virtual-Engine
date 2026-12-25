@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <new>
+#include <string>
 #include <utility>
 
 namespace geai::platform {
@@ -74,6 +75,8 @@ public:
     usize current_bytes() const noexcept;
     usize peak_bytes() const noexcept;
     usize active_allocations() const noexcept;
+
+    std::string export_memory_stats_json() const;
 
     void reset() noexcept;
 
@@ -162,6 +165,8 @@ public:
     const byte* base_ptr() const noexcept { return base_; }
 
     usize used_bytes() const noexcept { return used_bytes_; }
+    usize peak_used_bytes() const noexcept { return peak_used_bytes_; }
+    usize allocation_count() const noexcept { return allocation_count_; }
     usize committed_bytes() const noexcept { return committed_bytes_; }
     usize reserved_bytes() const noexcept { return reserved_bytes_; }
     usize remaining_bytes() const noexcept { return reserved_bytes_ - used_bytes_; }
@@ -175,6 +180,8 @@ private:
     usize initial_commit_bytes_ = 0;
     usize commit_granularity_ = kDefaultCommitGranularity;
     usize used_bytes_ = 0;
+    usize peak_used_bytes_ = 0;
+    usize allocation_count_ = 0;
     MemoryTag tag_ = MEM_GENERAL;
 };
 
