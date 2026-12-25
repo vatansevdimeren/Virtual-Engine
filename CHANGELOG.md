@@ -2,6 +2,26 @@
 
 All notable changes to **GameEngineForAI** are documented in this file.
 
+## [1.2.0] - 2026-12-25
+
+### Added
+- **ABI v4 `emit_ui_rect`**: Screen-space post-tonemap UI rectangle callback in `GeaiHostContext` with automatic resolution scaling (640×360 virtual space -> native framebuffer resolution) alongside `emit_text`.
+- **End-to-End Replay CTests**: Added `agent_record_inputs_neon_crypt` and `agent_replay_inputs_neon_crypt` (`48 CTests` total).
+- **Compact Agent Context Map**: Added `AI_CONTEXT.md` (~80 lines) for low-token lazy-loading by AI coding agents.
+
+### Fixed
+- **Aspect-Ratio & Mouse-Aim Preservation on Resize**: `cb_set_camera_2d` now preserves `target_aspect` so resizing the window never stretches rendering or snaps `mouse_world_x`.
+- **Responsive HUD Scaling**: `draw_captured_ui` scales virtual 640×360 UI rects and bitmap HUD text cleanly to any `--width`/`--height` or live window size.
+- **Neon Crypt Boss Hit Flash**: `hud.cpp` now consumes `kEventBossHit` via `ctx->poll_events` to flash the Boss HP bar on impact.
+- **Cyber Arena Manifest Accuracy**: `player_3d` manifest now accurately declares `light` and `particles` writes.
+- **Window Mode Recording Error Propagation & 3D Normals**: `--window` mode now returns non-zero if `--record-inputs` fails to write, and `append_transformed_mesh` computes inverse-transpose normals for non-uniform scale.
+
+## [1.1.0] - 2026-12-25
+
+### Added
+- **8 Universal All-Genre C++20 Engine Pillars (Header-Only, Zero-Heap, DLL-Ready)**: `physics3d.hpp`, `particles.hpp`, `nav.hpp`, `procgen.hpp`, `anim.hpp`, `ui.hpp`, `save.hpp`, `net.hpp` (+4 CTest suites).
+- **Basic-Bug Sweep**: Fixed `F12` screenshot drop on non-stepped frames, silent unmute at 0% volume, mutually exclusive `--replay-inputs`/`--fuzz-ticks`, `Cyber Arena` RMB dash + corner-pillar projectile collisions + Game Over bitmask, and `Neon Crypt` melee contact damage + Game Over lockout.
+
 ## [1.0.0] - 2026-12-25
 
 ### Added

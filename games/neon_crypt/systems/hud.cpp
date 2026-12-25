@@ -32,14 +32,28 @@ int nc_tick_hud(GeaiHostContext* ctx) {
                   0.12f, 0.95f, 0.98f, 1.0f, 1.25f);
     }
 
-    // Boss HP bar (right side)
+    // Boss HP bar (right side) — flashes bright gold/white on kEventBossHit
+    bool boss_hit_flash = false;
+    if (ctx->poll_events) {
+        const GeaiEvent* evs = nullptr;
+        const uint32_t ev_count = ctx->poll_events(ctx->event_user, &evs);
+        for (uint32_t ei = 0u; ei < ev_count && evs; ++ei) {
+            if (evs[ei].type_id == kEventBossHit) {
+                boss_hit_flash = true;
+                break;
+            }
+        }
+    }
     const float b_frac = (s->boss_max_hp > 0.001f) ? clampf(s->boss_hp / s->boss_max_hp, 0.0f, 1.0f) : 0.0f;
     const float b_right = hud_cx + 14.6f;
     emit_quad(ctx, b_right - kBarW * 0.5f, bar_y, kBarW, 0.40f, 0.0f, 0.16f, 0.08f, 0.14f, 1.0f, 0.0f);
     if (b_frac > 0.001f) {
         emit_quad(ctx, b_right - (kBarW - 0.14f) * b_frac * 0.5f - 0.07f, bar_y,
                   (kBarW - 0.14f) * b_frac, 0.28f, 0.0f,
-                  0.98f, 0.16f, 0.58f, 1.0f, 1.35f);
+                  boss_hit_flash ? 1.0f : 0.98f,
+                  boss_hit_flash ? 0.92f : 0.16f,
+                  boss_hit_flash ? 0.55f : 0.58f,
+                  1.0f, boss_hit_flash ? 2.2f : 1.35f);
     }
 
     // Center Upgrade progress pips (gold toward next level)

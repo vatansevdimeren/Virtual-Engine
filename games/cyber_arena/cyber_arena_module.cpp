@@ -34,7 +34,7 @@ static const GeaiSystemManifest kSystemManifests[kSystemCount] = {
         "agent-player-3d",
         GEAI_PHASE_SIMULATION,
         GEAI_COMP_TRANSFORM | GEAI_COMP_VELOCITY | GEAI_COMP_COLLIDER | GEAI_COMP_HEALTH | GEAI_COMP_AI,
-        GEAI_COMP_TRANSFORM | GEAI_COMP_VELOCITY | GEAI_COMP_AUDIO,
+        GEAI_COMP_TRANSFORM | GEAI_COMP_VELOCITY | GEAI_COMP_AUDIO | GEAI_COMP_LIGHT | GEAI_COMP_PARTICLES,
         nullptr,
         "games/cyber_arena/systems/player_3d.cpp",
         &ca_tick_player_3d,

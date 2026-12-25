@@ -261,6 +261,8 @@ typedef struct GeaiHostContext {
     void (*emit_sfx_spatial)(void* user, GeaiSfxId sfx, float world_x, float world_y, float volume, float pitch);
     void (*set_music_state)(void* user, uint32_t track_id, float intensity);
     void* event_user; /* Opaque pointer passed to publish_event / poll_events */
+    /* Screen-space post-tonemap UI rectangle in virtual [0..640] x [0..360] coordinates. */
+    void (*emit_ui_rect)(void* user, float x, float y, float w, float h, float r, float g, float b, float a);
 } GeaiHostContext;
 
 /* ============================================================================

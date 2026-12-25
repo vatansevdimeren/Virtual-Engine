@@ -452,15 +452,28 @@ struct BuiltinMeshCache {
 // Frame Capture Callbacks (ABI v4)
 // ============================================================================
 
+struct UiRectDraw {
+    f32 x = 0.0f;
+    f32 y = 0.0f;
+    f32 w = 0.0f;
+    f32 h = 0.0f;
+    f32 r = 1.0f;
+    f32 g = 1.0f;
+    f32 b = 1.0f;
+    f32 a = 1.0f;
+};
+
 struct FrameCaptureBuffer {
     std::vector<geai::gpu::Quad2D> quads;
     std::vector<geai::gpu::PointLight2D> lights;
     std::vector<geai::gpu::DebugBox2D> debug_boxes;
     std::vector<geai::gpu::TextDraw> texts;
+    std::vector<UiRectDraw> ui_rects;
     std::vector<GeaiMesh3DInstance> meshes_3d;
     std::vector<geai::gpu::PointLight3D> lights_3d;
     geai::gpu::Camera2D camera{};
     geai::gpu::Camera3D camera_3d{};
+    f32 target_aspect = 16.0f / 9.0f;
     bool has_camera_3d = false;
     f32 ambient_intensity = 0.18f;
     u32 music_track_id = geai::audio::Mixer::kNoMusic;
@@ -474,6 +487,7 @@ struct FrameCaptureBuffer {
         lights.clear();
         debug_boxes.clear();
         texts.clear();
+        ui_rects.clear();
         meshes_3d.clear();
         lights_3d.clear();
         has_camera_3d = false;
@@ -496,9 +510,27 @@ void cb_set_camera_2d(void* user, float center_x, float center_y, float view_w, 
     }
     buf->camera.center_x = center_x;
     buf->camera.center_y = center_y;
-    buf->camera.view_width = view_w;
     buf->camera.view_height = view_h;
+    buf->camera.view_width = (buf->target_aspect > 0.01f) ? (view_h * buf->target_aspect) : view_w;
     buf->ambient_intensity = std::clamp(ambient, 0.0f, 1.0f);
+}
+
+void cb_emit_ui_rect(void* user, float x, float y, float w, float h, float r, float g, float b, float a) {
+    if (!user) {
+        return;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(x) || !finite_f32(y) || !finite_f32(w) || !finite_f32(h) ||
+        !finite_f32(r) || !finite_f32(g) || !finite_f32(b) || !finite_f32(a) ||
+        w <= 0.0f || h <= 0.0f) {
+        ++buf->anomalies;
+        return;
+    }
+    if (buf->ui_rects.size() >= kMaxFrameQuads) {
+        ++buf->anomalies;
+        return;
+    }
+    buf->ui_rects.push_back(UiRectDraw{x, y, w, h, r, g, b, a});
 }
 
 void cb_emit_quad(void* user, const GeaiDrawQuad* q) {
@@ -783,11 +815,20 @@ void init_host_context(GeaiHostContext& ctx, FrameCaptureBuffer& capture) noexce
     ctx.emit_light_3d = &cb_emit_light_3d;
     ctx.emit_sfx_spatial = &cb_emit_sfx_spatial;
     ctx.set_music_state = &cb_set_music_state;
+    ctx.emit_ui_rect = &cb_emit_ui_rect;
 }
 
-void draw_captured_texts(geai::gpu::Dx11Renderer& renderer, const std::vector<geai::gpu::TextDraw>& texts) {
+void draw_captured_ui(geai::gpu::Dx11Renderer& renderer,
+                      const std::vector<UiRectDraw>& ui_rects,
+                      const std::vector<geai::gpu::TextDraw>& texts) {
+    const f32 sx = static_cast<f32>(renderer.width()) / 640.0f;
+    const f32 sy = static_cast<f32>(renderer.height()) / 360.0f;
+    const f32 s_uniform = std::min(sx, sy);
+    for (const auto& r : ui_rects) {
+        renderer.draw_ui_rect_screen(r.x * sx, r.y * sy, r.w * sx, r.h * sy, r.r, r.g, r.b, r.a);
+    }
     for (const auto& t : texts) {
-        renderer.draw_text_screen(t.x, t.y, t.scale, t.r, t.g, t.b, t.a, t.text);
+        renderer.draw_text_screen(t.x * sx, t.y * sy, t.scale * s_uniform, t.r, t.g, t.b, t.a, t.text);
     }
 }
 
@@ -870,7 +911,7 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
             debug ? static_cast<u32>(capture.debug_boxes.size()) : 0u);
     }
 
-    draw_captured_texts(renderer, capture.texts);
+    draw_captured_ui(renderer, capture.ui_rects, capture.texts);
     if (call_end_frame) {
         renderer.end_frame();
     }
@@ -1479,6 +1520,7 @@ int cmd_module_run(int argc, char** argv) {
         shader_mtime = fs::last_write_time(shader_path, ec);
     }
 
+    capture.target_aspect = static_cast<f32>(width) / static_cast<f32>(height);
     const u32 systems_scheduled = static_cast<u32>(orchestrator.schedule().size());
 
     // ------------------------------------------------------------------------
@@ -1650,6 +1692,7 @@ int cmd_module_run(int argc, char** argv) {
                 if (renderer.resize(win_state.client_w, win_state.client_h, resize_err)) {
                     const f32 aspect =
                         static_cast<f32>(win_state.client_w) / static_cast<f32>(win_state.client_h);
+                    capture.target_aspect = aspect;
                     capture.camera.view_width = capture.camera.view_height * aspect;
                 } else {
                     std::cerr << "[geai_agent] Resize failed: " << resize_err << '\n';
@@ -1809,10 +1852,12 @@ int cmd_module_run(int argc, char** argv) {
             }
         }
 
+        bool record_ok = true;
         if (!record_inputs_path.empty()) {
             std::string rec_err;
             if (!write_input_records(record_inputs_path, recorded_inputs, rec_err)) {
                 std::cerr << "[geai_agent] " << rec_err << '\n';
+                record_ok = false;
             }
         }
 
@@ -1828,7 +1873,8 @@ int cmd_module_run(int argc, char** argv) {
         UnregisterClassA(kClassName, hinst);
         orchestrator.unload_all(&ctx);
 
-        std::cout << "{\"ok\":" << (tick_error == 0 ? "true" : "false")
+        const bool window_ok = (tick_error == 0) && record_ok;
+        std::cout << "{\"ok\":" << (window_ok ? "true" : "false")
                   << ",\"modules\":[";
         for (usize i = 0; i < dll_paths.size(); ++i) {
             if (i > 0) std::cout << ',';
@@ -1844,7 +1890,7 @@ int cmd_module_run(int argc, char** argv) {
                   << ",\"used_warp\":" << (used_warp ? "true" : "false")
                   << ",\"window\":true"
                   << "}\n";
-        return tick_error == 0 ? 0 : 1;
+        return window_ok ? 0 : 1;
 #else
         orchestrator.unload_all(&ctx);
         print_json_error("--window mode is only supported on Windows");
@@ -2191,11 +2237,21 @@ void append_transformed_mesh(std::vector<geai::gpu::MeshVertex3D>& dst_v,
         out.py = ly + ty;
         out.pz = -lx * s + lz * c + tz;
 
-        const f32 rnx = v.nx * c + v.nz * s;
-        const f32 rnz = -v.nx * s + v.nz * c;
-        out.nx = rnx;
-        out.ny = v.ny;
-        out.nz = rnz;
+        const f32 inx = (std::fabs(sx) > 1e-6f) ? (v.nx / sx) : v.nx;
+        const f32 iny = (std::fabs(sy) > 1e-6f) ? (v.ny / sy) : v.ny;
+        const f32 inz = (std::fabs(sz) > 1e-6f) ? (v.nz / sz) : v.nz;
+        const f32 rnx = inx * c + inz * s;
+        const f32 rnz = -inx * s + inz * c;
+        const f32 nlen = std::sqrt(rnx * rnx + iny * iny + rnz * rnz);
+        if (nlen > 1e-6f) {
+            out.nx = rnx / nlen;
+            out.ny = iny / nlen;
+            out.nz = rnz / nlen;
+        } else {
+            out.nx = 0.0f;
+            out.ny = 1.0f;
+            out.nz = 0.0f;
+        }
         dst_v.push_back(out);
     }
 

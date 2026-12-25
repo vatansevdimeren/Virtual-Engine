@@ -1,4 +1,7 @@
-# GameEngineForAI (v1.1.0)
+# Virtual Engine (`GameEngineForAI` v1.2.0)
+
+[![CI](https://github.com/vatansevdimeren/Virtual-Engine/actions/workflows/ci.yml/badge.svg)](https://github.com/vatansevdimeren/Virtual-Engine/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 A **zero-dependency, bare-metal C++20 AI-First Game Engine** built for **15–40 parallel AI coding agents** (Claude Code, Gemini CLI, Antigravity, Cursor, Codex) **and** standalone AI-directed game creation — with **zero MCP servers required** and **zero third-party libraries**.
 
@@ -35,7 +38,7 @@ A **zero-dependency, bare-metal C++20 AI-First Game Engine** built for **15–40
 ## Quick Start (Windows / Visual Studio 2022)
 
 ```powershell
-# Configure, build, and run all 46 CTests (Debug, Release, or Release-AVX2)
+# Configure, build, and run all 48 CTests (Debug, Release, or Release-AVX2)
 cmd /c '"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" && cmake --preset release && cmake --build --preset release && ctest --preset release --output-on-failure'
 ```
 

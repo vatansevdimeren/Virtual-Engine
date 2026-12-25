@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 
 project(GameEngineForAI
-    VERSION 1.1.0
+    VERSION 1.2.0
     DESCRIPTION "Bare-Metal C++20 AI-First Deterministic Game Engine"
     LANGUAGES C CXX
 )
@@ -333,6 +333,11 @@ if(GEAI_BUILD_TESTS)
                 COMMAND geai_agent module-run $<TARGET_FILE:neon_crypt> --fuzz-ticks 300 --seed 42 --out agent_neon_crypt_fuzz.png)
             add_test(NAME agent_export_wav_neon_crypt
                 COMMAND geai_agent module-run $<TARGET_FILE:neon_crypt> --ticks 60 --frames 1 --export-wav agent_neon_crypt.wav --out agent_wav_strip.png)
+            add_test(NAME agent_record_inputs_neon_crypt
+                COMMAND geai_agent module-run $<TARGET_FILE:neon_crypt> --fuzz-ticks 90 --seed 13 --frames 1 --record-inputs agent_neon_rec.bin --out agent_rec_strip.png)
+            add_test(NAME agent_replay_inputs_neon_crypt
+                COMMAND geai_agent module-run $<TARGET_FILE:neon_crypt> --replay-inputs agent_neon_rec.bin --frames 1 --verify-determinism --out agent_replay_strip.png)
+            set_tests_properties(agent_replay_inputs_neon_crypt PROPERTIES DEPENDS agent_record_inputs_neon_crypt)
         endif()
         if(TARGET cyber_arena)
             add_test(NAME agent_verify_cyber_arena_conflicts
