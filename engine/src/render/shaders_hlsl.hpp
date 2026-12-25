@@ -355,6 +355,32 @@ float4 main(VSIn input) : SV_POSITION {
 }
 )HLSL";
 
+inline constexpr const char* kShadowInstancedVS = R"HLSL(
+cbuffer MeshCB : register(b0) {
+    row_major float4x4 model;
+    row_major float4x4 view_proj;
+    row_major float4x4 light_view_proj;
+};
+
+struct VSIn {
+    float3 pos        : POSITION;
+    float3 normal     : NORMAL;
+    float4 color      : COLOR0;
+    float2 uv         : TEXCOORD0;
+    float4 inst_m0    : INST_M0;
+    float4 inst_m1    : INST_M1;
+    float4 inst_m2    : INST_M2;
+    float4 inst_m3    : INST_M3;
+    float4 inst_color : INST_COLOR;
+};
+
+float4 main(VSIn input) : SV_POSITION {
+    float4x4 inst_mat = float4x4(input.inst_m0, input.inst_m1, input.inst_m2, input.inst_m3);
+    float4 world = mul(float4(input.pos, 1.0f), inst_mat);
+    return mul(world, light_view_proj);
+}
+)HLSL";
+
 inline constexpr const char* kMesh3DPS = R"HLSL(
 cbuffer MeshCB : register(b0) {
     row_major float4x4 model;

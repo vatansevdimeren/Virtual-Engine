@@ -1,8 +1,8 @@
 """Lets a small agent play one of the games and prints what happened.
 
     python examples/python/play.py                                  the greedy agent, first game
-    python examples/python/play.py games/hayalet_labirenti.json --agent random --episodes 3
-    python examples/python/play.py games/altin_tepeler.json --picture end.ppm
+    python examples/python/play.py games/ghost_maze.json --agent random --episodes 3
+    python examples/python/play.py games/golden_hills.json --picture end.ppm
 
 random  holds random buttons.
 greedy  tries every plan for a moment on a snapshot, goes back, and keeps the one that ended best. It knows
@@ -101,7 +101,7 @@ def play(game, agent, max_ticks):
 
 def main():
     parser = argparse.ArgumentParser(description="Lets a small agent play a game.")
-    parser.add_argument("game", nargs="?", type=Path, default=GAMES / "altin_tepeler.json")
+    parser.add_argument("game", nargs="?", type=Path, default=GAMES / "golden_hills.json")
     parser.add_argument("--agent", choices=["greedy", "random"], default="greedy")
     parser.add_argument("--episodes", type=int, default=1)
     parser.add_argument("--seconds", type=float, default=120.0, help="time limit of an episode, in the game")

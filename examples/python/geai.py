@@ -5,7 +5,7 @@ the environment variable GEAI_LIBRARY, the folder of this file, the newest one b
 
     import geai
 
-    with geai.Game.from_file("games/altin_tepeler.json") as game:
+    with geai.Game.from_file("games/golden_hills.json") as game:
         while game.info.status == geai.PLAYING:
             game.step(geai.RIGHT | geai.JUMP, ticks=10)
         print(game.observe())

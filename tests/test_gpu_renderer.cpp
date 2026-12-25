@@ -964,6 +964,91 @@ f 1/1 2/2 3/3 4/4
     renderer.shutdown();
 }
 
+void test_3d_v3_shadows_skybox_pbr_instancing_billboards() {
+    constexpr geai::u32 kW = 256u;
+    constexpr geai::u32 kH = 144u;
+
+    geai::gpu::Dx11Renderer renderer;
+    geai::gpu::GpuConfig cfg{};
+    cfg.width = kW;
+    cfg.height = kH;
+    cfg.headless = true;
+    std::string err;
+    CHECK(renderer.init(cfg, err));
+    if (!renderer.is_initialized()) {
+        return;
+    }
+
+    geai::gpu::PostProcessConfig pp{};
+    pp.enable_bloom = false;
+    pp.vignette = 0.0f;
+    renderer.set_post_process(pp);
+
+    geai::gpu::Skybox3D sky{};
+    sky.enabled = true;
+    sky.zenith_r = 0.1f; sky.zenith_g = 0.35f; sky.zenith_b = 0.85f;
+    sky.horizon_r = 0.5f; sky.horizon_g = 0.7f; sky.horizon_b = 0.95f;
+    sky.sun_dir = {0.0f, 1.0f, -0.35f};
+    renderer.set_skybox_3d(sky);
+
+    std::vector<geai::gpu::MeshVertex3D> plane_v, cube_v;
+    std::vector<geai::u32> plane_i, cube_i;
+    geai::gpu::build_plane_mesh(24.0f, 24.0f, 0.85f, 0.85f, 0.85f, plane_v, plane_i);
+    geai::gpu::build_cube_mesh(2.0f, 0.9f, 0.3f, 0.2f, cube_v, cube_i);
+
+    geai::gpu::Camera3D cam{};
+    cam.pos = {0.0f, 6.0f, -10.0f};
+    cam.target = {0.0f, 0.5f, 0.0f};
+    cam.fov_deg = 55.0f;
+
+    geai::gpu::MeshInstance3D insts[3]{};
+    insts[0].model = geai::gpu::Mat4::translation(-4.0f, 1.0f, 0.0f);
+    insts[1].model = geai::gpu::Mat4::translation(0.0f, 1.0f, 0.0f);
+    insts[2].model = geai::gpu::Mat4::translation(4.0f, 1.0f, 0.0f);
+
+    geai::gpu::Material3D mat{};
+    mat.roughness = 0.3f;
+    mat.metallic = 0.6f;
+
+    geai::gpu::Billboard3D bb{};
+    bb.pos = {0.0f, 3.0f, 0.0f};
+    bb.size = 1.5f;
+    bb.r = 0.2f; bb.g = 1.0f; bb.b = 0.9f; bb.a = 1.0f;
+    bb.emissive = 1.5f;
+    bb.blend = geai::gpu::BlendMode::Additive;
+
+    renderer.begin_frame(0.0f, 0.0f, 0.0f);
+
+    geai::gpu::ShadowConfig3D scfg{};
+    scfg.enabled = true;
+    scfg.light_dir = sky.sun_dir;
+    scfg.focus_pos = {0.0f, 0.0f, 0.0f};
+    renderer.begin_shadow_pass(scfg);
+    renderer.draw_shadow_caster_instanced(
+        cube_v.data(), static_cast<geai::u32>(cube_v.size()),
+        cube_i.data(), static_cast<geai::u32>(cube_i.size()),
+        insts, 3u);
+    renderer.end_shadow_pass();
+
+    renderer.draw_skybox_3d(cam);
+    renderer.draw_3d_mesh_pbr(cam, plane_v.data(), static_cast<geai::u32>(plane_v.size()),
+                              plane_i.data(), static_cast<geai::u32>(plane_i.size()),
+                              mat, sky.sun_dir);
+    renderer.draw_3d_mesh_instanced(cam, cube_v.data(), static_cast<geai::u32>(cube_v.size()),
+                                    cube_i.data(), static_cast<geai::u32>(cube_i.size()),
+                                    insts, 3u, mat, sky.sun_dir);
+    renderer.draw_3d_billboards(cam, &bb, 1u);
+
+    std::vector<geai::u8> rgb;
+    CHECK(renderer.readback_rgb24(rgb));
+    CHECK(renderer.stats().triangles_3d > 30u);
+    // Top-center sky pixel must be bright sky blue (skybox active)
+    const geai::usize sky_px = (4u * kW + kW / 2u) * 3u;
+    CHECK(rgb[sky_px + 2u] > 100u && rgb[sky_px + 2u] > rgb[sky_px + 0u]);
+
+    renderer.shutdown();
+}
+
 }  // namespace
 
 int main() {
@@ -981,6 +1066,7 @@ int main() {
     test_sprite_atlas_and_png_load();
     test_2d_shadow_occlusion_and_ui_rect();
     test_mat4_and_3d_pipeline_extensions();
+    test_3d_v3_shadows_skybox_pbr_instancing_billboards();
 #else
     geai::gpu::Dx11Renderer renderer;
     geai::gpu::GpuConfig cfg{};

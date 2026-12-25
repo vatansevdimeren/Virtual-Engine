@@ -6,8 +6,8 @@ Build the engine first (see the main README; the option `GEAI_BUILD_SHARED` is o
 
 ```powershell
 python examples\python\play.py
-python examples\python\play.py games\hayalet_labirenti.json --agent random --episodes 3
-python examples\python\play.py games\tugla_kirmaca.json --picture end.ppm
+python examples\python\play.py games\ghost_maze.json --agent random --episodes 3
+python examples\python\play.py games\brick_breaker.json --picture end.ppm
 ```
 
 The same arguments give the same result every time, up to the state hash in the last line.
@@ -17,7 +17,7 @@ The same arguments give the same result every time, up to the state hash in the 
 ```python
 import geai
 
-with geai.Game.from_file("games/altin_tepeler.json", seed=7) as game:
+with geai.Game.from_file("games/golden_hills.json", seed=7) as game:
     game.restart()                                      # reset
     while game.info.status == geai.PLAYING:
         state = game.observe(radius=12)                 # a dict; observe_text() for a language model

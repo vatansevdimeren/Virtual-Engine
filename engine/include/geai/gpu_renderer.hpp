@@ -318,6 +318,12 @@ public:
                             const u32* indices,
                             u32 index_count,
                             const Mat4* model_matrix = nullptr);
+    void draw_shadow_caster_instanced(const MeshVertex3D* verts,
+                                      u32 vert_count,
+                                      const u32* indices,
+                                      u32 index_count,
+                                      const MeshInstance3D* instances,
+                                      u32 instance_count);
     void end_shadow_pass();
 
     bool compile_custom_2d_shader(const std::string& hlsl_source, std::string& out_compiler_error);

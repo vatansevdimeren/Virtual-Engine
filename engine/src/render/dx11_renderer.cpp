@@ -479,6 +479,7 @@ struct Dx11Renderer::Impl {
     ComPtr<ID3D11VertexShader> mesh_vs;
     ComPtr<ID3D11VertexShader> mesh_inst_vs;
     ComPtr<ID3D11VertexShader> shadow_vs;
+    ComPtr<ID3D11VertexShader> shadow_inst_vs;
     ComPtr<ID3D11PixelShader> mesh_ps;
     ComPtr<ID3D11InputLayout> mesh_layout;
     ComPtr<ID3D11InputLayout> mesh_inst_layout;
@@ -941,6 +942,7 @@ struct Dx11Renderer::Impl {
         mesh_inst_layout.Reset();
         mesh_layout.Reset();
         mesh_ps.Reset();
+        shadow_inst_vs.Reset();
         shadow_vs.Reset();
         mesh_inst_vs.Reset();
         mesh_vs.Reset();
@@ -1326,6 +1328,7 @@ bool Dx11Renderer::init(const GpuConfig& config, std::string& out_error) {
     ComPtr<ID3DBlob> m_vs_blob;
     ComPtr<ID3DBlob> m_inst_vs_blob;
     ComPtr<ID3DBlob> sh_vs_blob;
+    ComPtr<ID3DBlob> sh_inst_vs_blob;
     ComPtr<ID3DBlob> m_ps_blob;
     ComPtr<ID3DBlob> sky_ps_blob;
     ComPtr<ID3DBlob> bb_vs_blob;
@@ -1333,6 +1336,7 @@ bool Dx11Renderer::init(const GpuConfig& config, std::string& out_error) {
     if (!compile_hlsl_blob(shaders::kMesh3DVS, "main", "vs_4_0", m_vs_blob, out_error) ||
         !compile_hlsl_blob(shaders::kMesh3DInstancedVS, "main", "vs_4_0", m_inst_vs_blob, out_error) ||
         !compile_hlsl_blob(shaders::kShadowVS, "main", "vs_4_0", sh_vs_blob, out_error) ||
+        !compile_hlsl_blob(shaders::kShadowInstancedVS, "main", "vs_4_0", sh_inst_vs_blob, out_error) ||
         !compile_hlsl_blob(shaders::kMesh3DPS, "main", "ps_4_0", m_ps_blob, out_error) ||
         !compile_hlsl_blob(shaders::kSkyboxPS, "main", "ps_5_0", sky_ps_blob, out_error) ||
         !compile_hlsl_blob(shaders::kBillboard3DVS, "main", "vs_4_0", bb_vs_blob, out_error) ||
@@ -1352,6 +1356,10 @@ bool Dx11Renderer::init(const GpuConfig& config, std::string& out_error) {
                                                  sh_vs_blob->GetBufferSize(),
                                                  nullptr,
                                                  impl_->shadow_vs.GetAddressOf())) ||
+        FAILED(impl_->device->CreateVertexShader(sh_inst_vs_blob->GetBufferPointer(),
+                                                 sh_inst_vs_blob->GetBufferSize(),
+                                                 nullptr,
+                                                 impl_->shadow_inst_vs.GetAddressOf())) ||
         FAILED(impl_->device->CreatePixelShader(m_ps_blob->GetBufferPointer(),
                                                 m_ps_blob->GetBufferSize(),
                                                 nullptr,
@@ -2257,6 +2265,60 @@ void Dx11Renderer::draw_shadow_caster(const MeshVertex3D* verts,
     impl_->context->DrawIndexed(index_count, 0u, 0);
 }
 
+void Dx11Renderer::draw_shadow_caster_instanced(const MeshVertex3D* verts,
+                                                u32 vert_count,
+                                                const u32* indices,
+                                                u32 index_count,
+                                                const MeshInstance3D* instances,
+                                                u32 instance_count) {
+    if (!is_initialized() || !impl_->shadow_map_valid || verts == nullptr || vert_count == 0u ||
+        indices == nullptr || index_count < 3u || instances == nullptr || instance_count == 0u) {
+        return;
+    }
+
+    const usize vb_bytes = static_cast<usize>(vert_count) * sizeof(MeshVertex3D);
+    const usize ib_bytes = static_cast<usize>(index_count) * sizeof(u32);
+    const usize inst_bytes = static_cast<usize>(instance_count) * sizeof(MeshInstance3D);
+    if (!ensure_dynamic_buffer(impl_->device.Get(), impl_->mesh_vb, impl_->mesh_vb_cap, vb_bytes, D3D11_BIND_VERTEX_BUFFER) ||
+        !ensure_dynamic_buffer(impl_->device.Get(), impl_->mesh_ib, impl_->mesh_ib_cap, ib_bytes, D3D11_BIND_INDEX_BUFFER) ||
+        !ensure_dynamic_buffer(impl_->device.Get(), impl_->mesh_inst_vb, impl_->mesh_inst_vb_cap, inst_bytes, D3D11_BIND_VERTEX_BUFFER)) {
+        return;
+    }
+
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(impl_->context->Map(impl_->mesh_vb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) return;
+    std::memcpy(mapped.pData, verts, vb_bytes);
+    impl_->context->Unmap(impl_->mesh_vb.Get(), 0u);
+
+    if (FAILED(impl_->context->Map(impl_->mesh_ib.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) return;
+    std::memcpy(mapped.pData, indices, ib_bytes);
+    impl_->context->Unmap(impl_->mesh_ib.Get(), 0u);
+
+    if (FAILED(impl_->context->Map(impl_->mesh_inst_vb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) return;
+    std::memcpy(mapped.pData, instances, inst_bytes);
+    impl_->context->Unmap(impl_->mesh_inst_vb.Get(), 0u);
+
+    MeshCB cb{};
+    cb.model = Mat4::identity();
+    cb.light_view_proj = impl_->light_view_proj;
+    if (FAILED(impl_->context->Map(impl_->mesh_cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) return;
+    std::memcpy(mapped.pData, &cb, sizeof(cb));
+    impl_->context->Unmap(impl_->mesh_cb.Get(), 0u);
+
+    const UINT strides[2] = {sizeof(MeshVertex3D), sizeof(MeshInstance3D)};
+    const UINT offsets[2] = {0u, 0u};
+    ID3D11Buffer* vbs[2] = {impl_->mesh_vb.Get(), impl_->mesh_inst_vb.Get()};
+    ID3D11Buffer* cbs[1] = {impl_->mesh_cb.Get()};
+    impl_->context->IASetInputLayout(impl_->mesh_inst_layout.Get());
+    impl_->context->IASetVertexBuffers(0u, 2u, vbs, strides, offsets);
+    impl_->context->IASetIndexBuffer(impl_->mesh_ib.Get(), DXGI_FORMAT_R32_UINT, 0u);
+    impl_->context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    impl_->context->VSSetConstantBuffers(0u, 1u, cbs);
+    impl_->context->VSSetShader(impl_->shadow_inst_vs.Get(), nullptr, 0u);
+    impl_->context->PSSetShader(nullptr, nullptr, 0u);
+    impl_->context->DrawIndexedInstanced(index_count, instance_count, 0u, 0, 0u);
+}
+
 void Dx11Renderer::end_shadow_pass() {
     if (!is_initialized()) {
         return;
@@ -3043,6 +3105,7 @@ const Skybox3D& Dx11Renderer::skybox_3d() const noexcept {
 void Dx11Renderer::draw_skybox_3d(const Camera3D& /*cam*/) {}
 void Dx11Renderer::begin_shadow_pass(const ShadowConfig3D& /*cfg*/) {}
 void Dx11Renderer::draw_shadow_caster(const MeshVertex3D* /*verts*/, u32 /*vert_count*/, const u32* /*indices*/, u32 /*index_count*/, const Mat4* /*model_matrix*/) {}
+void Dx11Renderer::draw_shadow_caster_instanced(const MeshVertex3D* /*verts*/, u32 /*vert_count*/, const u32* /*indices*/, u32 /*index_count*/, const MeshInstance3D* /*instances*/, u32 /*instance_count*/) {}
 void Dx11Renderer::end_shadow_pass() {}
 void Dx11Renderer::draw_3d_mesh_pbr(const Camera3D& /*cam*/, const MeshVertex3D* /*verts*/, u32 /*vert_count*/, const u32* /*indices*/, u32 /*index_count*/, const Material3D& /*material*/, Vec3 /*light_dir*/, const PointLight3D* /*lights*/, u32 /*light_count*/, const Mat4* /*model_matrix*/) {}
 void Dx11Renderer::draw_3d_mesh_instanced(const Camera3D& /*cam*/, const MeshVertex3D* /*verts*/, u32 /*vert_count*/, const u32* /*indices*/, u32 /*index_count*/, const MeshInstance3D* /*instances*/, u32 /*instance_count*/, const Material3D& /*material*/, Vec3 /*light_dir*/, const PointLight3D* /*lights*/, u32 /*light_count*/) {}

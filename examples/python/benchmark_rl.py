@@ -7,7 +7,7 @@ deterministic state hashes across identical replays.
 Usage:
     python examples/python/benchmark_rl.py
     python examples/python/benchmark_rl.py --envs 64 --steps 500 --ticks-per-step 4
-    python examples/python/benchmark_rl.py --blueprint games/altin_tepeler.json
+    python examples/python/benchmark_rl.py --blueprint games/golden_hills.json
 """
 
 import argparse

@@ -766,13 +766,38 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
             renderer.draw_shadow_caster(base.verts.data(), static_cast<u32>(base.verts.size()),
                                         base.indices.data(), static_cast<u32>(base.indices.size()), &model);
         }
-        for (const auto& inst : capture.meshes_3d_pbr) {
-            if (inst.cast_shadow == 0u) continue;
-            const auto& base = resolve_mesh(inst.mesh_id);
-            geai::gpu::Mat4 model{};
-            std::memcpy(model.m, inst.model_mat4, sizeof(model.m));
-            renderer.draw_shadow_caster(base.verts.data(), static_cast<u32>(base.verts.size()),
-                                        base.indices.data(), static_cast<u32>(base.indices.size()), &model);
+        std::vector<geai::gpu::MeshInstance3D> sh_batch;
+        usize sh_i = 0u;
+        while (sh_i < capture.meshes_3d_pbr.size()) {
+            if (capture.meshes_3d_pbr[sh_i].cast_shadow == 0u) {
+                ++sh_i;
+                continue;
+            }
+            const u32 mid = capture.meshes_3d_pbr[sh_i].mesh_id;
+            usize sh_end = sh_i + 1u;
+            while (sh_end < capture.meshes_3d_pbr.size() &&
+                   capture.meshes_3d_pbr[sh_end].cast_shadow != 0u &&
+                   capture.meshes_3d_pbr[sh_end].mesh_id == mid) {
+                ++sh_end;
+            }
+            const auto& base = resolve_mesh(mid);
+            const usize count = sh_end - sh_i;
+            if (count >= 2u) {
+                sh_batch.resize(count);
+                for (usize k = 0u; k < count; ++k) {
+                    std::memcpy(sh_batch[k].model.m, capture.meshes_3d_pbr[sh_i + k].model_mat4, sizeof(sh_batch[k].model.m));
+                }
+                renderer.draw_shadow_caster_instanced(
+                    base.verts.data(), static_cast<u32>(base.verts.size()),
+                    base.indices.data(), static_cast<u32>(base.indices.size()),
+                    sh_batch.data(), static_cast<u32>(count));
+            } else {
+                geai::gpu::Mat4 model{};
+                std::memcpy(model.m, capture.meshes_3d_pbr[sh_i].model_mat4, sizeof(model.m));
+                renderer.draw_shadow_caster(base.verts.data(), static_cast<u32>(base.verts.size()),
+                                            base.indices.data(), static_cast<u32>(base.indices.size()), &model);
+            }
+            sh_i = sh_end;
         }
         renderer.end_shadow_pass();
 
