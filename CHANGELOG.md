@@ -2,6 +2,28 @@
 
 All notable changes to **GameEngineForAI** are documented in this file.
 
+## [2.3.0] - 2026-12-26
+
+### Added
+- **External `.wav` Audio Loader & Sample Mixer (`geai/wav_loader.hpp`)**: Strict RIFF/WAVE parser (8/16-bit PCM & 32-bit IEEE float, mono/stereo, linear resampling to 44.1 kHz) + 16-voice `SampleMixer` with pitch/pan/looping & soft clipping.
+- **Asset-Cook Image Pipeline (`geai/asset_cook.hpp` + `geai_agent asset-cook`)**: Auto corner background detection & flood-fill removal with soft fringe feathering, tight alpha auto-crop with padding, and nearest/bilinear resize for ingesting external AI-generated PNG sprites cleanly.
+- **3D Inverse Kinematics (`geai/ik_solver.hpp`)**: Exact analytic 2-bone IK (with pole vector for foot-planting/elbows), zero-heap `FabrikChain` multi-bone solver, and `solve_look_at_rotation` for head/turret tracking.
+- **WinSock2 Non-Blocking UDP Transport (`geai/udp_transport.hpp`)**: RAII ref-counted WinSock2 non-blocking `UdpSocket` + 20-byte framed `PacketHeader` with IEEE CRC32 validation for real online multiplayer.
+- **Zero-Slop Genre Game Templates (`geai/game_templates.hpp`) + Unified `geai_agent qa-gate`**: `new-game --template topdown|platformer|fps3d|racing3d` generates rich ABI v4.1 starter games with `style.json`, lights/shadows/fog, HUD, SFX, and `smoke.scenario.json`; `qa-gate` runs conflict check + determinism + scenario assertions + visual anti-slop audit in one JSON verdict.
+- **Tests**: Added `test_wav_loader`, `test_asset_cook`, `test_ik_solver`, `test_udp_transport`, `test_game_templates`, and `agent_qa_gate_neon_crypt` (**80 CTests** total).
+
+## [2.2.0] - 2026-12-25
+
+### Added
+- **6 New Zero-Dependency C++20 Production Engine Subsystems (Built in Parallel by 6 Disjoint Workers)**:
+  - **3D Character Controller & Physics Constraints (`geai/character_joints.hpp`)**: `CharacterController3D` (walkable slope limit, coyote-time jump, jump buffering, step-up ledges, multi-iteration wall-slide) + `DistanceJoint`, `SpringDamperJoint`, `ConstraintSolver`, and zero-heap `VerletChain` (capes, ropes, chains).
+  - **4-Wheel Vehicle Physics (`geai/vehicle.hpp`)**: `VehicleBody` with deterministic substepped 4-wheel suspension, Ackermann steering, handbrake drift slip, 6-speed automatic gearbox with hysteresis, aerodynamic drag/downforce, and nitro boost.
+  - **Time-of-Day & Dynamic Weather Atmosphere (`geai/atmosphere.hpp`)**: `AtmosphereController` driving 24h solar arc, zenith/horizon sky palettes, smooth weather transitions (`Clear`, `Overcast`, `Rain`, `Storm`, `Snow`, `Fog`, `Sandstorm`), wind gusts, fog, and deterministic storm lightning.
+  - **Inventory, Crafting & DAG Skill Tree (`geai/crafting_economy.hpp`)**: Slot & weight-capped `Inventory`, atomic JSON `CraftingBook` with station checks, and cycle-validated `SkillTree`.
+  - **Action/Fighting Combat Frame-Data (`geai/combat_frames.hpp`)**: 32-tick rising-edge `InputBuffer`, exact `Startup`/`Active`/`Recovery` `MoveRunner` with cancel windows & once-per-swing tracking, and `resolve_hit` (`Hit`, `Blocked`, `Parried`, `Invulnerable`).
+  - **Playtest Telemetry & Thermal Heatmaps (`geai/analytics.hpp`)**: `Heatmap2D` with thermal RGB24 ramp, hotspot detection & PNG export + `MatchTelemetry` (DPS, K/D, stuck-time ratio, economy flow, JSON export).
+- **Tests**: Added 6 new CTest suites (`test_character_joints`, `test_vehicle`, `test_atmosphere`, `test_crafting_economy`, `test_combat_frames`, `test_analytics`) -> **74 CTests** total.
+
 ## [2.1.0] - 2026-12-25
 
 ### Added

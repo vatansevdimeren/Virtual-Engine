@@ -1,4 +1,4 @@
-# Virtual Engine (`GameEngineForAI` v1.3.0)
+# Virtual Engine (`GameEngineForAI` v2.3.0)
 
 [![CI](https://github.com/vatansevdimeren/Virtual-Engine/actions/workflows/ci.yml/badge.svg)](https://github.com/vatansevdimeren/Virtual-Engine/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -13,24 +13,20 @@ A **zero-dependency, bare-metal C++20 AI-First Game Engine** built for **15–40
 ## Key Capabilities
 
 - **Bare-Metal C++20 Core (`geai_core`)**: `VirtualAlloc`/`mmap` virtual memory, `LinearArena` (peak & allocation tracking), `FrameStackAllocator`, `PoolAllocator`, `MemoryTracker` JSON telemetry, cache-line-aligned lock-free Vyukov `JobSystem`, contiguous SoA ECS with `memcpy` snapshots, deterministic AVX2/scalar 2D physics, strict JSON + RFC 6902 patch, 44.1 kHz procedural stereo spatial chiptune synthesizer + WAV writer.
-- **Universal All-Genre Engine Pillars (Header-Only, Zero-Heap, DLL-Ready)**:
-  - **3D Physics (`physics3d.hpp`)**: `Vec3`/`Quat`/`AABB3`/`Sphere`/`Capsule`, `PhysicsWorld3D` in `LinearArena`, raycast, `move_and_slide` FPS/3D platformer controller.
-  - **Navigation (`nav.hpp`)**: `NavGrid`, zero-heap A\* + Bresenham LOS smoothing, Dijkstra **Flow Fields** (1,000+ RTS/horde units), separation steering.
-  - **Procedural World Gen (`procgen.hpp`)**: Value/Gradient/Worley 2D noise + FBM, `Tilemap` + 4-bit autotile, **BSP Dungeon** rooms & corridors, **Cellular Automata** caves, weighted loot tables.
-  - **Animation & UI (`anim.hpp`, `ui.hpp`)**: 14 easing curves, `TweenBank<N>`, `SpriteAnimPlayer`, hitstop `StateMachine`, and zero-heap Immediate-Mode GPU UI widgets (`Panel`, `Button`, `Slider`, `Checkbox`, `ProgressBar`, `SlotGrid`).
-  - **Particles, Save/Load & Rollback Netcode (`particles.hpp`, `save.hpp`, `net.hpp`)**: 64-byte aligned SoA `StaticParticlePool<N>`, little-endian chunked binary `SaveHeader` + FNV-1a checksum + atomic file I/O, and GGPO-style deterministic `RollbackSession` + `LoopbackNetwork` simulator.
-- **Hot-Reloadable Multi-DLL Gameplay Architecture (`geai_module`, ABI v4)**: Load multiple independent C++20 gameplay DLLs via `MultiModuleOrchestrator`, atomic shadow-copy hot-reload (rolls back automatically on corrupt/failing DLLs), deterministic inter-DLL Event Bus (`publish_event`/`poll_events`), full `save_all_snapshots`/`restore_all_snapshots` rollback, and static/runtime **Multi-Agent Conflict & Ownership Checker** (`verify-conflicts` catching Write-Write, Read-Write, cycles, cross-phase hazards, path traversal, and missing owned files).
+- **Universal All-Genre Engine Pillars (50+ Zero-Dependency C++20 Headers, Deterministic, DLL-Ready)**:
+  - **Physics, Characters, Vehicles & Spatial (`physics3d.hpp`, `character_joints.hpp`, `vehicle.hpp`, `spatial.hpp`)**: 3D AABB/Sphere/Capsule/Raycast, `CharacterController3D` (slope limit, coyote time, jump buffer, step-up, wall-slide), `DistanceJoint`/`SpringDamperJoint`/`VerletChain` cloth & ropes, 4-wheel `VehicleBody` (suspension, Ackermann steer, drift, 6-speed gearbox, nitro), `Quadtree2D` & `Bvh3D` broadphase/raycast.
+  - **3D Assets, Terrain, Splines & Atmosphere (`gltf.hpp`, `terrain.hpp`, `splines_triggers.hpp`, `atmosphere.hpp`, `procgen.hpp`)**: Zero-dep **glTF 2.0 / `.glb`** binary mesh loader, procedural fBm heightmap `TerrainGrid` with slope/altitude biomes & prop scatter, Catmull-Rom/Bezier `Spline3D` + `TriggerWorld`, 24h `AtmosphereController` (sun arc + 7 weather presets), BSP dungeons & cellular caves.
+  - **Animation, Skeletal Skinning & 3D IK (`anim.hpp`, `skeleton.hpp`, `ik_solver.hpp`)**: 14 easing curves, 64-bone `Skeleton` + `Quat` SLERP + crossfade blending + CPU Linear-Blend Skinning, analytic 2-bone IK (foot-planting/elbows), `FabrikChain`, and `solve_look_at_rotation`.
+  - **Game AI, Combat, RPG & Economy (`nav.hpp`, `behavior_ai.hpp`, `combat_frames.hpp`, `rpg_systems.hpp`, `crafting_economy.hpp`)**: A\* & Flow-Fields, typed `Blackboard`, `BehaviorTree`, `UtilityScorer`, Boids steering, frame-exact `MoveRunner` (Startup/Active/Recovery/Parry/I-Frames + 32-tick `InputBuffer`), branching JSON `DialogueTree`, `QuestLog`, pity-timer `LootTable`, `StatSheet` buffs/DoTs, slot/weight `Inventory`, atomic `CraftingBook`, and DAG `SkillTree`.
+  - **Audio DSP, External WAV & Camera/UI/Net (`audio_dsp.hpp`, `wav_loader.hpp`, `camera_i18n.hpp`, `ui.hpp`, `save.hpp`, `net.hpp`, `udp_transport.hpp`, `analytics.hpp`)**: Biquad LP/HP/BP filters, stereo `SchroederReverb`, `PingPongDelay`, ADSR FM synth, RIFF `.wav` loader + 16-voice `SampleMixer`, Cinemachine `CameraRig2D/3D`, `LocaleTable` (i18n), Chrome-trace `FrameProfiler`, thermal PNG `Heatmap2D`, zero-heap GPU UI, binary `SaveHeader`, GGPO `RollbackSession`, and WinSock2 non-blocking `UdpSocket` + CRC32 framing.
+- **Hot-Reloadable Multi-DLL Gameplay Architecture (`geai_module`, ABI v4.1)**: Load multiple independent C++20 gameplay DLLs via `MultiModuleOrchestrator`, atomic shadow-copy hot-reload, deterministic Event Bus, full snapshot rollback, runtime texture/PNG/OBJ/GLB loading, 2D shadow occluders, `GeaiArtStyle`, and static **Multi-Agent Conflict & Ownership Checker** (`verify-conflicts`).
 - **Zero-Dependency DirectX 11 GPU Renderer (`geai_gpu`)**:
-  - **2D / 2.5D**: Instanced textured quads, Alpha & Additive blending, up to 64 dynamic colored point lights, 2D ray-tested shadow occluders, procedural `SpriteAtlasBuilder`, WIC PNG loader, GPU 5×9 bitmap text HUD, and **multi-pass `R16G16B16A16_FLOAT` HDR + 9-tap separable Gaussian Bloom + ACES tonemapping** with hot-reloadable `ps_5_0` post-process HLSL shaders.
-  - **3D**: Per-draw `Mat4` transforms, procedural cube/plane/sphere/cylinder + UV `.obj` mesh loader, up to 8 dynamic 3D point lights, `Fog3D`, 3D wireframe debug boxes, and **Headless Offscreen PNG + Keyframe Contact Strip** capture (Hardware GPU with automatic WARP fallback) for automated Vision-QA.
-- **CLI-First Agent Command Processor (`geai_agent.exe`)**: Designed for any AI agent or developer with **no MCP and no extra API key**:
-  - `verify-conflicts <dir> [--check-files] [--repo-root <dir>] [--mermaid]`
-  - `module-run <dll> [dll2 ...] [--ticks N] [--frames K] [--debug] [--context-window] [--shader file.hlsl] [--verify-determinism] [--verify-snapshot] [--fuzz-ticks N --seed S] [--record-inputs file.bin] [--replay-inputs file.bin] [--export-wav file.wav] [--profile] [--window]`
-  - `context-dump <dll> [dll2 ...] [--ticks 60]` (compact low-token live context snapshot JSON)
-  - `diff-png <a.png> <b.png> [--out diff.png] [--threshold T]`
-  - `inspect-dll <dll_path>` | `benchmark <dll_path> [--ticks 3600]`
-  - `scaffold <game_dir> <system_name> --phase <phase> --owner <agent> [--3d] [--with-shader]`
-  - `render-3d-demo [--out demo3d.png] [--obj mesh.obj]` | `check-shader <file.hlsl>`
+  - **2D / 2.5D**: Instanced textured quads, 64 dynamic point lights, real-time 2D shadow occluders, **4× SSAA HD Vector/SDF Art** (`vector_art.hpp`, `--vector-json`), **HD Anti-Aliased TrueType `Consolas` Font Atlas**, **GPU FXAA**, and multi-pass `R16G16B16A16_FLOAT` HDR + 9-tap Gaussian Bloom + ACES tonemapping + hot-reloadable HLSL.
+  - **3D**: **Cook-Torrance GGX PBR** specular + Schlick Fresnel rim + hemisphere sky/ground ambient + ground contact AO, cube/plane/sphere/cylinder + `.obj` + **`.glb` (glTF 2.0)** loaders, 8 dynamic 3D point lights, `Fog3D`, and **Headless Offscreen PNG + Keyframe Contact Strip** capture (default **1280×720 HD** in `--window` mode).
+- **CLI-First Agent Command Processor (`geai_agent.exe`, 22 Commands, Zero MCP)**:
+  - **Discovery & Authoring**: `capabilities` | `style-init` | `new-game --template topdown|platformer|fps3d|racing3d` | `scaffold` | `asset-gen` (HD vector & procedural) | `asset-cook` (auto BG removal, crop, resize) | `asset-verify`
+  - **Scene, Level & Input Gates**: `scene-validate` | `scene-patch` (atomic RFC 6902) | `level-validate` (autotile + reachability) | `input-validate` | `verify-conflicts`
+  - **Simulation, Vision-QA & Master Gatekeeper**: `module-run [--style ...] [--context-window] [--window]` | `audit-visual` (anti-slop 0–100 score) | `test-scenario` | **`qa-gate`** (all-in-one conflict + determinism + scenario + visual anti-slop verdict) | `context-dump` | `diff-png` | `inspect-dll` | `benchmark` | `render-3d-demo` | `check-shader`
 - **Interactive AI Game Studio (`geai_studio.exe`)**: Built-in WinHTTP LLM client (Anthropic, OpenAI, Gemini, local Ollama), interactive Q&A interview, strict `geai.blueprint/1` compiler, automated snapshot-search playtester, F4 visual level editor, F9 undo, and single-file standalone `.exe` game exporter (`geai_studio export`).
 - **Polyglot Bindings (`geai.dll`, `engine_api.h`)**: Pure C11 ABI (`GeaiWorld` + `GeaiGame` with hot-reload, levels, variables, stereo PCM audio, JSON observation, RGB24 rendering, snapshots, playtest) with ready-to-use wrappers for **Python** (`examples/python/`, 64-env RL benchmark), **TypeScript/Node/Bun** (`examples/typescript/`), and **C#/.NET** (`examples/csharp/`).
 
@@ -39,7 +35,7 @@ A **zero-dependency, bare-metal C++20 AI-First Game Engine** built for **15–40
 ## Quick Start (Windows / Visual Studio 2022)
 
 ```powershell
-# Configure, build, and run all 50 CTests (Debug, Release, or Release-AVX2)
+# Configure, build, and run all 80 CTests (Debug, Release, or Release-AVX2)
 cmd /c '"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" && cmake --preset release && cmake --build --preset release && ctest --preset release --output-on-failure'
 ```
 

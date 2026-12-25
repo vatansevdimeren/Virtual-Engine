@@ -1,4 +1,4 @@
-# Virtual Engine (GameEngineForAI) — Master Engine Architecture Blueprint (v2.0)
+# Virtual Engine (GameEngineForAI) — Master Engine Architecture Blueprint (v2.3)
 
 > **Mission:** Deliver every core subsystem of a modern AAA/indie game engine (Unreal / Unity / Godot / Bevy) re-engineered from first principles for **bare-metal C++20 performance, bit-exact determinism, zero third-party dependencies, and 15–40 parallel AI coding agents**.
 
@@ -29,7 +29,13 @@
 | 19 | **Scene Graph, Prefabs & Patching** | Unity Hierarchy / Godot Scene Tree | `geai/scene.hpp` (UUID DAG, atomic RFC 6902 patch, cycle gate, rollback) | Production |
 | 20 | **Materials, Assets, Input & Levels** | Addressables / Enhanced Input / TileMap | `geai/materials_assets.hpp`, `geai/input_map.hpp`, `geai/level_kit.hpp` | Production |
 | 21 | **Save/Load & Rollback Netcode** | GGPO / Binary Serialization | `geai/save.hpp`, `geai/net.hpp` (CRC32, versioned snapshots, rollback frames) | Production |
-| 22 | **Multi-Agent Swarm & Anti-Slop QA** | CI/CD + Vision QA + DAG Gate | `geai/module_api.h`, `geai/conflict_checker.hpp`, `geai/style.hpp`, `geai/anti_slop.hpp`, `geai/sequencer_qa.hpp` | Production |
+| 22 | **Multi-Agent Swarm & Anti-Slop QA** | CI/CD + Vision QA + DAG Gate | `geai/module_api.h`, `geai/conflict_checker.hpp`, `geai/style.hpp`, `geai/anti_slop.hpp`, `geai/sequencer_qa.hpp`, `geai_agent qa-gate` | Production |
+| 23 | **3D Terrain, Splines & Spatial BVH** | Unreal Landscape / Splines / Broadphase | `geai/terrain.hpp`, `geai/splines_triggers.hpp`, `geai/spatial.hpp` (Quadtree2D + Bvh3D) | **v2.1** |
+| 24 | **3D Character Ctrl & Verlet Joints** | CharacterMovement / Cloth / Ropes | `geai/character_joints.hpp` (coyote-time, step-up, wall-slide, Distance/Spring/Verlet) | **v2.2** |
+| 25 | **4-Wheel Vehicle Physics** | Chaos Vehicles / WheelCollider | `geai/vehicle.hpp` (suspension, Ackermann steer, drift, 6-speed gearbox, nitro) | **v2.2** |
+| 26 | **Time-of-Day & Weather Atmosphere** | Ultra Dynamic Sky / Weather | `geai/atmosphere.hpp` (24h solar arc, sky palette, 7 weather types, wind, lightning) | **v2.2** |
+| 27 | **Inventory, Crafting, Combat & Analytics** | Survival / Fighting / Telemetry | `geai/crafting_economy.hpp`, `geai/combat_frames.hpp`, `geai/analytics.hpp` (Heatmap2D PNG) | **v2.2** |
+| 28 | **External WAV, Asset-Cook, 3D IK, UDP & Templates** | Audio/Import/IK/Sockets/Starter Kits | `geai/wav_loader.hpp`, `geai/asset_cook.hpp`, `geai/ik_solver.hpp`, `geai/udp_transport.hpp`, `geai/game_templates.hpp` | **v2.3** |
 
 ---
 

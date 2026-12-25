@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 
 project(GameEngineForAI
-    VERSION 2.1.0
+    VERSION 2.3.0
     DESCRIPTION "Bare-Metal C++20 AI-First Deterministic Game Engine"
     LANGUAGES C CXX
 )
@@ -319,6 +319,20 @@ if(GEAI_BUILD_TESTS)
     geai_add_test(test_terrain "tests/test_terrain.cpp")
     geai_add_test(test_splines_triggers "tests/test_splines_triggers.cpp")
     geai_add_test(test_spatial "tests/test_spatial.cpp")
+    geai_add_test(test_character_joints "tests/test_character_joints.cpp")
+    geai_add_test(test_vehicle "tests/test_vehicle.cpp")
+    geai_add_test(test_atmosphere "tests/test_atmosphere.cpp")
+    geai_add_test(test_crafting_economy "tests/test_crafting_economy.cpp")
+    geai_add_test(test_combat_frames "tests/test_combat_frames.cpp")
+    geai_add_test(test_analytics "tests/test_analytics.cpp")
+    geai_add_test(test_wav_loader "tests/test_wav_loader.cpp")
+    geai_add_test(test_asset_cook "tests/test_asset_cook.cpp")
+    geai_add_test(test_ik_solver "tests/test_ik_solver.cpp")
+    geai_add_test(test_udp_transport "tests/test_udp_transport.cpp")
+    if(WIN32)
+        target_link_libraries(test_udp_transport PRIVATE ws2_32)
+    endif()
+    geai_add_test(test_game_templates "tests/test_game_templates.cpp")
 
     if(TARGET geai_agent)
         add_test(NAME agent_capabilities
@@ -369,6 +383,8 @@ if(GEAI_BUILD_TESTS)
             set_tests_properties(agent_audit_visual_neon_crypt PROPERTIES DEPENDS agent_run_neon_crypt)
             add_test(NAME agent_test_scenario_neon_crypt
                 COMMAND geai_agent test-scenario $<TARGET_FILE:neon_crypt> "${CMAKE_CURRENT_SOURCE_DIR}/games/neon_crypt/smoke.scenario.json")
+            add_test(NAME agent_qa_gate_neon_crypt
+                COMMAND geai_agent qa-gate $<TARGET_FILE:neon_crypt> --manifests "${CMAKE_CURRENT_SOURCE_DIR}/games/neon_crypt/manifests" --scenario "${CMAKE_CURRENT_SOURCE_DIR}/games/neon_crypt/smoke.scenario.json" --repo-root "${CMAKE_CURRENT_SOURCE_DIR}" --style tactical_clean --out agent_neon_qa_gate.png)
         endif()
         if(TARGET cyber_arena)
             add_test(NAME agent_verify_cyber_arena_conflicts

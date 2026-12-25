@@ -1,7 +1,9 @@
 #include "geai/anti_slop.hpp"
+#include "geai/asset_cook.hpp"
 #include "geai/audio.hpp"
 #include "geai/audio_output.hpp"
 #include "geai/conflict_checker.hpp"
+#include "geai/game_templates.hpp"
 #include "geai/gltf.hpp"
 #include "geai/gpu_renderer.hpp"
 #include "geai/image.hpp"
@@ -371,6 +373,8 @@ void print_usage() {
         << "  geai_agent scene-validate <scene.json>\n"
         << "  geai_agent scene-patch <scene.json> <patch.json> [--out <out.json>]\n"
         << "  geai_agent asset-verify <assets.manifest.json> [--repo-root <dir>]\n"
+        << "  geai_agent asset-cook <in.png> <out.png> [--tolerance N] [--no-remove-bg] [--no-crop] [--width W] [--height H] [--pixel-art]\n"
+        << "  geai_agent qa-gate <dll_path> --manifests <dir> --scenario <file.json> [--style <preset|file>] [--out strip.png]\n"
         << "  geai_agent input-validate <input_map.json>\n"
         << "  geai_agent level-validate <level.json>\n"
         << "  geai_agent test-scenario <dll_path> <scenario.json>\n"
@@ -3844,16 +3848,17 @@ int cmd_capabilities() {
         << "{"
         << "\"ok\":true,"
         << "\"engine\":\"Virtual Engine (GameEngineForAI)\","
-        << "\"version\":\"2.1.0\","
+        << "\"version\":\"2.3.0\","
         << "\"module_abi_version\":" << GEAI_MODULE_API_VERSION << ","
         << "\"zero_mcp\":true,"
         << "\"zero_third_party_deps\":true,"
         << "\"cli_commands\":["
-        << "\"capabilities\",\"style-init\",\"asset-gen\",\"asset-verify\",\"audit-visual\",\"new-game\","
+        << "\"capabilities\",\"style-init\",\"asset-gen\",\"asset-cook\",\"asset-verify\",\"audit-visual\",\"new-game\",\"qa-gate\","
         << "\"scene-validate\",\"scene-patch\",\"input-validate\",\"level-validate\",\"test-scenario\","
         << "\"verify-conflicts\",\"module-run\",\"context-dump\",\"render-3d-demo\","
         << "\"check-shader\",\"diff-png\",\"inspect-dll\",\"benchmark\",\"scaffold\""
         << "],"
+        << "\"game_templates\":[\"topdown\",\"platformer\",\"fps3d\",\"racing3d\"],"
         << "\"style_presets\":[\"tactical_clean\",\"pixel_art\",\"noir\",\"cozy_pastel\",\"retro_crt\",\"cyberpunk\",\"custom\"],"
         << "\"asset_generators\":[\"hd_hero\",\"hd_enemy\",\"hd_orb\",\"hd_tile\",\"hd_crate\",\"vector_json\",\"brick\",\"metal\",\"wood\",\"grass\",\"water\",\"grid\",\"hero_sheet\",\"enemy_sheet\"],"
         << "\"host_callbacks\":["
@@ -3864,7 +3869,7 @@ int cmd_capabilities() {
         << "\"publish_event\",\"poll_events\",\"art_style\""
         << "],"
         << "\"render_features\":[\"dx11_2d\",\"dx11_3d\",\"fxaa\",\"hd_truetype_font\",\"cook_torrance_ggx_pbr\",\"dynamic_2d_shadows\",\"hdr_bloom\",\"custom_hlsl\",\"hd_vector_sdf_4x_ssaa\",\"sprite_atlas\",\"obj_meshes\",\"gltf_2_0_glb\",\"skeletal_animation_lbs\",\"fog_3d\",\"headless_png_strip\",\"live_context_window\"],"
-        << "\"engine_pillars\":[\"behavior_tree_utility_ai\",\"boids_steering\",\"skeletal_skinning\",\"gltf_2_0_glb\",\"audio_dsp_reverb_fm\",\"rpg_dialogue_quest_loot\",\"cinemachine_camera_rig\",\"i18n_localization\",\"chrome_trace_profiler\",\"heightmap_terrain_biomes\",\"splines_3d_triggers\",\"quadtree_2d_bvh_3d\"],"
+        << "\"engine_pillars\":[\"behavior_tree_utility_ai\",\"boids_steering\",\"skeletal_skinning\",\"ik_two_bone_fabrik\",\"gltf_2_0_glb\",\"audio_dsp_reverb_fm\",\"wav_sample_loader\",\"rpg_dialogue_quest_loot\",\"cinemachine_camera_rig\",\"i18n_localization\",\"chrome_trace_profiler\",\"heightmap_terrain_biomes\",\"splines_3d_triggers\",\"quadtree_2d_bvh_3d\",\"character_controller_3d_verlet_joints\",\"vehicle_4wheel_physics\",\"time_of_day_weather\",\"inventory_crafting_skilltree\",\"combat_frame_data_parry\",\"playtest_telemetry_heatmap\",\"udp_winsock2_transport\",\"asset_cook_pipeline\",\"zero_slop_genre_templates\"],"
         << "\"anti_slop_gates\":[\"BLACK_SCREEN\",\"LOW_COLOR_VARIETY\",\"MONOCHROME_SLOP\",\"LOW_CONTRAST\",\"LOW_DETAIL_PRIMITIVES\",\"FROZEN_FRAMES\"]"
         << "}\n";
     return 0;
@@ -4148,6 +4153,7 @@ int cmd_new_game(int argc, char** argv) {
     std::string game_dir;
     std::string game_name;
     std::string preset = "tactical_clean";
+    std::string tmpl_name;
     bool mode_3d = false;
 
     for (int i = 2; i < argc; ++i) {
@@ -4156,6 +4162,8 @@ int cmd_new_game(int argc, char** argv) {
             game_name = argv[++i];
         } else if (arg == "--style" && i + 1 < argc) {
             preset = argv[++i];
+        } else if (arg == "--template" && i + 1 < argc) {
+            tmpl_name = argv[++i];
         } else if (arg == "--3d") {
             mode_3d = true;
         } else if (arg.size() >= 2u && arg[0] == '-' && arg[1] == '-') {
@@ -4170,7 +4178,7 @@ int cmd_new_game(int argc, char** argv) {
     }
 
     if (game_dir.empty() || game_name.empty()) {
-        print_json_error("Usage: geai_agent new-game <game_dir> --name <game_name> [--style <preset>] [--3d]");
+        print_json_error("Usage: geai_agent new-game <game_dir> --name <game_name> [--template topdown|platformer|fps3d|racing3d] [--style <preset>] [--3d]");
         return 1;
     }
     if (!is_safe_identifier(game_name)) {
@@ -4179,6 +4187,13 @@ int cmd_new_game(int argc, char** argv) {
     }
     if (!geai::style::is_valid_preset(preset)) {
         print_json_error("Invalid --style preset: " + preset);
+        return 1;
+    }
+    if (tmpl_name.empty()) {
+        tmpl_name = mode_3d ? "fps3d" : "topdown";
+    }
+    if (!geai::templates::is_valid_template(tmpl_name)) {
+        print_json_error("Invalid --template: " + tmpl_name + " (valid: topdown, platformer, fps3d, racing3d)");
         return 1;
     }
 
@@ -4192,122 +4207,23 @@ int cmd_new_game(int argc, char** argv) {
         return 1;
     }
 
-    const geai::style::StyleProfile style_prof = geai::style::make_preset(preset);
     const fs::path style_path = root / "style.json";
     const fs::path state_path = root / (game_name + "_state.hpp");
     const fs::path module_path = root / (game_name + "_module.cpp");
     const fs::path manifest_path = root / "manifests" / "core_loop.manifest.json";
+    const fs::path scenario_path = root / "smoke.scenario.json";
+    const std::string module_rel = normalize_slashes(module_path.string());
+
+    const geai::templates::GenreTemplate genre = geai::templates::parse_template_name(tmpl_name);
+    const geai::templates::GeneratedGameFiles gen =
+        geai::templates::generate_game_template(game_name, genre, preset, module_rel);
 
     std::string io_err;
-    if (!write_text_file_exclusive(style_path, geai::style::serialize_style_json(style_prof), io_err)) {
-        print_json_error(io_err);
-        return 1;
-    }
-
-    std::ostringstream state_hdr;
-    state_hdr << "#pragma once\n"
-              << "#include \"geai/module_api.h\"\n"
-              << "#include <cstdint>\n\n"
-              << "struct " << game_name << "_state {\n"
-              << "    uint32_t initialized;\n"
-              << "    uint32_t tile_tex_id;\n"
-              << "    float player_x;\n"
-              << "    float player_y;\n"
-              << "    float elapsed;\n"
-              << "};\n";
-
-    if (!write_text_file_exclusive(state_path, state_hdr.str(), io_err)) {
-        print_json_error(io_err);
-        return 1;
-    }
-
-    const std::string module_rel = normalize_slashes((root / (game_name + "_module.cpp")).string());
-    std::ostringstream mod_cpp;
-    mod_cpp << "#include \"" << game_name << "_state.hpp\"\n"
-            << "#include <cmath>\n"
-            << "#include <cstring>\n\n"
-            << "namespace {\n\n"
-            << "int on_init(GeaiHostContext* ctx) {\n"
-            << "    if (!ctx || !ctx->persistent_state || ctx->persistent_capacity < sizeof(" << game_name << "_state)) return -1;\n"
-            << "    auto* s = static_cast<" << game_name << "_state*>(ctx->persistent_state);\n"
-            << "    std::memset(s, 0, sizeof(*s));\n"
-            << "    s->initialized = 1u;\n"
-            << "    return 0;\n"
-            << "}\n\n"
-            << "int on_tick(GeaiHostContext* ctx) {\n"
-            << "    if (!ctx || !ctx->persistent_state) return -1;\n"
-            << "    auto* s = static_cast<" << game_name << "_state*>(ctx->persistent_state);\n"
-            << "    s->elapsed += ctx->dt;\n"
-            << "    const float speed = 7.0f;\n"
-            << "    if (ctx->buttons & GEAI_BTN_LEFT)  s->player_x -= speed * ctx->dt;\n"
-            << "    if (ctx->buttons & GEAI_BTN_RIGHT) s->player_x += speed * ctx->dt;\n"
-            << "    if (ctx->buttons & GEAI_BTN_UP)    s->player_y += speed * ctx->dt;\n"
-            << "    if (ctx->buttons & GEAI_BTN_DOWN)  s->player_y -= speed * ctx->dt;\n"
-            << "    const GeaiArtStyle* st = ctx->art_style;\n"
-            << "    const float pr = st ? st->primary_r : 0.25f;\n"
-            << "    const float pg = st ? st->primary_g : 0.80f;\n"
-            << "    const float pb = st ? st->primary_b : 0.70f;\n";
-    if (mode_3d) {
-        mod_cpp << "    if (ctx->set_camera_3d) {\n"
-                << "        GeaiCamera3D cam{0.0f, 10.0f, -14.0f, s->player_x, 0.5f, s->player_y, 0.0f, 1.0f, 0.0f, 55.0f, 0.2f, 120.0f};\n"
-                << "        ctx->set_camera_3d(ctx->render_user, &cam);\n"
-                << "    }\n"
-                << "    if (ctx->emit_mesh_3d) {\n"
-                << "        GeaiMesh3DInstance m{};\n"
-                << "        m.mesh_id = GEAI_MESH_CUBE;\n"
-                << "        m.model_mat4[0] = 1.0f; m.model_mat4[5] = 1.0f; m.model_mat4[10] = 1.0f; m.model_mat4[15] = 1.0f;\n"
-                << "        m.model_mat4[12] = s->player_x; m.model_mat4[13] = 0.5f; m.model_mat4[14] = s->player_y;\n"
-                << "        m.r = pr; m.g = pg; m.b = pb; m.a = 1.0f;\n"
-                << "        ctx->emit_mesh_3d(ctx->render_user, &m);\n"
-                << "    }\n";
-    } else {
-        mod_cpp << "    if (ctx->set_camera_2d) {\n"
-                << "        ctx->set_camera_2d(ctx->render_user, s->player_x, s->player_y, 32.0f, 18.0f, st ? st->ambient : 0.24f);\n"
-                << "    }\n"
-                << "    if (ctx->emit_quad) {\n"
-                << "        GeaiDrawQuad q{};\n"
-                << "        q.x = s->player_x; q.y = s->player_y; q.w = 1.2f; q.h = 1.2f;\n"
-                << "        q.r = pr; q.g = pg; q.b = pb; q.a = 1.0f;\n"
-                << "        q.u1 = 1.0f; q.v1 = 1.0f;\n"
-                << "        ctx->emit_quad(ctx->render_user, &q);\n"
-                << "    }\n";
-    }
-    mod_cpp << "    return 0;\n"
-            << "}\n\n"
-            << "int on_hot_reload(GeaiHostContext*) { return 0; }\n"
-            << "void on_shutdown(GeaiHostContext*) {}\n"
-            << "uint64_t state_hash(const GeaiHostContext* ctx) {\n"
-            << "    if (!ctx || !ctx->persistent_state) return 0ULL;\n"
-            << "    const auto* bytes = static_cast<const uint8_t*>(ctx->persistent_state);\n"
-            << "    uint64_t h = 14695981039346656037ULL;\n"
-            << "    for (size_t i = 0; i < sizeof(" << game_name << "_state); ++i) { h ^= bytes[i]; h *= 1099511628211ULL; }\n"
-            << "    return h;\n"
-            << "}\n\n"
-            << "const GeaiSystemManifest kManifest{\n"
-            << "    \"core_loop\", \"agent-core\", GEAI_PHASE_SIMULATION,\n"
-            << "    GEAI_COMP_TRANSFORM, GEAI_COMP_TRANSFORM, \"\", \"" << cpp_string_escape(module_rel) << "\", &on_tick, \"\", \"\"\n"
-            << "};\n"
-            << "const GeaiSystemManifest* get_manifest(uint32_t i) { return i == 0u ? &kManifest : nullptr; }\n"
-            << "const GeaiModuleExports kExports{ GEAI_MODULE_API_VERSION, \"" << cpp_string_escape(game_name) << "\", 1u, &get_manifest, &on_init, &on_tick, &on_hot_reload, &on_shutdown, &state_hash };\n"
-            << "} // namespace\n"
-            << "extern \"C\" GEAI_MODULE_EXPORT const GeaiModuleExports* geai_module_exports(void) { return &kExports; }\n";
-
-    if (!write_text_file_exclusive(module_path, mod_cpp.str(), io_err)) {
-        print_json_error(io_err);
-        return 1;
-    }
-
-    std::ostringstream man;
-    man << "{\n"
-        << "  \"name\": \"core_loop\",\n"
-        << "  \"owner_agent\": \"agent-core\",\n"
-        << "  \"phase\": \"simulation\",\n"
-        << "  \"reads\": [\"transform\"],\n"
-        << "  \"writes\": [\"transform\"],\n"
-        << "  \"after\": [],\n"
-        << "  \"owned_files\": [\"" << json_escape(module_rel) << "\"]\n"
-        << "}\n";
-    if (!write_text_file_exclusive(manifest_path, man.str(), io_err)) {
+    if (!write_text_file_exclusive(style_path, gen.style_json, io_err) ||
+        !write_text_file_exclusive(state_path, gen.state_hpp, io_err) ||
+        !write_text_file_exclusive(module_path, gen.module_cpp, io_err) ||
+        !write_text_file_exclusive(manifest_path, gen.manifest_json, io_err) ||
+        !write_text_file_exclusive(scenario_path, gen.scenario_json, io_err)) {
         print_json_error(io_err);
         return 1;
     }
@@ -4315,12 +4231,286 @@ int cmd_new_game(int argc, char** argv) {
     std::cout << "{\"ok\":true"
               << ",\"command\":\"new-game\""
               << ",\"name\":\"" << json_escape(game_name) << "\""
+              << ",\"template\":\"" << json_escape(tmpl_name) << "\""
               << ",\"style_preset\":\"" << json_escape(preset) << "\""
-              << ",\"mode_3d\":" << (mode_3d ? "true" : "false")
               << ",\"style_file\":\"" << json_escape(normalize_slashes(style_path.string())) << "\""
               << ",\"module\":\"" << json_escape(module_rel) << "\""
-              << ",\"manifest\":\"" << json_escape(normalize_slashes(manifest_path.string())) << "\"}\n";
+              << ",\"manifest\":\"" << json_escape(normalize_slashes(manifest_path.string())) << "\""
+              << ",\"scenario\":\"" << json_escape(normalize_slashes(scenario_path.string())) << "\"}\n";
     return 0;
+}
+
+// ============================================================================
+// Command 21: asset-cook (Auto Background Removal, Crop & Resize Pipeline)
+// ============================================================================
+
+int cmd_asset_cook(int argc, char** argv) {
+    if (argc < 4) {
+        print_json_error("Usage: geai_agent asset-cook <in.png> <out.png> [--tolerance N] [--no-remove-bg] [--no-crop] [--width W] [--height H] [--pixel-art]");
+        return 1;
+    }
+    const std::string in_path = argv[2];
+    const std::string out_path = argv[3];
+    geai::cook::CookOptions opts{};
+
+    for (int i = 4; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--tolerance" && i + 1 < argc) {
+            u32 tol = 28u;
+            if (!parse_u32_arg(argv[++i], tol) || tol > 255u) {
+                print_json_error("Invalid --tolerance (0..255)");
+                return 1;
+            }
+            opts.bg_tolerance = static_cast<u8>(tol);
+        } else if (arg == "--width" && i + 1 < argc) {
+            if (!parse_u32_arg(argv[++i], opts.target_w) || opts.target_w > 4096u) {
+                print_json_error("Invalid --width (0..4096)");
+                return 1;
+            }
+        } else if (arg == "--height" && i + 1 < argc) {
+            if (!parse_u32_arg(argv[++i], opts.target_h) || opts.target_h > 4096u) {
+                print_json_error("Invalid --height (0..4096)");
+                return 1;
+            }
+        } else if (arg == "--no-remove-bg") {
+            opts.remove_bg = false;
+        } else if (arg == "--no-crop") {
+            opts.auto_crop = false;
+        } else if (arg == "--pixel-art") {
+            opts.pixel_art = true;
+        } else {
+            print_json_error("Unknown argument: " + std::string(arg));
+            return 1;
+        }
+    }
+
+    geai::platform::Picture src{};
+    if (!geai::platform::load_picture(in_path, src)) {
+        print_json_error("Failed to load input image: " + in_path);
+        return 1;
+    }
+
+    geai::platform::Picture dst{};
+    const geai::cook::CookReport rep = geai::cook::cook_picture(src, opts, dst);
+    if (dst.width == 0u || dst.height == 0u) {
+        print_json_error("Cooked image is empty");
+        return 1;
+    }
+
+    const usize px = static_cast<usize>(dst.width) * static_cast<usize>(dst.height);
+    std::vector<u8> rgb24(px * 3u, 0u);
+    for (usize i = 0u; i < px; ++i) {
+        const u32 a = dst.rgba[i * 4u + 3u];
+        rgb24[i * 3u + 0u] = static_cast<u8>((static_cast<u32>(dst.rgba[i * 4u + 0u]) * a) / 255u);
+        rgb24[i * 3u + 1u] = static_cast<u8>((static_cast<u32>(dst.rgba[i * 4u + 1u]) * a) / 255u);
+        rgb24[i * 3u + 2u] = static_cast<u8>((static_cast<u32>(dst.rgba[i * 4u + 2u]) * a) / 255u);
+    }
+
+    if (!geai::observer::write_png(out_path.c_str(), rgb24.data(), dst.width, dst.height)) {
+        print_json_error("Failed to write cooked PNG: " + out_path);
+        return 1;
+    }
+
+    std::cout << "{\"ok\":true,\"command\":\"asset-cook\""
+              << ",\"src_w\":" << rep.src_w << ",\"src_h\":" << rep.src_h
+              << ",\"out_w\":" << rep.out_w << ",\"out_h\":" << rep.out_h
+              << ",\"bg_pixels_removed\":" << rep.bg_pixels_removed
+              << ",\"out\":\"" << json_escape(normalize_slashes(out_path)) << "\"}\n";
+    return 0;
+}
+
+// ============================================================================
+// Command 22: qa-gate (Unified Anti-Slop Master Gatekeeper)
+// ============================================================================
+
+int cmd_qa_gate(int argc, char** argv) {
+    std::string dll_path;
+    std::string manifests_dir;
+    std::string scenario_path;
+    std::string style_spec = "tactical_clean";
+    std::string out_path = "qa_gate_strip.png";
+    std::string repo_root = ".";
+
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--manifests" && i + 1 < argc) {
+            manifests_dir = argv[++i];
+        } else if (arg == "--scenario" && i + 1 < argc) {
+            scenario_path = argv[++i];
+        } else if (arg == "--style" && i + 1 < argc) {
+            style_spec = argv[++i];
+        } else if (arg == "--out" && i + 1 < argc) {
+            out_path = argv[++i];
+        } else if (arg == "--repo-root" && i + 1 < argc) {
+            repo_root = argv[++i];
+        } else if (dll_path.empty()) {
+            dll_path = std::string(arg);
+        } else {
+            print_json_error("Unknown argument: " + std::string(arg));
+            return 1;
+        }
+    }
+
+    if (dll_path.empty() || manifests_dir.empty() || scenario_path.empty()) {
+        print_json_error("Usage: geai_agent qa-gate <dll_path> --manifests <dir> --scenario <file.json> [--style <preset|file>] [--repo-root <dir>] [--out strip.png]");
+        return 1;
+    }
+
+    std::vector<std::string> gate_failures;
+
+    // Gate 1: Static multi-agent conflict check
+    std::vector<geai::conflict::AgentSystemSpec> manifests;
+    std::string merr;
+    bool conflicts_ok = false;
+    if (geai::conflict::load_manifest_directory(manifests_dir, manifests, merr)) {
+        auto crep = geai::conflict::analyze_systems(manifests);
+        geai::conflict::verify_owned_files_exist(manifests, repo_root, crep);
+        conflicts_ok = crep.ok;
+        if (!crep.ok) gate_failures.emplace_back("Conflict gate failed");
+    } else {
+        gate_failures.push_back("Manifest load failed: " + merr);
+    }
+
+    // Gate 2: Scenario + Determinism + Headless DX11 4-frame render
+    geai::style::StyleProfile style_prof{};
+    std::string serr;
+    if (!load_style_arg(style_spec, style_prof, serr)) {
+        print_json_error(serr);
+        return 1;
+    }
+    std::string scen_text;
+    if (!read_text_file(scenario_path, scen_text, serr)) {
+        print_json_error(serr);
+        return 1;
+    }
+    geai::sequencer::ScenarioSpec spec{};
+    if (!geai::sequencer::parse_scenario_json(scen_text, spec, serr)) {
+        print_json_error(serr);
+        return 1;
+    }
+
+    geai::module::MultiModuleOrchestrator orch;
+    if (!orch.load_module(dll_path, kModulePersistentBytes, serr) || !orch.finalize_schedule(serr)) {
+        orch.unload_all(nullptr);
+        print_json_error(serr);
+        return 1;
+    }
+
+    FrameCaptureBuffer capture;
+    capture.art_style = geai::style::to_c_art_style(style_prof);
+    capture.has_art_style = true;
+    capture.ambient_intensity = style_prof.ambient;
+    GeaiHostContext ctx{};
+    init_host_context(ctx, capture);
+    if (orch.init_all(ctx) != 0) {
+        orch.unload_all(&ctx);
+        print_json_error("qa-gate init_all failed");
+        return 1;
+    }
+
+    geai::gpu::Dx11Renderer renderer;
+    geai::gpu::GpuConfig gcfg{};
+    gcfg.width = 640u;
+    gcfg.height = 360u;
+    gcfg.headless = true;
+    if (!renderer.init(gcfg, serr)) {
+        orch.unload_all(&ctx);
+        print_json_error(serr);
+        return 1;
+    }
+
+    geai::gpu::KeyframeStrip strip;
+    strip.init(640u, 360u, 4u);
+    BuiltinMeshCache mesh_cache;
+    std::vector<u8> rgb_tmp;
+
+    std::vector<GeaiInputRecord> inputs(spec.ticks);
+    for (u32 t = 0u; t < spec.ticks; ++t) {
+        inputs[t].tick = t;
+        for (const auto& step : spec.steps) {
+            if (t >= step.start_tick && t <= step.end_tick) {
+                inputs[t].buttons |= step.buttons;
+                inputs[t].mouse_buttons |= step.mouse_buttons;
+                inputs[t].mouse_world_x = step.mouse_world_x;
+                inputs[t].mouse_world_y = step.mouse_world_y;
+            }
+        }
+    }
+
+    const u64 init_hash = orch.combined_state_hash(ctx);
+    u32 max_quads = 0u, max_meshes = 0u, max_lights = 0u;
+    const u32 stride = std::max(1u, spec.ticks / 4u);
+    for (u32 t = 0u; t < spec.ticks; ++t) {
+        ctx.prev_buttons = ctx.buttons;
+        ctx.buttons = inputs[t].buttons;
+        ctx.mouse_buttons = inputs[t].mouse_buttons;
+        ctx.mouse_world_x = inputs[t].mouse_world_x;
+        ctx.mouse_world_y = inputs[t].mouse_world_y;
+        ctx.tick = t;
+        ctx.dt = 1.0f / 60.0f;
+        capture.clear_frame();
+        if (orch.tick_all(ctx) != 0) {
+            renderer.shutdown();
+            orch.unload_all(&ctx);
+            print_json_error("qa-gate tick_all failed");
+            return 1;
+        }
+        max_quads = std::max<u32>(max_quads, static_cast<u32>(capture.quads.size()));
+        max_meshes = std::max<u32>(max_meshes, static_cast<u32>(capture.meshes_3d.size()));
+        max_lights = std::max<u32>(max_lights, static_cast<u32>(capture.lights.size() + capture.lights_3d.size()));
+        if (strip.frame_count() < 4u && (t == 0u || ((t + 1u) % stride == 0u))) {
+            render_captured_frame(renderer, capture, mesh_cache, false, static_cast<f32>(t) / 60.0f);
+            if (renderer.readback_rgb24(rgb_tmp)) {
+                strip.push_frame(rgb_tmp.data());
+            }
+        }
+    }
+
+    const u64 final_hash = orch.combined_state_hash(ctx);
+    strip.save_png(out_path);
+    renderer.shutdown();
+    orch.unload_all(&ctx);
+
+    if (max_quads < spec.assertions.min_quads) gate_failures.emplace_back("min_quads failed");
+    if (max_meshes < spec.assertions.min_meshes_3d) gate_failures.emplace_back("min_meshes_3d failed");
+    if (max_lights < spec.assertions.min_lights) gate_failures.emplace_back("min_lights failed");
+    if (capture.anomalies > spec.assertions.max_anomalies) gate_failures.emplace_back("anomalies exceeded");
+    if (spec.assertions.require_state_change && final_hash == init_hash) gate_failures.emplace_back("state unchanged");
+
+    std::string det_err;
+    const bool deterministic = run_determinism_check({dll_path}, spec.ticks, inputs, &capture.art_style, final_hash, det_err);
+    if (!deterministic) gate_failures.push_back("determinism failed: " + det_err);
+
+    // Gate 3: Anti-slop visual audit on captured 4-frame strip
+    geai::platform::Picture strip_pic{};
+    u32 visual_score = 0u;
+    bool visual_pass = false;
+    if (geai::platform::load_picture(out_path, strip_pic)) {
+        const auto vrep = geai::qa::audit_rgba8_strip(strip_pic.rgba.data(), strip_pic.width, strip_pic.height, strip.frame_count(), style_prof.qa);
+        visual_score = vrep.quality_score;
+        visual_pass = vrep.pass;
+        if (!vrep.pass) gate_failures.emplace_back("visual anti-slop audit failed");
+    } else {
+        gate_failures.emplace_back("failed to reload qa_gate strip PNG");
+    }
+
+    const bool pass = gate_failures.empty();
+    std::cout << "{\"ok\":" << (pass ? "true" : "false")
+              << ",\"command\":\"qa-gate\""
+              << ",\"pass\":" << (pass ? "true" : "false")
+              << ",\"conflicts_ok\":" << (conflicts_ok ? "true" : "false")
+              << ",\"deterministic\":" << (deterministic ? "true" : "false")
+              << ",\"visual_pass\":" << (visual_pass ? "true" : "false")
+              << ",\"visual_score\":" << visual_score
+              << ",\"state_hash\":\"" << format_hex_u64(final_hash) << "\""
+              << ",\"out\":\"" << json_escape(normalize_slashes(out_path)) << "\""
+              << ",\"failures\":[";
+    for (usize i = 0u; i < gate_failures.size(); ++i) {
+        if (i > 0u) std::cout << ',';
+        std::cout << '"' << json_escape(gate_failures[i]) << '"';
+    }
+    std::cout << "]}\n";
+    return pass ? 0 : 1;
 }
 
 // ============================================================================
@@ -4660,6 +4850,12 @@ int main(int argc, char** argv) {
     }
     if (cmd == "asset-verify") {
         return cmd_asset_verify(argc, argv);
+    }
+    if (cmd == "asset-cook") {
+        return cmd_asset_cook(argc, argv);
+    }
+    if (cmd == "qa-gate") {
+        return cmd_qa_gate(argc, argv);
     }
     if (cmd == "input-validate") {
         return cmd_input_validate(argc, argv);

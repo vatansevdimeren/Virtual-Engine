@@ -5,7 +5,7 @@
 ---
 
 ## 1. What This Repo Is
-**Virtual Engine (`GameEngineForAI` v2.1.0)** — Zero-dependency, bare-metal **C++20** AI-First Deterministic Game Engine (2D / 2.5D / 3D) built for **15–40 parallel AI coding agents** with **zero MCP servers** and **zero extra API keys** required.
+**Virtual Engine (`GameEngineForAI` v2.3.0)** — Zero-dependency, bare-metal **C++20** AI-First Deterministic Game Engine (2D / 2.5D / 3D) built for **15–40 parallel AI coding agents** with **zero MCP servers** and **zero extra API keys** required.
 
 - **Build Standard:** C++20 & C11, MSVC `/W4 /WX /permissive- /fp:precise` (**0 warnings**, **0 memory leaks**, **0 third-party deps**).
 - **Determinism:** Fixed 60 Hz, `/fp:precise` (`-fno-fast-math -ffp-contract=off`), `PCG32`, FNV-1a 64-bit hashes, `LinearArena` `memcpy` snapshots.
@@ -16,7 +16,7 @@
 ## 2. Build, Test & Agent Gate Commands (Windows / VS 2022)
 
 ```powershell
-# Build & run all 46 CTests (presets: debug, release, release-avx2)
+# Build & run all 80 CTests (presets: debug, release, release-avx2)
 cmd /c '"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" >nul && cmake --build --preset release && ctest --preset release --output-on-failure'
 
 # Multi-agent conflict & ownership gate (must exit 0 before merge)
@@ -31,8 +31,14 @@ cmd /c '"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Bu
 # Generate deterministic procedural textures & 4-frame pixel-art spritesheets driven by style.json
 .\build\release\geai_agent.exe asset-gen games\my_game\assets\brick.png --kind brick --size 64 --style games\my_game\style.json
 
-# Scaffold a complete non-slop multi-agent starter game (with style.json + manifests)
-.\build\release\geai_agent.exe new-game games\my_game --name my_game --style pixel_art [--3d]
+# Scaffold a complete non-slop multi-agent starter game (templates: topdown, platformer, fps3d, racing3d)
+.\build\release\geai_agent.exe new-game games\my_game --name my_game --template topdown --style pixel_art
+
+# Cook an external PNG sprite (auto background removal, tight alpha crop, resize)
+.\build\release\geai_agent.exe asset-cook raw_sprite.png cooked_sprite.png --width 128 --height 128
+
+# All-in-one Master QA Gate (conflicts + determinism + scenario assertions + anti-slop visual audit)
+.\build\release\geai_agent.exe qa-gate build\release\neon_crypt.dll --manifests games\neon_crypt\manifests --scenario games\neon_crypt\smoke.scenario.json --repo-root . --style tactical_clean --out qa_strip.png
 
 # Headless DLL run + determinism + snapshot + DX11 HDR PNG strip + anti-slop visual audit
 .\build\release\geai_agent.exe module-run build\release\neon_crypt.dll --ticks 180 --frames 4 --style noir --debug --verify-determinism --verify-snapshot --out strip.png
@@ -84,6 +90,17 @@ Open **only** the row matching your task:
 | **3D Terrain & Biome Scatter** | `terrain.hpp` | header-only | `test_terrain.cpp` |
 | **3D Splines & Trigger Volumes** | `splines_triggers.hpp` | header-only | `test_splines_triggers.cpp` |
 | **2D Quadtree & 3D BVH Spatial** | `spatial.hpp` | header-only | `test_spatial.cpp` |
+| **3D Char Controller & Verlet Joints** | `character_joints.hpp` | header-only | `test_character_joints.cpp` |
+| **4-Wheel Vehicle Physics** | `vehicle.hpp` | header-only | `test_vehicle.cpp` |
+| **Time-of-Day & Weather Atmosphere** | `atmosphere.hpp` | header-only | `test_atmosphere.cpp` |
+| **Inventory, Crafting & SkillTree** | `crafting_economy.hpp` | header-only | `test_crafting_economy.cpp` |
+| **Combat Frame-Data & InputBuffer** | `combat_frames.hpp` | header-only | `test_combat_frames.cpp` |
+| **Playtest Telemetry & Heatmaps** | `analytics.hpp` | header-only | `test_analytics.cpp` |
+| **External WAV Loader & Mixer** | `wav_loader.hpp` | header-only | `test_wav_loader.cpp` |
+| **Asset-Cook (BG Remove/Crop/Resize)** | `asset_cook.hpp` | header-only | `test_asset_cook.cpp` |
+| **3D Inverse Kinematics (2-Bone/FABRIK)** | `ik_solver.hpp` | header-only | `test_ik_solver.cpp` |
+| **WinSock2 Non-Blocking UDP + CRC32** | `udp_transport.hpp` | header-only | `test_udp_transport.cpp` |
+| **Zero-Slop Genre Game Templates** | `game_templates.hpp` | header-only | `test_game_templates.cpp` |
 | **Conflict Checker** | `conflict_checker.hpp` | `module/conflict_checker.cpp` | `test_module_v2.cpp` |
 | **Agent CLI (`geai_agent`)** | — | `main_agent.cpp` | `agent_*` CTests |
 | **Observer & PNG** | `observer.hpp`, `image.hpp` | `observer/*.cpp` | `test_observer.cpp` |
