@@ -1,0 +1,82 @@
+# AI_CONTEXT.md — Compact Project Map (Read This First, Do NOT Load Whole Repo)
+
+> **Token Rule for AI Agents:** Read ONLY this file first (~150 lines), then open **only** the 1–2 headers/files relevant to your task from the lookup table below. Do **not** scan or ingest the entire repository into context.
+
+---
+
+## 1. What This Repo Is
+**Virtual Engine (`GameEngineForAI` v1.1.0)** — Zero-dependency, bare-metal **C++20** AI-First Deterministic Game Engine (2D / 2.5D / 3D) built for **15–40 parallel AI coding agents** with **zero MCP servers** and **zero extra API keys** required.
+
+- **Build Standard:** C++20 & C11, MSVC `/W4 /WX /permissive- /fp:precise` (**0 warnings**, **0 memory leaks**, **0 third-party deps**).
+- **Determinism:** Fixed 60 Hz, `/fp:precise` (`-fno-fast-math -ffp-contract=off`), `PCG32`, FNV-1a 64-bit hashes, `LinearArena` `memcpy` snapshots.
+- **Namespace:** `geai::` (C ABIs in `engine_api.h` & `module_api.h` use `extern "C"`).
+
+---
+
+## 2. Build, Test & Agent Gate Commands (Windows / VS 2022)
+
+```powershell
+# Build & run all 46 CTests (presets: debug, release, release-avx2)
+cmd /c '"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" >nul && cmake --build --preset release && ctest --preset release --output-on-failure'
+
+# Multi-agent conflict & ownership gate (must exit 0 before merge)
+.\build\release\geai_agent.exe verify-conflicts games\neon_crypt\manifests --check-files --repo-root .
+
+# Headless DLL run + determinism + snapshot + DX11 HDR PNG strip for Vision QA
+.\build\release\geai_agent.exe module-run build\release\neon_crypt.dll --ticks 180 --frames 4 --debug --verify-determinism --verify-snapshot --out strip.png
+
+# Scaffold a new conflict-free agent system + manifest
+.\build\release\geai_agent.exe scaffold games\my_game my_sys --phase simulation --owner agent-my-sys [--3d] [--with-shader]
+
+# Inspect DLL, benchmark, diff PNGs, or check HLSL shader
+.\build\release\geai_agent.exe inspect-dll build\release\neon_crypt.dll
+.\build\release\geai_agent.exe benchmark build\release\neon_crypt.dll --ticks 3600
+.\build\release\geai_agent.exe diff-png a.png b.png --out diff.png --threshold 0.0
+.\build\release\geai_agent.exe check-shader games\neon_crypt\shaders\neon_crypt.hlsl
+```
+
+---
+
+## 3. Lazy-Load Header & Module Lookup Table
+
+Open **only** the row matching your task:
+
+| Domain | Header (`engine/include/geai/`) | Implementation (`engine/src/`) | Test (`tests/`) |
+| :--- | :--- | :--- | :--- |
+| **Core Types & RNG** | `types.hpp` | header-only | — |
+| **Arenas & Tracker** | `memory.hpp` | `memory/platform_memory.cpp`, `allocators.cpp` | `test_memory.cpp` |
+| **Lock-Free Jobs** | `jobs.hpp` | `jobs/job_system.cpp` | `test_jobs.cpp` |
+| **SoA ECS & Snapshots** | `ecs.hpp` | `ecs/world.cpp` | `test_ecs.cpp` |
+| **2D SIMD Physics** | `physics.hpp` | `physics/physics_2d.cpp` | `test_physics.cpp` |
+| **3D Physics (FPS/3D)** | `physics3d.hpp` | header-only | `test_physics3d_particles.cpp` |
+| **SoA Particles** | `particles.hpp` | header-only | `test_physics3d_particles.cpp` |
+| **A\* & Flow-Field Nav** | `nav.hpp` | header-only | `test_nav_procgen.cpp` |
+| **Noise/BSP/Tilemap** | `procgen.hpp` | header-only | `test_nav_procgen.cpp` |
+| **Easing/Tween/FSM** | `anim.hpp` | header-only | `test_anim_ui.cpp` |
+| **GPU UI Widgets** | `ui.hpp` | header-only | `test_anim_ui.cpp` |
+| **Binary Save/Load** | `save.hpp` | header-only | `test_save_net.cpp` |
+| **Rollback Netcode** | `net.hpp` | header-only | `test_save_net.cpp` |
+| **Spatial Audio & WAV** | `audio.hpp`, `audio_output.hpp` | `audio/*.cpp`, `platform/audio_output.cpp` | `test_audio.cpp` |
+| **DX11 2D/3D GPU** | `gpu_renderer.hpp`, `sprite_atlas.hpp` | `render/dx11_renderer.cpp` | `test_gpu_renderer.cpp` |
+| **ABI v4 Hot-Reload** | `module_api.h`, `module_host.hpp` | `module/module_host.cpp` | `test_module_v2.cpp` |
+| **Conflict Checker** | `conflict_checker.hpp` | `module/conflict_checker.cpp` | `test_module_v2.cpp` |
+| **Agent CLI (`geai_agent`)** | — | `main_agent.cpp` | `agent_*` CTests |
+| **Observer & PNG** | `observer.hpp`, `image.hpp` | `observer/*.cpp` | `test_observer.cpp` |
+| **Pure C11 ABI (`geai.dll`)** | `engine_api.h` | `ipc/c_api.cpp`, `ipc/c_api_game.cpp` | `test_c_api.c` |
+| **Blueprint Studio** | `blueprint.hpp`, `game.hpp`, `playtest.hpp`, `studio.hpp` | `game/*.cpp`, `studio/*.cpp`, `ai/*.cpp` | `test_game.cpp`, `test_studio.cpp` |
+
+---
+
+## 4. Showcase Games & Polyglot Examples
+- **2.5D Action-Roguelike DLL:** `games/neon_crypt/` (7 modular `systems/*.cpp` + `shaders/neon_crypt.hlsl` + `manifests/*.manifest.json`).
+- **3D Action Arena DLL:** `games/cyber_arena/` (3 modular `systems/*.cpp` + `manifests/*.manifest.json`).
+- **7 Declarative JSON Games:** `games/*.json` (playable via `geai_studio.exe play <file.json>`).
+- **Polyglot Wrappers:** `examples/python/` (`geai.py`, `benchmark_rl.py`), `examples/typescript/` (`geai.ts`), `examples/csharp/` (`GeaiNative.cs`).
+
+---
+
+## 5. Multi-Agent Rules (Zero-Conflict Protocol)
+1. Never edit files outside your assigned `owned_files` list.
+2. Never edit `CMakeLists.txt` or core headers unless explicitly assigned.
+3. For gameplay DLLs: store **all** state in `ctx->persistent_state` (trivially copyable POD, zero globals, zero heap in `on_tick`), null-check every `GeaiHostContext` callback, and declare `reads`/`writes`/`after`/`events_*`/`owned_files` in `manifests/<name>.manifest.json`.
+4. Full multi-agent protocol: see `AGENTS.md`. Architecture diagrams: see `docs/ARCHITECTURE.md`.
