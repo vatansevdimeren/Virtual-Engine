@@ -521,7 +521,7 @@ void test_png(const char* picture_path) {
     std::printf("game picture: %u KB -> %.1f KB in %.1f ms\n", 640u * 360u * 3u / 1024u, static_cast<f64>(png.size()) / 1024.0, ms);
     CHECK(round_trip(frame, 640u, 360u, &p) < frame.size() / 60u);
 
-    const std::filesystem::path path(u8"test_platform_görüntü.png");
+    const std::filesystem::path path(u8"test_platform_café_bild.png");
     const std::u8string name = path.u8string();
     const char* name_utf8 = reinterpret_cast<const char*>(name.c_str());
     CHECK(observer::write_png(name_utf8, frame.data(), 640u, 360u));

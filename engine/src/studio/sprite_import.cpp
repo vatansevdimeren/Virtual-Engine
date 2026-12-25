@@ -194,12 +194,12 @@ usize nearest(const std::vector<u32>& palette, u32 c) {
 
 bool sprite_from_picture(platform::Picture picture, u32 frames, json::Value& out, std::string& error) {
     if (picture.width == 0u || picture.height == 0u || picture.rgba.size() != static_cast<usize>(picture.width) * picture.height * 4u) {
-        error = "resim boş";
+        error = "image is empty";
         return false;
     }
     if (frames == 0u || frames > game::kMaxFrames || picture.width % frames != 0u) {
-        error = "kare sayısı 1 ile " + std::to_string(game::kMaxFrames) + " arasında olmalı ve resmin genişliğini (" +
-                std::to_string(picture.width) + ") tam bölmeli";
+        error = "frame count must be between 1 and " + std::to_string(game::kMaxFrames) + " and evenly divide the image width (" +
+                std::to_string(picture.width) + ")";
         return false;
     }
     remove_background(picture);
@@ -216,7 +216,7 @@ bool sprite_from_picture(platform::Picture picture, u32 frames, json::Value& out
         }
     }
     if (used.x1 == 0u) {
-        error = "resim tamamen saydam";
+        error = "image is completely transparent";
         return false;
     }
     const u32 uw = used.x1 - used.x0;
@@ -243,7 +243,7 @@ bool sprite_from_picture(platform::Picture picture, u32 frames, json::Value& out
         }
     }
     if (colors.empty()) {
-        error = "resimdeki çizgiler küçültülünce kayboluyor; daha küçük ya da daha dolu bir resim dene";
+        error = "details vanish when downscaled; try a smaller or bolder image";
         return false;
     }
     const std::vector<u32> palette = make_palette(std::move(colors));

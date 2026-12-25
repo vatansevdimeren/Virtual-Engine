@@ -22,7 +22,7 @@ constexpr u32 kFps = 60u;
 constexpr i32 kW = static_cast<i32>(PlayScreen::kWidth);
 constexpr i32 kH = static_cast<i32>(PlayScreen::kHeight);
 constexpr Color kWhite{255, 255, 255};
-constexpr const char* kKeysHint = "Tab: oyunu değiştir   F4: bölümü düzenle   F1: yardım";
+constexpr const char* kKeysHint = "Tab: edit with AI   F4: level editor   F1: help";
 constexpr Color kGray{185, 190, 205};
 constexpr Color kAccent{120, 200, 255};
 constexpr Color kErrorColor{255, 140, 125};
@@ -139,42 +139,42 @@ void add_controls(Help& help, const game::Blueprint& bp, u32 player) noexcept {
     jumps = jumps || (buttons & game::BUTTON_JUMP) != 0u;
     if (bp.two_players) {
         const bool second = player != 0u;
-        help.add(second           ? "2. oyuncu: ok tuşları"
-                 : mouse && moves ? "1. oyuncu: W A S D / fare"
-                 : mouse          ? "1. oyuncu: fare"
-                                  : "1. oyuncu: W A S D",
-                 drives ? "sür" : "hareket");
+        help.add(second           ? "Player 2: Arrows"
+                 : mouse && moves ? "Player 1: WASD / Mouse"
+                 : mouse          ? "Player 1: Mouse"
+                                  : "Player 1: WASD",
+                 drives ? "drive" : "move");
         if (jumps) {
-            help.add(second ? "Yukarı" : "Boşluk / W", "zıpla");
+            help.add(second ? "Up" : "Space / W", "jump");
         }
         if (fires) {
-            help.add(second ? "Sağ Ctrl" : "F / sol tık", "ateş et");
+            help.add(second ? "Right Ctrl" : "F / LMB", "fire");
         }
         if (action) {
-            help.add(second ? "Enter" : "E", "eylem");
+            help.add(second ? "Enter" : "E", "action");
         }
         if (!second && clicks) {
-            help.add("Sol tık", "seç");
+            help.add("LMB", "select");
         }
         return;
     }
     if (mouse) {
-        help.add("Fare", "hareket");
+        help.add("Mouse", "move");
     }
     if (moves) {
-        help.add("Ok tuşları / W A S D", drives ? "sür" : "hareket");
+        help.add("Arrows / WASD", drives ? "drive" : "move");
     }
     if (jumps) {
-        help.add("Boşluk / Yukarı", "zıpla");
+        help.add("Space / Up", "jump");
     }
     if (fires) {
-        help.add("X / J / Ctrl / sol tık", "ateş et");
+        help.add("X / J / Ctrl / LMB", "fire");
     }
     if (action) {
-        help.add("E / C / Enter", "eylem");
+        help.add("E / C / Enter", "action");
     }
     if (clicks) {
-        help.add("Sol tık", "seç");
+        help.add("LMB", "select");
     }
 }
 
@@ -197,7 +197,7 @@ PlayScreen::PlayScreen(ai::LiveSession& session, std::string path, Options optio
     load_progress();
     game_replaced(true);
     if (!options_.player_only) {
-        show(title_ ? "Tab: oyunu değiştir   F4: bölümü düzenle" : kKeysHint);  // F1 is for the running game
+        show(title_ ? "Tab: edit with AI   F4: level editor" : kKeysHint);  // F1 is for the running game
     }
 }
 
@@ -241,7 +241,7 @@ void PlayScreen::play_again() {
 }
 
 // ----------------------------------------------------------------------------
-// Values that the game remembers, such as a high score: {"rekor": 120}
+// Values that the game remembers, such as a high score: {"best": 120}
 // ----------------------------------------------------------------------------
 
 void PlayScreen::load_values() {
@@ -250,7 +250,7 @@ void PlayScreen::load_values() {
     std::string text;
     json::Value values;
     json::ParseError error;
-    if (bp.saved_vars == 0u || path_.empty() || !read_text_file(beside(path_, "", ".kayit.json"), text) ||
+    if (bp.saved_vars == 0u || path_.empty() || !read_text_file(beside(path_, "", ".save.json"), text) ||
         !json::parse(text, values, error)) {
         return;
     }
@@ -264,7 +264,7 @@ void PlayScreen::load_values() {
 }
 
 // With "continue": the level that was reached, with lives and variables as they were at its start.
-constexpr const char* kProgress = "#devam";  // Not a possible name of a variable
+constexpr const char* kProgress = "#continue";  // Not a possible name of a variable
 
 void PlayScreen::load_progress() {
     game::GameRuntime& game = session_.game();
@@ -272,7 +272,7 @@ void PlayScreen::load_progress() {
     std::string text;
     json::Value all;
     json::ParseError error;
-    if (!bp.continues || path_.empty() || !read_text_file(beside(path_, "", ".kayit.json"), text) || !json::parse(text, all, error)) {
+    if (!bp.continues || path_.empty() || !read_text_file(beside(path_, "", ".save.json"), text) || !json::parse(text, all, error)) {
         return;
     }
     const json::Value* progress = all.find(kProgress);
@@ -282,18 +282,18 @@ void PlayScreen::load_progress() {
     const auto number = [](const json::Value* v, f64 otherwise) {
         return v != nullptr && v->is_number() && std::abs(v->as_number()) <= 2147483647.0 ? v->as_number() : otherwise;
     };
-    const f64 level = number(progress->find("bolum"), 0.0);
+    const f64 level = number(progress->find("level"), 0.0);
     if (level < 1.0 || level > static_cast<f64>(bp.levels.size())) {
         return;
     }
     std::vector<i32> vars;
-    const json::Value* values = progress->find("degerler");
+    const json::Value* values = progress->find("values");
     for (u32 v = 0; v < bp.var_names.size(); ++v) {
         const f64 now = static_cast<f64>(game.variable(v));
         const bool saved = (bp.saved_vars >> v & 1u) != 0u;  // Those have their own place in the file
         vars.push_back(static_cast<i32>(saved || values == nullptr ? now : number(values->find(bp.var_names[v]), now)));
     }
-    (void)game.resume(static_cast<u32>(level) - 1u, static_cast<i32>(number(progress->find("can"), static_cast<f64>(bp.lives))), vars);
+    (void)game.resume(static_cast<u32>(level) - 1u, static_cast<i32>(number(progress->find("lives"), static_cast<f64>(bp.lives))), vars);
     stored_level_ = game.level();
     brought_ = true;
 }
@@ -321,9 +321,9 @@ void PlayScreen::store_progress(json::Value& values) const {
         vars.set(bp.var_names[v], json::Value::make_number(static_cast<f64>(game.level_start_variable(v))));
     }
     json::Value progress = json::Value::make_object();
-    progress.set("bolum", json::Value::make_number(static_cast<f64>(game.level() + 1u)));
-    progress.set("can", json::Value::make_number(static_cast<f64>(game.status() == game::Status::Lost ? bp.lives : game.lives())));
-    progress.set("degerler", std::move(vars));
+    progress.set("level", json::Value::make_number(static_cast<f64>(game.level() + 1u)));
+    progress.set("lives", json::Value::make_number(static_cast<f64>(game.status() == game::Status::Lost ? bp.lives : game.lives())));
+    progress.set("values", std::move(vars));
     values.set(kProgress, std::move(progress));
 }
 
@@ -356,7 +356,7 @@ void PlayScreen::store_values() {
         return;
     }
     // What this version of the game does not know stays: the changes may still be dropped.
-    const std::string file = beside(path_, "", ".kayit.json");
+    const std::string file = beside(path_, "", ".save.json");
     std::string old;
     json::Value values;
     json::ParseError error;
@@ -379,9 +379,9 @@ std::string PlayScreen::rescue() {
         return {};
     }
     const std::string text = json::dump(session_.document(), 2) + "\n";
-    for (const std::string& near : {path_, join_path(temporary_folder(), "oyun.json")}) {
+    for (const std::string& near : {path_, join_path(temporary_folder(), "game.json")}) {
         for (u32 n = 0; n < 5u; ++n) {
-            const std::string target = free_path(beside(near, "_kurtarma", ".json"));
+            const std::string target = free_path(beside(near, "_rescue", ".json"));
             const WriteResult written = write_new_text_file(target, text);
             if (written == WriteResult::Ok) {
                 unsaved_ = false;
@@ -403,11 +403,11 @@ void PlayScreen::show(std::string text, bool is_error) {
 
 bool PlayScreen::save() {
     if (path_.empty() || !write_text_file(path_, json::dump(session_.document(), 2) + "\n")) {
-        show("Kaydedilemedi: " + path_, true);
+        show("Could not save: " + path_, true);
         return false;
     }
     unsaved_ = false;
-    show("Kaydedildi: " + path_);
+    show("Saved: " + path_);
     return true;
 }
 
@@ -420,25 +420,25 @@ void PlayScreen::change_volume(i32 steps) {
     muted_ = steps == 0 ? !muted_ : false;
     volume_ = std::clamp(volume_ + steps, 0, kVolumeSteps);
     mixer_.set_volume(muted_ ? 0.0f : static_cast<f32>(volume_) / static_cast<f32>(kVolumeSteps));
-    show(muted_ ? std::string("Ses kapalı (M: aç)") : "Ses: %" + std::to_string(volume_ * 100 / kVolumeSteps));
+    show(muted_ ? std::string("Sound muted (M: unmute)") : "Volume: " + std::to_string(volume_ * 100 / kVolumeSteps) + "%");
 }
 
 void PlayScreen::take_picture() {
     SoftwareRenderer canvas;
-    const std::string path = free_path(beside(path_, "_resim", ".png"));
+    const std::string path = free_path(beside(path_, "_shot", ".png"));
     if (game::draw_game(canvas, session_.game(), kWidth, kHeight, &effects_) &&
         observer::write_png(path.c_str(), canvas.data(), canvas.width(), canvas.height())) {
-        show("Resim kaydedildi: " + path);
+        show("Screenshot saved: " + path);
     } else {
-        show("Resim kaydedilemedi: " + path, true);
+        show("Could not save screenshot: " + path, true);
     }
 }
 
 void PlayScreen::open_prompt() {
     if (!session_.has_model()) {
-        show("Yapay zeka bağlı değil; ayar için: geai_studio help", true);
+        show("AI is not connected; see: geai_studio help", true);
     } else if (session_.is_busy()) {
-        show("Önceki değişiklik sürüyor (Esc: iptal)");
+        show("Previous change is still running (Esc: cancel)");
     } else {
         typing_ = true;
         paused_ = false;
@@ -448,13 +448,13 @@ void PlayScreen::open_prompt() {
 
 void PlayScreen::open_editor() {
     if (session_.is_busy()) {
-        show("Önce süren değişikliği bekle ya da Esc ile iptal et", true);
+        show("Wait for the current change or press Esc to cancel", true);
     } else if (editor_.open(session_.document(), session_.game().level())) {
         paused_ = false;
         title_ = false;
         notice_frames_ = 0u;
     } else {
-        show("Bölüm düzenleyici açılamadı", true);
+        show("Could not open level editor", true);
     }
 }
 
@@ -471,9 +471,9 @@ void PlayScreen::close_editor() {
             brought_before_.push_back(brought_);
             unsaved_ = true;
             game_replaced(true);
-            show("Bölüm değişti  (F9: geri al, F2: kaydet)");
+            show("Level updated  (F9: undo, F2: save)");
         } else {
-            show("Değişiklik uygulanamadı, oyun aynı kaldı", true);
+            show("Could not apply change, game unchanged", true);
         }
     }
     editor_.close();
@@ -498,7 +498,7 @@ void PlayScreen::submit_prompt() {
         busy_frames_ = 0u;
         notice_frames_ = 0u;
     } else {
-        show("Şu anda değiştirilemiyor", true);
+        show("Cannot edit right now", true);
     }
 }
 
@@ -635,7 +635,7 @@ void PlayScreen::handle_command(Key key) {
         case Key::F4: open_editor(); return;
         case Key::F9:
             if (session_.is_busy()) {
-                show("Önce süren değişikliği bekle ya da Esc ile iptal et", true);
+                show("Wait for the current change or press Esc to cancel", true);
             } else {
                 // A record is not undone, not even if the file with the values cannot be written.
                 store_values();
@@ -649,9 +649,9 @@ void PlayScreen::handle_command(Key key) {
                     set_saved_values(kept);
                     game_replaced(true);
                     unsaved_ = true;
-                    show("Son değişiklik geri alındı");
+                    show("Undid last change");
                 } else {
-                    show("Geri alınacak değişiklik yok");
+                    show("Nothing to undo");
                 }
             }
             return;
@@ -666,11 +666,11 @@ void PlayScreen::apply(Update update) {
             brought_before_.push_back(brought_);
             unsaved_ = true;
             game_replaced(update.level_restarted);
-            show((text.empty() ? std::string("Değişiklik uygulandı") : std::move(text)) +
-                 (update.level_restarted ? "  Bölüm baştan başladı." : "") + "  (F9: geri al, F2: kaydet)");
+            show((text.empty() ? std::string("Change applied") : std::move(text)) +
+                 (update.level_restarted ? "  Level restarted." : "") + "  (F9: undo, F2: save)");
             break;
         case Update::Kind::Unchanged:
-            show(text.empty() ? std::string("Değişiklik gerekmedi") : std::move(text));
+            show(text.empty() ? std::string("No change needed") : std::move(text));
             break;
         case Update::Kind::Failed:
         case Update::Kind::Cancelled:
@@ -679,9 +679,9 @@ void PlayScreen::apply(Update update) {
                 prompt_ = std::move(sent_);
             }
             if (update.kind == Update::Kind::Failed) {
-                show("Olmadı, oyun aynı kaldı: " + describe_failure(update.status, text) + "  (Tab: tekrar dene)", true);
+                show("Failed, game unchanged: " + describe_failure(update.status, text) + "  (Tab: retry)", true);
             } else {
-                show("İptal edildi, oyun aynı kaldı");
+                show("Cancelled, game unchanged");
             }
             break;
         case Update::Kind::None: return;
@@ -792,7 +792,7 @@ bool PlayScreen::draw(SoftwareRenderer& canvas) const {
     }
     if (paused_ && !typing_) {
         canvas.darken_rect(0, 0, kW - 1, kH - 1, 40u);
-        const i32 y = 24 + game::draw_text_block(canvas, kW / 2, 24, kW - 40, 3, "DURAKLATILDI", kWhite) + 8;
+        const i32 y = 24 + game::draw_text_block(canvas, kW / 2, 24, kW - 40, 3, "PAUSED", kWhite) + 8;
         draw_help(canvas, y);
     }
     constexpr i32 kLine = SoftwareRenderer::kGlyphHeight + 2;
@@ -800,13 +800,13 @@ bool PlayScreen::draw(SoftwareRenderer& canvas) const {
 
     if (session_.is_busy()) {
         const ai::DirectorProgress p = session_.progress();
-        const char* what = p.stage == ai::DirectorProgress::Stage::Testing   ? "Yeni hali test ediliyor"
-                           : p.stage == ai::DirectorProgress::Stage::Waiting ? (p.unreachable ? "Bağlanılamadı, tekrar denenecek"
-                                                                                              : "Servis meşgul, tekrar denenecek")
-                                                                             : "Yapay zeka çalışıyor";
-        const int n = std::snprintf(buffer, sizeof(buffer), "%s%.*s  %u sn, deneme %u%s", what,
+        const char* what = p.stage == ai::DirectorProgress::Stage::Testing   ? "Testing updated game"
+                           : p.stage == ai::DirectorProgress::Stage::Waiting ? (p.unreachable ? "Connection failed, retrying"
+                                                                                              : "Service busy, retrying")
+                                                                             : "AI working";
+        const int n = std::snprintf(buffer, sizeof(buffer), "%s%.*s  %us, attempt %u%s", what,
                                     static_cast<int>(1u + frame_ / 20u % 3u), "...", busy_frames_ / kFps, p.attempt,
-                                    paused_ ? "" : "  (Esc: iptal)");
+                                    paused_ ? "" : "  (Esc: cancel)");
         const std::string_view text(buffer, static_cast<usize>(std::clamp(n, 0, static_cast<int>(sizeof(buffer)) - 1)));
         canvas.darken_rect(0, kH - kLine - 4, kW - 1, kH - 1, 70u);
         canvas.draw_text(6, kH - kLine - 1, 1, text, kAccent);
@@ -826,7 +826,7 @@ bool PlayScreen::draw(SoftwareRenderer& canvas) const {
         const i32 top = kH - static_cast<i32>(count + 1u) * kLine - 16;
         canvas.darken_rect(8, top, kW - 9, kH - 7, 45u);
         canvas.draw_rect_outline(8, top, kW - 9, kH - 7, kAccent);
-        canvas.draw_text(16, top + 5, 1, "Neyi değiştireyim?   Enter: gönder   Esc: vazgeç", kGray);
+        canvas.draw_text(16, top + 5, 1, "What should I change?   Enter: send   Esc: cancel", kGray);
         for (usize i = 0; i < count; ++i) {
             canvas.draw_text(16, top + 7 + static_cast<i32>(i + 1u) * kLine, 1, lines[i], kWhite);
         }
@@ -847,15 +847,15 @@ void PlayScreen::draw_help(SoftwareRenderer& canvas, i32 top) const {
         add_controls(help, bp, 1u);
     }
     if (!options_.player_only) {
-        help.add("Tab", "yapay zekadan değişiklik iste");
-        help.add("F9 / F2", "değişikliği geri al / oyunu kaydet");
-        help.add("F4", "bölümü fareyle düzenle");
-        help.add("F3 / F12", "hata ayıklama görünümü / resim çek");
+        help.add("Tab", "ask AI for changes");
+        help.add("F9 / F2", "undo change / save game");
+        help.add("F4", "edit level with mouse");
+        help.add("F3 / F12", "debug view / screenshot");
     }
-    help.add("F5", "baştan başlat");
-    help.add("F11", "tam ekran");
-    help.add("M  +  -", "sesi kapat, aç, kıs");
-    help.add("Esc", "devam et");
+    help.add("F5", "restart from beginning");
+    help.add("F11", "fullscreen");
+    help.add("M  +  -", "mute, volume up/down");
+    help.add("Esc", "resume");
     (void)draw_rows(canvas, top, help);
 }
 
@@ -890,12 +890,12 @@ void PlayScreen::draw_title(SoftwareRenderer& canvas) const {
     }
     if (game.level() > 0u && y + 18 + keys_height <= kStart) {
         char text[96];
-        const int n = std::snprintf(text, sizeof(text), "Kaldığın yer: bölüm %u   (F5: en baştan)", game.level() + 1u);
+        const int n = std::snprintf(text, sizeof(text), "Continue: level %u   (F5: restart)", game.level() + 1u);
         y += game::draw_text_block(canvas, kW / 2, y, kW - 40, 1, std::string_view(text, static_cast<usize>(std::max(n, 0))), kGray) + 4;
     }
     y = draw_rows(canvas, y + 10, help) + 14;
     if (frame_ / 30u % 4u != 3u) {
-        (void)game::draw_text_block(canvas, kW / 2, std::clamp(y, kStart - 60, kStart), kW - 40, 2, "Başlamak için Enter", kAccent);
+        (void)game::draw_text_block(canvas, kW / 2, std::clamp(y, kStart - 60, kStart), kW - 40, 2, "Press Enter to start", kAccent);
     }
 }
 

@@ -170,29 +170,29 @@ public:
         r.output_tokens = output_tokens_;
         if (too_long_) {
             r.status = LlmResult::Status::BadResponse;
-            r.error = "cevap çok uzun";
+            r.error = "response is too long";
             return r;
         }
         if (!stream_error_.empty() || !stream_error_type_.empty()) {
             r.status = status_of_error(stream_error_type_);
-            r.error = "servisin bildirdiği hata: " + stream_error_;
+            r.error = "service reported an error: " + stream_error_;
         } else if (bad_event_) {
             r.status = LlmResult::Status::BadResponse;
-            r.error = "servisin cevabı okunamadı";
+            r.error = "could not read service response";
         } else if (stop_ == "refusal" || stop_ == "content_filter" || stop_ == "SAFETY" || stop_ == "PROHIBITED_CONTENT" ||
                    stop_ == "BLOCKLIST" || stop_ == "RECITATION") {
             r.status = LlmResult::Status::Refused;
-            r.error = "model bu isteği geri çevirdi (" + stop_ + ")";
+            r.error = "model refused this request (" + stop_ + ")";
         } else if (stop_ == "max_tokens" || stop_ == "length" || stop_ == "MAX_TOKENS" ||
                    stop_ == "model_context_window_exceeded") {
             r.status = LlmResult::Status::Truncated;
-            r.error = "cevap uzunluk sınırında kesildi";
+            r.error = "response was truncated at the length limit";
         } else if (!finished_ && stop_.empty()) {
             r.status = LlmResult::Status::Network;
-            r.error = "cevap yarıda kesildi";
+            r.error = "response was cut off mid-stream";
         } else if (text_.empty()) {
             r.status = LlmResult::Status::BadResponse;
-            r.error = "model boş bir cevap gönderdi";
+            r.error = "model returned an empty response";
         } else {
             r.status = LlmResult::Status::Ok;
         }
@@ -377,23 +377,23 @@ bool resolve_config(const ConfigOverrides& overrides, std::string_view file_text
         }
         json::ParseError parse_error;
         if (!json::parse(file_text, file, parse_error) || !file.is_object()) {
-            error = parse_error.line == 0u ? std::string("geai.config.json bir JSON nesnesi olmalı: {\"provider\": ...}")
-                                           : "geai.config.json okunamadı, satır " + std::to_string(parse_error.line) +
-                                                 ": yazım hatası, fazla bir virgül ya da eksik bir tırnak olabilir";
+            error = parse_error.line == 0u ? std::string("geai.config.json must be a JSON object: {\"provider\": ...}")
+                                           : "could not parse geai.config.json at line " + std::to_string(parse_error.line) +
+                                                 ": syntax error, trailing comma, or missing quote";
             return false;
         }
         for (const std::string& key : file.keys()) {
             const bool known = key == "provider" || key == "model" || key == "base_url" || key == "api_key" ||
                                key == "effort" || key == "max_output_tokens" || key == "idle_timeout_seconds";
             if (!known) {
-                error = "geai.config.json içinde bilinmeyen ayar: \"" + key + "\"";
+                error = "unknown setting in geai.config.json: \"" + key + "\"";
                 return false;
             }
         }
     }
     if (!file.string_at("api_key").empty() && file.string_at("provider").empty()) {
-        error = "geai.config.json içinde \"api_key\" var ama \"provider\" yok; anahtarın hangi servise ait olduğunu ekle: "
-                "anthropic, openai, gemini ya da ollama";
+        error = "geai.config.json sets \"api_key\" without \"provider\"; specify which provider the key belongs to: "
+                "anthropic, openai, gemini, or ollama";
         return false;
     }
     bool use_environment = true;  // GEAI_MODEL, GEAI_BASE_URL and GEAI_API_KEY
@@ -427,7 +427,7 @@ bool resolve_config(const ConfigOverrides& overrides, std::string_view file_text
     const std::string provider = pick(overrides.provider, "GEAI_PROVIDER", "provider");
     if (!provider.empty()) {
         if (!parse_provider(provider, c.provider)) {
-            error = "bilinmeyen servis \"" + provider + "\"; geçerli olanlar (provider): anthropic, openai, gemini, ollama";
+            error = "unknown provider \"" + provider + "\"; valid providers: anthropic, openai, gemini, ollama";
             return false;
         }
     } else {
@@ -450,8 +450,8 @@ bool resolve_config(const ConfigOverrides& overrides, std::string_view file_text
     // the command line they must not be mixed, above all not the key.
     Provider file_provider = c.provider;
     if (!file.string_at("provider").empty() && !parse_provider(file.string_at("provider"), file_provider)) {
-        error = "geai.config.json içinde bilinmeyen servis (provider): \"" + std::string(file.string_at("provider")) +
-                "\"; geçerli olanlar: anthropic, openai, gemini, ollama";
+        error = "unknown provider in geai.config.json: \"" + std::string(file.string_at("provider")) +
+                "\"; valid providers: anthropic, openai, gemini, ollama";
         return false;
     }
     if (file_provider != c.provider) {
@@ -491,9 +491,8 @@ bool resolve_config(const ConfigOverrides& overrides, std::string_view file_text
     }
     if (!c.api_key.empty() && !key_from_file && url_from_file && c.base_url != defaults.base_url &&
         !is_loopback(c.base_url)) {
-        error = "geai.config.json istekleri \"" + c.base_url + "\" adresine yolluyor, ama anahtar " + c.key_source +
-                " değişkeninden geliyor; ikisi birlikte kullanılacaksa adresi --base-url ya da GEAI_BASE_URL ile ver ya da "
-                "anahtarı da dosyaya yaz";
+        error = "geai.config.json sends requests to \"" + c.base_url + "\", but the key comes from " + c.key_source +
+                "; to use both together, pass the URL via --base-url or GEAI_BASE_URL, or put the key in geai.config.json";
         return false;
     }
     if (c.api_key.empty()) {
@@ -507,7 +506,7 @@ bool resolve_config(const ConfigOverrides& overrides, std::string_view file_text
         if (const json::Value* v = file.find(key)) {
             const f64 n = v->as_number(-1.0);
             if (!(n >= 1.0 && n <= most)) {
-                error = "geai.config.json içindeki \"" + std::string(key) + "\" sıfırdan büyük bir sayı olmalı";
+                error = "setting \"" + std::string(key) + "\" in geai.config.json must be a positive number";
                 return false;
             }
             *target = static_cast<u32>(n);
@@ -689,40 +688,40 @@ LlmResult check_config(const LlmConfig& config) {
     const ProviderInfo& p = info(config.provider);
     for (const unsigned char ch : config.base_url) {
         if (ch <= 0x20u || ch == 0x7Fu || ch == '\\') {
-            return failure(S::BadConfig, "\"" + config.base_url + "\" adresinde geçersiz karakter var");
+            return failure(S::BadConfig, "invalid character in URL \"" + config.base_url + "\"");
         }
     }
     if (!starts_with(config.base_url, "https://") && !starts_with(config.base_url, "http://")) {
-        return failure(S::BadConfig, "\"" + config.base_url + "\" adresi https:// ya da http:// ile başlamalı");
+        return failure(S::BadConfig, "URL \"" + config.base_url + "\" must start with https:// or http://");
     }
     const usize host = config.base_url.find("://") + 3u;
     if (config.base_url.substr(host, config.base_url.find_first_of("/?#", host) - host).find('@') != std::string::npos) {
-        return failure(S::BadConfig, "\"" + config.base_url + "\" adresinde kullanıcı adı (\"@\") olamaz");
+        return failure(S::BadConfig, "URL \"" + config.base_url + "\" must not contain user info (\"@\")");
     }
     if (!config.model.empty()) {
         if (config.model.find("..") != std::string::npos) {
-            return failure(S::BadConfig, "model adında geçersiz yol segmenti (\"..\") var");
+            return failure(S::BadConfig, "model name contains invalid path segment (\"..\")");
         }
         for (const unsigned char ch : config.model) {
             const bool allowed = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
                                  (ch >= '0' && ch <= '9') ||
                                  ch == '.' || ch == '_' || ch == ':' || ch == '/' || ch == '-';
             if (!allowed) {
-                return failure(S::BadConfig, "model adında geçersiz karakter var");
+                return failure(S::BadConfig, "model name contains an invalid character");
             }
         }
     }
     if (config.api_key.empty() && config.provider != Provider::Compatible) {
-        return failure(S::BadConfig, std::string("API anahtarı yok: ") + p.key_variable +
-                                         " ortam değişkenini ya da geai.config.json içinde \"provider\" ve \"api_key\" ayarla");
+        return failure(S::BadConfig, std::string("missing API key: set the ") + p.key_variable +
+                                         " environment variable or set \"provider\" and \"api_key\" in geai.config.json");
     }
     for (const char c : config.api_key) {
         if (c < '!' || c > '~') {
-            return failure(S::BadConfig, "API anahtarında (kaynak: " + config.key_source + ") boşluk ya da geçersiz bir karakter var");
+            return failure(S::BadConfig, "API key (source: " + config.key_source + ") contains whitespace or an invalid character");
         }
     }
     if (!config.api_key.empty() && !starts_with(config.base_url, "https://") && !is_loopback(config.base_url)) {
-        return failure(S::BadConfig, "anahtar sadece https ile gönderilir; \"" + config.base_url + "\" şifreli değil");
+        return failure(S::BadConfig, "API key can only be sent over https; \"" + config.base_url + "\" is not encrypted");
     }
     LlmResult ok{};
     ok.status = S::Ok;
@@ -858,7 +857,7 @@ LlmResult LlmClient::attempt(const LlmRequest& request, const CancelToken& cance
         return failed;
     }
     if (too_long || sse.overflowed()) {
-        return failure(S::BadResponse, "cevap çok uzun");
+        return failure(S::BadResponse, "response is too long");
     }
     if (form == Form::Plain) {
         (void)on_event(plain);
@@ -893,16 +892,16 @@ LlmResult LlmClient::complete(const LlmRequest& request, const CancelToken& canc
     if (config_.model.empty()) {
         std::vector<std::string> models;
         if (config_.provider != Provider::Compatible) {
-            return failure(S::BadConfig, std::string(provider_name(config_.provider)) +
-                                             " için model seçilmemiş: GEAI_MODEL değişkenini ya da geai.config.json içinde \"model\" ayarla "
-                                             "(liste için: geai_studio models)");
+            return failure(S::BadConfig, std::string("no model selected for ") + provider_name(config_.provider) +
+                                             ": set GEAI_MODEL or \"model\" in geai.config.json (list models with: geai_studio models)");
         }
         LlmResult listed = list_models(models, cancel);
         if (!listed.ok()) {
             return listed;
         }
         if (models.empty()) {
-            return failure(S::NotFound, config_.base_url + " adresindeki yerel sunucuda model yok; önce bir tane kur, örneğin: ollama pull MODEL");
+            return failure(S::NotFound, "no models available on local server at " + config_.base_url +
+                                            "; install one first, e.g.: ollama pull MODEL");
         }
         config_.model = pick_model(models);
     }
@@ -1006,7 +1005,7 @@ LlmResult LlmClient::list_models(std::vector<std::string>& out, const CancelToke
     json::ParseError parse_error;
     const json::Value* list = json::parse(body, doc, parse_error) ? doc.find(gemini ? "models" : "data") : nullptr;
     if (list == nullptr || (!list->is_array() && !list->is_null())) {
-        return failure(S::BadResponse, "servisin cevabı okunamadı");
+        return failure(S::BadResponse, "could not read service response");
     }
     for (const json::Value& item : list->items()) {
         std::string_view name = item.string_at(gemini ? "name" : "id");

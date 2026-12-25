@@ -480,13 +480,13 @@ void test_limits_and_secrets() {
     CHECK(json::parse(quoted, v, e) && v.as_string() == r.error);  // Still valid UTF-8
     mode = 4;
     r = ask(c);
-    CHECK(r.status == Status::Network && r.attempts == 3u && contains(r.error, "yarıda kesildi"));
+    CHECK(r.status == Status::Network && r.attempts == 3u && contains(r.error, "cut off"));
     mode = 5;
     r = ask(c);
     CHECK(r.status == Status::BadRequest && r.attempts == 1u);
     mode = 6;
     r = ask(c);
-    CHECK(r.status == Status::BadResponse && r.attempts == 1u && contains(r.error, "çok uzun"));
+    CHECK(r.status == Status::BadResponse && r.attempts == 1u && contains(r.error, "too long"));
 
     c.api_key = "[key]";  // Contained in its own replacement
     mode = 2;
@@ -654,7 +654,7 @@ void test_cancel_and_timeout() {
     c.idle_timeout_seconds = 1u;
     c.max_retries = 0u;
     const LlmResult r = ask(c);
-    CHECK(r.status == Status::Network && contains(r.error, "zamanında"));
+    CHECK(r.status == Status::Network && contains(r.error, "timed out"));
 }
 
 #endif

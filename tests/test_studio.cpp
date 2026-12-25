@@ -82,7 +82,7 @@ void type(PlayScreen& screen, std::initializer_list<u32> codepoints) {
 void test_files() {
     CHECK(file_name_from_title("Alt\xC4\xB1n Tepeler!") == "altin_tepeler");
     CHECK(file_name_from_title("  \xC5\x9E\xC4\xB0MD\xC4\xB0K / ..\\x") == "simdik_x");
-    CHECK(file_name_from_title("CON") == "oyun_con" && file_name_from_title("\xE6\xBC\xA2") == "oyun");
+    CHECK(file_name_from_title("CON") == "game_con" && file_name_from_title("\xE6\xBC\xA2") == "game");
     const std::string path = "test_studio_\xC5\x9F.txt";
     CHECK(write_text_file(path, "one") && write_text_file(path, "two") && file_exists(path));
     std::string text;
@@ -221,15 +221,15 @@ void test_play_screen(const char* picture_directory) {
 
     // Volume, faults view, picture.
     type(screen, {'m'});
-    CHECK(contains(screen.notice(), "kapalı"));
+    CHECK(contains(screen.notice(), "muted"));
     type(screen, {'m', '-'});
-    CHECK(contains(screen.notice(), "%70"));
+    CHECK(contains(screen.notice(), "70%"));
     press(screen, Key::F3);
     picture("debug");
     press(screen, Key::F3);
     press(screen, Key::F12);
-    CHECK(contains(screen.notice(), "test_studio_save_resim.png") && file_exists("test_studio_save_resim.png"));
-    std::remove("test_studio_save_resim.png");
+    CHECK(contains(screen.notice(), "test_studio_save_shot.png") && file_exists("test_studio_save_shot.png"));
+    std::remove("test_studio_save_shot.png");
     press(screen, Key::F5);
     CHECK(!screen.is_paused() && session.game().level_tick() == 0u);
 
@@ -243,7 +243,7 @@ void test_play_screen(const char* picture_directory) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
         screen.update(1u, {});
     }
-    CHECK(contains(screen.notice(), "aynı kaldı"));
+    CHECK(contains(screen.notice(), "unchanged"));
     CHECK(screen.prompt() == "x");  // Ready to be sent again
     press(screen, Key::Tab);
     press(screen, Key::Enter);
@@ -259,7 +259,7 @@ void test_play_screen(const char* picture_directory) {
     CHECK(offline.load(example(), d));
     PlayScreen alone(offline, "x.json");
     press(alone, Key::Tab);
-    CHECK(!alone.is_typing() && contains(alone.notice(), "bağlı değil"));
+    CHECK(!alone.is_typing() && contains(alone.notice(), "not connected"));
 }
 
 // Remembered values, sounds, the end of the game, and exported games.
@@ -273,7 +273,7 @@ void test_saved_values_and_sound() {
       "rules":[{"when":{"event":"key","button":"action"},"do":[{"action":"add_var","var":"best","value":5},{"action":"add_var","var":"score","value":5},{"action":"sound","sound":"coin"}]},
                {"when":{"event":"key","button":"fire"},"do":[{"action":"lose"}]}]})",
                       document, e));
-    const std::string saved = "test_studio_values.kayit.json";
+    const std::string saved = "test_studio_values.save.json";
     std::remove(saved.c_str());
     game::Diagnostics d;
     {
@@ -322,13 +322,13 @@ void test_saved_values_and_sound() {
         // Unsaved changes go into a new file if there is no time to ask.
         CHECK(screen.rescue().empty());
         screen.mark_unsaved();
-        CHECK(write_text_file("test_studio_values_kurtarma.json", "theirs"));
-        CHECK(screen.rescue() == "test_studio_values_kurtarma_2.json" && !screen.has_unsaved_changes());
+        CHECK(write_text_file("test_studio_values_rescue.json", "theirs"));
+        CHECK(screen.rescue() == "test_studio_values_rescue_2.json" && !screen.has_unsaved_changes());
         std::string text;
-        CHECK(read_text_file("test_studio_values_kurtarma.json", text) && text == "theirs");
-        CHECK(read_text_file("test_studio_values_kurtarma_2.json", text) && contains(text, "Rekor"));
-        std::remove("test_studio_values_kurtarma.json");
-        std::remove("test_studio_values_kurtarma_2.json");
+        CHECK(read_text_file("test_studio_values_rescue.json", text) && text == "theirs");
+        CHECK(read_text_file("test_studio_values_rescue_2.json", text) && contains(text, "Rekor"));
+        std::remove("test_studio_values_rescue.json");
+        std::remove("test_studio_values_rescue_2.json");
     }
     // Values of variables that this version of the game does not have stay in the file.
     CHECK(write_text_file(saved, "{\"older\": 120, \"best\": 7}"));
@@ -418,7 +418,7 @@ void test_going_on() {
                {"when":{"event":"key","button":"fire"},"do":[{"action":"add_var","var":"gold","value":100},{"action":"lose"}]}]})",
                       document, e));
     const std::string path = "test_studio_going.json";
-    const std::string saved = "test_studio_going.kayit.json";
+    const std::string saved = "test_studio_going.save.json";
     std::remove(saved.c_str());
     game::Diagnostics d;
     std::string text;
@@ -433,7 +433,7 @@ void test_going_on() {
         PlayScreen screen(session, path);
         press(screen, Key::Enter);
         tap(screen, game::BUTTON_ACTION);
-        CHECK(session.game().level() == 1u && read_text_file(saved, text) && contains(text, "#devam"));  // At once, not only at the end
+        CHECK(session.game().level() == 1u && read_text_file(saved, text) && contains(text, "#continue"));  // At once, not only at the end
         screen.finish();
     }
     {
@@ -457,7 +457,7 @@ void test_going_on() {
         press(screen, Key::F5);
         CHECK(session.game().level() == 0u && session.game().variable(0u) == 0 && session.game().variable(1u) == 1);
         screen.update(2u, {});
-        CHECK(read_text_file(saved, text) && !contains(text, "#devam") && contains(text, "best"));
+        CHECK(read_text_file(saved, text) && !contains(text, "#continue") && contains(text, "best"));
     }
     // Whoever comes back to the first level, say to a village, keeps what they have too.
     {
@@ -498,7 +498,7 @@ void test_going_on() {
         CHECK(later.game().level() == 0u && later.game().variable(0u) == 5);
     }
     // Nonsense in the file does no harm.
-    for (const char* bad : {R"({"#devam":7})", R"({"#devam":{"bolum":99}})", R"({"#devam":{"bolum":-1e300,"can":"x"}})", R"({"#devam":{"bolum":2,"can":1e300,"degerler":[1]}})"}) {
+    for (const char* bad : {R"({"#continue":7})", R"({"#continue":{"level":99}})", R"({"#continue":{"level":-1e300,"lives":"x"}})", R"({"#continue":{"level":2,"lives":1e300,"values":[1]}})"}) {
         CHECK(write_text_file(saved, bad));
         ai::LiveSession session(nullptr);
         CHECK(session.load(document, d));
@@ -593,10 +593,13 @@ struct Terminal {
 
 void test_commands() {
     Terminal t;
-    CHECK(t.run({"help"}) == 0 && contains(t.output, "ANTHROPIC_API_KEY"));
+    CHECK(t.run({"help"}) == 0 && contains(t.output, "ANTHROPIC_API_KEY") && contains(t.output, "--lang") && contains(t.output, "GEAI_LANG"));
     CHECK(t.run({"schema"}) == 0 && contains(t.output, "geai.blueprint/1"));
     CHECK(t.run({"nonsense"}) == 2 && t.run({"play"}) == 2 && t.run({"new", "--bad"}) == 2 && t.run({"new", "--out"}) == 2);
-    CHECK(t.run({"config"}) == 0 && contains(t.output, "ollama") && contains(t.output, "yok"));
+    CHECK(t.run({"config"}) == 0 && contains(t.output, "ollama") && contains(t.output, "none"));
+    CHECK(t.run({"config", "--lang", "tr"}) == 0 && ai::read_environment("GEAI_LANG") == "tr");
+    CHECK(t.run({"config", "--lang", "en"}) == 0 && ai::read_environment("GEAI_LANG") == "en");
+    CHECK(t.run({"config", "--lang", "!!!"}) == 2);
     CHECK(t.run({"config", "--provider", "x"}) == 1 && t.run({"config", "--config", "missing.json"}) == 1);
     CHECK(t.run({"check", "missing.json"}) == 1);
 
@@ -605,10 +608,10 @@ void test_commands() {
     t.service = ai::LlmResult::Status::Network;
     t.input = {"platform oyunu"};
     CHECK(t.run({"new"}) == 1 && contains(t.output, "ANTHROPIC_API_KEY") && t.input.size() == 1u);
-    CHECK(t.run({"models"}) == 1 && contains(t.output, "Ollama kur"));
-    CHECK(t.run({"new", "--provider", "anthropic"}) == 1 && contains(t.output, "API anahtarı yok") && t.input.size() == 1u);
+    CHECK(t.run({"models"}) == 1 && contains(t.output, "install Ollama"));
+    CHECK(t.run({"new", "--provider", "anthropic"}) == 1 && contains(t.output, "Missing API key") && t.input.size() == 1u);
     CHECK(t.run({"new", "--provider", "gemini"}) == 1 && contains(t.output, "GEMINI_API_KEY"));
-    CHECK(t.run({"config", "--provider", "openai"}) == 0 && contains(t.output, "Eksik: "));
+    CHECK(t.run({"config", "--provider", "openai"}) == 0 && contains(t.output, "Missing: "));
     t.service = ai::LlmResult::Status::Ok;
     t.served.clear();
     CHECK(t.run({"new"}) == 1 && contains(t.output, "ollama pull") && t.input.size() == 1u);
@@ -624,10 +627,10 @@ void test_commands() {
     if (code != 0) {
         std::fprintf(stderr, "%s\n", t.output.c_str());
     }
-    CHECK(contains(t.output, "2. üstten") && contains(t.output, "Zorluk:     zor") && contains(t.output, "offline"));
-    CHECK(t.run({"new", "x", "--out", path}) == 1 && contains(t.output, "üzerine yazmıyorum"));
+    CHECK(contains(t.output, "2. üstten") && contains(t.output, "Tepe") && contains(t.output, "offline"));
+    CHECK(t.run({"new", "x", "--out", path}) == 1 && contains(t.output, "will not overwrite"));
 
-    CHECK(t.run({"check", path}) == 0 && contains(t.output, "bitirilebiliyor"));
+    CHECK(t.run({"check", path}) == 0 && contains(t.output, "completable"));
     CHECK(t.run({"check", path, "--json"}) == 0 && t.output.front() == '{');
 
     // JSON reports have one form, and warnings of the validator are part of them.
@@ -676,14 +679,14 @@ void test_commands() {
     t.answers = {kJump};
     t.input = {"e"};
     CHECK(t.run({path}) == 0 && read_text_file(path, after) && after == before && t.input.size() == 1u);
-    CHECK(contains(t.output, "test_studio_new_kurtarma.json") && read_text_file("test_studio_new_kurtarma.json", after) && after != before);
-    std::remove("test_studio_new_kurtarma.json");
+    CHECK(contains(t.output, "test_studio_new_rescue.json") && read_text_file("test_studio_new_rescue.json", after) && after != before);
+    std::remove("test_studio_new_rescue.json");
     t.closing = false;
 
     // Exporting. Any file will do as the program here.
     t.program = path;
     CHECK(t.run({"export", path, "test_studio_out.exe"}) == 0 && file_exists("test_studio_out.exe"));
-    CHECK(t.run({"export", path, "test_studio_out.exe"}) == 1 && contains(t.output, "üzerine yazmıyorum"));
+    CHECK(t.run({"export", path, "test_studio_out.exe"}) == 1 && contains(t.output, "will not overwrite"));
     CHECK(t.run({"export", path}) == 0 && file_exists("test_studio_new.exe") && t.run({"export", "missing.json"}) == 1);
     // Into a folder, into one that does not exist yet, and without the ending.
     CHECK(t.run({"export", path, "test_studio_folder/"}) == 0 && file_exists("test_studio_folder/test_studio_new.exe"));
@@ -702,17 +705,17 @@ void test_commands() {
         t.while_playing = [](PlayScreen& screen) { screen.mark_unsaved(); };
         t.input = std::move(words);
         CHECK(t.run({"play", path}) == 0 && t.input.empty());
-        return contains(t.output, "Kaydedildi");
+        return contains(t.output, "Saved");
     };
-    for (const char* yes : {"", "e", "EVET", "Tamam.", " olur ", "YES!"}) {
+    for (const char* yes : {"", "y", "YES!", "ok", "e", "EVET", "Tamam.", " olur "}) {
         CHECK(keeps({yes}));
     }
-    for (const char* no : {"h", "HAYIR", "Hay\u0131r!", "\u0130ptal", "vazge\u00E7", "Kaydetme"}) {
+    for (const char* no : {"n", "no", "cancel", "h", "HAYIR", "Hay\u0131r!", "\u0130ptal", "vazge\u00E7", "Kaydetme"}) {
         CHECK(!keeps({no}));
     }
-    CHECK(keeps({"belki", "e"}) && !keeps({"yok ya", "hayır"}));
+    CHECK(keeps({"maybe", "y"}) && !keeps({"not sure", "no"}));
     // A copy exists while the question is open; it only stays if there was no answer.
-    const std::string copy = "test_studio_new_kurtarma.json";
+    const std::string copy = "test_studio_new_rescue.json";
     CHECK(!file_exists(copy));
     t.while_asking = [&] { CHECK(file_exists(copy)); };
     CHECK(keeps({"e"}) && !file_exists(copy) && !keeps({"h"}) && !file_exists(copy));
@@ -739,17 +742,17 @@ void test_commands() {
     std::remove(path.c_str());
 
     // The design survives a failed build.
-    std::remove("oyun_tepe_tasarim.json");
+    std::remove("game_tepe_design.json");
     t.answers = {kQuestions, kSpec, "<offline>"};
     t.input = {"1", "2", "", "h"};
-    CHECK(t.run({"new", "x", "--no-play", "--out", path}) == 1 && contains(t.output, "--design \"oyun_tepe_tasarim.json\""));
+    CHECK(t.run({"new", "x", "--no-play", "--out", path}) == 1 && contains(t.output, "--design \"game_tepe_design.json\""));
     t.answers = {std::string(game::blueprint_example())};
-    CHECK(t.run({"new", "--design", "oyun_tepe_tasarim.json", "--no-play", "--out", path}) == 0 && file_exists(path));
-    CHECK(t.run({"new", "--design", path, "--no-play", "--out", "x.json"}) == 1 && contains(t.output, "Tasarım dosyasında hata"));
-    std::remove("oyun_tepe_tasarim.json");
+    CHECK(t.run({"new", "--design", "game_tepe_design.json", "--no-play", "--out", path}) == 0 && file_exists(path));
+    CHECK(t.run({"new", "--design", path, "--no-play", "--out", "x.json"}) == 1 && contains(t.output, "Design file has errors"));
+    std::remove("game_tepe_design.json");
     std::remove(path.c_str());
     // Also a failed revision and the end of the input; a "no" and a finished game remove the file.
-    const std::string design = "oyun_tepe_tasarim.json";
+    const std::string design = "game_tepe_design.json";
     t.answers = {kQuestions, kSpec, "<offline>"};
     t.input = {"1", "2", "daha zor", "h"};
     CHECK(t.run({"new", "x", "--no-play", "--out", path}) == 1 && contains(t.output, "--design") && file_exists(design));
@@ -821,7 +824,7 @@ void test_saving_troubles() {
     script();
     t.input = {"1", "2", ""};
     CHECK(t.run({"new", "x", "--no-play", "--out", folder + "/game.json"}) == 0);
-    const std::string mark = "Oyun hazır: ";
+    const std::string mark = "Game ready: ";
     const usize at = t.output.find(mark);
     CHECK(at != std::string::npos);
     if (at != std::string::npos) {
@@ -908,7 +911,7 @@ void test_sprite_import() {
     CHECK(rows(0).size() == 16u && rows(0)[0].as_string().size() == 32u && s.find("colors")->size() <= 64u && s.find("colors")->size() > 20u);
     CHECK(sprite_from_picture(picture(4000, 1, [](u32, u32) { return 0xFFu; }), 1u, s, error) && rows(0).size() == 1u);
     // What cannot work.
-    CHECK(!sprite_from_picture(picture(4, 4, [](u32, u32) { return 0xFFFFFF00u; }), 1u, s, error) && contains(error, "saydam"));
+    CHECK(!sprite_from_picture(picture(4, 4, [](u32, u32) { return 0xFFFFFF00u; }), 1u, s, error) && contains(error, "transparent"));
     CHECK(!sprite_from_picture(picture(4, 4, [](u32, u32) { return 0xFFu; }), 3u, s, error) && !sprite_from_picture(picture(4, 4, [](u32, u32) { return 0xFFu; }), 0u, s, error));
     CHECK(!sprite_from_picture(platform::Picture{}, 1u, s, error));
 
@@ -944,7 +947,7 @@ void test_sprite_import() {
     }
     CHECK(observer::write_png(image.c_str(), wide.data(), 40u, 4u));
     t.output.clear();
-    CHECK(t.run({"sprite", game, "hero", image}) == 0 && contains(t.output, "Not:"));  // It would look squashed
+    CHECK(t.run({"sprite", game, "hero", image}) == 0 && contains(t.output, "Note:"));  // It would look squashed
     CHECK(observer::write_png(image.c_str(), rgb.data(), 12u, 10u) && t.run({"sprite", game, "hero", image}) == 0);
     game::Blueprint bp;
     game::Diagnostics d;

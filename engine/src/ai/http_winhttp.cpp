@@ -49,15 +49,15 @@ std::string to_utf8(std::wstring_view wide) {
 
 std::string describe(DWORD code) {
     switch (code) {
-        case ERROR_WINHTTP_TIMEOUT: return "sunucu zamanında cevap vermedi";
-        case ERROR_WINHTTP_NAME_NOT_RESOLVED: return "sunucunun adı bulunamadı, internet bağlantısı var mı?";
-        case ERROR_WINHTTP_CANNOT_CONNECT: return "sunucuya bağlanılamadı, çalışıyor mu?";
-        case ERROR_WINHTTP_CONNECTION_ERROR: return "bağlantı koptu";
-        case ERROR_WINHTTP_SECURE_FAILURE: return "sunucunun sertifikası ya da güvenli bağlantısı geçersiz";
+        case ERROR_WINHTTP_TIMEOUT: return "server timed out";
+        case ERROR_WINHTTP_NAME_NOT_RESOLVED: return "could not resolve server host name; check your internet connection";
+        case ERROR_WINHTTP_CANNOT_CONNECT: return "could not connect to server; is it running?";
+        case ERROR_WINHTTP_CONNECTION_ERROR: return "connection was lost";
+        case ERROR_WINHTTP_SECURE_FAILURE: return "server certificate or secure connection is invalid";
         case ERROR_WINHTTP_INVALID_URL:
-        case ERROR_WINHTTP_UNRECOGNIZED_SCHEME: return "adres geçerli değil";
-        case ERROR_WINHTTP_INVALID_SERVER_RESPONSE: return "sunucu anlaşılmayan bir cevap verdi";
-        default: return "ağ hatası " + std::to_string(code);
+        case ERROR_WINHTTP_UNRECOGNIZED_SCHEME: return "invalid URL";
+        case ERROR_WINHTTP_INVALID_SERVER_RESPONSE: return "server returned an unreadable response";
+        default: return "network error " + std::to_string(code);
     }
 }
 

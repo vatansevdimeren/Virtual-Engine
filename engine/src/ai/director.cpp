@@ -40,7 +40,39 @@ Answer with ONE JSON object and nothing else, in one of these two forms:
 }}
   Every member is required. enemies may be []. Only plan what the engine can do; replace anything else with the closest possible thing and say so in the summary. 1 to 5 levels unless the person wants more.
 
-If the person leaves something to you, decide it yourself. Write all texts in the language of the person.)PROMPT";
+If the person leaves something to you, decide it yourself. Write all texts in the language of the person (defaulting to English if unspecified).)PROMPT";
+
+std::string preferred_language() {
+    const std::string raw = read_environment("GEAI_LANG");
+    std::string clean;
+    clean.reserve(std::min<usize>(raw.size(), 32u));
+    for (const char c : raw) {
+        const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                        (c >= '0' && c <= '9') || c == '-' || c == ' ';
+        if (ok) {
+            clean.push_back(c);
+            if (clean.size() >= 32u) {
+                break;
+            }
+        }
+    }
+    const usize first = clean.find_first_not_of(' ');
+    if (first == std::string::npos) {
+        return {};
+    }
+    const usize last = clean.find_last_not_of(' ');
+    return clean.substr(first, last - first + 1u);
+}
+
+std::string interview_system() {
+    std::string text(kInterviewSystem);
+    const std::string lang = preferred_language();
+    if (!lang.empty()) {
+        text += "\nPreferred user language: " + lang +
+                ". Write all user-facing questions, design text, and in-game text in this language.";
+    }
+    return text;
+}
 
 constexpr const char* kChangeFormat =
     "Answer with ONE JSON object and nothing else:\n"
@@ -49,8 +81,8 @@ constexpr const char* kChangeFormat =
     "pointers; list indices start at 0 and shift after each add or remove; \"/rules/-\" appends. If the engine cannot "
     "do what is asked, or if it was no request for a change, send an empty patch and say so in the note.\n";
 
-const std::string& builder_system() {
-    static const std::string text =
+std::string builder_system() {
+    static const std::string base =
         std::string(R"PROMPT(You are the game builder inside a small 2D game engine. You write games as data in the engine's own format, which is described below. The engine validates your data, plays it with an automatic player, and tells you about problems.
 
 How to build a good game:
@@ -61,10 +93,15 @@ How to build a good game:
 - Choose a small set of colors that contrast with the background. Dangers, rewards and scenery must look different.
 - Make it look and sound good: small sprites for the player, enemies and rewards, a background with one to three layers, music that fits, and effects (popup, particles, shake) for what matters. The usual sounds come by themselves. Do not overdo it: the game itself comes first.
 - Give every rule an id.
-- Write texts for the player in the language of the design.
+- Write texts for the player in the language of the design (defaulting to English if unspecified).
 
 )PROMPT") + game::blueprint_reference() + "\n# A complete example\n\n" + std::string(game::blueprint_example());
-    return text;
+    const std::string lang = preferred_language();
+    if (lang.empty()) {
+        return base;
+    }
+    return base + "\n\nPreferred user language: " + lang +
+           ". Write all user-facing questions, design text, and in-game text in this language.";
 }
 
 constexpr const char* kFixFormat =
@@ -361,8 +398,8 @@ void put_pictures_back(json::Value& document, const json::Value& from) {
 
 // Added to a failure if the server has read only a part of what it was sent.
 constexpr const char* kPromptCut =
-    " Yerel sunucu talimatların tamamını okumamış görünüyor, bağlam uzunluğu çok kısa olabilir: Ollama için "
-    "OLLAMA_CONTEXT_LENGTH=32768 ayarlayıp yeniden başlat, LM Studio'da Context Length değerini yükselt.";
+    " The local server appears not to have read the full prompt; the context length may be too short: for Ollama, "
+    "set OLLAMA_CONTEXT_LENGTH=32768 and restart; in LM Studio, increase Context Length.";
 
 std::string short_text(std::string_view text, usize limit) {
     if (text.size() <= limit) {
@@ -412,25 +449,26 @@ json::Value GameDesignSpec::to_json() const {
 }
 
 std::string GameDesignSpec::to_text() const {
-    const char* level_of_difficulty = difficulty == "easy" ? "kolay" : (difficulty == "hard" ? "zor" : "normal");
+    const char* level_of_difficulty = difficulty == "easy" ? "easy" : (difficulty == "hard" ? "hard" : "normal");
     std::string s = title + "\n" + summary + "\n\n";
-    s += "  Tür:        " + genre + (view == "side" ? " (yandan)" : " (kuş bakışı)") + "\n";
-    s += "  Kontrol:    " + controls + "\n";
-    s += "  Kazanma:    " + win + "\n";
-    s += "  Kaybetme:   " + lose + "\n";
-    s += std::string("  Zorluk:     ") + level_of_difficulty + "\n";
-    s += "  Görünüm:    " + visual_style + "\n";
-    s += "  Mekanikler:\n";
+    s += "  Genre:        " + genre + "\n";
+    s += std::string("  View:         ") + (view == "side" ? "side" : "top-down") + "\n";
+    s += "  Controls:     " + controls + "\n";
+    s += "  Win:          " + win + "\n";
+    s += "  Lose:         " + lose + "\n";
+    s += std::string("  Difficulty:   ") + level_of_difficulty + "\n";
+    s += "  Visual style: " + visual_style + "\n";
+    s += "  Mechanics:\n";
     for (const std::string& m : mechanics) {
         s += "    - " + m + "\n";
     }
     if (!enemies.empty()) {
-        s += "  Düşmanlar:\n";
+        s += "  Enemies:\n";
         for (const std::string& e : enemies) {
             s += "    - " + e + "\n";
         }
     }
-    s += "  Bölümler:\n";
+    s += "  Levels:\n";
     for (usize i = 0; i < levels.size(); ++i) {
         s += "    " + std::to_string(i + 1u) + ". " + levels[i].name + ": " + levels[i].description + "\n";
     }
@@ -587,7 +625,7 @@ InterviewStep GameDirector::interview_step(bool must_decide, const CancelToken& 
     std::string correction;
     constexpr u32 kTries = 4u;
     for (u32 n = 0; n < kTries; ++n) {
-        const LlmResult answer = ask(kInterviewSystem, transcript_ + instruction + correction, n + 1u, cancel, progress);
+        const LlmResult answer = ask(interview_system(), transcript_ + instruction + correction, n + 1u, cancel, progress);
         if (answer.status == LlmResult::Status::BadResponse) {  // Empty, for example
             correction = "\n\nYour previous answer could not be used: " + answer.error;
             step.error = answer.error;
@@ -600,7 +638,7 @@ InterviewStep GameDirector::interview_step(bool must_decide, const CancelToken& 
         }
         const auto retry = [&](const std::string& problem) {
             correction = "\n\nYour previous answer could not be used: " + problem + "\nIt was:\n" + short_text(answer.text, 6000u);
-            step.error = "modelin cevabı beklenen biçimde değil";
+            step.error = "model response is not in the expected format";
         };
         json::Value v;
         std::string problem;
@@ -659,7 +697,7 @@ InterviewStep GameDirector::interview_step(bool must_decide, const CancelToken& 
         return step;
     }
     step.status = LlmResult::Status::BadResponse;
-    step.error = std::to_string(kTries) + " denemede kullanılabilir bir cevap gelmedi: " + step.error;
+    step.error = "no usable response after " + std::to_string(kTries) + " attempts: " + step.error;
     return step;
 }
 
@@ -1011,7 +1049,7 @@ BuildResult GameDirector::repair_loop(std::string prompt, const std::string& goa
             again(has_current ? "it was cut off because it was too long. Send only a short patch with the operations that are needed, "
                                 "not the complete blueprint; do not remove anything from the game for this."
                               : "it was cut off because it was too long. Be more compact: use tile maps, \"repeat\", and fewer levels or details.",
-                  "cevap uzunluk sınırında kesildi");
+                  "response was truncated at the length limit");
             continue;
         }
         if (answer.status == LlmResult::Status::BadResponse) {  // Empty, for example
@@ -1031,7 +1069,7 @@ BuildResult GameDirector::repair_loop(std::string prompt, const std::string& goa
         json::Value v;
         std::string problem;
         if (!read_answer(answer.text, v, problem)) {
-            again(problem, "modelin cevabında okunabilir bir JSON yok");
+            again(problem, "model response does not contain valid JSON");
             if (!has_current && answer.text.size() <= 60000u && !json::extract_object(answer.text).empty()) {
                 prompt += "\n\nIt was:\n" + answer.text + "\n\nSend it again complete, with only the syntax corrected.";
             }
@@ -1040,7 +1078,7 @@ BuildResult GameDirector::repair_loop(std::string prompt, const std::string& goa
         auto candidate = std::make_unique<Candidate>();
         if (const json::Value* patch = v.find("patch"); patch != nullptr && v.find("levels") == nullptr) {
             if (!has_current) {
-                again("there is no blueprint to patch yet; send the complete blueprint", "model oyunun tamamını göndermedi");
+                again("there is no blueprint to patch yet; send the complete blueprint", "model did not send the complete game");
                 continue;
             }
             const std::string said = short_text(v.string_at("note"), 600u);
@@ -1057,7 +1095,7 @@ BuildResult GameDirector::repair_loop(std::string prompt, const std::string& goa
                 if (is_playable) {
                     break;  // The model sees nothing to repair
                 }
-                again("the patch is empty, but the engine still finds errors", "oyunda hâlâ hatalar var");
+                again("the patch is empty, but the engine still finds errors", "game still has errors");
                 continue;
             }
             candidate->document = current;
@@ -1065,7 +1103,7 @@ BuildResult GameDirector::repair_loop(std::string prompt, const std::string& goa
             if (!json::apply_patch(candidate->document, *patch, patch_error)) {
                 again("the patch does not fit (operation " + patch_error.path + "): " + patch_error.message +
                       ". Nothing of it was applied.",
-                      "modelin değişikliği oyuna uymadı");
+                      "model patch did not apply cleanly");
                 continue;
             }
             put_pictures_back(candidate->document, current);
@@ -1082,7 +1120,7 @@ BuildResult GameDirector::repair_loop(std::string prompt, const std::string& goa
                 }
                 again(has_current ? "this is neither {\"patch\": [...]} nor a complete blueprint; nothing was changed"
                                   : "this is not a complete blueprint: it needs at least \"format\", \"title\", \"prefabs\", \"levels\" and \"rules\"",
-                      has_current ? "modelin cevabı beklenen biçimde değil" : "model oyunun tamamını göndermedi");
+                      has_current ? "model response is not in the expected format" : "model did not send the complete game");
                 continue;
             }
             note = wrapped != nullptr ? short_text(v.string_at("note"), 600u) : std::string();
@@ -1103,7 +1141,7 @@ BuildResult GameDirector::repair_loop(std::string prompt, const std::string& goa
         const u32 warnings = candidate->new_warnings;
         if (!playable) {
             result.diagnostics = candidate->diagnostics;
-            result.error = "oyunda hâlâ hatalar var";
+            result.error = "game still has errors";
         }
         if (playable && (best == nullptr || candidate->badness() <= best->badness())) {
             best = std::move(candidate);
@@ -1117,7 +1155,7 @@ BuildResult GameDirector::repair_loop(std::string prompt, const std::string& goa
 
     if (best == nullptr) {
         result.status = LlmResult::Status::BadResponse;
-        result.error = std::to_string(result.attempts) + " denemede oynanabilir bir oyun çıkmadı: " + result.error +
+        result.error = "could not produce a playable game after " + std::to_string(result.attempts) + " attempts: " + result.error +
                        (prompt_cut ? kPromptCut : "");
         keep_unfinished();
         return result;
@@ -1268,7 +1306,7 @@ LiveSession::Update LiveSession::poll() {
     if (!take_over(std::move(result->document), result->blueprint)) {
         update.kind = Update::Kind::Failed;
         update.status = LlmResult::Status::BadResponse;
-        update.message = "bellek yetmedi";
+        update.message = "out of memory";
         return update;
     }
     remember(std::move(wish_), short_text(update.message, 300u));

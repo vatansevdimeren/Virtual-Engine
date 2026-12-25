@@ -104,7 +104,7 @@ void test_tiles() {
     CHECK(hand.row(1) == "..P." && hand.count(kHero) == 1u);
     hand.right_click({2.5f, 1.4f});
     CHECK(hand.row(1) == "..P.");
-    CHECK(hand.editor.notice().find("oyuncu") != std::string::npos);
+    CHECK(hand.editor.notice().find("player") != std::string::npos);
 
     // Not into a wall, not outside of the level.
     hand.editor.choose(kHero);
@@ -147,7 +147,7 @@ void test_entries() {
     for (u32 i = 0; i < 10u; ++i) {
         hand.type('3');
     }
-    CHECK(hand.editor.notice() == "Daha küçük olmaz");
+    CHECK(hand.editor.notice() == "Cannot make it smaller");
     hand.at({1.0f, 1.4f}, false);
 
     // Everything can be undone, step by step.
@@ -188,7 +188,7 @@ void test_own_members() {
     hand.right_click({26.0f, 1.0f});
     door = find("id", "in");
     CHECK(find("id", "out") == nullptr && door != nullptr && door->find("to") == nullptr);
-    CHECK(hand.editor.notice().find("Silindi") != std::string::npos);
+    CHECK(hand.editor.notice().find("Deleted") != std::string::npos);
     hand.key(Key::F9);
     door = find("id", "in");
     CHECK(door != nullptr && door->string_at("to") == "out" && find("id", "out") != nullptr);
@@ -264,7 +264,7 @@ void test_levels() {
         many.type('n');
     }
     CHECK(many.editor.document().find("levels")->size() == game::kMaxLevels);
-    CHECK(many.editor.notice().find("en fazla") != std::string::npos);
+    CHECK(many.editor.notice().find("at most") != std::string::npos);
 
     LevelEditor other;
     CHECK(!other.open(parsed("{}"), 0u) && !other.is_open());

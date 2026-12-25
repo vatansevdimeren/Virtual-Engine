@@ -1114,7 +1114,7 @@ ContextWindowActions draw_context_window(geai::gpu::Dx11Renderer& renderer,
 }
 
 // ============================================================================
-// Binary Input Recording / Replay (Faz 6)
+// Binary Input Recording / Replay (Phase 6)
 // ============================================================================
 
 constexpr char kInputRecordMagic[8] = {'G', 'E', 'A', 'I', 'I', 'N', 'P', '1'};

@@ -207,7 +207,7 @@ std::string file_name_from_title(std::string_view title) {
         name.pop_back();
     }
     // Names like "con" and "nul" are devices on Windows, whatever the extension.
-    return name.size() < 5u ? "oyun" + (name.empty() ? std::string() : "_" + name) : name;
+    return name.size() < 5u ? "game" + (name.empty() ? std::string() : "_" + name) : name;
 }
 
 std::string beside(const std::string& path, std::string_view ending, std::string_view extension) {
@@ -300,20 +300,20 @@ bool read_attached_game(const std::string& program, std::string& game) {
 
 std::string describe_failure(ai::LlmResult::Status status, const std::string& details) {
     using S = ai::LlmResult::Status;
-    const char* text = "Yapay zeka isteği başarısız oldu";
+    const char* text = "AI request failed";
     switch (status) {
         case S::Ok: break;
-        case S::Cancelled: return "İptal edildi";
-        case S::BadConfig: text = "Yapay zeka bağlantısı ayarlı değil"; break;
-        case S::Network: text = "Yapay zekaya bağlanılamadı"; break;
-        case S::Auth: text = "API anahtarı kabul edilmedi; anahtarı ve servisi kontrol et"; break;
-        case S::NotFound: text = "Model ya da adres bulunamadı; modeller için: geai_studio models"; break;
-        case S::BadRequest: text = "Servis isteği reddetti"; break;
-        case S::RateLimited: text = "Çok fazla istek var ya da kredi bitti"; break;
-        case S::ServerError: text = "Serviste geçici bir sorun var"; break;
-        case S::Refused: text = "Model bu isteği yapmak istemedi"; break;
-        case S::Truncated: text = "Modelin cevabı yarım kaldı"; break;
-        case S::BadResponse: text = "Modelin cevabı kullanılamadı"; break;
+        case S::Cancelled: return "Cancelled";
+        case S::BadConfig: text = "AI connection is not configured"; break;
+        case S::Network: text = "Could not connect to AI service"; break;
+        case S::Auth: text = "API key was rejected; check your key and provider"; break;
+        case S::NotFound: text = "Model or URL not found; list models with: geai_studio models"; break;
+        case S::BadRequest: text = "Service rejected the request"; break;
+        case S::RateLimited: text = "Rate limit reached or out of credits"; break;
+        case S::ServerError: text = "Temporary service error"; break;
+        case S::Refused: text = "Model declined this request"; break;
+        case S::Truncated: text = "Model response was truncated"; break;
+        case S::BadResponse: text = "Model response could not be used"; break;
     }
     return details.empty() ? std::string(text) : std::string(text) + " (" + details + ")";
 }

@@ -108,7 +108,9 @@ void test_interview() {
     step = director.answer("1) yandan 2) zor", cancel);
     CHECK(step.ok && step.has_spec && step.spec.title == "Tepe");
     CHECK(contains(model.requests.back().user, "missing_member") && contains(model.requests.back().user, "2) zor"));
-    CHECK(contains(step.spec.to_text(), "bayrak") && !step.spec.to_json().string_at("view").empty());
+    const std::string spec_text = step.spec.to_text();
+    CHECK(contains(spec_text, "bayrak") && contains(spec_text, "Genre:") && contains(spec_text, "View:") &&
+          contains(spec_text, "Visual style:") && contains(spec_text, "Levels:") && !step.spec.to_json().string_at("view").empty());
 
     model.answers = {kQuestions, kSpec};  // No questions while revising
     step = director.revise_spec("daha zor olsun", cancel);

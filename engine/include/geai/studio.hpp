@@ -42,7 +42,7 @@ std::string join_path(const std::string& folder, const std::string& name);
 // "Altın Tepeler!" -> "altin_tepeler"
 std::string file_name_from_title(std::string_view title);
 
-// "games/oyun.json", "_resim", ".png" -> "games/oyun_resim.png"
+// "games/game.json", "_shot", ".png" -> "games/game_shot.png"
 std::string beside(const std::string& path, std::string_view ending, std::string_view extension);
 
 // ----------------------------------------------------------------------------
@@ -55,10 +55,10 @@ WriteResult export_game(const std::string& program, const std::string& target, s
 bool read_attached_game(const std::string& program, std::string& game);
 
 // Turns a picture into an entry for "sprites": cuts off empty edges, reduces large pictures and the
-// number of colors. frames = pictures of an animation side by side. error is in Turkish.
+// number of colors. frames = pictures of an animation side by side. error is in English.
 bool sprite_from_picture(platform::Picture picture, u32 frames, json::Value& out, std::string& error);
 
-// What went wrong, in Turkish, for the user.
+// What went wrong, in English, for the user.
 std::string describe_failure(ai::LlmResult::Status status, const std::string& details);
 
 // ============================================================================

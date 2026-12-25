@@ -94,20 +94,20 @@ std::string explain(const game::Diagnostics& diagnostics) {
             continue;
         }
         if (d.code == "no_player") {
-            return "Olmaz: bölümde bir oyuncu kalmalı";
+            return "Cannot do that: level must keep a player";
         }
         if (d.code == "outside_bounds") {
-            return "Olmaz: bölümün sınırlarının dışı";
+            return "Cannot do that: outside level bounds";
         }
         if (d.code == "spawn_blocked") {
-            return "Olmaz: oyuncu bir duvarın içinde başlardı";
+            return "Cannot do that: player would spawn inside a wall";
         }
         if (d.code == "too_many") {
-            return "Olmaz: daha fazlası sığmıyor";
+            return "Cannot do that: too many entities";
         }
-        return "Olmaz: oyun böyle çalışmaz";
+        return "Cannot do that: game would not be valid";
     }
-    return "Olmaz";
+    return "Cannot do that";
 }
 
 }  // namespace
@@ -158,7 +158,7 @@ bool LevelEditor::take(json::Value next, u32 level, bool same_step) {
     }
     game::GameRuntime fresh;
     if (!fresh.init(blueprint)) {
-        say("Olmaz: bellek yetmedi");
+        say("Cannot do that: out of memory");
         return false;
     }
     level = std::min(level, static_cast<u32>(blueprint.levels.size() - 1u));
@@ -180,13 +180,13 @@ bool LevelEditor::take(json::Value next, u32 level, bool same_step) {
 
 void LevelEditor::undo() {
     if (undo_.empty()) {
-        say("Geri alınacak bir şey yok");
+        say("Nothing to undo");
         return;
     }
     Version before = std::move(undo_.back());
     undo_.pop_back();
     if (take(std::move(before.document), before.level, true)) {
-        say("Geri alındı");
+        say("Undone");
     }
 }
 
@@ -476,7 +476,7 @@ void LevelEditor::place(bool same_step) {
     for (const Item& item : items_) {
         if (item.prefab == chosen_ && same(item.box.center(), center) && same(item.box.half_extents(), half)) {
             if (!same_step) {
-                say("Burada zaten var");
+                say("Already placed here");
             }
             return;
         }
@@ -500,7 +500,7 @@ void LevelEditor::place(bool same_step) {
 void LevelEditor::remove() {
     const Item* item = item_at(pointer_);
     if (item == nullptr) {
-        say("Silmek için bir şeyin üzerine gel");
+        say("Hover over an item to delete it");
         return;
     }
     json::Value next = document_;
@@ -514,7 +514,7 @@ void LevelEditor::remove() {
         }
     }
     if (take(std::move(next), level_, false) && unlinked) {
-        say("Silindi; ona giden kapılar artık bir yere gitmiyor");
+        say("Deleted; doors leading to it are now unlinked");
     }
 }
 
@@ -529,17 +529,17 @@ void LevelEditor::move(const Item& item, Vec2 center) {
 void LevelEditor::resize(f32 dx, f32 dy) {
     const Item* item = item_at(pointer_);
     if (item == nullptr) {
-        say("Boyutu değiştirmek için bir şeyin üzerine gel");
+        say("Hover over an item to resize it");
         return;
     }
     if (game_.blueprint().prefabs[item->prefab].controller.type != game::ControllerType::None) {
-        say("Oyuncunun boyutu burada değişmez");
+        say("Player size cannot be changed here");
         return;
     }
     const f32 step = static_cast<f32>(grid_);
     const Vec2 size{item->box.size().x + dx * step, item->box.size().y + dy * step};
     if (size.x < 0.1f || size.y < 0.1f) {
-        say("Daha küçük olmaz");
+        say("Cannot make it smaller");
         return;
     }
     // The lower left corner stays where it is.
@@ -554,14 +554,14 @@ void LevelEditor::resize(f32 dx, f32 dy) {
 
 void LevelEditor::add_level() {
     if (game_.blueprint().levels.size() >= game::kMaxLevels) {
-        say("Olmaz: bir oyunda en fazla " + std::to_string(game::kMaxLevels) + " bölüm olur");
+        say("Cannot do that: a game can have at most " + std::to_string(game::kMaxLevels) + " levels");
         return;
     }
     json::Value next = document_;
     json::Value& levels = *next.find("levels");
     json::Value copy = levels[level_];
     const u32 number = static_cast<u32>(levels.size());
-    copy.set("name", json::Value::make_string("Bölüm " + std::to_string(number + 1u)));
+    copy.set("name", json::Value::make_string("Level " + std::to_string(number + 1u)));
     levels.push_back(std::move(copy));
     // Rules for certain levels hold in the copy too, and what won the game in the last level leads on.
     json::Value* rules = next.find("rules");
@@ -598,13 +598,13 @@ void LevelEditor::add_level() {
     }
     if (take(std::move(next), number, false)) {
         has_camera_ = false;
-        say("Bu bölümün bir kopyası sona eklendi");
+        say("Appended a copy of this level");
     }
 }
 
 void LevelEditor::show_level(u32 level) {
     if (level >= game_.blueprint().levels.size()) {
-        say("Başka bölüm yok (N: yeni bölüm)");
+        say("No more levels (N: add level)");
         return;
     }
     level_ = level;
@@ -674,7 +674,7 @@ void LevelEditor::handle(const platform::WindowEvent& event) {
         case 'g':
         case 'G':
             grid_ = grid_ == 0.5 ? 0.1 : (grid_ == 0.1 ? 1.0 : 0.5);
-            say(grid_ == 0.5 ? "Izgara: 0,5" : (grid_ == 0.1 ? "Izgara: 0,1" : "Izgara: 1"));
+            say(grid_ == 0.5 ? "Grid: 0.5" : (grid_ == 0.1 ? "Grid: 0.1" : "Grid: 1"));
             return;
         case 'n':
         case 'N': add_level(); return;
@@ -778,15 +778,15 @@ bool LevelEditor::draw(SoftwareRenderer& canvas, u32 width, u32 height) const {
 
     constexpr i32 kLine = SoftwareRenderer::kGlyphHeight + 2;
     canvas.darken_rect(0, 0, w - 1, 2 * kLine + 3, 60u);
-    canvas.draw_text(6, 3, 1, "Sol tık: koy, sürükle   Sağ tık: sil   Tekerlek, Q/E: ne konacak   1-4: boyut", kWhite);
-    canvas.draw_text(6, 3 + kLine, 1, "Oklar: gez   + -: yakınlık   G: ızgara   F7/F8, N: bölüm   F9: geri al   F4: bitir", kGray);
+    canvas.draw_text(6, 3, 1, "LMB: place/drag   RMB: delete   Wheel, Q/E: prefab   1-4: resize", kWhite);
+    canvas.draw_text(6, 3 + kLine, 1, "Arrows: pan   +/-: zoom   G: grid   F7/F8, N: level   F9: undo   F4: done", kGray);
 
     canvas.darken_rect(0, h - kLine - 5, w - 1, h - 1, 60u);
     const Prefab& p = bp.prefabs[chosen_];
     canvas.fill_rect(6, h - kLine - 1, 14, h - 6, p.color);
     canvas.draw_rect_outline(6, h - kLine - 1, 14, h - 6, kWhite);
     char where[96];
-    const int n = std::snprintf(where, sizeof(where), "bölüm %u/%zu   %.1f, %.1f", level_ + 1u, bp.levels.size(),
+    const int n = std::snprintf(where, sizeof(where), "level %u/%zu   %.1f, %.1f", level_ + 1u, bp.levels.size(),
                                 static_cast<double>(pointer_.x), static_cast<double>(pointer_.y));
     const std::string_view place(where, static_cast<usize>(std::clamp(n, 0, static_cast<int>(sizeof(where)) - 1)));
     canvas.draw_text(w - 6 - SoftwareRenderer::text_width(place, 1), h - kLine - 1, 1, place, kGray);

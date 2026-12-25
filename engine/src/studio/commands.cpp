@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <charconv>
 #include <chrono>
+#include <cstdlib>
 #include <initializer_list>
 #include <utility>
 
@@ -18,33 +19,33 @@ using ai::LlmResult;
 
 constexpr const char* kConfigName = "geai.config.json";
 
-constexpr const char* kHelp = R"TEXT(geai_studio - kendi yapay zekanla oyun yap ve oyna
+constexpr const char* kHelp = R"TEXT(geai_studio - build and play games with your own AI
 
-Kullanım:
-  geai_studio new ["ne istediğin"]   sorular sorar, oyunu yapar, test eder ve açar
-        [--out dosya.json]             kayıt yeri (yoksa oyunun adından üretilir)
-        [--no-play]                    pencereyi açmadan bitirir
-        [--design tasarim.json]        soruları atlar, saklanmış bir tasarımdan devam eder
-  geai_studio play oyun.json         oyunu açar; Tab ile değişiklik istenir
-  geai_studio export oyun.json [oyun.exe]
-                                     oyunu tek başına açılan bir programa çevirir; yapay zeka gerekmez
-  geai_studio sprite oyun.json AD resim.png
-                                     resmi (PNG, JPG, BMP) oyundaki AD nesnesinin görünüşü yapar
-        [--frames N]                   resimde yan yana N kare varsa hareketli olur
-  geai_studio check oyun.json        denetler ve otomatik oynatarak test eder [--json]
-  geai_studio models                 bağlı servisteki modelleri listeler
-  geai_studio config                 hangi bağlantının kullanıldığını gösterir
-  geai_studio schema                 oyun dosyası biçimini yazar
+Usage:
+  geai_studio new ["what you want"]  asks questions, builds, playtests, and opens the game
+        [--out file.json]              output path (defaults to a name from the title)
+        [--no-play]                    finish without opening the game window
+        [--design design.json]         skip questions and build from a saved design
+  geai_studio play game.json         open a game; press Tab to request AI changes
+  geai_studio export game.json [game.exe]
+                                     bundle the game into a standalone executable; no AI required
+  geai_studio sprite game.json NAME image.png
+                                     use an image (PNG, JPG, BMP) as the sprite for prefab NAME
+        [--frames N]                   split a horizontal strip of N frames into an animation
+  geai_studio check game.json        validate and run automated playtest [--json]
+  geai_studio models                 list models available on the configured provider
+  geai_studio config                 show the active provider configuration
+  geai_studio schema                 print the game blueprint format reference
   geai_studio help
 
-Bağlantı seçenekleri: --provider anthropic|openai|gemini|ollama  --model AD  --base-url ADRES
-                      --config DOSYA
+Options: --provider anthropic|openai|gemini|ollama  --model NAME  --base-url URL
+         --config FILE  --lang CODE (preferred language for AI-generated games, e.g. en, tr; sets GEAI_LANG)
 
-Bağlantı ayarı (biri yeterli):
-  - Ortam değişkeni: ANTHROPIC_API_KEY, OPENAI_API_KEY veya GEMINI_API_KEY
-    (OpenAI ve Gemini için model de gerekir: GEAI_MODEL ya da --model)
-  - Ollama ya da LM Studio gibi yerel bir sunucu; Ollama kendiliğinden bulunur
-  - Bu klasörde geai.config.json:
+Provider setup (any one is enough):
+  - Environment variable: ANTHROPIC_API_KEY, OPENAI_API_KEY, or GEMINI_API_KEY
+    (OpenAI and Gemini also require a model: GEAI_MODEL or --model)
+  - A local server such as Ollama or LM Studio; Ollama is detected automatically
+  - geai.config.json in this folder:
     {"provider": "anthropic", "api_key": "...", "model": "claude-opus-5-6"}
 )TEXT";
 
@@ -56,6 +57,7 @@ struct Arguments {
     std::string out_path;
     std::string design_path;
     std::string frames;
+    std::string lang;
     bool no_play = false;
     bool as_json = false;
 };
@@ -67,6 +69,7 @@ bool parse_arguments(const std::vector<std::string>& args, Arguments& out, std::
                                                                {"--config", &out.config_path},
                                                                {"--design", &out.design_path},
                                                                {"--frames", &out.frames},
+                                                               {"--lang", &out.lang},
                                                                {"--out", &out.out_path}};
     for (usize i = 0; i < args.size(); ++i) {
         const std::string& arg = args[i];
@@ -74,7 +77,7 @@ bool parse_arguments(const std::vector<std::string>& args, Arguments& out, std::
                                           [&](const auto& o) { return arg == o.first; });
         if (option != std::end(with_value)) {
             if (i + 1u >= args.size() || args[i + 1u].empty()) {
-                error = arg + " için bir değer gerekli";
+                error = arg + " requires a value";
                 return false;
             }
             *option->second = args[++i];
@@ -86,7 +89,7 @@ bool parse_arguments(const std::vector<std::string>& args, Arguments& out, std::
             out.command = "help";
             return true;
         } else if (arg.rfind("--", 0) == 0u) {
-            error = "bilinmeyen seçenek: " + arg;
+            error = "unknown option: " + arg;
             return false;
         } else if (out.command.empty()) {
             out.command = arg;
@@ -97,13 +100,25 @@ bool parse_arguments(const std::vector<std::string>& args, Arguments& out, std::
     return true;
 }
 
+std::string sanitize_lang(std::string_view raw) {
+    std::string out;
+    out.reserve(std::min<usize>(raw.size(), 32u));
+    for (const char c : raw) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_';
+        if (ok && out.size() < 32u) {
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+
 // ----------------------------------------------------------------------------
 // Answers to yes/no questions
 // ----------------------------------------------------------------------------
 
 enum class Answer : u8 { Empty, Yes, No, Other };
 
-// Only whole answers count: "hayır, daha zor olsun" is a wish and not a no.
+// Only whole answers count: "no, make it harder" is feedback and not a no.
 Answer classify(std::string_view text) {
     constexpr std::pair<std::string_view, char> kLetters[] = {
         {"I", 'i'}, {"\u0130", 'i'}, {"\u0131", 'i'}, {"\u00C7", 'c'}, {"\u00E7", 'c'}};
@@ -126,13 +141,13 @@ Answer classify(std::string_view text) {
     const auto is_one_of = [&s](std::initializer_list<std::string_view> words) {
         return std::find(words.begin(), words.end(), s) != words.end();
     };
-    return s.empty()                                                              ? Answer::Empty
-           : is_one_of({"e", "evet", "y", "yes", "tamam", "ok", "olur"})          ? Answer::Yes
-           : is_one_of({"h", "hayir", "n", "no", "vazgec", "iptal", "kaydetme"}) ? Answer::No
-                                                                                  : Answer::Other;
+    return s.empty()                                                                        ? Answer::Empty
+           : is_one_of({"y", "yes", "ok", "e", "evet", "tamam", "olur"})                    ? Answer::Yes
+           : is_one_of({"n", "no", "cancel", "h", "hayir", "vazgec", "iptal", "kaydetme"}) ? Answer::No
+                                                                                            : Answer::Other;
 }
 
-// What a config still lacks before it can be used, in Turkish; "" if nothing.
+// What a config still lacks before it can be used, in English; "" if nothing.
 std::string missing_setting(const ai::LlmConfig& c) {
     const std::string name = ai::provider_name(c.provider);
     const bool local = c.provider == ai::Provider::Compatible;
@@ -140,21 +155,21 @@ std::string missing_setting(const ai::LlmConfig& c) {
         const char* variable = c.provider == ai::Provider::OpenAI   ? "OPENAI_API_KEY"
                                : c.provider == ai::Provider::Gemini ? "GEMINI_API_KEY"
                                                                     : "ANTHROPIC_API_KEY";
-        return name + " için API anahtarı yok. " + variable + " ortam değişkenini ayarla ya da geai.config.json içine \"api_key\" yaz.";
+        return "Missing API key for " + name + ". Set the " + variable + " environment variable or add \"api_key\" to geai.config.json.";
     }
     if (const LlmResult r = ai::check_config(c); !r.ok()) {
-        return "Bağlantı ayarı hatalı: " + r.error;
+        return "Invalid provider configuration: " + r.error;
     }
-    return c.model.empty() && !local ? name + " için model seçilmedi: --model AD ya da GEAI_MODEL. Modeller için: geai_studio models"
+    return c.model.empty() && !local ? "No model selected for " + name + ": pass --model NAME or set GEAI_MODEL. List models with: geai_studio models"
                                      : std::string();
 }
 
 constexpr const char* kNothingConfigured =
-    "Yapay zeka bağlantısı ayarlı değil, bu bilgisayarda Ollama da bulunamadı. Biri yeterli:\n"
-    "  - Claude: ANTHROPIC_API_KEY ortam değişkenine API anahtarını yaz\n"
-    "  - OpenAI ya da Gemini: OPENAI_API_KEY ya da GEMINI_API_KEY, bir de GEAI_MODEL\n"
-    "  - Ücretsiz ve internetsiz: Ollama kur, sonra \"ollama pull MODEL\" ile bir model indir\n"
-    "Ayrıntılar: geai_studio help";
+    "No AI provider is configured and Ollama was not found locally. Any one is enough:\n"
+    "  - Claude: set ANTHROPIC_API_KEY\n"
+    "  - OpenAI or Gemini: set OPENAI_API_KEY or GEMINI_API_KEY, plus GEAI_MODEL\n"
+    "  - Free and offline: install Ollama, then download a model with \"ollama pull MODEL\"\n"
+    "Details: geai_studio help";
 
 class Studio {
 public:
@@ -196,7 +211,7 @@ public:
         if (c == "config" && values == 0u) {
             return show_config();
         }
-        line("Bu komut anlaşılmadı. Yardım için: geai_studio help");
+        line("Unknown command. Run: geai_studio help");
         return 2;
     }
 
@@ -210,7 +225,7 @@ private:
         std::string text;
         if (!args_.config_path.empty()) {
             if (!read_text_file(args_.config_path, text)) {
-                line("Ayar dosyası okunamadı: " + args_.config_path);
+                line("Could not read config file: " + args_.config_path);
                 return false;
             }
         } else if (!read_text_file(kConfigName, text) && !io_.program_path.empty()) {
@@ -219,15 +234,15 @@ private:
         }
         std::string error;
         if (!ai::resolve_config(args_.overrides, text, io_.environment, config, error)) {
-            line("Bağlantı ayarı hatalı: " + error);
+            line("Invalid provider configuration: " + error);
             return false;
         }
         return true;
     }
 
     static std::string describe(const ai::LlmConfig& c) {
-        return std::string(ai::provider_name(c.provider)) + ", model: " + (c.model.empty() ? "(seçilmedi)" : c.model) +
-               ", adres: " + c.base_url;
+        return std::string(ai::provider_name(c.provider)) + ", model: " + (c.model.empty() ? "(not set)" : c.model) +
+               ", url: " + c.base_url;
     }
 
     int show_config() const {
@@ -235,10 +250,10 @@ private:
         if (!configure(c)) {
             return 1;
         }
-        line((c.is_fallback ? "Hiçbir servis ayarlı değil; yerel Ollama denenecek: " : "Servis: ") + describe(c));
-        line("API anahtarı: " + (c.api_key.empty() ? std::string("yok") : "var (kaynak: " + c.key_source + ")"));
+        line((c.is_fallback ? "No provider configured; will try local Ollama: " : "Provider: ") + describe(c));
+        line("API key: " + (c.api_key.empty() ? std::string("none") : "set (source: " + c.key_source + ")"));
         if (const std::string missing = missing_setting(c); !missing.empty()) {
-            line("Eksik: " + missing);
+            line("Missing: " + missing);
         }
         return 0;
     }
@@ -261,7 +276,7 @@ private:
             line(name);
         }
         if (names.empty()) {
-            line("Bu serviste model yok.");
+            line("No models available on this provider.");
         }
         return 0;
     }
@@ -276,7 +291,7 @@ private:
                 report.diagnostics.add(game::Severity::Error, "cannot_read", "", "the file \"" + args_.values[0] + "\" cannot be read");
                 line(report.to_json());
             } else {
-                line("Dosya okunamadı: " + args_.values[0]);
+                line("Could not read file: " + args_.values[0]);
             }
             return 1;
         }
@@ -293,15 +308,15 @@ private:
         }
         io_.print(report.diagnostics.to_text());
         if (!loaded) {
-            line("Oyun dosyasında hata var.");
+            line("Game file has errors.");
             return 1;
         }
         for (const game::LevelReport& level : report.levels) {
-            const std::string name = "Bölüm " + std::to_string(level.level + 1u) + ": ";
-            line(name + (level.completed ? "bitirilebiliyor (bot " + std::to_string((level.completion_ticks + 59u) / 60u) + " saniyede bitirdi)"
-                                         : std::string("bot bitiremedi")));
+            const std::string name = "Level " + std::to_string(level.level + 1u) + ": ";
+            line(name + (level.completed ? "completable (bot finished in " + std::to_string((level.completion_ticks + 59u) / 60u) + "s)"
+                                         : std::string("bot could not finish")));
         }
-        line(report.ok() ? "Oyun çalışıyor." : "Oyunda hata var.");
+        line(report.ok() ? "Game passed all checks." : "Game has errors.");
         return report.ok() ? 0 : 1;
     }
 
@@ -349,7 +364,7 @@ private:
             if (answer != Answer::Other) {
                 return answer == Answer::No ? Answer::No : Answer::Yes;
             }
-            line("Lütfen e ya da h yaz.");
+            line("Please answer y or n.");
         }
         return Answer::Other;
     }
@@ -362,20 +377,20 @@ private:
         return [this, last = std::string(), start = Clock::now()](const DirectorProgress& p) mutable {
             std::string text = "  ";
             if (p.stage == DirectorProgress::Stage::Testing) {
-                text += "oyun test ediliyor...";
+                text += "playtesting game...";
             } else if (p.stage == DirectorProgress::Stage::Waiting) {
-                text += p.unreachable ? "bağlanılamadı, tekrar denenecek..." : "servis meşgul, tekrar denenecek...";
+                text += p.unreachable ? "connection failed, retrying..." : "service busy, retrying...";
             } else if (p.characters == 0u) {
-                text += "yapay zeka düşünüyor...";
+                text += "AI is thinking...";
             } else {
                 const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - start).count();
-                text += "yapay zeka yazıyor... " + std::to_string(p.characters / 500u * 500u) + " karakter, " +
-                        std::to_string(seconds / 5 * 5) + " sn";
+                text += "AI is writing... " + std::to_string(p.characters / 500u * 500u) + " chars, " +
+                        std::to_string(seconds / 5 * 5) + "s";
             }
             if (p.attempt > 1u) {
-                text += " (deneme " + std::to_string(p.attempt) + ")";
+                text += " (attempt " + std::to_string(p.attempt) + ")";
             }
-            text += "  Ctrl+C: vazgeç";
+            text += "  Ctrl+C: cancel";
             if (text != last) {
                 io_.print("\r" + text + std::string(text.size() < 85u ? 85u - text.size() : 1u, ' '));
                 last = text;
@@ -393,10 +408,10 @@ private:
     bool wants_retry(LlmResult::Status status, const std::string& details) const {
         line(describe_failure(status, details));
         if (status == LlmResult::Status::BadConfig) {
-            line("Ayar için: geai_studio help");
+            line("See setup instructions: geai_studio help");
             return false;
         }
-        return confirm("Tekrar deneyeyim mi? [E/h] ") == Answer::Yes;
+        return confirm("Try again? [Y/n] ") == Answer::Yes;
     }
 
     // The answer to one question: free text, or the number of an option.
@@ -431,7 +446,7 @@ private:
                 (void)write_text_file(path, text);
                 return;
             }
-            std::string free = free_path(join_path(folder, file_name_from_title(spec.title) + "_tasarim.json"));
+            std::string free = free_path(join_path(folder, file_name_from_title(spec.title) + "_design.json"));
             if (write_new_text_file(free, text) == WriteResult::Ok) {
                 path = std::move(free);
             }
@@ -444,7 +459,7 @@ private:
 
     void tell_about(const DesignFile& design) const {
         if (!design.path.empty()) {
-            line("Tasarım saklandı. Kaldığın yerden devam: geai_studio new --design \"" + design.path + "\"");
+            line("Design saved. Resume with: geai_studio new --design \"" + design.path + "\"");
         }
     }
 
@@ -464,7 +479,7 @@ private:
             discard_input();
             if (!step.has_spec) {
                 line("");
-                line("Birkaç soru (numara ya da kendi cevabın; boş bırakırsan ben karar veririm):");
+                line("A few questions (pick a number or write your own answer; leave blank to let AI decide):");
                 std::string answers;
                 for (usize i = 0; i < step.questions.size(); ++i) {
                     if (!ask_question(i + 1u, step.questions[i], answers)) {
@@ -476,12 +491,12 @@ private:
                 continue;
             }
             line("");
-            line("---------------- Oyun tasarımı ----------------");
+            line("---------------- Game design ----------------");
             io_.print(step.spec.to_text());
-            line("-----------------------------------------------");
+            line("---------------------------------------------");
             design.store(step.spec);
             std::string answer;
-            if (!ask_text("Böyle yapayım mı? (Enter: evet, h: vazgeç, ya da değişmesini istediğini yaz)\n> ", answer)) {
+            if (!ask_text("Build this game? (Enter: yes, n: cancel, or describe changes)\n> ", answer)) {
                 return false;
             }
             if (classify(answer) == Answer::No) {
@@ -509,16 +524,16 @@ private:
                 return path;
             }
             if (written == WriteResult::Exists) {
-                line("Bu dosya zaten var, üzerine yazmıyorum: " + path);
+                line("File already exists, will not overwrite: " + path);
                 path = free_path(path);
                 continue;
             }
-            line("Buraya kaydedilemedi: " + path);
+            line("Could not save to: " + path);
             if (last_resort) {
                 return {};
             }
             std::string answer;
-            if (ask("Nereye kaydedeyim? (dosya yolu yaz; boş bırakırsan geçici klasöre)\n> ", answer) && !answer.empty()) {
+            if (ask("Where should I save it? (enter a path; leave blank for temporary folder)\n> ", answer) && !answer.empty()) {
                 path = is_folder(answer) ? free_path(join_path(answer, name)) : with_ending(std::move(answer), ".json");
                 (void)prepare_folder_of(path);
             } else {
@@ -531,12 +546,12 @@ private:
     // The wish, also one of several lines that was pasted.
     bool ask_wish(std::string& wish) const {
         while (wish.empty()) {
-            if (!ask_text("Nasıl bir oyun istiyorsun?\n> ", wish)) {
+            if (!ask_text("What kind of game would you like to build?\n> ", wish)) {
                 return false;
             }
         }
         if (wish.size() > ai::kMaxWish) {
-            line("Bu istek çok uzun; yalnızca baştaki " + std::to_string(ai::kMaxWish) + " bayt kullanılacak.");
+            line("Prompt is too long; only the first " + std::to_string(ai::kMaxWish) + " bytes will be used.");
         }
         return true;
     }
@@ -547,16 +562,16 @@ private:
         json::ParseError error;
         game::Diagnostics diagnostics;
         if (!read_text_file(args_.design_path, text)) {
-            line("Dosya okunamadı: " + args_.design_path);
+            line("Could not read file: " + args_.design_path);
             return false;
         }
         if (!json::parse(text, document, error)) {
-            line("Tasarım dosyası bozuk, satır " + std::to_string(error.line) + ": " + error.message);
+            line("Invalid design JSON, line " + std::to_string(error.line) + ": " + error.message);
             return false;
         }
         if (!ai::parse_spec(document, spec, diagnostics)) {
             io_.print(diagnostics.to_text());
-            line("Tasarım dosyasında hata var.");
+            line("Design file has errors.");
             return false;
         }
         return true;
@@ -574,7 +589,7 @@ private:
             return false;
         }
         if (config.is_fallback && io_.list_models && config.model.empty() && names.empty()) {
-            line("Ollama çalışıyor ama içinde model yok. Önce bir model indir: ollama pull MODEL");
+            line("Ollama is running but has no models. Pull one first: ollama pull MODEL");
             return false;
         }
         return true;
@@ -584,7 +599,7 @@ private:
         const bool in_folder = !args_.out_path.empty() && is_folder(args_.out_path);
         const std::string out_path = args_.out_path.empty() || in_folder ? args_.out_path : with_ending(args_.out_path, ".json");
         if (!out_path.empty() && !in_folder && file_exists(out_path)) {
-            line("Bu dosya zaten var, üzerine yazmıyorum: " + out_path);
+            line("File already exists, will not overwrite: " + out_path);
             return 1;
         }
         ai::LlmConfig config;
@@ -592,13 +607,13 @@ private:
             return 1;
         }
         // Find out now, not after the game has been built.
-        if (!prepare_folder_of(out_path.empty() || in_folder ? join_path(out_path, "oyun.json") : out_path)) {
-            line(out_path.empty() ? "Bu klasöre dosya yazılamıyor. --out ile başka bir yer seç."
-                                  : "Buraya dosya yazılamıyor: " + out_path);
+        if (!prepare_folder_of(out_path.empty() || in_folder ? join_path(out_path, "game.json") : out_path)) {
+            line(out_path.empty() ? "Cannot write to this folder. Choose another location with --out."
+                                  : "Cannot write to: " + out_path);
             return 1;
         }
         const std::unique_ptr<ai::LanguageModel> model = io_.make_model(config);
-        line("Yapay zeka: " + describe(config));
+        line("AI: " + describe(config));
         std::string wish;
         for (const std::string& part : args_.values) {
             wish += (wish.empty() ? "" : " ") + part;
@@ -616,12 +631,12 @@ private:
         } else if (!ask_wish(wish)) {
             return 1;
         } else if (!interview(director, std::move(wish), spec, design)) {
-            line("Vazgeçildi.");
+            line("Cancelled.");
             tell_about(design);
             return 1;
         }
         tell_about(design);  // Now, as Ctrl+C ends the program at once
-        line("Oyun yapılıyor. Bu birkaç dakika sürebilir.");
+        line("Building game. This may take a few minutes.");
         const ai::CancelToken cancel;
         ai::BuildResult built = director.build(spec, cancel, progress());
         end_progress();
@@ -640,16 +655,16 @@ private:
             out_path.empty() || in_folder ? free_path(join_path(out_path, name)) : out_path;
         const std::string path = save_new_game(built.document, wanted);
         if (path.empty()) {
-            line("Oyun hazır ama hiçbir yere kaydedilemedi.");
+            line("Game is ready, but could not be saved anywhere.");
         } else {
             design.remove();
-            line("Oyun hazır: " + path + " (" + std::to_string(built.attempts) + ". denemede)");
+            line("Game ready: " + path + " (attempt " + std::to_string(built.attempts) + ")");
         }
         if (!built.note.empty()) {
-            line("Yapay zekanın notu: " + built.note);
+            line("AI note: " + built.note);
         }
         if (!built.report.all_levels_completed()) {
-            line("Not: Test botu her bölümü bitiremedi. Zor olabilir; çok zorsa oyunda Tab ile kolaylaştırmasını iste.");
+            line("Note: the playtest bot could not finish every level. It may be tough; press Tab in-game to ask AI to make it easier.");
         }
         if (args_.no_play) {
             return path.empty() ? 1 : 0;
@@ -663,12 +678,12 @@ private:
         game::Blueprint blueprint;
         game::Diagnostics diagnostics;
         if (!read_text_file(path, text)) {
-            line("Dosya okunamadı: " + path);
+            line("Could not read file: " + path);
             return 1;
         }
         if (!game::load_blueprint(text, blueprint, diagnostics)) {
             io_.print(diagnostics.to_text());
-            line("Oyun dosyasında hata var.");
+            line("Game file has errors.");
             return 1;
         }
         const std::string beside_game = beside(path, "", ".exe");
@@ -679,19 +694,19 @@ private:
                          ? free_path(join_path(args_.values[1], beside_game.substr(name == std::string::npos ? 0u : name + 1u)))
                          : with_ending(args_.values[1], ".exe");
             if (!prepare_folder_of(target)) {
-                line("Buraya yazılamadı: " + target);
+                line("Could not write to: " + target);
                 return 1;
             }
         }
         switch (export_game(io_.program_path, target, text)) {
             case WriteResult::Ok:
-                line("Program hazır: " + target);
-                line("Tek dosya olarak paylaşabilirsin; açmak için yapay zeka ya da kurulum gerekmez.");
+                line("Executable ready: " + target);
+                line("You can share it as a single file; no AI or installation required.");
                 return 0;
-            case WriteResult::Exists: line("Bu dosya zaten var, üzerine yazmıyorum: " + target); return 1;
+            case WriteResult::Exists: line("File already exists, will not overwrite: " + target); return 1;
             case WriteResult::Failed: break;
         }
-        line("Buraya yazılamadı: " + target);
+        line("Could not write to: " + target);
         return 1;
     }
 
@@ -704,12 +719,12 @@ private:
         game::Blueprint blueprint;
         game::Diagnostics diagnostics;
         if (!read_text_file(path, text)) {
-            line("Dosya okunamadı: " + path);
+            line("Could not read file: " + path);
             return 1;
         }
         if (!game::load_blueprint(text, blueprint, diagnostics) || !json::parse(text, document, broken)) {
             io_.print(diagnostics.to_text());
-            line("Oyun dosyasında hata var.");
+            line("Game file has errors.");
             return 1;
         }
         json::Value* prefabs = document.find("prefabs");
@@ -719,7 +734,7 @@ private:
             for (const game::Prefab& p : blueprint.prefabs) {
                 names += (names.empty() ? "" : ", ") + p.name;
             }
-            line("Bu oyunda \"" + name + "\" yok. Olanlar: " + names);
+            line("Prefab \"" + name + "\" not found in this game. Available: " + names);
             return 1;
         }
         u32 frames = 1u;
@@ -730,13 +745,13 @@ private:
         }
         platform::Picture picture;
         if (!platform::load_picture(args_.values[2], picture)) {
-            line("Resim açılamadı: " + args_.values[2]);
+            line("Could not open image: " + args_.values[2]);
             return 1;
         }
         json::Value sprite;
         std::string error;
         if (!sprite_from_picture(std::move(picture), frames, sprite, error)) {
-            line("Olmadı: " + error);
+            line("Failed: " + error);
             return 1;
         }
         const json::Value& rows = (*sprite.find("frames"))[0];
@@ -762,19 +777,19 @@ private:
         diagnostics = {};
         if (!game::load_blueprint(changed, blueprint, diagnostics)) {
             io_.print(diagnostics.to_text());
-            line("Resim bu oyuna eklenemedi, dosya değişmedi.");
+            line("Could not add sprite to this game; file unchanged.");
             return 1;
         }
         if (!write_text_file(path, changed)) {
-            line("Buraya yazılamadı: " + path);
+            line("Could not write to: " + path);
             return 1;
         }
-        line("\"" + name + "\" artık bu resimle görünüyor (" + size + " piksel): " + path);
+        line("\"" + name + "\" now uses this sprite (" + size + " pixels): " + path);
         const Vec2 box = blueprint.prefabs[blueprint.find_prefab(name)].half;
         const f32 shape = static_cast<f32>(columns) * box.y / (static_cast<f32>(lines) * box.x);
         if (shape > 1.3f || shape < 1.0f / 1.3f) {
-            line("Not: resmin eni boyu nesneninkine uymuyor, oyunda ezik ya da uzamış görünebilir. Başka oranda bir resim dene "
-                 "ya da oyunda Tab ile nesnenin boyunu değiştirmesini iste.");
+            line("Note: image aspect ratio does not match the prefab box, so it may look squashed or stretched. "
+                 "Try another image or press Tab in-game to resize the prefab.");
         }
         return 0;
     }
@@ -782,7 +797,7 @@ private:
     int play_file(const std::string& path) const {
         std::string text;
         if (!read_text_file(path, text)) {
-            line("Dosya okunamadı: " + path);
+            line("Could not read file: " + path);
             return 1;
         }
         game::Blueprint blueprint;
@@ -790,7 +805,7 @@ private:
         json::Value document;
         if (!game::load_blueprint(text, blueprint, diagnostics, &document)) {
             io_.print(diagnostics.to_text());
-            line("Oyun dosyasında hata var.");
+            line("Game file has errors.");
             return 1;
         }
         // Playing works without a model, too.
@@ -812,12 +827,12 @@ private:
             screen.mark_unsaved();
         }
         if (!io_.play(screen, session.game().blueprint().title)) {
-            line("Pencere açılamadı.");
+            line("Could not open window.");
             return 1;
         }
         if (io_.is_closing && io_.is_closing()) {
             if (const std::string rescued = screen.rescue(); !rescued.empty()) {
-                line("Kaydedilmemiş değişiklikler burada: " + rescued);
+                line("Unsaved changes saved to: " + rescued);
             }
             return 0;
         }
@@ -825,20 +840,20 @@ private:
             // First into a file of their own, as the console may be closed instead of an answer.
             const std::string rescued = screen.rescue();
             const auto tell = [&] {
-                line(rescued.empty() ? "Değişiklikler kaydedilmedi." : "Kaydedilmemiş değişiklikler burada: " + rescued);
+                line(rescued.empty() ? "Changes were not saved." : "Unsaved changes saved to: " + rescued);
             };
             std::string answer;
-            const Answer wanted = confirm("Değişiklikler kaydedilsin mi? (" + path + ") [E/h] ");
+            const Answer wanted = confirm("Save changes? (" + path + ") [Y/n] ");
             if (wanted == Answer::Yes) {
                 bool saved = screen.save();
                 line(screen.notice());
-                while (!saved && ask("Başka bir dosya adı yaz (boş: vazgeç)\n> ", answer) && !answer.empty()) {
+                while (!saved && ask("Enter another file path (blank to cancel)\n> ", answer) && !answer.empty()) {
                     if (is_folder(answer)) {
                         answer = free_path(join_path(answer, file_name_from_title(session.game().blueprint().title) + ".json"));
                     }
                     answer = with_ending(std::move(answer), ".json");
                     if (file_exists(answer)) {
-                        line("Bu dosya zaten var, üzerine yazmıyorum: " + answer);
+                        line("File already exists, will not overwrite: " + answer);
                         continue;
                     }
                     (void)prepare_folder_of(answer);
@@ -854,7 +869,7 @@ private:
             }
             if (wanted == Answer::No) {
                 (void)remove_file(rescued);
-                line("Değişiklikler kaydedilmedi.");
+                line("Changes were not saved.");
             } else {
                 tell();
             }
@@ -872,8 +887,20 @@ int run_studio(const std::vector<std::string>& args, const StudioIo& io) {
     Arguments parsed;
     std::string error;
     if (!parse_arguments(args, parsed, error)) {
-        io.print("Hata: " + error + "\n");
+        io.print("Error: " + error + "\n");
         return 2;
+    }
+    if (!parsed.lang.empty()) {
+        const std::string clean = sanitize_lang(parsed.lang);
+        if (clean.empty()) {
+            io.print("Error: invalid --lang value\n");
+            return 2;
+        }
+#if defined(_WIN32)
+        (void)_putenv_s("GEAI_LANG", clean.c_str());
+#else
+        (void)setenv("GEAI_LANG", clean.c_str(), 1);
+#endif
     }
     return Studio(parsed, io).run();
 }
@@ -884,14 +911,14 @@ int run_exported(std::string_view game, const StudioIo& io) {
     game::Diagnostics diagnostics;
     ai::LiveSession session(nullptr, io.director);
     if (!json::parse(game, document, error) || !session.load(document, diagnostics)) {
-        io.print("Oyun açılamadı.\n" + diagnostics.to_text());
+        io.print("Could not open game.\n" + diagnostics.to_text());
         return 1;
     }
     PlayScreen::Options options{};
     options.player_only = true;
     PlayScreen screen(session, io.program_path, options);
     if (!io.play(screen, session.game().blueprint().title)) {
-        io.print("Pencere açılamadı.\n");
+        io.print("Could not open window.\n");
         return 1;
     }
     return 0;

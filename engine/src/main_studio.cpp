@@ -140,7 +140,7 @@ bool read_line(std::string& out) {
 void wait_if_console_is_ours() {
     DWORD ids[2];
     if (is_console_input() && is_console_output() && GetConsoleProcessList(ids, 2) == 1u && !Utf8Console::was_interrupted()) {
-        std::fputs("\nKapatmak için Enter'a bas.", stdout);
+        std::fputs("\nPress Enter to close.", stdout);
         std::fflush(stdout);
         std::string ignored;
         (void)read_line(ignored);
@@ -236,7 +236,7 @@ int main(int argc, char** argv) {
             return code;
         }
         if (is_exported()) {
-            show_message("Bu oyun dosyası bozuk ya da eksik. Yeniden indirmeyi ya da kopyalamayı dene.");
+            show_message("This game file is corrupted or incomplete. Try downloading or copying it again.");
             return 1;
         }
         const int code = studio::run_studio(std::vector<std::string>(argv + 1, argv + argc), io);
@@ -245,7 +245,7 @@ int main(int argc, char** argv) {
         }
         return code;
     } catch (const std::exception& e) {
-        std::fprintf(stderr, "Beklenmeyen hata: %s\n", e.what());
+        std::fprintf(stderr, "Unexpected error: %s\n", e.what());
         return 1;
     }
 }
