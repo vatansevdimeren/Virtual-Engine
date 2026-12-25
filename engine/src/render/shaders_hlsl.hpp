@@ -1,0 +1,842 @@
+#pragma once
+
+// Built-in HLSL shaders for DirectX 11 2D/3D/Post-Process/HUD passes.
+// Extracted from dx11_renderer.cpp (pure SRP refactor, zero behavior change).
+
+namespace geai::gpu::shaders {
+
+inline constexpr const char* kQuad2DVS = R"HLSL(
+cbuffer SceneCB : register(b0) {
+    float4 cam_params;    // xy = center, zw = view_width, view_height
+    float4 light_params;  // x = ambient_intensity, y = light_count, z = inv_width, w = inv_height
+    struct {
+        float4 pos_radius_int;
+        float4 color;
+    } lights[64];
+};
+
+struct VSIn {
+    float2 pos      : INST_POS;
+    float2 size_wh  : INST_SIZE;
+    float  rotation : INST_ROT;
+    float4 color    : INST_COLOR;
+    float  emissive : INST_EMISSIVE;
+    float4 uv_rect  : INST_UVRECT;
+    uint   vid      : SV_VertexID;
+};
+
+struct PSIn {
+    float4 sv_pos    : SV_POSITION;
+    float2 world_pos : TEXCOORD0;
+    float2 uv        : TEXCOORD1;
+    float4 color     : COLOR0;
+    float  emissive  : TEXCOORD2;
+};
+
+PSIn main(VSIn input) {
+    static const float2 kCorners[4] = {
+        float2(-0.5f, -0.5f),
+        float2(-0.5f,  0.5f),
+        float2( 0.5f, -0.5f),
+        float2( 0.5f,  0.5f),
+    };
+    static const float2 kUvs[4] = {
+        float2(0.0f, 1.0f),
+        float2(0.0f, 0.0f),
+        float2(1.0f, 1.0f),
+        float2(1.0f, 0.0f),
+    };
+
+    float2 local = kCorners[input.vid] * input.size_wh;
+    float s = sin(input.rotation);
+    float c = cos(input.rotation);
+    float2 rotated = float2(local.x * c - local.y * s, local.x * s + local.y * c);
+    float2 world = input.pos + rotated;
+
+    float2 half_view = max(cam_params.zw * 0.5f, float2(0.0001f, 0.0001f));
+    float2 ndc = (world - cam_params.xy) / half_view;
+
+    PSIn o;
+    o.sv_pos = float4(ndc.x, ndc.y, 0.5f, 1.0f);
+    o.world_pos = world;
+    o.uv = float2(lerp(input.uv_rect.x, input.uv_rect.z, kUvs[input.vid].x),
+                  lerp(input.uv_rect.y, input.uv_rect.w, kUvs[input.vid].y));
+    o.color = input.color;
+    o.emissive = input.emissive;
+    return o;
+}
+)HLSL";
+
+inline constexpr const char* kQuad2DPS = R"HLSL(
+cbuffer SceneCB : register(b0) {
+    float4 cam_params;    // xy = center, zw = view_width, view_height
+    float4 light_params;  // x = ambient_intensity, y = light_count, z = inv_width, w = inv_height
+    struct {
+        float4 pos_radius_int;
+        float4 color;
+    } lights[64];
+    float4 occluder_params; // x = occluder_count
+    float4 occluders[32];   // xy = min_xy, zw = max_xy
+};
+
+Texture2D g_tex : register(t0);
+SamplerState g_samp : register(s0);
+
+struct PSIn {
+    float4 sv_pos    : SV_POSITION;
+    float2 world_pos : TEXCOORD0;
+    float2 uv        : TEXCOORD1;
+    float4 color     : COLOR0;
+    float  emissive  : TEXCOORD2;
+};
+
+bool segment_hits_aabb(float2 p0, float2 p1, float4 box) {
+    float2 bmin = box.xy;
+    float2 bmax = box.zw;
+    if (p0.x >= bmin.x && p0.x <= bmax.x && p0.y >= bmin.y && p0.y <= bmax.y) {
+        return false;
+    }
+    float2 d = p1 - p0;
+    float tmin = 0.0f;
+    float tmax = 1.0f;
+
+    if (abs(d.x) < 1e-6f) {
+        if (p0.x < bmin.x || p0.x > bmax.x) {
+            return false;
+        }
+    } else {
+        float inv_dx = 1.0f / d.x;
+        float tx1 = (bmin.x - p0.x) * inv_dx;
+        float tx2 = (bmax.x - p0.x) * inv_dx;
+        tmin = max(tmin, min(tx1, tx2));
+        tmax = min(tmax, max(tx1, tx2));
+    }
+
+    if (abs(d.y) < 1e-6f) {
+        if (p0.y < bmin.y || p0.y > bmax.y) {
+            return false;
+        }
+    } else {
+        float inv_dy = 1.0f / d.y;
+        float ty1 = (bmin.y - p0.y) * inv_dy;
+        float ty2 = (bmax.y - p0.y) * inv_dy;
+        tmin = max(tmin, min(ty1, ty2));
+        tmax = min(tmax, max(ty1, ty2));
+    }
+
+    return (tmax >= tmin) && (tmax > 0.001f) && (tmin < 0.999f);
+}
+
+float4 main(PSIn input) : SV_TARGET {
+    float4 tex_sample = g_tex.Sample(g_samp, input.uv);
+    float4 base = tex_sample * input.color;
+
+    float3 accum = float3(light_params.x, light_params.x, light_params.x);
+    uint count = (uint)light_params.y;
+    uint occ_count = (uint)occluder_params.x;
+    for (uint i = 0u; i < 64u; ++i) {
+        if (i >= count) {
+            break;
+        }
+        float2 light_pos = lights[i].pos_radius_int.xy;
+        float2 delta = input.world_pos - light_pos;
+        float dist = length(delta);
+        float radius = max(lights[i].pos_radius_int.z, 0.0001f);
+        if (dist >= radius) {
+            continue;
+        }
+        float att = 1.0f - smoothstep(0.0f, radius, dist);
+        att = att * att;
+
+        float shadow = 1.0f;
+        for (uint j = 0u; j < 32u; ++j) {
+            if (j >= occ_count) {
+                break;
+            }
+            if (segment_hits_aabb(input.world_pos, light_pos, occluders[j])) {
+                shadow = 0.12f;
+                break;
+            }
+        }
+
+        accum += lights[i].color.rgb * (lights[i].pos_radius_int.w * att * shadow);
+    }
+
+    // Output HDR radiance without clamping so emissive surfaces bloom cleanly.
+    float3 lit = base.rgb * accum + base.rgb * (input.emissive * 2.5f);
+    return float4(max(lit, 0.0f), base.a);
+}
+)HLSL";
+
+inline constexpr const char* kDebug2DVS = R"HLSL(
+cbuffer SceneCB : register(b0) {
+    float4 cam_params;
+    float4 light_params;
+    struct {
+        float4 pos_radius_int;
+        float4 color;
+    } lights[64];
+};
+
+struct VSIn {
+    float2 pos   : POSITION;
+    float3 color : COLOR0;
+};
+
+struct PSIn {
+    float4 sv_pos : SV_POSITION;
+    float3 color  : COLOR0;
+};
+
+PSIn main(VSIn input) {
+    float2 half_view = max(cam_params.zw * 0.5f, float2(0.0001f, 0.0001f));
+    float2 ndc = (input.pos - cam_params.xy) / half_view;
+    PSIn o;
+    o.sv_pos = float4(ndc.x, ndc.y, 0.1f, 1.0f);
+    o.color = input.color;
+    return o;
+}
+)HLSL";
+
+inline constexpr const char* kDebug2DPS = R"HLSL(
+struct PSIn {
+    float4 sv_pos : SV_POSITION;
+    float3 color  : COLOR0;
+};
+
+float4 main(PSIn input) : SV_TARGET {
+    return float4(max(input.color, 0.0f), 1.0f);
+}
+)HLSL";
+
+inline constexpr const char* kDebug3DVS = R"HLSL(
+cbuffer MeshCB : register(b0) {
+    row_major float4x4 model;
+    row_major float4x4 view_proj;
+};
+
+struct VSIn {
+    float3 pos   : POSITION;
+    float3 color : COLOR0;
+};
+
+struct PSIn {
+    float4 sv_pos : SV_POSITION;
+    float3 color  : COLOR0;
+};
+
+PSIn main(VSIn input) {
+    PSIn o;
+    o.sv_pos = mul(float4(input.pos, 1.0f), view_proj);
+    o.color = input.color;
+    return o;
+}
+)HLSL";
+
+inline constexpr const char* kMesh3DVS = R"HLSL(
+cbuffer MeshCB : register(b0) {
+    row_major float4x4 model;
+    row_major float4x4 view_proj;
+    row_major float4x4 light_view_proj;
+    float4 light_dir;        // xyz = normalized dir toward light, w = ambient
+    float4 point_meta;       // x = point_light_count, yzw = cam_pos
+    float4 fog_color_enable; // xyz = fog_rgb, w = fog_enabled
+    float4 fog_range_pbr;    // x = fog_start, y = fog_end, z = roughness, w = metallic
+    float4 pbr_extra;        // x = emissive, y = normal_scale, z = has_normal_map, w = has_orm_map
+    float4 shadow_params;    // x = shadow_enabled, y = bias, z = strength, w = inv_shadow_res
+    struct {
+        float4 pos_radius;
+        float4 color_int;
+    } point_lights[8];
+};
+
+struct VSIn {
+    float3 pos    : POSITION;
+    float3 normal : NORMAL;
+    float4 color  : COLOR0;
+    float2 uv     : TEXCOORD0;
+};
+
+struct PSIn {
+    float4 sv_pos     : SV_POSITION;
+    float3 world_pos  : TEXCOORD0;
+    float3 normal     : NORMAL;
+    float4 color      : COLOR0;
+    float2 uv         : TEXCOORD1;
+    float4 shadow_pos : TEXCOORD2;
+};
+
+PSIn main(VSIn input) {
+    PSIn o;
+    float4 world = mul(float4(input.pos, 1.0f), model);
+    o.sv_pos = mul(world, view_proj);
+    o.world_pos = world.xyz;
+    float3 wn = mul(float4(input.normal, 0.0f), model).xyz;
+    float wn_len = length(wn);
+    o.normal = (wn_len > 1e-5f) ? (wn / wn_len) : float3(0.0f, 1.0f, 0.0f);
+    o.color = input.color;
+    o.uv = input.uv;
+    o.shadow_pos = mul(world, light_view_proj);
+    return o;
+}
+)HLSL";
+
+inline constexpr const char* kMesh3DInstancedVS = R"HLSL(
+cbuffer MeshCB : register(b0) {
+    row_major float4x4 model;
+    row_major float4x4 view_proj;
+    row_major float4x4 light_view_proj;
+    float4 light_dir;
+    float4 point_meta;
+    float4 fog_color_enable;
+    float4 fog_range_pbr;
+    float4 pbr_extra;
+    float4 shadow_params;
+    struct {
+        float4 pos_radius;
+        float4 color_int;
+    } point_lights[8];
+};
+
+struct VSIn {
+    float3 pos        : POSITION;
+    float3 normal     : NORMAL;
+    float4 color      : COLOR0;
+    float2 uv         : TEXCOORD0;
+    float4 inst_m0    : INST_M0;
+    float4 inst_m1    : INST_M1;
+    float4 inst_m2    : INST_M2;
+    float4 inst_m3    : INST_M3;
+    float4 inst_color : INST_COLOR;
+};
+
+struct PSIn {
+    float4 sv_pos     : SV_POSITION;
+    float3 world_pos  : TEXCOORD0;
+    float3 normal     : NORMAL;
+    float4 color      : COLOR0;
+    float2 uv         : TEXCOORD1;
+    float4 shadow_pos : TEXCOORD2;
+};
+
+PSIn main(VSIn input) {
+    PSIn o;
+    float4x4 inst_mat = float4x4(input.inst_m0, input.inst_m1, input.inst_m2, input.inst_m3);
+    float4 world = mul(float4(input.pos, 1.0f), inst_mat);
+    o.sv_pos = mul(world, view_proj);
+    o.world_pos = world.xyz;
+    float3 wn = mul(float4(input.normal, 0.0f), inst_mat).xyz;
+    float wn_len = length(wn);
+    o.normal = (wn_len > 1e-5f) ? (wn / wn_len) : float3(0.0f, 1.0f, 0.0f);
+    o.color = input.color * input.inst_color;
+    o.uv = input.uv;
+    o.shadow_pos = mul(world, light_view_proj);
+    return o;
+}
+)HLSL";
+
+inline constexpr const char* kShadowVS = R"HLSL(
+cbuffer MeshCB : register(b0) {
+    row_major float4x4 model;
+    row_major float4x4 view_proj;
+    row_major float4x4 light_view_proj;
+};
+
+struct VSIn {
+    float3 pos    : POSITION;
+    float3 normal : NORMAL;
+    float4 color  : COLOR0;
+    float2 uv     : TEXCOORD0;
+};
+
+float4 main(VSIn input) : SV_POSITION {
+    float4 world = mul(float4(input.pos, 1.0f), model);
+    return mul(world, light_view_proj);
+}
+)HLSL";
+
+inline constexpr const char* kMesh3DPS = R"HLSL(
+cbuffer MeshCB : register(b0) {
+    row_major float4x4 model;
+    row_major float4x4 view_proj;
+    row_major float4x4 light_view_proj;
+    float4 light_dir;        // xyz = normalized dir toward light, w = ambient
+    float4 point_meta;       // x = point_light_count, yzw = cam_pos
+    float4 fog_color_enable; // xyz = fog_rgb, w = fog_enabled
+    float4 fog_range_pbr;    // x = fog_start, y = fog_end, z = roughness, w = metallic
+    float4 pbr_extra;        // x = emissive, y = normal_scale, z = has_normal_map, w = has_orm_map
+    float4 shadow_params;    // x = shadow_enabled, y = bias, z = strength, w = inv_shadow_res
+    struct {
+        float4 pos_radius;
+        float4 color_int;
+    } point_lights[8];
+};
+
+Texture2D g_mesh_tex   : register(t0);
+Texture2D g_normal_tex : register(t1);
+Texture2D g_orm_tex    : register(t2);
+Texture2D g_shadow_tex : register(t3);
+SamplerState g_mesh_samp : register(s0);
+SamplerComparisonState g_shadow_samp : register(s1);
+
+struct PSIn {
+    float4 sv_pos     : SV_POSITION;
+    float3 world_pos  : TEXCOORD0;
+    float3 normal     : NORMAL;
+    float4 color      : COLOR0;
+    float2 uv         : TEXCOORD1;
+    float4 shadow_pos : TEXCOORD2;
+};
+
+float3 perturb_normal(float3 n, float3 world_pos, float2 uv, float normal_scale) {
+    float3 map_n = g_normal_tex.Sample(g_mesh_samp, uv).xyz * 2.0f - 1.0f;
+    map_n.xy *= normal_scale;
+    float3 dp1 = ddx(world_pos);
+    float3 dp2 = ddy(world_pos);
+    float2 duv1 = ddx(uv);
+    float2 duv2 = ddy(uv);
+    float3 dp2perp = cross(dp2, n);
+    float3 dp1perp = cross(n, dp1);
+    float3 t = dp2perp * duv1.x + dp1perp * duv2.x;
+    float3 b = dp2perp * duv1.y + dp1perp * duv2.y;
+    float invmax = rsqrt(max(dot(t, t), dot(b, b)) + 1e-8f);
+    float3x3 tbn = float3x3(t * invmax, b * invmax, n);
+    return normalize(mul(map_n, tbn));
+}
+
+float sample_shadow_pcf(float4 shadow_pos, float bias, float strength, float inv_res) {
+    float3 proj = shadow_pos.xyz / max(shadow_pos.w, 0.0001f);
+    float2 uv = float2(proj.x * 0.5f + 0.5f, -proj.y * 0.5f + 0.5f);
+    if (uv.x < 0.0f || uv.x > 1.0f || uv.y < 0.0f || uv.y > 1.0f || proj.z < 0.0f || proj.z > 1.0f) {
+        return 1.0f;
+    }
+    float depth = proj.z - bias;
+    float vis = 0.0f;
+    [unroll]
+    for (int y = -1; y <= 1; ++y) {
+        [unroll]
+        for (int x = -1; x <= 1; ++x) {
+            vis += g_shadow_tex.SampleCmpLevelZero(g_shadow_samp, uv + float2(x, y) * inv_res, depth);
+        }
+    }
+    vis /= 9.0f;
+    return lerp(1.0f - strength, 1.0f, vis);
+}
+
+float ggx_spec(float3 n, float3 v, float3 l, float roughness, float3 f0) {
+    float3 h = normalize(l + v);
+    float ndh = max(dot(n, h), 0.0f);
+    float ndv = max(dot(n, v), 0.001f);
+    float ndl = max(dot(n, l), 0.001f);
+    float vdh = max(dot(v, h), 0.0f);
+
+    float a = roughness * roughness;
+    float a2 = a * a;
+    float denom = (ndh * ndh * (a2 - 1.0f) + 1.0f);
+    float d = a2 / max(3.14159265f * denom * denom, 0.0001f);
+
+    float k = (roughness + 1.0f);
+    k = (k * k) * 0.125f;
+    float gv = ndv / (ndv * (1.0f - k) + k);
+    float gl = ndl / (ndl * (1.0f - k) + k);
+    float g = gv * gl;
+
+    float fres = pow(1.0f - vdh, 5.0f);
+    float3 f = f0 + (1.0f - f0) * fres;
+    float3 spec = (d * g * f) / max(4.0f * ndv * ndl, 0.001f);
+    return max(max(spec.r, spec.g), spec.b);
+}
+
+float4 main(PSIn input) : SV_TARGET {
+    float4 tex_sample = g_mesh_tex.Sample(g_mesh_samp, input.uv);
+    float4 base = tex_sample * input.color;
+
+    float3 n = normalize(input.normal);
+    if (pbr_extra.z > 0.5f) {
+        n = perturb_normal(n, input.world_pos, input.uv, pbr_extra.y);
+    }
+
+    float roughness = clamp(fog_range_pbr.z, 0.08f, 0.98f);
+    float metallic  = clamp(fog_range_pbr.w, 0.0f, 1.0f);
+    float tex_ao    = 1.0f;
+    if (pbr_extra.w > 0.5f) {
+        float3 orm = g_orm_tex.Sample(g_mesh_samp, input.uv).rgb;
+        tex_ao    = orm.r;
+        roughness = clamp(orm.g * roughness, 0.08f, 0.98f);
+        metallic  = clamp(orm.b * metallic,  0.0f, 1.0f);
+    }
+
+    float3 l = normalize(light_dir.xyz);
+    float3 view_dir = normalize(point_meta.yzw - input.world_pos);
+    float ndl = max(dot(n, l), 0.0f);
+    float ambient = max(light_dir.w, 0.0f);
+
+    float shadow = 1.0f;
+    if (shadow_params.x > 0.5f) {
+        float slope_bias = shadow_params.y * (1.0f + (1.0f - ndl) * 2.0f);
+        shadow = sample_shadow_pcf(input.shadow_pos, slope_bias, shadow_params.z, shadow_params.w);
+    }
+
+    // Sky-to-ground hemisphere ambient + ground contact occlusion
+    float sky_t = saturate(n.y * 0.5f + 0.5f);
+    float3 ground_amb = float3(ambient * 0.65f, ambient * 0.62f, ambient * 0.72f);
+    float3 sky_amb    = float3(ambient * 1.15f, ambient * 1.25f, ambient * 1.48f);
+    float contact_ao  = saturate(0.76f + 0.24f * saturate(input.world_pos.y * 0.5f)) * tex_ao;
+    float diffuse_scale = lerp(1.0f, 0.22f, metallic);
+    float3 light_accum = lerp(ground_amb, sky_amb, sky_t) * contact_ao +
+                         float3(ndl, ndl, ndl) * (0.92f * diffuse_scale * shadow);
+
+    // Cook-Torrance GGX key specular + Schlick Fresnel rim highlight
+    float3 f0 = lerp(float3(0.04f, 0.04f, 0.04f), base.rgb, max(metallic, 0.25f));
+    float spec_key = ggx_spec(n, view_dir, l, roughness, f0) * ndl * (0.45f + metallic * 0.45f) * shadow;
+    float fresnel = pow(1.0f - saturate(dot(n, view_dir)), 3.2f) * (0.24f + metallic * 0.20f);
+    float3 spec_accum = float3(spec_key, spec_key, spec_key) + (base.rgb + sky_amb) * fresnel;
+
+    uint count = (uint)point_meta.x;
+    for (uint i = 0u; i < 8u; ++i) {
+        if (i >= count) {
+            break;
+        }
+        float3 to_light = point_lights[i].pos_radius.xyz - input.world_pos;
+        float dist = length(to_light);
+        float radius = max(point_lights[i].pos_radius.w, 0.0001f);
+        float att = 1.0f - smoothstep(0.0f, radius, dist);
+        att = att * att;
+        float3 pl_dir = (dist > 0.0001f) ? (to_light / dist) : float3(0.0f, 1.0f, 0.0f);
+        float pl_ndl = max(dot(n, pl_dir), 0.0f);
+        float pl_spec = ggx_spec(n, view_dir, pl_dir, roughness, f0) * 0.45f;
+        light_accum += point_lights[i].color_int.rgb * (point_lights[i].color_int.w * att * (0.22f + 0.78f * pl_ndl) * diffuse_scale);
+        spec_accum += point_lights[i].color_int.rgb * (point_lights[i].color_int.w * att * pl_spec);
+    }
+
+    float3 lit = base.rgb * light_accum + spec_accum + base.rgb * (pbr_extra.x * 2.2f);
+
+    if (fog_color_enable.w > 0.5f) {
+        float cam_dist = length(input.world_pos - point_meta.yzw);
+        float fog_span = max(fog_range_pbr.y - fog_range_pbr.x, 0.001f);
+        float fog_t = saturate((cam_dist - fog_range_pbr.x) / fog_span);
+        float sky_blend = saturate(n.y * 0.5f + 0.5f);
+        float3 horizon_color = lerp(fog_color_enable.rgb,
+                                    fog_color_enable.rgb * 1.15f + float3(0.01f, 0.02f, 0.03f),
+                                    sky_blend);
+        lit = lerp(lit, horizon_color, fog_t);
+    }
+
+    return float4(max(lit, 0.0f), base.a);
+}
+)HLSL";
+
+inline constexpr const char* kSkyboxPS = R"HLSL(
+cbuffer SkyCB : register(b0) {
+    float4 cam_fwd_fov;    // xyz = forward, w = tan(fov/2)
+    float4 cam_right_asp;  // xyz = right, w = aspect
+    float4 cam_up_pad;     // xyz = up
+    float4 zenith_col;     // rgb
+    float4 horizon_col;    // rgb
+    float4 ground_col;     // rgb
+    float4 sun_dir_int;    // xyz = dir toward sun, w = intensity
+    float4 sun_col;        // rgb
+};
+
+struct PSIn {
+    float4 sv_pos : SV_POSITION;
+    float2 uv     : TEXCOORD0;
+};
+
+float4 main(PSIn input) : SV_TARGET {
+    float2 ndc = float2(input.uv.x * 2.0f - 1.0f, 1.0f - input.uv.y * 2.0f);
+    float3 ray = normalize(cam_fwd_fov.xyz +
+                           cam_right_asp.xyz * (ndc.x * cam_right_asp.w * cam_fwd_fov.w) +
+                           cam_up_pad.xyz * (ndc.y * cam_fwd_fov.w));
+
+    float h = ray.y;
+    float3 sky;
+    if (h >= 0.0f) {
+        float t = pow(saturate(h), 0.52f);
+        sky = lerp(horizon_col.rgb, zenith_col.rgb, t);
+    } else {
+        float t = pow(saturate(-h), 0.45f);
+        sky = lerp(horizon_col.rgb * 0.72f, ground_col.rgb, t);
+    }
+
+    float3 sdir = normalize(sun_dir_int.xyz);
+    float sdot = max(dot(ray, sdir), 0.0f);
+    float sun_disc = smoothstep(0.9965f, 0.9992f, sdot);
+    float sun_halo = pow(sdot, 24.0f) * 0.42f + pow(sdot, 5.0f) * 0.14f;
+    sky += sun_col.rgb * (sun_disc * sun_dir_int.w + sun_halo * sun_dir_int.w * 0.45f);
+
+    return float4(max(sky, 0.0f), 1.0f);
+}
+)HLSL";
+
+inline constexpr const char* kBillboard3DVS = R"HLSL(
+cbuffer BillboardCB : register(b0) {
+    row_major float4x4 view_proj;
+    float4 cam_right;
+    float4 cam_up;
+};
+
+struct VSIn {
+    float4 pos_size : INST_POS;
+    float4 color    : INST_COLOR;
+    float  emissive : INST_EMISSIVE;
+    uint   vid      : SV_VertexID;
+};
+
+struct PSIn {
+    float4 sv_pos   : SV_POSITION;
+    float2 uv       : TEXCOORD0;
+    float4 color    : COLOR0;
+    float  emissive : TEXCOORD1;
+};
+
+PSIn main(VSIn input) {
+    static const float2 kCorners[4] = {
+        float2(-0.5f, -0.5f),
+        float2(-0.5f,  0.5f),
+        float2( 0.5f, -0.5f),
+        float2( 0.5f,  0.5f),
+    };
+    static const float2 kUvs[4] = {
+        float2(0.0f, 1.0f),
+        float2(0.0f, 0.0f),
+        float2(1.0f, 1.0f),
+        float2(1.0f, 0.0f),
+    };
+    float2 c = kCorners[input.vid] * input.pos_size.w;
+    float3 world = input.pos_size.xyz + cam_right.xyz * c.x + cam_up.xyz * c.y;
+    PSIn o;
+    o.sv_pos = mul(float4(world, 1.0f), view_proj);
+    o.uv = kUvs[input.vid];
+    o.color = input.color;
+    o.emissive = input.emissive;
+    return o;
+}
+)HLSL";
+
+inline constexpr const char* kBillboard3DPS = R"HLSL(
+Texture2D g_bb_tex : register(t0);
+SamplerState g_bb_samp : register(s0);
+
+struct PSIn {
+    float4 sv_pos   : SV_POSITION;
+    float2 uv       : TEXCOORD0;
+    float4 color    : COLOR0;
+    float  emissive : TEXCOORD1;
+};
+
+float4 main(PSIn input) : SV_TARGET {
+    float4 tex = g_bb_tex.Sample(g_bb_samp, input.uv);
+    float2 centered = input.uv * 2.0f - 1.0f;
+    float radial = saturate(1.0f - dot(centered, centered));
+    float alpha = tex.a * input.color.a * radial;
+    if (alpha < 0.01f) {
+        discard;
+    }
+    float3 rgb = tex.rgb * input.color.rgb * (1.0f + input.emissive * 2.2f);
+    return float4(max(rgb, 0.0f), alpha);
+}
+)HLSL";
+
+inline constexpr const char* kFullscreenVS = R"HLSL(
+struct PSIn {
+    float4 sv_pos : SV_POSITION;
+    float2 uv     : TEXCOORD0;
+};
+
+PSIn main(uint vid : SV_VertexID) {
+    PSIn o;
+    float2 uv = float2((vid << 1) & 2, vid & 2);
+    o.uv = uv;
+    o.sv_pos = float4(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f, 0.0f, 1.0f);
+    return o;
+}
+)HLSL";
+
+inline constexpr const char* kBloomBrightPS = R"HLSL(
+cbuffer PostCB : register(b0) {
+    float4 params0; // time_sec, exposure, bloom_intensity, vignette
+    float4 params1; // inv_width, inv_height, bloom_threshold, enable_bloom
+};
+
+Texture2D g_scene_tex : register(t0);
+SamplerState g_linear_clamp : register(s0);
+
+struct PSIn {
+    float4 sv_pos : SV_POSITION;
+    float2 uv     : TEXCOORD0;
+};
+
+float4 main(PSIn input) : SV_TARGET {
+    float3 hdr = g_scene_tex.Sample(g_linear_clamp, input.uv).rgb;
+    float luma = dot(hdr, float3(0.2126f, 0.7152f, 0.0722f));
+    float peak = max(max(hdr.r, hdr.g), hdr.b);
+    float bright_metric = max(luma, peak * 0.85f);
+    float threshold = max(params1.z, 0.0f);
+    float knee = max(threshold * 0.25f, 0.05f);
+    float soft = clamp(bright_metric - threshold + knee, 0.0f, 2.0f * knee);
+    soft = (soft * soft) / (4.0f * knee + 0.0001f);
+    float contrib = max(soft, bright_metric - threshold) / max(bright_metric, 0.0001f);
+    float3 out_col = hdr * max(contrib, 0.0f);
+    return float4(out_col, 1.0f);
+}
+)HLSL";
+
+inline constexpr const char* kBloomBlurPS = R"HLSL(
+cbuffer BlurCB : register(b1) {
+    float4 blur_params; // xy = dir, zw = inv_bloom_size
+};
+
+Texture2D g_src_tex : register(t0);
+SamplerState g_linear_clamp : register(s0);
+
+struct PSIn {
+    float4 sv_pos : SV_POSITION;
+    float2 uv     : TEXCOORD0;
+};
+
+float4 main(PSIn input) : SV_TARGET {
+    static const float kWeights[5] = {
+        0.2270270270f,
+        0.1945945946f,
+        0.1216216216f,
+        0.0540540541f,
+        0.0162162162f,
+    };
+
+    float2 step_uv = blur_params.xy * blur_params.zw;
+    float3 sum = g_src_tex.Sample(g_linear_clamp, input.uv).rgb * kWeights[0];
+    [unroll]
+    for (int i = 1; i < 5; ++i) {
+        float2 offs = step_uv * (float)i * 1.5f;
+        sum += g_src_tex.Sample(g_linear_clamp, input.uv + offs).rgb * kWeights[i];
+        sum += g_src_tex.Sample(g_linear_clamp, input.uv - offs).rgb * kWeights[i];
+    }
+    return float4(sum, 1.0f);
+}
+)HLSL";
+
+inline constexpr const char* kPostCompositePS = R"HLSL(
+cbuffer PostCB : register(b0) {
+    float4 params0; // time_sec, exposure, bloom_intensity, vignette
+    float4 params1; // inv_width, inv_height, bloom_threshold, enable_bloom
+};
+
+Texture2D g_scene_tex : register(t0);
+Texture2D g_bloom_tex : register(t1);
+SamplerState g_linear_clamp : register(s0);
+
+struct PSIn {
+    float4 sv_pos : SV_POSITION;
+    float2 uv     : TEXCOORD0;
+};
+
+float3 tonemap_aces(float3 x) {
+    const float a = 2.51f;
+    const float b = 0.03f;
+    const float c = 2.43f;
+    const float d = 0.59f;
+    const float e = 0.14f;
+    return saturate((x * (a * x + b)) / (x * (c * x + d) + e));
+}
+
+float3 sample_scene_fxaa(float2 uv, float2 inv_res) {
+    float3 rgb_m  = g_scene_tex.Sample(g_linear_clamp, uv).rgb;
+    float3 rgb_nw = g_scene_tex.Sample(g_linear_clamp, uv + float2(-inv_res.x, -inv_res.y)).rgb;
+    float3 rgb_ne = g_scene_tex.Sample(g_linear_clamp, uv + float2( inv_res.x, -inv_res.y)).rgb;
+    float3 rgb_sw = g_scene_tex.Sample(g_linear_clamp, uv + float2(-inv_res.x,  inv_res.y)).rgb;
+    float3 rgb_se = g_scene_tex.Sample(g_linear_clamp, uv + float2( inv_res.x,  inv_res.y)).rgb;
+
+    const float3 luma_w = float3(0.299f, 0.587f, 0.114f);
+    float luma_m  = dot(rgb_m,  luma_w);
+    float luma_nw = dot(rgb_nw, luma_w);
+    float luma_ne = dot(rgb_ne, luma_w);
+    float luma_sw = dot(rgb_sw, luma_w);
+    float luma_se = dot(rgb_se, luma_w);
+
+    float luma_min = min(luma_m, min(min(luma_nw, luma_ne), min(luma_sw, luma_se)));
+    float luma_max = max(luma_m, max(max(luma_nw, luma_ne), max(luma_sw, luma_se)));
+    if ((luma_max - luma_min) < max(0.0312f, luma_max * 0.125f)) {
+        return rgb_m;
+    }
+
+    float2 dir;
+    dir.x = -((luma_nw + luma_ne) - (luma_sw + luma_se));
+    dir.y =  ((luma_nw + luma_sw) - (luma_ne + luma_se));
+    float dir_reduce = max((luma_nw + luma_ne + luma_sw + luma_se) * 0.03125f, 1.0f / 128.0f);
+    float rcp_dir_min = 1.0f / (min(abs(dir.x), abs(dir.y)) + dir_reduce);
+    dir = clamp(dir * rcp_dir_min, float2(-4.0f, -4.0f), float2(4.0f, 4.0f)) * inv_res;
+
+    float3 rgb_a = 0.5f * (
+        g_scene_tex.Sample(g_linear_clamp, uv + dir * (1.0f / 3.0f - 0.5f)).rgb +
+        g_scene_tex.Sample(g_linear_clamp, uv + dir * (2.0f / 3.0f - 0.5f)).rgb);
+    float3 rgb_b = rgb_a * 0.5f + 0.25f * (
+        g_scene_tex.Sample(g_linear_clamp, uv + dir * -0.5f).rgb +
+        g_scene_tex.Sample(g_linear_clamp, uv + dir *  0.5f).rgb);
+
+    float luma_b = dot(rgb_b, luma_w);
+    return (luma_b < luma_min || luma_b > luma_max) ? rgb_a : rgb_b;
+}
+
+float4 main(PSIn input) : SV_TARGET {
+    float3 hdr = sample_scene_fxaa(input.uv, params1.xy);
+    float3 bloom = g_bloom_tex.Sample(g_linear_clamp, input.uv).rgb;
+    float3 color = hdr + bloom * (params0.z * params1.w);
+    color *= max(params0.y, 0.001f);
+
+    float2 centered = input.uv - float2(0.5f, 0.5f);
+    float vig = 1.0f - saturate(dot(centered, centered) * params0.w * 1.8f);
+    color *= vig;
+
+    color = tonemap_aces(max(color, 0.0f));
+    color = pow(max(color, 0.0f), float3(1.0f / 2.2f, 1.0f / 2.2f, 1.0f / 2.2f));
+    return float4(saturate(color), 1.0f);
+}
+)HLSL";
+
+inline constexpr const char* kHudTextVS = R"HLSL(
+cbuffer HudCB : register(b0) {
+    float4 screen_info; // xy = inv_width, inv_height
+};
+
+struct VSIn {
+    float2 pos   : POSITION;
+    float2 uv    : TEXCOORD0;
+    float4 color : COLOR0;
+};
+
+struct PSIn {
+    float4 sv_pos : SV_POSITION;
+    float2 uv     : TEXCOORD0;
+    float4 color  : COLOR0;
+};
+
+PSIn main(VSIn input) {
+    float2 ndc;
+    ndc.x = input.pos.x * screen_info.x * 2.0f - 1.0f;
+    ndc.y = 1.0f - input.pos.y * screen_info.y * 2.0f;
+    PSIn o;
+    o.sv_pos = float4(ndc.x, ndc.y, 0.0f, 1.0f);
+    o.uv = input.uv;
+    o.color = input.color;
+    return o;
+}
+)HLSL";
+
+inline constexpr const char* kHudTextPS = R"HLSL(
+Texture2D g_font_tex : register(t0);
+SamplerState g_point_clamp : register(s0);
+
+struct PSIn {
+    float4 sv_pos : SV_POSITION;
+    float2 uv     : TEXCOORD0;
+    float4 color  : COLOR0;
+};
+
+float4 main(PSIn input) : SV_TARGET {
+    float4 s = g_font_tex.Sample(g_point_clamp, input.uv);
+    return float4(input.color.rgb * s.rgb, input.color.a * s.a);
+}
+)HLSL";
+
+}  // namespace geai::gpu::shaders

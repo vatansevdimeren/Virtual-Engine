@@ -2,6 +2,23 @@
 
 All notable changes to **GameEngineForAI** are documented in this file.
 
+## [3.1.0] - 2026-12-26
+
+### Changed — Single-Responsibility Principle (SRP) Modular Architecture
+- **Refactored `engine/src/render/` (`geai_gpu`)**: Decomposed monolithic `dx11_renderer.cpp` (4,724 lines) into dedicated single-responsibility translation units with zero behavior change:
+  - `shaders_hlsl.hpp` — All 18 built-in HLSL shaders (`geai::gpu::shaders`).
+  - `font_atlas.hpp` / `font_atlas.cpp` — HD TrueType `Consolas` GDI font atlas & WIC PNG image decoder (`geai::gpu::detail`).
+  - `mesh_builders.cpp` — `Mat4` math + procedural cube/plane/sphere/cylinder + `.obj` mesh loader.
+  - `keyframe_strip.cpp` — Cross-platform PNG contact sheet encoder (`KeyframeStrip`).
+  - `dx11_renderer.cpp` — Pure DirectX 11 device, target, and render pass orchestration.
+- **Refactored `engine/src/agent/` (`geai_agent`)**: Decomposed monolithic `main_agent.cpp` (5,224 lines -> ~90-line pure CLI router) into focused SRP modules:
+  - `agent_common.hpp` / `agent_common.cpp` — JSON escaping, file I/O, argument parsing, style resolution, and CLI usage.
+  - `host_bridge.hpp` / `host_bridge.cpp` — ABI v4/v4.1/v4.2 C callbacks, `FrameCaptureBuffer`, and DX11 frame bridge.
+  - `context_window.hpp` / `context_window.cpp` — Live interactive Engine Context Window overlay.
+  - `cmd_runtime.cpp` — `module-run`, `render-3d-demo`, `inspect-dll`, `benchmark`, `context-dump`.
+  - `cmd_assets.cpp` — `capabilities`, `style-init`, `asset-gen`, `asset-cook`, `asset-verify`, `new-game`, `scaffold`, `package`.
+  - `cmd_qa.cpp` — `verify-conflicts`, `check-shader`, `diff-png`, `audit-visual`, `qa-gate`, `scene-validate`, `scene-patch`, `input-validate`, `level-validate`, `test-scenario`.
+
 ## [3.0.0] - 2026-12-26
 
 ### Added

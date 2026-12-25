@@ -1,0 +1,842 @@
+#include "agent/agent_common.hpp"
+#include "agent/host_bridge.hpp"
+
+#include "geai/anti_slop.hpp"
+#include "geai/conflict_checker.hpp"
+#include "geai/gpu_renderer.hpp"
+#include "geai/image.hpp"
+#include "geai/input_map.hpp"
+#include "geai/level_kit.hpp"
+#include "geai/module_host.hpp"
+#include "geai/picture.hpp"
+#include "geai/scene.hpp"
+#include "geai/sequencer_qa.hpp"
+#include "geai/style.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace geai::agent {
+
+namespace {
+
+std::string mermaid_safe_id(std::string_view name) {
+    std::string id = "sys_";
+    id.reserve(name.size() + 4);
+    for (unsigned char ch : name) {
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+            (ch >= '0' && ch <= '9') || ch == '_') {
+            id.push_back(static_cast<char>(ch));
+        } else {
+            id.push_back('_');
+        }
+    }
+    return id;
+}
+
+std::string mermaid_escape_label(std::string_view input) {
+    std::string out;
+    out.reserve(input.size() + 4);
+    for (unsigned char ch : input) {
+        if (ch == '"') {
+            out += "&quot;";
+        } else if (ch == '\r' || ch == '\n') {
+            out.push_back(' ');
+        } else if (ch >= 0x20u) {
+            out.push_back(static_cast<char>(ch));
+        }
+    }
+    return out;
+}
+
+void print_mermaid_dag(const std::vector<geai::conflict::AgentSystemSpec>& specs,
+                       const geai::conflict::ConflictReport& report) {
+    std::cout << "flowchart LR\n";
+    for (const auto& s : specs) {
+        const std::string id = mermaid_safe_id(s.name);
+        std::cout << "  " << id << "[\"" << mermaid_escape_label(s.name) << " ("
+                  << geai::conflict::phase_name(s.phase) << ")\"]\n";
+    }
+    for (const auto& s : specs) {
+        const std::string dst = mermaid_safe_id(s.name);
+        for (const auto& dep : s.after) {
+            std::cout << "  " << mermaid_safe_id(dep) << " --> " << dst << '\n';
+        }
+    }
+    for (const auto& ev : report.event_edges) {
+        std::cout << "  " << mermaid_safe_id(ev.publisher)
+                  << " -. \"" << mermaid_escape_label(ev.event_name) << "\" .-> "
+                  << mermaid_safe_id(ev.subscriber) << '\n';
+    }
+}
+
+
+}  // namespace
+
+int cmd_verify_conflicts(int argc, char** argv) {
+    if (argc < 3) {
+        print_json_error("Missing required argument: <manifest_dir>");
+        return 1;
+    }
+
+    const std::string dir = argv[2];
+    bool check_files = false;
+    bool mermaid = false;
+    std::string repo_root = ".";
+
+    for (int i = 3; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--check-files") {
+            check_files = true;
+        } else if (arg == "--mermaid") {
+            mermaid = true;
+        } else if (arg == "--repo-root" && i + 1 < argc) {
+            repo_root = argv[++i];
+        } else {
+            print_json_error("Unknown or incomplete argument: " + std::string(arg));
+            return 1;
+        }
+    }
+
+    std::vector<geai::conflict::AgentSystemSpec> specs;
+    std::string err;
+    if (!geai::conflict::load_manifest_directory(dir, specs, err)) {
+        print_json_error(err);
+        return 1;
+    }
+
+    geai::conflict::ConflictReport report = geai::conflict::analyze_systems(specs);
+    if (check_files) {
+        geai::conflict::verify_owned_files_exist(specs, repo_root, report);
+    }
+
+    if (mermaid) {
+        print_mermaid_dag(specs, report);
+    } else {
+        std::cout << report.to_json() << '\n';
+    }
+    return report.ok ? 0 : 1;
+}
+
+// Command 4: check-shader
+// ============================================================================
+
+int cmd_check_shader(int argc, char** argv) {
+    if (argc < 3) {
+        print_json_error("Missing required argument: <hlsl_file>");
+        return 1;
+    }
+
+    const std::string hlsl_path = argv[2];
+    std::string entry = "main";
+    std::string profile = "ps_5_0";
+
+    for (int i = 3; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--entry" && i + 1 < argc) {
+            entry = argv[++i];
+        } else if (arg == "--profile" && i + 1 < argc) {
+            profile = argv[++i];
+        } else {
+            print_json_error("Unknown or incomplete argument: " + std::string(arg));
+            return 1;
+        }
+    }
+
+    std::string source;
+    std::string err;
+    if (!read_text_file(hlsl_path, source, err)) {
+        print_json_error(err);
+        return 1;
+    }
+
+    if (!geai::gpu::Dx11Renderer::validate_hlsl_source(source, entry, profile, err)) {
+        std::cout << "{\"ok\":false"
+                  << ",\"file\":\"" << json_escape(hlsl_path) << "\""
+                  << ",\"entry\":\"" << json_escape(entry) << "\""
+                  << ",\"profile\":\"" << json_escape(profile) << "\""
+                  << ",\"error\":\"" << json_escape(err) << "\""
+                  << "}\n";
+        return 1;
+    }
+
+    std::cout << "{\"ok\":true"
+              << ",\"file\":\"" << json_escape(hlsl_path) << "\""
+              << ",\"entry\":\"" << json_escape(entry) << "\""
+              << ",\"profile\":\"" << json_escape(profile) << "\""
+              << "}\n";
+    return 0;
+}
+
+// ============================================================================
+// Command 5: diff-png (Vision-QA Visual Regression Diff)
+// ============================================================================
+
+int cmd_diff_png(int argc, char** argv) {
+    if (argc < 4) {
+        print_json_error("Usage: diff-png <a.png> <b.png> [--out diff.png] [--threshold T]");
+        return 1;
+    }
+
+    const std::string path_a = argv[2];
+    const std::string path_b = argv[3];
+    if (path_a.rfind("--", 0u) == 0u || path_b.rfind("--", 0u) == 0u) {
+        print_json_error("Usage: diff-png <a.png> <b.png> [--out diff.png] [--threshold T]");
+        return 1;
+    }
+    std::string out_diff_path;
+    double threshold = 0.0;
+
+    for (int i = 4; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--out" && i + 1 < argc) {
+            out_diff_path = argv[++i];
+        } else if (arg == "--threshold" && i + 1 < argc) {
+            if (!parse_double_arg(argv[++i], threshold) || threshold < 0.0) {
+                print_json_error("Invalid --threshold value (must be >= 0.0)");
+                return 1;
+            }
+        } else {
+            print_json_error("Unknown or incomplete argument: " + std::string(arg));
+            return 1;
+        }
+    }
+
+    geai::platform::Picture pic_a{};
+    geai::platform::Picture pic_b{};
+    if (!geai::platform::load_picture(path_a, pic_a)) {
+        print_json_error("Failed to load PNG: " + path_a);
+        return 1;
+    }
+    if (!geai::platform::load_picture(path_b, pic_b)) {
+        print_json_error("Failed to load PNG: " + path_b);
+        return 1;
+    }
+    if (pic_a.width == 0u || pic_a.height == 0u ||
+        pic_a.width != pic_b.width || pic_a.height != pic_b.height) {
+        print_json_error("Image dimensions mismatch: " +
+                         std::to_string(pic_a.width) + "x" + std::to_string(pic_a.height) +
+                         " vs " +
+                         std::to_string(pic_b.width) + "x" + std::to_string(pic_b.height));
+        return 1;
+    }
+
+    const u32 w = pic_a.width;
+    const u32 h = pic_a.height;
+    const u64 pixel_count_u64 = static_cast<u64>(w) * static_cast<u64>(h);
+    if (pixel_count_u64 == 0u || pixel_count_u64 > (static_cast<u64>(SIZE_MAX) / 4u)) {
+        print_json_error("Image dimensions overflow pixel buffer size");
+        return 1;
+    }
+    const usize pixel_count = static_cast<usize>(pixel_count_u64);
+    if (pic_a.rgba.size() < pixel_count * 4u || pic_b.rgba.size() < pixel_count * 4u) {
+        print_json_error("Image pixel buffer is truncated");
+        return 1;
+    }
+    std::vector<u8> diff_rgb;
+    if (!out_diff_path.empty()) {
+        diff_rgb.resize(pixel_count * 3u);
+    }
+
+    u64 diff_pixels = 0u;
+    u32 max_channel_diff = 0u;
+    double sum_abs = 0.0;
+    double sum_sq = 0.0;
+
+    for (usize i = 0u; i < pixel_count; ++i) {
+        const usize src = i * 4u;
+        const int dr = std::abs(static_cast<int>(pic_a.rgba[src + 0u]) - static_cast<int>(pic_b.rgba[src + 0u]));
+        const int dg = std::abs(static_cast<int>(pic_a.rgba[src + 1u]) - static_cast<int>(pic_b.rgba[src + 1u]));
+        const int db = std::abs(static_cast<int>(pic_a.rgba[src + 2u]) - static_cast<int>(pic_b.rgba[src + 2u]));
+        const u32 local_max = static_cast<u32>(std::max({dr, dg, db}));
+        if (local_max > 0u) {
+            ++diff_pixels;
+            if (local_max > max_channel_diff) {
+                max_channel_diff = local_max;
+            }
+        }
+        sum_abs += static_cast<double>(dr + dg + db);
+        sum_sq += static_cast<double>(dr * dr + dg * dg + db * db);
+
+        if (!out_diff_path.empty()) {
+            const usize dst = i * 3u;
+            if (local_max > 0u) {
+                const u32 intensity = std::min<u32>(255u, 110u + local_max);
+                diff_rgb[dst + 0u] = static_cast<u8>(intensity);
+                diff_rgb[dst + 1u] = 24u;
+                diff_rgb[dst + 2u] = 24u;
+            } else {
+                diff_rgb[dst + 0u] = static_cast<u8>(pic_a.rgba[src + 0u] / 4u);
+                diff_rgb[dst + 1u] = static_cast<u8>(std::min<u32>(255u, static_cast<u32>(pic_a.rgba[src + 1u]) / 4u + 44u));
+                diff_rgb[dst + 2u] = static_cast<u8>(pic_a.rgba[src + 2u] / 4u);
+            }
+        }
+    }
+
+    const double total_channels = static_cast<double>(pixel_count) * 3.0;
+    const double mae = sum_abs / total_channels;
+    const double mse = sum_sq / total_channels;
+    const double psnr_db = (mse <= 0.0) ? 99.99 : (10.0 * std::log10((255.0 * 255.0) / mse));
+
+    if (!out_diff_path.empty()) {
+        if (!geai::observer::write_png(out_diff_path.c_str(), diff_rgb.data(), w, h)) {
+            print_json_error("Failed to write diff PNG: " + out_diff_path);
+            return 1;
+        }
+    }
+
+    const bool ok = (mae <= threshold);
+    char mae_buf[32];
+    std::snprintf(mae_buf, sizeof(mae_buf), "%.4f", mae);
+
+    std::cout << "{\"ok\":" << (ok ? "true" : "false")
+              << ",\"width\":" << w
+              << ",\"height\":" << h
+              << ",\"diff_pixels\":" << diff_pixels
+              << ",\"max_channel_diff\":" << max_channel_diff
+              << ",\"mae\":" << mae_buf
+              << ",\"psnr_db\":" << format_double(psnr_db)
+              << ",\"threshold\":" << format_double(threshold);
+    if (!out_diff_path.empty()) {
+        std::cout << ",\"out\":\"" << json_escape(out_diff_path) << "\"";
+    }
+    std::cout << "}\n";
+    return ok ? 0 : 1;
+}
+
+
+// Command 13: audit-visual (Deterministic Anti-Slop Visual QA Auditor)
+// ============================================================================
+
+int cmd_audit_visual(int argc, char** argv) {
+    std::string image_path;
+    std::string style_spec;
+    u32 frames = 1u;
+
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--frames" && i + 1 < argc) {
+            if (!parse_u32_arg(argv[++i], frames) || frames == 0u || frames > kMaxFrames) {
+                print_json_error("Invalid --frames value (must be 1..256)");
+                return 1;
+            }
+        } else if (arg == "--style" && i + 1 < argc) {
+            style_spec = argv[++i];
+        } else if (arg.size() >= 2u && arg[0] == '-' && arg[1] == '-') {
+            print_json_error("Unknown or incomplete argument: " + std::string(arg));
+            return 1;
+        } else if (image_path.empty()) {
+            image_path = std::string(arg);
+        } else {
+            print_json_error("Unexpected positional argument: " + std::string(arg));
+            return 1;
+        }
+    }
+
+    if (image_path.empty()) {
+        print_json_error("Missing required argument: <image.png>");
+        return 1;
+    }
+
+    geai::style::StyleProfile profile{};
+    std::string style_err;
+    if (!load_style_arg(style_spec, profile, style_err)) {
+        print_json_error(style_err);
+        return 1;
+    }
+
+    geai::platform::Picture pic{};
+    if (!geai::platform::load_picture(image_path, pic)) {
+        print_json_error("Failed to load image: " + image_path);
+        return 1;
+    }
+
+    const geai::qa::VisualAuditReport rep =
+        geai::qa::audit_rgba8_strip(pic.rgba.data(), pic.width, pic.height, frames, profile.qa);
+
+    std::cout << "{\"ok\":" << (rep.pass ? "true" : "false")
+              << ",\"command\":\"audit-visual\""
+              << ",\"image\":\"" << json_escape(normalize_slashes(image_path)) << "\""
+              << ",\"preset\":\"" << json_escape(profile.preset) << "\""
+              << ",\"width\":" << rep.width
+              << ",\"height\":" << rep.height
+              << ",\"frames\":" << rep.frames
+              << ",\"unique_color_buckets\":" << rep.unique_color_buckets
+              << ",\"dominant_color_ratio\":" << format_double(rep.dominant_color_ratio)
+              << ",\"luminance_mean\":" << format_double(rep.luminance_mean)
+              << ",\"luminance_stddev\":" << format_double(rep.luminance_stddev)
+              << ",\"edge_density\":" << format_double(rep.edge_density)
+              << ",\"inter_frame_motion_pct\":" << format_double(rep.inter_frame_motion_pct)
+              << ",\"quality_score\":" << rep.quality_score
+              << ",\"pass\":" << (rep.pass ? "true" : "false")
+              << ",\"slop_flags\":[";
+    for (usize i = 0u; i < rep.slop_flags.size(); ++i) {
+        if (i > 0u) std::cout << ',';
+        std::cout << '"' << json_escape(rep.slop_flags[i]) << '"';
+    }
+    std::cout << "]}\n";
+    return rep.pass ? 0 : 1;
+}
+
+
+// Command 22: qa-gate (Unified Anti-Slop Master Gatekeeper)
+// ============================================================================
+
+int cmd_qa_gate(int argc, char** argv) {
+    std::string dll_path;
+    std::string manifests_dir;
+    std::string scenario_path;
+    std::string style_spec = "tactical_clean";
+    std::string out_path = "qa_gate_strip.png";
+    std::string repo_root = ".";
+
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--manifests" && i + 1 < argc) {
+            manifests_dir = argv[++i];
+        } else if (arg == "--scenario" && i + 1 < argc) {
+            scenario_path = argv[++i];
+        } else if (arg == "--style" && i + 1 < argc) {
+            style_spec = argv[++i];
+        } else if (arg == "--out" && i + 1 < argc) {
+            out_path = argv[++i];
+        } else if (arg == "--repo-root" && i + 1 < argc) {
+            repo_root = argv[++i];
+        } else if (dll_path.empty()) {
+            dll_path = std::string(arg);
+        } else {
+            print_json_error("Unknown argument: " + std::string(arg));
+            return 1;
+        }
+    }
+
+    if (dll_path.empty() || manifests_dir.empty() || scenario_path.empty()) {
+        print_json_error("Usage: geai_agent qa-gate <dll_path> --manifests <dir> --scenario <file.json> [--style <preset|file>] [--repo-root <dir>] [--out strip.png]");
+        return 1;
+    }
+
+    std::vector<std::string> gate_failures;
+
+    // Gate 1: Static multi-agent conflict check
+    std::vector<geai::conflict::AgentSystemSpec> manifests;
+    std::string merr;
+    bool conflicts_ok = false;
+    if (geai::conflict::load_manifest_directory(manifests_dir, manifests, merr)) {
+        auto crep = geai::conflict::analyze_systems(manifests);
+        geai::conflict::verify_owned_files_exist(manifests, repo_root, crep);
+        conflicts_ok = crep.ok;
+        if (!crep.ok) gate_failures.emplace_back("Conflict gate failed");
+    } else {
+        gate_failures.push_back("Manifest load failed: " + merr);
+    }
+
+    // Gate 2: Scenario + Determinism + Headless DX11 4-frame render
+    geai::style::StyleProfile style_prof{};
+    std::string serr;
+    if (!load_style_arg(style_spec, style_prof, serr)) {
+        print_json_error(serr);
+        return 1;
+    }
+    std::string scen_text;
+    if (!read_text_file(scenario_path, scen_text, serr)) {
+        print_json_error(serr);
+        return 1;
+    }
+    geai::sequencer::ScenarioSpec spec{};
+    if (!geai::sequencer::parse_scenario_json(scen_text, spec, serr)) {
+        print_json_error(serr);
+        return 1;
+    }
+
+    geai::module::MultiModuleOrchestrator orch;
+    if (!orch.load_module(dll_path, kModulePersistentBytes, serr) || !orch.finalize_schedule(serr)) {
+        orch.unload_all(nullptr);
+        print_json_error(serr);
+        return 1;
+    }
+
+    FrameCaptureBuffer capture;
+    capture.art_style = geai::style::to_c_art_style(style_prof);
+    capture.has_art_style = true;
+    capture.ambient_intensity = style_prof.ambient;
+    GeaiHostContext ctx{};
+    init_host_context(ctx, capture);
+    if (orch.init_all(ctx) != 0) {
+        orch.unload_all(&ctx);
+        print_json_error("qa-gate init_all failed");
+        return 1;
+    }
+
+    geai::gpu::Dx11Renderer renderer;
+    geai::gpu::GpuConfig gcfg{};
+    gcfg.width = 640u;
+    gcfg.height = 360u;
+    gcfg.headless = true;
+    if (!renderer.init(gcfg, serr)) {
+        orch.unload_all(&ctx);
+        print_json_error(serr);
+        return 1;
+    }
+
+    geai::gpu::KeyframeStrip strip;
+    strip.init(640u, 360u, 4u);
+    BuiltinMeshCache mesh_cache;
+    std::vector<u8> rgb_tmp;
+
+    std::vector<GeaiInputRecord> inputs(spec.ticks);
+    for (u32 t = 0u; t < spec.ticks; ++t) {
+        inputs[t].tick = t;
+        for (const auto& step : spec.steps) {
+            if (t >= step.start_tick && t <= step.end_tick) {
+                inputs[t].buttons |= step.buttons;
+                inputs[t].mouse_buttons |= step.mouse_buttons;
+                inputs[t].mouse_world_x = step.mouse_world_x;
+                inputs[t].mouse_world_y = step.mouse_world_y;
+            }
+        }
+    }
+
+    const u64 init_hash = orch.combined_state_hash(ctx);
+    u32 max_quads = 0u, max_meshes = 0u, max_lights = 0u;
+    const u32 stride = std::max(1u, spec.ticks / 4u);
+    for (u32 t = 0u; t < spec.ticks; ++t) {
+        ctx.prev_buttons = ctx.buttons;
+        ctx.buttons = inputs[t].buttons;
+        ctx.mouse_buttons = inputs[t].mouse_buttons;
+        ctx.mouse_world_x = inputs[t].mouse_world_x;
+        ctx.mouse_world_y = inputs[t].mouse_world_y;
+        ctx.tick = t;
+        ctx.dt = 1.0f / 60.0f;
+        capture.clear_frame();
+        if (orch.tick_all(ctx) != 0) {
+            renderer.shutdown();
+            orch.unload_all(&ctx);
+            print_json_error("qa-gate tick_all failed");
+            return 1;
+        }
+        max_quads = std::max<u32>(max_quads, static_cast<u32>(capture.quads.size()));
+        max_meshes = std::max<u32>(max_meshes, static_cast<u32>(capture.meshes_3d.size()));
+        max_lights = std::max<u32>(max_lights, static_cast<u32>(capture.lights.size() + capture.lights_3d.size()));
+        if (strip.frame_count() < 4u && (t == 0u || ((t + 1u) % stride == 0u))) {
+            render_captured_frame(renderer, capture, mesh_cache, false, static_cast<f32>(t) / 60.0f);
+            if (renderer.readback_rgb24(rgb_tmp)) {
+                strip.push_frame(rgb_tmp.data());
+            }
+        }
+    }
+
+    const u64 final_hash = orch.combined_state_hash(ctx);
+    strip.save_png(out_path);
+    renderer.shutdown();
+    orch.unload_all(&ctx);
+
+    if (max_quads < spec.assertions.min_quads) gate_failures.emplace_back("min_quads failed");
+    if (max_meshes < spec.assertions.min_meshes_3d) gate_failures.emplace_back("min_meshes_3d failed");
+    if (max_lights < spec.assertions.min_lights) gate_failures.emplace_back("min_lights failed");
+    if (capture.anomalies > spec.assertions.max_anomalies) gate_failures.emplace_back("anomalies exceeded");
+    if (spec.assertions.require_state_change && final_hash == init_hash) gate_failures.emplace_back("state unchanged");
+
+    std::string det_err;
+    const bool deterministic = run_determinism_check({dll_path}, spec.ticks, inputs, &capture.art_style, final_hash, det_err);
+    if (!deterministic) gate_failures.push_back("determinism failed: " + det_err);
+
+    // Gate 3: Anti-slop visual audit on captured 4-frame strip
+    geai::platform::Picture strip_pic{};
+    u32 visual_score = 0u;
+    bool visual_pass = false;
+    if (geai::platform::load_picture(out_path, strip_pic)) {
+        const auto vrep = geai::qa::audit_rgba8_strip(strip_pic.rgba.data(), strip_pic.width, strip_pic.height, strip.frame_count(), style_prof.qa);
+        visual_score = vrep.quality_score;
+        visual_pass = vrep.pass;
+        if (!vrep.pass) gate_failures.emplace_back("visual anti-slop audit failed");
+    } else {
+        gate_failures.emplace_back("failed to reload qa_gate strip PNG");
+    }
+
+    const bool pass = gate_failures.empty();
+    std::cout << "{\"ok\":" << (pass ? "true" : "false")
+              << ",\"command\":\"qa-gate\""
+              << ",\"pass\":" << (pass ? "true" : "false")
+              << ",\"conflicts_ok\":" << (conflicts_ok ? "true" : "false")
+              << ",\"deterministic\":" << (deterministic ? "true" : "false")
+              << ",\"visual_pass\":" << (visual_pass ? "true" : "false")
+              << ",\"visual_score\":" << visual_score
+              << ",\"state_hash\":\"" << format_hex_u64(final_hash) << "\""
+              << ",\"out\":\"" << json_escape(normalize_slashes(out_path)) << "\""
+              << ",\"failures\":[";
+    for (usize i = 0u; i < gate_failures.size(); ++i) {
+        if (i > 0u) std::cout << ',';
+        std::cout << '"' << json_escape(gate_failures[i]) << '"';
+    }
+    std::cout << "]}\n";
+    return pass ? 0 : 1;
+}
+
+// ============================================================================
+// Command 15: scene-validate / Command 16: scene-patch (Agent Scene Graph)
+// ============================================================================
+
+int cmd_scene_validate(int argc, char** argv) {
+    if (argc < 3) {
+        print_json_error("Usage: geai_agent scene-validate <scene.json>");
+        return 1;
+    }
+    std::string text;
+    std::string io_err;
+    if (!read_text_file(argv[2], text, io_err)) {
+        print_json_error(io_err);
+        return 1;
+    }
+    geai::scene::SceneDoc doc{};
+    geai::scene::SceneValidationReport rep{};
+    const bool ok = geai::scene::parse_scene_json(text, doc, rep);
+    std::cout << "{\"ok\":" << (ok ? "true" : "false")
+              << ",\"command\":\"scene-validate\""
+              << ",\"name\":\"" << json_escape(doc.name) << "\""
+              << ",\"entities\":" << rep.entity_count
+              << ",\"prefabs\":" << rep.prefab_count
+              << ",\"errors\":[";
+    for (usize i = 0u; i < rep.errors.size(); ++i) {
+        if (i > 0u) std::cout << ',';
+        std::cout << '"' << json_escape(rep.errors[i]) << '"';
+    }
+    std::cout << "]}\n";
+    return ok ? 0 : 1;
+}
+
+int cmd_scene_patch(int argc, char** argv) {
+    if (argc < 4) {
+        print_json_error("Usage: geai_agent scene-patch <scene.json> <patch.json> [--out <out.json>]");
+        return 1;
+    }
+    const std::string scene_path = argv[2];
+    const std::string patch_path = argv[3];
+    std::string out_path = scene_path;
+    for (int i = 4; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--out" && i + 1 < argc) {
+            out_path = argv[++i];
+        } else {
+            print_json_error("Unknown argument: " + std::string(arg));
+            return 1;
+        }
+    }
+
+    std::string scene_text, patch_text, io_err;
+    if (!read_text_file(scene_path, scene_text, io_err) ||
+        !read_text_file(patch_path, patch_text, io_err)) {
+        print_json_error(io_err);
+        return 1;
+    }
+
+    std::string patched_json;
+    geai::scene::SceneValidationReport rep{};
+    if (!geai::scene::apply_scene_patch_json(scene_text, patch_text, patched_json, rep)) {
+        std::cout << "{\"ok\":false,\"command\":\"scene-patch\",\"errors\":[";
+        for (usize i = 0u; i < rep.errors.size(); ++i) {
+            if (i > 0u) std::cout << ',';
+            std::cout << '"' << json_escape(rep.errors[i]) << '"';
+        }
+        std::cout << "]}\n";
+        return 1;
+    }
+
+    std::ofstream f(out_path, std::ios::binary | std::ios::trunc);
+    if (!f || !(f << patched_json)) {
+        print_json_error("Failed to write patched scene: " + out_path);
+        return 1;
+    }
+
+    std::cout << "{\"ok\":true,\"command\":\"scene-patch\",\"out\":\""
+              << json_escape(normalize_slashes(out_path))
+              << "\",\"entities\":" << rep.entity_count
+              << ",\"prefabs\":" << rep.prefab_count << "}\n";
+    return 0;
+}
+
+
+// Command 18: input-validate (Declarative Input Action Map Gate)
+// ============================================================================
+
+int cmd_input_validate(int argc, char** argv) {
+    if (argc < 3) {
+        print_json_error("Usage: geai_agent input-validate <input_map.json>");
+        return 1;
+    }
+    std::string text, io_err;
+    if (!read_text_file(argv[2], text, io_err)) {
+        print_json_error(io_err);
+        return 1;
+    }
+    geai::input::InputMap map{};
+    std::string err;
+    if (!geai::input::parse_input_map_json(text, map, err)) {
+        print_json_error(err);
+        return 1;
+    }
+    std::cout << "{\"ok\":true,\"command\":\"input-validate\",\"name\":\""
+              << json_escape(map.name) << "\",\"actions\":" << map.bindings.size() << "}\n";
+    return 0;
+}
+
+// ============================================================================
+// Command 19: level-validate (Auto-Tiler & Shortest-Path Reachability Gate)
+// ============================================================================
+
+int cmd_level_validate(int argc, char** argv) {
+    if (argc < 3) {
+        print_json_error("Usage: geai_agent level-validate <level.json>");
+        return 1;
+    }
+    std::string text, io_err;
+    if (!read_text_file(argv[2], text, io_err)) {
+        print_json_error(io_err);
+        return 1;
+    }
+    geai::level::LevelMap lvl{};
+    geai::level::LevelValidationReport rep{};
+    const bool ok = geai::level::parse_and_validate_level_json(text, lvl, rep);
+    std::cout << "{\"ok\":" << (ok ? "true" : "false")
+              << ",\"command\":\"level-validate\""
+              << ",\"name\":\"" << json_escape(lvl.name) << "\""
+              << ",\"width\":" << rep.width
+              << ",\"height\":" << rep.height
+              << ",\"spawns\":" << rep.spawn_count
+              << ",\"goals\":" << rep.goal_count
+              << ",\"goal_reachable\":" << (rep.goal_reachable ? "true" : "false")
+              << ",\"shortest_path_steps\":" << rep.shortest_path_steps
+              << ",\"errors\":[";
+    for (usize i = 0u; i < rep.errors.size(); ++i) {
+        if (i > 0u) std::cout << ',';
+        std::cout << '"' << json_escape(rep.errors[i]) << '"';
+    }
+    std::cout << "]}\n";
+    return ok ? 0 : 1;
+}
+
+// ============================================================================
+// Command 20: test-scenario (Declarative Scripted Playtest & Assertion Runner)
+// ============================================================================
+
+int cmd_test_scenario(int argc, char** argv) {
+    if (argc < 4) {
+        print_json_error("Usage: geai_agent test-scenario <dll_path> <scenario.json>");
+        return 1;
+    }
+    const std::string dll_path = argv[2];
+    const std::string scen_path = argv[3];
+
+    std::string scen_text, io_err;
+    if (!read_text_file(scen_path, scen_text, io_err)) {
+        print_json_error(io_err);
+        return 1;
+    }
+    geai::sequencer::ScenarioSpec spec{};
+    std::string serr;
+    if (!geai::sequencer::parse_scenario_json(scen_text, spec, serr)) {
+        print_json_error(serr);
+        return 1;
+    }
+
+    geai::module::MultiModuleOrchestrator orch;
+    std::string err;
+    if (!orch.load_module(dll_path, kModulePersistentBytes, err) || !orch.finalize_schedule(err)) {
+        orch.unload_all(nullptr);
+        print_json_error(err);
+        return 1;
+    }
+
+    FrameCaptureBuffer capture;
+    GeaiHostContext ctx{};
+    init_host_context(ctx, capture);
+    if (orch.init_all(ctx) != 0) {
+        orch.unload_all(&ctx);
+        print_json_error("Scenario init_all failed");
+        return 1;
+    }
+
+    const u64 initial_hash = orch.combined_state_hash(ctx);
+    std::vector<GeaiInputRecord> inputs(spec.ticks);
+    for (u32 t = 0u; t < spec.ticks; ++t) {
+        inputs[t].tick = t;
+        for (const auto& step : spec.steps) {
+            if (t >= step.start_tick && t <= step.end_tick) {
+                inputs[t].buttons |= step.buttons;
+                inputs[t].mouse_buttons |= step.mouse_buttons;
+                inputs[t].mouse_world_x = step.mouse_world_x;
+                inputs[t].mouse_world_y = step.mouse_world_y;
+            }
+        }
+    }
+
+    u32 max_quads = 0u, max_meshes = 0u, max_lights = 0u;
+    for (u32 t = 0u; t < spec.ticks; ++t) {
+        ctx.prev_buttons = ctx.buttons;
+        ctx.buttons = inputs[t].buttons;
+        ctx.mouse_buttons = inputs[t].mouse_buttons;
+        ctx.mouse_world_x = inputs[t].mouse_world_x;
+        ctx.mouse_world_y = inputs[t].mouse_world_y;
+        ctx.tick = t;
+        ctx.dt = 1.0f / 60.0f;
+        capture.clear_frame();
+        if (orch.tick_all(ctx) != 0) {
+            orch.unload_all(&ctx);
+            print_json_error("Scenario tick_all failed at tick " + std::to_string(t));
+            return 1;
+        }
+        max_quads = std::max<u32>(max_quads, static_cast<u32>(capture.quads.size()));
+        max_meshes = std::max<u32>(max_meshes, static_cast<u32>(capture.meshes_3d.size()));
+        max_lights = std::max<u32>(max_lights, static_cast<u32>(capture.lights.size() + capture.lights_3d.size()));
+    }
+
+    const u64 final_hash = orch.combined_state_hash(ctx);
+    orch.unload_all(&ctx);
+
+    std::vector<std::string> failures;
+    if (max_quads < spec.assertions.min_quads)
+        failures.push_back("max_quads (" + std::to_string(max_quads) + ") < min_quads (" + std::to_string(spec.assertions.min_quads) + ")");
+    if (max_meshes < spec.assertions.min_meshes_3d)
+        failures.push_back("max_meshes_3d (" + std::to_string(max_meshes) + ") < min_meshes_3d (" + std::to_string(spec.assertions.min_meshes_3d) + ")");
+    if (max_lights < spec.assertions.min_lights)
+        failures.push_back("max_lights (" + std::to_string(max_lights) + ") < min_lights (" + std::to_string(spec.assertions.min_lights) + ")");
+    if (capture.sfx_events < spec.assertions.min_sfx)
+        failures.push_back("sfx_events (" + std::to_string(capture.sfx_events) + ") < min_sfx (" + std::to_string(spec.assertions.min_sfx) + ")");
+    if (capture.anomalies > spec.assertions.max_anomalies)
+        failures.push_back("anomalies (" + std::to_string(capture.anomalies) + ") > max_anomalies (" + std::to_string(spec.assertions.max_anomalies) + ")");
+    if (spec.assertions.require_state_change && final_hash == initial_hash)
+        failures.emplace_back("Simulation state did not change from initial_hash");
+    if (spec.assertions.require_deterministic) {
+        std::string det_err;
+        if (!run_determinism_check({dll_path}, spec.ticks, inputs, nullptr, final_hash, det_err)) {
+            failures.push_back("Determinism check failed: " + det_err);
+        }
+    }
+
+    const bool pass = failures.empty();
+    std::cout << "{\"ok\":" << (pass ? "true" : "false")
+              << ",\"command\":\"test-scenario\""
+              << ",\"scenario\":\"" << json_escape(spec.name) << "\""
+              << ",\"ticks\":" << spec.ticks
+              << ",\"max_quads\":" << max_quads
+              << ",\"max_meshes_3d\":" << max_meshes
+              << ",\"max_lights\":" << max_lights
+              << ",\"sfx_events\":" << capture.sfx_events
+              << ",\"anomalies\":" << capture.anomalies
+              << ",\"state_hash\":\"" << format_hex_u64(final_hash) << "\""
+              << ",\"failures\":[";
+    for (usize i = 0u; i < failures.size(); ++i) {
+        if (i > 0u) std::cout << ',';
+        std::cout << '"' << json_escape(failures[i]) << '"';
+    }
+    std::cout << "]}\n";
+    return pass ? 0 : 1;
+}
+
+
+}  // namespace geai::agent

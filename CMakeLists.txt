@@ -168,6 +168,9 @@ target_link_libraries(geai_module PUBLIC geai_core PRIVATE geai_build_options)
 
 add_library(geai_gpu STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/render/dx11_renderer.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/render/mesh_builders.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/render/font_atlas.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/render/keyframe_strip.cpp"
 )
 target_link_libraries(geai_gpu PUBLIC geai_core PRIVATE geai_build_options)
 if(WIN32)
@@ -179,7 +182,16 @@ endif()
 # ============================================================================
 
 if(GEAI_BUILD_CLI AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/main_agent.cpp")
-    add_executable(geai_agent "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/main_agent.cpp")
+    add_executable(geai_agent
+        "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/main_agent.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/agent_common.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/host_bridge.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/context_window.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/cmd_runtime.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/cmd_assets.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/cmd_qa.cpp"
+    )
+    target_include_directories(geai_agent PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/engine/src")
     target_link_libraries(geai_agent PRIVATE geai_core geai_platform geai_module geai_gpu geai_build_options)
     if(WIN32)
         target_link_libraries(geai_agent PRIVATE user32 gdi32)
