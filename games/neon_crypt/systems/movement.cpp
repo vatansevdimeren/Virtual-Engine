@@ -7,6 +7,8 @@
 
 #include "../neon_crypt_state.hpp"
 
+#include <algorithm>
+
 namespace neon_crypt {
 
 static void nc_compute_player_intent(NeonCryptState* s, const GeaiHostContext* ctx,
@@ -30,12 +32,14 @@ static void nc_compute_player_intent(NeonCryptState* s, const GeaiHostContext* c
         }
 
         // Aim toward mouse world position when active, else movement / boss
-        const float mdx = ctx->mouse_world_x - s->player_x;
-        const float mdy = ctx->mouse_world_y - s->player_y;
+        const bool mouse_finite = std::isfinite(ctx->mouse_world_x) && std::isfinite(ctx->mouse_world_y);
+        const float mdx = mouse_finite ? clampf(ctx->mouse_world_x - s->player_x, -1000.0f, 1000.0f) : 0.0f;
+        const float mdy = mouse_finite ? clampf(ctx->mouse_world_y - s->player_y, -1000.0f, 1000.0f) : 0.0f;
         const float mdist = vec_len(mdx, mdy);
-        const bool mouse_aim_valid = (mouse_buttons != 0u) ||
-                                     (std::fabs(ctx->mouse_world_x) > 0.001f) ||
-                                     (std::fabs(ctx->mouse_world_y) > 0.001f);
+        const bool mouse_aim_valid = mouse_finite &&
+                                     ((mouse_buttons != 0u) ||
+                                      (std::fabs(ctx->mouse_world_x) > 0.001f) ||
+                                      (std::fabs(ctx->mouse_world_y) > 0.001f));
 
         if (mouse_aim_valid && mdist > 0.1f) {
             s->player_aim_x = mdx / mdist;
@@ -171,10 +175,11 @@ static void nc_fire_weapon(NeonCryptState* s, const GeaiHostContext* ctx) {
         spawn_player_bolt(s, s->player_x, s->player_y, s->player_aim_x, s->player_aim_y);
     }
 
-    const float cd_reduction = static_cast<float>(s->upgrade_level - 1u) * 0.02f;
+    const uint32_t extra_levels = std::max(1u, s->upgrade_level) - 1u;
+    const float cd_reduction = static_cast<float>(extra_levels) * 0.02f;
     s->fire_cooldown = clampf(kPlayerFireCD - cd_reduction, 0.08f, kPlayerFireCD);
     const float pitch = 0.96f + rng_range(s, -0.06f, 0.10f) +
-                        clampf(static_cast<float>(s->upgrade_level - 1u) * 0.03f, 0.0f, 0.18f);
+                        clampf(static_cast<float>(extra_levels) * 0.03f, 0.0f, 0.18f);
     emit_sfx_spatial(ctx, GEAI_SFX_SHOOT, s->player_x, s->player_y, 0.28f, pitch);
 }
 

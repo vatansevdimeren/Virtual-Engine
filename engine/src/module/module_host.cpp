@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -61,12 +62,17 @@ std::vector<std::string> split_csv(const char* csv) {
     return out;
 }
 
-usize align_up(usize value, usize alignment) noexcept {
+bool checked_align_up(usize value, usize alignment, usize& out) noexcept {
     if (alignment == 0) {
-        return value;
+        out = value;
+        return true;
     }
     const usize mask = alignment - 1;
-    return (value + mask) & ~mask;
+    if (value > (std::numeric_limits<usize>::max)() - mask) {
+        return false;
+    }
+    out = (value + mask) & ~mask;
+    return true;
 }
 
 #if GEAI_PLATFORM_WINDOWS
@@ -202,12 +208,16 @@ bool shadow_load_dll(const std::filesystem::path& src_fs_path,
     }
 
     const std::wstring shadow_w = shadow_fs_path.wstring();
-    HMODULE mod = LoadLibraryW(shadow_w.c_str());
+    HMODULE mod = LoadLibraryExW(
+        shadow_w.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (mod == nullptr && GetLastError() == ERROR_INVALID_PARAMETER) {
+        mod = LoadLibraryW(shadow_w.c_str());
+    }
     if (mod == nullptr) {
         const DWORD err = GetLastError();
         std::error_code rm_ec;
         (void)std::filesystem::remove(shadow_fs_path, rm_ec);
-        out_error = "LoadLibraryW failed for '" + wide_to_utf8(shadow_w) + "': " + format_win32_error(err);
+        out_error = "LoadLibraryExW failed for '" + wide_to_utf8(shadow_w) + "': " + format_win32_error(err);
         return false;
     }
 
@@ -231,6 +241,15 @@ bool shadow_load_dll(const std::filesystem::path& src_fs_path,
         out_error = "API version mismatch in '" + display_path + "': expected " +
                     std::to_string(GEAI_MODULE_API_VERSION) + ", got " +
                     std::to_string(exp->api_version);
+        return false;
+    }
+
+    constexpr u32 kMaxSystemsPerModule = 4096u;
+    if (exp->system_count > kMaxSystemsPerModule) {
+        release_shadow_library(static_cast<void*>(mod), shadow_fs_path);
+        out_error = "Module '" + display_path + "' exceeds maximum system count (" +
+                    std::to_string(exp->system_count) + " > " +
+                    std::to_string(kMaxSystemsPerModule) + ")";
         return false;
     }
 
@@ -326,6 +345,16 @@ bool ModuleHost::load(const std::string& dll_path, std::string& out_error) {
 #else
     if (dll_path.empty()) {
         out_error = "DLL path is empty";
+        return false;
+    }
+    if (dll_path.find('\0') != std::string::npos) {
+        out_error = "DLL path contains embedded null byte";
+        return false;
+    }
+    if (dll_path.size() >= 2 &&
+        ((dll_path[0] == '\\' && dll_path[1] == '\\') ||
+         (dll_path[0] == '/' && dll_path[1] == '/'))) {
+        out_error = "UNC DLL paths are not permitted";
         return false;
     }
 
@@ -622,12 +651,20 @@ int MultiModuleOrchestrator::init_all(GeaiHostContext& base_ctx) {
     usize total_bytes = 0;
     for (const auto& slot : modules_) {
         if (slot.persistent_bytes > 0) {
-            total_bytes += align_up(slot.persistent_bytes, kCacheLineSize);
+            usize aligned = 0;
+            if (!checked_align_up(slot.persistent_bytes, kCacheLineSize, aligned) ||
+                aligned > (std::numeric_limits<usize>::max)() - total_bytes) {
+                return -1;
+            }
+            total_bytes += aligned;
         }
     }
 
     if (!state_arena_.is_initialized() && total_bytes > 0) {
-        const usize reserve_bytes = align_up(total_bytes, kCacheLineSize);
+        usize reserve_bytes = 0;
+        if (!checked_align_up(total_bytes, kCacheLineSize, reserve_bytes)) {
+            return -1;
+        }
         if (!state_arena_.init(reserve_bytes, reserve_bytes, memory::MEM_GENERAL)) {
             return -1;
         }

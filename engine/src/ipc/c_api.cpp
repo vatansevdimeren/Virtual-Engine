@@ -29,7 +29,9 @@ usize append_error(usize at, std::string_view text) noexcept {
     while (n > 0u && n < text.size() && (static_cast<unsigned char>(text[n]) & 0xC0u) == 0x80u) {
         --n;
     }
-    std::memcpy(g_last_error + at, text.data(), n);
+    if (n > 0u) {
+        std::memcpy(g_last_error + at, text.data(), n);
+    }
     return at + n;
 }
 
@@ -67,7 +69,9 @@ GeaiResult buffer_too_small() noexcept {
 GeaiResult write_text(std::string_view text, char* out_buffer, size_t buffer_size, size_t* out_written) noexcept {
     const bool fits = out_buffer != nullptr && buffer_size > text.size();
     if (fits) {
-        std::memcpy(out_buffer, text.data(), text.size());
+        if (!text.empty()) {
+            std::memcpy(out_buffer, text.data(), text.size());
+        }
         out_buffer[text.size()] = '\0';
     }
     if (out_written != nullptr) {
@@ -254,6 +258,13 @@ uint64_t geai_spawn_entity(GeaiWorld* world, const GeaiEntityDesc* desc) {
         (void)invalid_arg("world or desc is NULL");
         return 0ULL;
     }
+    if (std::isinf(desc->pos_x) || std::isinf(desc->pos_y) ||
+        !std::isfinite(desc->vel_x) || !std::isfinite(desc->vel_y) ||
+        !std::isfinite(desc->half_w) || !std::isfinite(desc->half_h) ||
+        desc->half_w < 0.0f || desc->half_h < 0.0f) {
+        (void)invalid_arg("entity velocity and half extents must be finite (half_w/half_h >= 0), and position must not be infinite");
+        return 0ULL;
+    }
 
     geai::ecs::EntityDesc ecs_desc{};
     ecs_desc.pos_x = desc->pos_x;
@@ -392,7 +403,7 @@ GeaiResult geai_raycast(const GeaiWorld* world,
         (dir_x == 0.0f && dir_y == 0.0f)) {
         return invalid_arg("origin and direction must be finite, and the direction not zero");
     }
-    if (!(max_distance >= 0.0f)) {
+    if (std::isnan(max_distance) || max_distance < 0.0f) {
         return invalid_arg("max_distance must be 0 or more");
     }
     const geai::EntityId ignore{ignore_entity};
@@ -426,8 +437,9 @@ GeaiResult geai_query_box(const GeaiWorld* world,
     if (world == nullptr) {
         return null_world();
     }
-    if (!(min_x <= max_x) || !(min_y <= max_y)) {
-        return invalid_arg("the box needs min <= max");
+    if (!std::isfinite(min_x) || !std::isfinite(min_y) || !std::isfinite(max_x) || !std::isfinite(max_y) ||
+        !(min_x <= max_x) || !(min_y <= max_y)) {
+        return invalid_arg("the box needs finite bounds with min <= max");
     }
     if (!is_list_valid(out_ids, capacity, out_total)) {
         return invalid_arg(kInvalidList);

@@ -197,6 +197,7 @@ inline float rand_range(CyberArenaState& s, float lo, float hi) noexcept {
 }
 
 inline float clampf(float v, float lo, float hi) noexcept {
+    if (!std::isfinite(v)) return lo;
     if (v < lo) return lo;
     if (v > hi) return hi;
     return v;
@@ -443,7 +444,8 @@ inline void spawn_wave(CyberArenaState& s, uint32_t wave_num) noexcept {
         s.drones[i] = Drone3D{};
     }
 
-    const uint32_t count = (wave_num <= 1u) ? 5u : ((4u + wave_num) < kMaxDrones ? (4u + wave_num) : kMaxDrones);
+    const uint32_t safe_wave = (wave_num < 1u) ? 1u : (wave_num > 1000u ? 1000u : wave_num);
+    const uint32_t count = (safe_wave <= 1u) ? 5u : ((4u + safe_wave) < kMaxDrones ? (4u + safe_wave) : kMaxDrones);
     for (uint32_t i = 0u; i < count; ++i) {
         Drone3D& d = s.drones[i];
         const bool boss = (i == 0u);
@@ -459,8 +461,8 @@ inline void spawn_wave(CyberArenaState& s, uint32_t wave_num) noexcept {
         d.y = boss ? 2.2f : 1.45f;
         d.vx = 0.0f;
         d.vz = 0.0f;
-        d.max_hp = boss ? (110.0f + 25.0f * static_cast<float>(wave_num - 1u))
-                        : (38.0f + 10.0f * static_cast<float>(wave_num - 1u));
+        d.max_hp = boss ? (110.0f + 25.0f * static_cast<float>(safe_wave - 1u))
+                        : (38.0f + 10.0f * static_cast<float>(safe_wave - 1u));
         d.hp = d.max_hp;
         d.radius = boss ? 1.15f : 0.72f;
         d.bob_phase = static_cast<float>(i) * 1.3f;
@@ -522,11 +524,17 @@ inline CyberArenaState* get_state(GeaiHostContext* ctx) noexcept {
     if (!ctx || !ctx->persistent_state || ctx->persistent_capacity < sizeof(CyberArenaState)) {
         return nullptr;
     }
+    if ((reinterpret_cast<uintptr_t>(ctx->persistent_state) % alignof(CyberArenaState)) != 0u) {
+        return nullptr;
+    }
     return static_cast<CyberArenaState*>(ctx->persistent_state);
 }
 
 inline const CyberArenaState* get_const_state(const GeaiHostContext* ctx) noexcept {
     if (!ctx || !ctx->persistent_state || ctx->persistent_capacity < sizeof(CyberArenaState)) {
+        return nullptr;
+    }
+    if ((reinterpret_cast<uintptr_t>(ctx->persistent_state) % alignof(CyberArenaState)) != 0u) {
         return nullptr;
     }
     return static_cast<const CyberArenaState*>(ctx->persistent_state);

@@ -15,6 +15,7 @@
 #include <limits>
 #include <memory>
 #include <new>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -296,6 +297,10 @@ private:
             return;
         }
         // A placeholder has at least 3 characters and becomes a number of at most 11.
+        constexpr usize kMaxMessageBytes = ((std::numeric_limits<usize>::max)() - 16u) / 4u;
+        if (message.size() > kMaxMessageBytes) {
+            throw std::length_error("message too large");
+        }
         std::string text(message.size() * 4u + 16u, '\0');
         text.resize(game_.expand_text(message, text.data(), text.size()));
         out_ += ",\"message\":";
@@ -345,7 +350,15 @@ private:
         const usize shown = std::min<usize>(things.size(), max_things);
         std::partial_sort(things.begin(), things.begin() + static_cast<std::ptrdiff_t>(shown), things.end(),
                           [ids](const Thing& a, const Thing& b) {
-                              return a.distance != b.distance ? a.distance < b.distance : ids[a.dense] < ids[b.dense];
+                              const bool a_nan = std::isnan(a.distance);
+                              const bool b_nan = std::isnan(b.distance);
+                              if (a_nan != b_nan) {
+                                  return !a_nan;
+                              }
+                              if (!a_nan && a.distance != b.distance) {
+                                  return a.distance < b.distance;
+                              }
+                              return ids[a.dense] < ids[b.dense];
                           });
 
         out_ += ",\"things_total\":" + std::to_string(things.size()) + ",\"things\":[";
@@ -516,10 +529,12 @@ GeaiResult geai_game_restart(GeaiGame* game) {
     if (game == nullptr) {
         return null_game();
     }
-    game->runtime.restart();
-    game->mixer.stop_all();
-    enqueue_audio_effects(*game);
-    return GEAI_OK;
+    return guarded([&]() -> GeaiResult {
+        game->runtime.restart();
+        game->mixer.stop_all();
+        enqueue_audio_effects(*game);
+        return GEAI_OK;
+    });
 }
 
 GeaiResult geai_game_load_level(GeaiGame* game, uint32_t level_index) {
@@ -529,10 +544,12 @@ GeaiResult geai_game_load_level(GeaiGame* game, uint32_t level_index) {
     if (level_index >= game->runtime.blueprint().levels.size()) {
         return invalid_arg("level_index is out of range");
     }
-    game->runtime.load_level(level_index);
-    game->mixer.stop_all();
-    enqueue_audio_effects(*game);
-    return GEAI_OK;
+    return guarded([&]() -> GeaiResult {
+        game->runtime.load_level(level_index);
+        game->mixer.stop_all();
+        enqueue_audio_effects(*game);
+        return GEAI_OK;
+    });
 }
 
 GeaiResult geai_game_step(GeaiGame* game,
@@ -550,18 +567,20 @@ GeaiResult geai_game_step(GeaiGame* game,
     if (!std::isfinite(pointer_x) || !std::isfinite(pointer_y)) {
         return invalid_arg("the pointer position must be finite");
     }
-    game::InputFrame input{};
-    input.buttons = static_cast<u16>(buttons & kAllButtons);
-    input.buttons2 = static_cast<u16>(buttons >> 16u);
-    input.mouse = {pointer_x, pointer_y};
-    for (uint32_t i = 0; i < num_ticks && game->runtime.status() == game::Status::Playing; ++i) {
-        (void)game->runtime.tick(input);
-        enqueue_audio_effects(*game);
-    }
-    if (out_info != nullptr) {
-        fill_info(game->runtime, *out_info);
-    }
-    return GEAI_OK;
+    return guarded([&]() -> GeaiResult {
+        game::InputFrame input{};
+        input.buttons = static_cast<u16>(buttons & kAllButtons);
+        input.buttons2 = static_cast<u16>(buttons >> 16u);
+        input.mouse = {pointer_x, pointer_y};
+        for (uint32_t i = 0; i < num_ticks && game->runtime.status() == game::Status::Playing; ++i) {
+            (void)game->runtime.tick(input);
+            enqueue_audio_effects(*game);
+        }
+        if (out_info != nullptr) {
+            fill_info(game->runtime, *out_info);
+        }
+        return GEAI_OK;
+    });
 }
 
 GeaiResult geai_game_info(const GeaiGame* game, GeaiGameInfo* out_info) {
@@ -622,7 +641,7 @@ GeaiResult geai_game_poll_audio_pcm(GeaiGame* game, int16_t* out_stereo_pcm, uin
     if (out_stereo_pcm == nullptr) {
         return invalid_arg("out_stereo_pcm is NULL");
     }
-    const size_t max_frames = (std::numeric_limits<size_t>::max)() / 2u;
+    const size_t max_frames = (std::numeric_limits<size_t>::max)() / (2u * sizeof(int16_t));
     if (static_cast<size_t>(frame_count) > max_frames) {
         return invalid_arg("frame_count is too large");
     }
@@ -707,24 +726,28 @@ GeaiResult geai_game_snapshot_save(GeaiGame* game, uint32_t slot) {
     if (slot >= GEAI_MAX_SNAPSHOT_SLOTS) {
         return fail(GEAI_ERR_INVALID_SLOT, "the snapshot slot does not exist", {});
     }
-    // All snapshots of a game have the same size, so this can only fail for a slot that was empty.
-    if (!game->runtime.save_snapshot(game->snapshots[slot])) {
-        game->snapshots[slot].release();
-        return fail(GEAI_ERR_OUT_OF_MEMORY, "out of memory", {});
-    }
-    return GEAI_OK;
+    return guarded([&]() -> GeaiResult {
+        // All snapshots of a game have the same size, so this can only fail for a slot that was empty.
+        if (!game->runtime.save_snapshot(game->snapshots[slot])) {
+            game->snapshots[slot].release();
+            return fail(GEAI_ERR_OUT_OF_MEMORY, "out of memory", {});
+        }
+        return GEAI_OK;
+    });
 }
 
 GeaiResult geai_game_snapshot_restore(GeaiGame* game, uint32_t slot) {
     if (game == nullptr) {
         return null_game();
     }
-    if (slot >= GEAI_MAX_SNAPSHOT_SLOTS || !game->runtime.restore_snapshot(game->snapshots[slot])) {
-        return fail(GEAI_ERR_INVALID_SLOT, "the snapshot slot does not exist or is empty", {});
-    }
-    game->mixer.stop_all();
-    game->mixer.set_music(game->runtime.music());
-    return GEAI_OK;
+    return guarded([&]() -> GeaiResult {
+        if (slot >= GEAI_MAX_SNAPSHOT_SLOTS || !game->runtime.restore_snapshot(game->snapshots[slot])) {
+            return fail(GEAI_ERR_INVALID_SLOT, "the snapshot slot does not exist or is empty", {});
+        }
+        game->mixer.stop_all();
+        game->mixer.set_music(game->runtime.music());
+        return GEAI_OK;
+    });
 }
 
 GeaiResult geai_game_playtest(GeaiGame* game, const GeaiPlaytestConfig* config, uint32_t* out_errors) {

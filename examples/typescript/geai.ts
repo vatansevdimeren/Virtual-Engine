@@ -78,25 +78,183 @@ export const GEAI_MAX_SNAPSHOT_SLOTS = 16;
 // ============================================================================
 
 const BIGINT_KEYS = new Set(["id", "entity_id", "entity_a", "entity_b", "player_id", "tick"]);
+const MAX_JSON_DEPTH = 512;
+const INTEGER_TOKEN_RE = /^-?(?:0|[1-9]\d*)$/;
 
 /**
  * Parses JSON produced by `geai_cli`, `geai_observe_json`, or `geai_game_observe_json`
  * without truncating 64-bit unsigned integer IDs (which exceed JS `Number.MAX_SAFE_INTEGER`).
  *
- * Integer literals for keys in `BIGINT_KEYS` are converted to `bigint`.
+ * Uses a zero-dependency RFC 8259 character scanner so string literals containing
+ * JSON-like text (e.g. `"id": 42` or sentinel strings) are never modified or corrupted.
+ * Bare integer literals for direct keys in `BIGINT_KEYS` are converted to `bigint`.
  */
 export function parseGeaiJson<T = unknown>(raw: string): T {
-  // Quote bare integer values of known 64-bit ID/tick keys before JSON.parse so precision is never lost.
-  const safe = raw.replace(
-    /"(id|entity_id|entity_a|entity_b|player_id|tick)"\s*:\s*(\d+)/g,
-    '"$1":"__GEAI_BI__$2"',
-  );
-  return JSON.parse(safe, (key, value) => {
-    if (typeof value === "string" && BIGINT_KEYS.has(key) && value.startsWith("__GEAI_BI__")) {
-      return BigInt(value.slice("__GEAI_BI__".length));
+  const len = raw.length;
+  let pos = 0;
+
+  function skipWs(): void {
+    while (pos < len) {
+      const ch = raw.charCodeAt(pos);
+      if (ch === 0x20 || ch === 0x09 || ch === 0x0a || ch === 0x0d) {
+        pos++;
+      } else {
+        break;
+      }
     }
-    return value;
-  }) as T;
+  }
+
+  function parseString(): string {
+    const start = pos;
+    pos++; // skip opening '"'
+    while (pos < len) {
+      const ch = raw.charCodeAt(pos);
+      if (ch === 0x22) {
+        pos++; // include closing '"'
+        return JSON.parse(raw.slice(start, pos)) as string;
+      }
+      if (ch === 0x5c) {
+        pos += 2; // skip escaped character
+        continue;
+      }
+      if (ch < 0x20) {
+        throw new SyntaxError(`Unescaped control character in JSON string at position ${pos}`);
+      }
+      pos++;
+    }
+    throw new SyntaxError("Unterminated JSON string");
+  }
+
+  function parseNumber(asBigInt: boolean): number | bigint {
+    const start = pos;
+    if (pos < len && raw.charCodeAt(pos) === 0x2d) {
+      pos++;
+    }
+    while (pos < len) {
+      const ch = raw.charCodeAt(pos);
+      if (
+        (ch >= 0x30 && ch <= 0x39) ||
+        ch === 0x2e ||
+        ch === 0x65 ||
+        ch === 0x45 ||
+        ch === 0x2b ||
+        ch === 0x2d
+      ) {
+        pos++;
+      } else {
+        break;
+      }
+    }
+    const token = raw.slice(start, pos);
+    if (asBigInt && INTEGER_TOKEN_RE.test(token)) {
+      return BigInt(token);
+    }
+    return JSON.parse(token) as number;
+  }
+
+  function parseObject(depth: number): Record<string, unknown> {
+    if (depth > MAX_JSON_DEPTH) {
+      throw new SyntaxError("JSON nesting depth exceeded");
+    }
+    pos++; // skip '{'
+    skipWs();
+    const obj: Record<string, unknown> = {};
+    if (pos < len && raw.charCodeAt(pos) === 0x7d) {
+      pos++;
+      return obj;
+    }
+    while (true) {
+      skipWs();
+      if (pos >= len || raw.charCodeAt(pos) !== 0x22) {
+        throw new SyntaxError(`Expected string key in JSON object at position ${pos}`);
+      }
+      const key = parseString();
+      skipWs();
+      if (pos >= len || raw.charCodeAt(pos) !== 0x3a) {
+        throw new SyntaxError(`Expected ':' after object key at position ${pos}`);
+      }
+      pos++; // skip ':'
+      const val = parseValue(depth + 1, BIGINT_KEYS.has(key));
+      if (key === "__proto__") {
+        Object.defineProperty(obj, key, {
+          value: val,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      } else {
+        obj[key] = val;
+      }
+      skipWs();
+      if (pos < len && raw.charCodeAt(pos) === 0x2c) {
+        pos++;
+        continue;
+      }
+      if (pos < len && raw.charCodeAt(pos) === 0x7d) {
+        pos++;
+        return obj;
+      }
+      throw new SyntaxError(`Expected ',' or '}' in JSON object at position ${pos}`);
+    }
+  }
+
+  function parseArray(depth: number): unknown[] {
+    if (depth > MAX_JSON_DEPTH) {
+      throw new SyntaxError("JSON nesting depth exceeded");
+    }
+    pos++; // skip '['
+    skipWs();
+    const arr: unknown[] = [];
+    if (pos < len && raw.charCodeAt(pos) === 0x5d) {
+      pos++;
+      return arr;
+    }
+    while (true) {
+      arr.push(parseValue(depth + 1, false));
+      skipWs();
+      if (pos < len && raw.charCodeAt(pos) === 0x2c) {
+        pos++;
+        continue;
+      }
+      if (pos < len && raw.charCodeAt(pos) === 0x5d) {
+        pos++;
+        return arr;
+      }
+      throw new SyntaxError(`Expected ',' or ']' in JSON array at position ${pos}`);
+    }
+  }
+
+  function parseValue(depth: number, asBigInt: boolean): unknown {
+    skipWs();
+    if (pos >= len) {
+      throw new SyntaxError("Unexpected end of JSON input");
+    }
+    const ch = raw.charCodeAt(pos);
+    if (ch === 0x7b) return parseObject(depth);
+    if (ch === 0x5b) return parseArray(depth);
+    if (ch === 0x22) return parseString();
+    if (ch === 0x2d || (ch >= 0x30 && ch <= 0x39)) return parseNumber(asBigInt);
+    if (raw.startsWith("true", pos)) {
+      pos += 4;
+      return true;
+    }
+    if (raw.startsWith("false", pos)) {
+      pos += 5;
+      return false;
+    }
+    if (raw.startsWith("null", pos)) {
+      pos += 4;
+      return null;
+    }
+    throw new SyntaxError(`Unexpected token '${raw[pos]}' in JSON at position ${pos}`);
+  }
+
+  const result = parseValue(0, false);
+  skipWs();
+  if (pos !== len) {
+    throw new SyntaxError(`Unexpected trailing character in JSON at position ${pos}`);
+  }
+  return result as T;
 }
 
 // ============================================================================
@@ -195,6 +353,7 @@ export interface GeaiModuleRunOptions {
   ticks?: number;
   frames?: number;
   debug?: boolean;
+  shaderPath?: string;
   outPath: string;
 }
 
@@ -204,6 +363,50 @@ export interface GeaiClientOptions {
   cwd?: string;
   seed?: bigint | number;
   dt?: number;
+  agentTimeoutMs?: number;
+}
+
+const DEFAULT_AGENT_TIMEOUT_MS = 30_000;
+const MAX_STDERR_BUFFER_CHARS = 32 * 1024;
+
+function assertSingleLineNoNull(value: string, label: string): void {
+  if (/[\r\n\0]/.test(value)) {
+    throw new Error(`${label} must not contain CR, LF, or NUL characters`);
+  }
+}
+
+function assertSafePositionalPath(value: string, label: string): void {
+  if (value.length === 0) {
+    throw new Error(`${label} must not be empty`);
+  }
+  if (value.includes("\0")) {
+    throw new Error(`${label} must not contain NUL characters`);
+  }
+  if (value.startsWith("-")) {
+    throw new Error(`${label} must not start with '-' (flag injection rejected): ${value}`);
+  }
+}
+
+function validateAgentArgs(args: readonly string[]): void {
+  if (args.length === 0) {
+    return;
+  }
+  const cmd = args[0];
+  if (
+    (cmd === "verify-conflicts" || cmd === "module-run" || cmd === "check-shader") &&
+    args.length >= 2
+  ) {
+    const label =
+      cmd === "verify-conflicts" ? "manifestDir" : cmd === "module-run" ? "dllPath" : "shaderPath";
+    assertSafePositionalPath(args[1], label);
+  }
+  for (let i = 1; i < args.length; i++) {
+    const flag = args[i];
+    if ((flag === "--out" || flag === "--shader") && i + 1 < args.length) {
+      assertSafePositionalPath(args[i + 1], flag === "--out" ? "outPath" : "shaderPath");
+      i++;
+    }
+  }
 }
 
 // ============================================================================
@@ -216,9 +419,11 @@ export class GeaiClient {
   private readonly cwd?: string;
   private readonly seed?: bigint | number;
   private readonly dt?: number;
+  private readonly agentTimeoutMs: number;
 
   private proc: ChildProcessWithoutNullStreams | null = null;
   private rl: ReadlineInterface | null = null;
+  private stderrBuffer = "";
   private pending: Array<{
     resolve: (line: string) => void;
     reject: (err: Error) => void;
@@ -231,6 +436,12 @@ export class GeaiClient {
     this.cwd = options.cwd;
     this.seed = options.seed;
     this.dt = options.dt;
+    this.agentTimeoutMs = options.agentTimeoutMs ?? DEFAULT_AGENT_TIMEOUT_MS;
+  }
+
+  /** Rolling tail of stderr captured from the running `geai_cli --repl` child process. */
+  get stderr(): string {
+    return this.stderrBuffer;
   }
 
   /** Launches `geai_cli --repl` in the background. */
@@ -238,6 +449,7 @@ export class GeaiClient {
     if (this.proc) {
       return;
     }
+    this.stderrBuffer = "";
     const args: string[] = ["--repl"];
     if (this.seed !== undefined) {
       args.push("--seed", String(this.seed));
@@ -248,6 +460,15 @@ export class GeaiClient {
     const child = spawn(this.cliPath, args, {
       cwd: this.cwd,
       stdio: ["pipe", "pipe", "pipe"],
+    });
+
+    // Continuously drain stderr into a capped rolling buffer so >64 KB output cannot deadlock the child.
+    child.stderr?.on("data", (chunk: Buffer | string) => {
+      const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+      this.stderrBuffer += text;
+      if (this.stderrBuffer.length > MAX_STDERR_BUFFER_CHARS) {
+        this.stderrBuffer = this.stderrBuffer.slice(-MAX_STDERR_BUFFER_CHARS);
+      }
     });
 
     const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
@@ -281,6 +502,7 @@ export class GeaiClient {
 
   /** Sends one raw REPL line and returns the parsed BigInt-safe JSON response. */
   async sendRaw<T = GeaiReplEvent>(line: string): Promise<T> {
+    assertSingleLineNoNull(line, "REPL command line");
     if (!this.proc) {
       this.start();
     }
@@ -353,7 +575,11 @@ export class GeaiClient {
   }
 
   async renderPpm(path?: string): Promise<GeaiReplEvent> {
-    return this.sendRaw(path ? `render ${path}` : "render");
+    if (path !== undefined) {
+      assertSingleLineNoNull(path, "renderPpm path");
+      return this.sendRaw(`render ${path}`);
+    }
+    return this.sendRaw("render");
   }
 
   /** Gracefully stops `geai_cli --repl`. */
@@ -376,11 +602,14 @@ export class GeaiClient {
   // `geai_agent` Gatekeeper & Headless GPU Commands
   // --------------------------------------------------------------------------
 
-  async runAgent(args: string[]): Promise<GeaiAgentResult> {
+  async runAgent(args: string[], timeoutMs?: number): Promise<GeaiAgentResult> {
+    validateAgentArgs(args);
+    const timeout = timeoutMs ?? this.agentTimeoutMs;
     try {
       const { stdout, stderr } = await execFileAsync(this.agentPath, args, {
         cwd: this.cwd,
         maxBuffer: 16 * 1024 * 1024,
+        timeout,
       });
       return {
         exitCode: 0,
@@ -401,10 +630,13 @@ export class GeaiClient {
   }
 
   verifyConflicts(manifestDir: string): Promise<GeaiAgentResult> {
+    assertSafePositionalPath(manifestDir, "manifestDir");
     return this.runAgent(["verify-conflicts", manifestDir]);
   }
 
   moduleRun(dllPath: string, options: GeaiModuleRunOptions): Promise<GeaiAgentResult> {
+    assertSafePositionalPath(dllPath, "dllPath");
+    assertSafePositionalPath(options.outPath, "outPath");
     const args = ["module-run", dllPath];
     if (options.ticks !== undefined) {
       args.push("--ticks", String(options.ticks));
@@ -415,15 +647,21 @@ export class GeaiClient {
     if (options.debug) {
       args.push("--debug");
     }
+    if (options.shaderPath !== undefined) {
+      assertSafePositionalPath(options.shaderPath, "shaderPath");
+      args.push("--shader", options.shaderPath);
+    }
     args.push("--out", options.outPath);
     return this.runAgent(args);
   }
 
   render3dDemo(outPngPath: string): Promise<GeaiAgentResult> {
+    assertSafePositionalPath(outPngPath, "outPath");
     return this.runAgent(["render-3d-demo", "--out", outPngPath]);
   }
 
   checkShader(hlslPath: string): Promise<GeaiAgentResult> {
+    assertSafePositionalPath(hlslPath, "shaderPath");
     return this.runAgent(["check-shader", hlslPath]);
   }
 }

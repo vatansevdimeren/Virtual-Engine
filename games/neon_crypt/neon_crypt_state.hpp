@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 
 namespace neon_crypt {
 
@@ -210,11 +211,15 @@ struct NeonCryptState {
     uint32_t   particle_cursor;
 };
 
+static_assert(std::is_trivially_copyable_v<NeonCryptState>,
+              "NeonCryptState must be trivially copyable POD for hot-reload persistence");
+
 // ----------------------------------------------------------------------------
 // Deterministic Math, RNG & String Formatting Helpers
 // ----------------------------------------------------------------------------
 
 inline float clampf(float v, float lo, float hi) {
+    if (!std::isfinite(v)) return lo;
     if (v < lo) return lo;
     if (v > hi) return hi;
     return v;
@@ -347,17 +352,19 @@ inline void add_screen_shake(NeonCryptState* s, float amount) {
 }
 
 inline void fmt_append_str(char* buf, size_t cap, size_t* pos, const char* str) {
-    if (!buf || !pos || !str || cap == 0u) return;
+    if (!buf || !pos || !str || cap == 0u || *pos >= cap) return;
     while (*str != '\0' && (*pos + 1u) < cap) {
         buf[*pos] = *str;
         ++(*pos);
         ++str;
     }
-    buf[*pos] = '\0';
+    if (*pos < cap) {
+        buf[*pos] = '\0';
+    }
 }
 
 inline void fmt_append_u32(char* buf, size_t cap, size_t* pos, uint32_t value) {
-    if (!buf || !pos || cap == 0u) return;
+    if (!buf || !pos || cap == 0u || *pos >= cap) return;
     char tmp[16];
     size_t len = 0u;
     if (value == 0u) {
@@ -372,7 +379,9 @@ inline void fmt_append_u32(char* buf, size_t cap, size_t* pos, uint32_t value) {
         buf[*pos] = tmp[--len];
         ++(*pos);
     }
-    buf[*pos] = '\0';
+    if (*pos < cap) {
+        buf[*pos] = '\0';
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -638,11 +647,17 @@ inline NeonCryptState* get_state(GeaiHostContext* ctx) {
     if (!ctx || !ctx->persistent_state || ctx->persistent_capacity < sizeof(NeonCryptState)) {
         return nullptr;
     }
+    if ((reinterpret_cast<uintptr_t>(ctx->persistent_state) % alignof(NeonCryptState)) != 0u) {
+        return nullptr;
+    }
     return static_cast<NeonCryptState*>(ctx->persistent_state);
 }
 
 inline const NeonCryptState* get_const_state(const GeaiHostContext* ctx) {
     if (!ctx || !ctx->persistent_state || ctx->persistent_capacity < sizeof(NeonCryptState)) {
+        return nullptr;
+    }
+    if ((reinterpret_cast<uintptr_t>(ctx->persistent_state) % alignof(NeonCryptState)) != 0u) {
         return nullptr;
     }
     return static_cast<const NeonCryptState*>(ctx->persistent_state);

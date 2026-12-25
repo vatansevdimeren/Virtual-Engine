@@ -33,6 +33,10 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
 #endif
 
 namespace {
@@ -47,7 +51,19 @@ using geai::usize;
 
 namespace fs = std::filesystem;
 
-constexpr usize kModulePersistentBytes = 1024ULL * 1024ULL;  // 1 MiB per DLL
+constexpr usize kModulePersistentBytes  = 1024ULL * 1024ULL;          // 1 MiB per DLL
+constexpr u32   kMaxTicks               = 10'000'000u;
+constexpr u32   kMaxWavTicks            = 60u * 600u;                 // 10 minutes at 60 Hz
+constexpr u32   kMaxDimension           = 8192u;
+constexpr u32   kMaxFrames              = 256u;
+constexpr usize kMaxTextFileBytes       = 32ULL * 1024ULL * 1024ULL;  // 32 MiB
+constexpr usize kMaxInputRecordsBytes   = 64ULL * 1024ULL * 1024ULL;  // 64 MiB
+constexpr usize kMaxFrameQuads          = 65536u;
+constexpr usize kMaxFrameMeshes3D       = 65536u;
+constexpr usize kMaxFrameDebugBoxes     = 65536u;
+constexpr usize kMaxFrameTexts          = 65536u;
+constexpr usize kMaxFrameLights         = 1024u;
+constexpr usize kMaxIdentifierLen       = 64u;
 
 // ============================================================================
 // Formatting & Parsing Helpers
@@ -79,6 +95,30 @@ std::string json_escape(std::string_view input) {
     return out;
 }
 
+std::string cpp_string_escape(std::string_view input) {
+    std::string out;
+    out.reserve(input.size() + 8);
+    for (unsigned char ch : input) {
+        switch (ch) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n";  break;
+            case '\r': out += "\\r";  break;
+            case '\t': out += "\\t";  break;
+            default:
+                if (ch < 0x20u || ch >= 0x7Fu) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\%03o", static_cast<unsigned int>(ch));
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(ch));
+                }
+                break;
+        }
+    }
+    return out;
+}
+
 std::string format_hex_u64(u64 value) {
     char buf[19];
     std::snprintf(buf, sizeof(buf), "0x%016llx", static_cast<unsigned long long>(value));
@@ -86,8 +126,9 @@ std::string format_hex_u64(u64 value) {
 }
 
 std::string format_double(double value) {
+    const double safe = std::isfinite(value) ? value : 0.0;
     char buf[32];
-    std::snprintf(buf, sizeof(buf), "%.2f", value);
+    std::snprintf(buf, sizeof(buf), "%.2f", safe);
     return std::string(buf);
 }
 
@@ -136,42 +177,134 @@ bool parse_double_arg(const char* text, double& out_value) {
 }
 
 bool read_text_file(const std::string& path, std::string& out_text, std::string& out_error) {
-    std::ifstream file(path, std::ios::binary);
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
     if (!file) {
         out_error = "Failed to open file: " + path;
         return false;
     }
-    std::ostringstream ss;
-    ss << file.rdbuf();
-    if (!file.good() && !file.eof()) {
-        out_error = "Failed to read file: " + path;
+    const std::streamoff size = file.tellg();
+    if (size < 0) {
+        out_error = "Failed to determine file size: " + path;
         return false;
     }
-    out_text = ss.str();
+    const usize byte_count = static_cast<usize>(size);
+    if (byte_count > kMaxTextFileBytes) {
+        out_error = "File exceeds 32 MiB size limit: " + path;
+        return false;
+    }
+    file.seekg(0, std::ios::beg);
+    out_text.resize(byte_count);
+    if (byte_count > 0u) {
+        file.read(out_text.data(), static_cast<std::streamsize>(byte_count));
+        if (!file || static_cast<usize>(file.gcount()) != byte_count) {
+            out_text.clear();
+            out_error = "Failed to read file: " + path;
+            return false;
+        }
+    }
     return true;
 }
 
 bool write_text_file_exclusive(const fs::path& path, const std::string& text, std::string& out_error) {
-    std::error_code ec;
-    if (fs::exists(path, ec)) {
-        out_error = "File already exists (refusing to overwrite): " + path.string();
+#if defined(_WIN32)
+    const std::wstring wpath = path.wstring();
+    HANDLE h = CreateFileW(
+        wpath.c_str(),
+        GENERIC_WRITE,
+        0,
+        nullptr,
+        CREATE_NEW,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        const DWORD err = GetLastError();
+        if (err == ERROR_FILE_EXISTS || err == ERROR_ALREADY_EXISTS) {
+            out_error = "File already exists (refusing to overwrite): " + path.string();
+        } else {
+            out_error = "Failed to create file: " + path.string();
+        }
         return false;
     }
-    std::ofstream file(path, std::ios::binary | std::ios::trunc);
-    if (!file) {
-        out_error = "Failed to create file: " + path.string();
-        return false;
+
+    bool write_ok = true;
+    usize offset = 0u;
+    while (offset < text.size()) {
+        const usize remaining = text.size() - offset;
+        const DWORD chunk = static_cast<DWORD>(std::min<usize>(remaining, 16u * 1024u * 1024u));
+        DWORD written = 0u;
+        if (!WriteFile(h, text.data() + offset, chunk, &written, nullptr) || written != chunk) {
+            write_ok = false;
+            break;
+        }
+        offset += written;
     }
-    file.write(text.data(), static_cast<std::streamsize>(text.size()));
-    if (!file.good()) {
+    CloseHandle(h);
+    if (!write_ok) {
+        std::error_code rm_ec;
+        fs::remove(path, rm_ec);
         out_error = "Failed to write file: " + path.string();
         return false;
     }
     return true;
+#else
+    const std::string spath = path.string();
+    const int fd = ::open(spath.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0644);
+    if (fd < 0) {
+        if (errno == EEXIST) {
+            out_error = "File already exists (refusing to overwrite): " + spath;
+        } else {
+            out_error = "Failed to create file: " + spath;
+        }
+        return false;
+    }
+    bool write_ok = true;
+    usize offset = 0u;
+    while (offset < text.size()) {
+        const ssize_t n = ::write(fd, text.data() + offset, text.size() - offset);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            write_ok = false;
+            break;
+        }
+        offset += static_cast<usize>(n);
+    }
+    ::close(fd);
+    if (!write_ok) {
+        std::error_code rm_ec;
+        fs::remove(path, rm_ec);
+        out_error = "Failed to write file: " + spath;
+        return false;
+    }
+    return true;
+#endif
+}
+
+bool is_windows_reserved_name(std::string_view name) noexcept {
+    if (name.size() < 3u || name.size() > 4u) {
+        return false;
+    }
+    char upper[5]{};
+    for (usize i = 0u; i < name.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(name[i]);
+        upper[i] = (c >= 'a' && c <= 'z') ? static_cast<char>(c - ('a' - 'A')) : static_cast<char>(c);
+    }
+    const std::string_view u(upper, name.size());
+    if (u == "CON" || u == "PRN" || u == "AUX" || u == "NUL") {
+        return true;
+    }
+    if (u.size() == 4u && u[3] >= '1' && u[3] <= '9') {
+        const std::string_view prefix = u.substr(0u, 3u);
+        if (prefix == "COM" || prefix == "LPT") {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool is_safe_identifier(std::string_view name) noexcept {
-    if (name.empty()) {
+    if (name.empty() || name.size() > kMaxIdentifierLen) {
         return false;
     }
     for (unsigned char ch : name) {
@@ -180,6 +313,31 @@ bool is_safe_identifier(std::string_view name) noexcept {
         if (!ok) {
             return false;
         }
+    }
+    if (is_windows_reserved_name(name)) {
+        return false;
+    }
+    return true;
+}
+
+bool is_safe_relative_path(std::string_view path) noexcept {
+    if (path.empty() || path.size() > 256u) {
+        return false;
+    }
+    if (path.front() == '/' || path.front() == '\\') {
+        return false;
+    }
+    if (path.find("..") != std::string_view::npos) {
+        return false;
+    }
+    for (unsigned char ch : path) {
+        if (ch == ':' || ch == '\0' || ch < 0x20u) {
+            return false;
+        }
+    }
+    const fs::path p(std::string(path).c_str());
+    if (p.is_absolute() || p.has_root_name() || p.has_root_directory()) {
+        return false;
     }
     return true;
 }
@@ -353,6 +511,11 @@ void cb_emit_quad(void* user, const GeaiDrawQuad* q) {
         !finite_f32(q->a) || !finite_f32(q->emissive) ||
         !finite_f32(q->u0) || !finite_f32(q->v0) || !finite_f32(q->u1) || !finite_f32(q->v1)) {
         ++buf->anomalies;
+        return;
+    }
+    if (buf->quads.size() >= kMaxFrameQuads) {
+        ++buf->anomalies;
+        return;
     }
     geai::gpu::Quad2D out{};
     out.x = q->x;
@@ -384,6 +547,11 @@ void cb_emit_light(void* user, const GeaiPointLight* l) {
     if (!finite_f32(l->x) || !finite_f32(l->y) || !finite_f32(l->radius) ||
         !finite_f32(l->intensity) || !finite_f32(l->r) || !finite_f32(l->g) || !finite_f32(l->b)) {
         ++buf->anomalies;
+        return;
+    }
+    if (buf->lights.size() >= kMaxFrameLights) {
+        ++buf->anomalies;
+        return;
     }
     geai::gpu::PointLight2D out{};
     out.x = l->x;
@@ -401,8 +569,14 @@ void cb_emit_debug_box(void* user, const GeaiDebugBox* b) {
         return;
     }
     auto* buf = static_cast<FrameCaptureBuffer*>(user);
-    if (!finite_f32(b->min_x) || !finite_f32(b->min_y) || !finite_f32(b->max_x) || !finite_f32(b->max_y)) {
+    if (!finite_f32(b->min_x) || !finite_f32(b->min_y) || !finite_f32(b->max_x) || !finite_f32(b->max_y) ||
+        !finite_f32(b->r) || !finite_f32(b->g) || !finite_f32(b->b)) {
         ++buf->anomalies;
+        return;
+    }
+    if (buf->debug_boxes.size() >= kMaxFrameDebugBoxes) {
+        ++buf->anomalies;
+        return;
     }
     geai::gpu::DebugBox2D out{};
     out.min_x = b->min_x;
@@ -420,7 +594,12 @@ void cb_emit_text(void* user, const GeaiDrawText* text) {
         return;
     }
     auto* buf = static_cast<FrameCaptureBuffer*>(user);
-    if (!finite_f32(text->x) || !finite_f32(text->y) || !finite_f32(text->scale)) {
+    if (!finite_f32(text->x) || !finite_f32(text->y) || !finite_f32(text->scale) ||
+        !finite_f32(text->r) || !finite_f32(text->g) || !finite_f32(text->b) || !finite_f32(text->a)) {
+        ++buf->anomalies;
+        return;
+    }
+    if (buf->texts.size() >= kMaxFrameTexts) {
         ++buf->anomalies;
         return;
     }
@@ -539,6 +718,10 @@ void cb_emit_mesh_3d(void* user, const GeaiMesh3DInstance* mesh) {
         ++buf->anomalies;
         return;
     }
+    if (buf->meshes_3d.size() >= kMaxFrameMeshes3D) {
+        ++buf->anomalies;
+        return;
+    }
     buf->meshes_3d.push_back(*mesh);
 }
 
@@ -550,6 +733,10 @@ void cb_emit_light_3d(void* user, const GeaiPointLight3D* light) {
     if (!finite_f32(light->x) || !finite_f32(light->y) || !finite_f32(light->z) ||
         !finite_f32(light->radius) || !finite_f32(light->r) || !finite_f32(light->g) ||
         !finite_f32(light->b) || !finite_f32(light->intensity)) {
+        ++buf->anomalies;
+        return;
+    }
+    if (buf->lights_3d.size() >= kMaxFrameLights) {
         ++buf->anomalies;
         return;
     }
@@ -746,6 +933,10 @@ bool read_input_records(const std::string& path,
         out_error = "Truncated input recording file: " + path;
         return false;
     }
+    if (static_cast<usize>(total_size) > kMaxInputRecordsBytes) {
+        out_error = "Input recording file exceeds 64 MiB limit: " + path;
+        return false;
+    }
     const usize payload_bytes = static_cast<usize>(total_size) - sizeof(kInputRecordMagic);
     if ((payload_bytes % sizeof(GeaiInputRecord)) != 0u) {
         out_error = "Corrupted input recording payload size: " + path;
@@ -758,8 +949,16 @@ bool read_input_records(const std::string& path,
         file.read(reinterpret_cast<char*>(out_records.data()),
                   static_cast<std::streamsize>(payload_bytes));
         if (!file) {
+            out_records.clear();
             out_error = "Failed to read input records: " + path;
             return false;
+        }
+        for (const auto& rec : out_records) {
+            if (!std::isfinite(rec.mouse_world_x) || !std::isfinite(rec.mouse_world_y)) {
+                out_records.clear();
+                out_error = "Non-finite mouse coordinates in input recording: " + path;
+                return false;
+            }
         }
     }
     return true;
@@ -783,12 +982,27 @@ std::string mermaid_safe_id(std::string_view name) {
     return id;
 }
 
+std::string mermaid_escape_label(std::string_view input) {
+    std::string out;
+    out.reserve(input.size() + 4);
+    for (unsigned char ch : input) {
+        if (ch == '"') {
+            out += "&quot;";
+        } else if (ch == '\r' || ch == '\n') {
+            out.push_back(' ');
+        } else if (ch >= 0x20u) {
+            out.push_back(static_cast<char>(ch));
+        }
+    }
+    return out;
+}
+
 void print_mermaid_dag(const std::vector<geai::conflict::AgentSystemSpec>& specs,
                        const geai::conflict::ConflictReport& report) {
     std::cout << "flowchart LR\n";
     for (const auto& s : specs) {
         const std::string id = mermaid_safe_id(s.name);
-        std::cout << "  " << id << "[\"" << s.name << " ("
+        std::cout << "  " << id << "[\"" << mermaid_escape_label(s.name) << " ("
                   << geai::conflict::phase_name(s.phase) << ")\"]\n";
     }
     for (const auto& s : specs) {
@@ -799,7 +1013,7 @@ void print_mermaid_dag(const std::vector<geai::conflict::AgentSystemSpec>& specs
     }
     for (const auto& ev : report.event_edges) {
         std::cout << "  " << mermaid_safe_id(ev.publisher)
-                  << " -. \"" << ev.event_name << "\" .-> "
+                  << " -. \"" << mermaid_escape_label(ev.event_name) << "\" .-> "
                   << mermaid_safe_id(ev.subscriber) << '\n';
     }
 }
@@ -1140,28 +1354,28 @@ int cmd_module_run(int argc, char** argv) {
     for (int i = 2; i < argc; ++i) {
         const std::string_view arg = argv[i];
         if (arg == "--ticks" && i + 1 < argc) {
-            if (!parse_u32_arg(argv[++i], ticks) || ticks == 0u) {
-                print_json_error("Invalid --ticks value (must be >= 1)");
+            if (!parse_u32_arg(argv[++i], ticks) || ticks == 0u || ticks > kMaxTicks) {
+                print_json_error("Invalid --ticks value (must be 1..10000000)");
                 return 1;
             }
         } else if (arg == "--frames" && i + 1 < argc) {
-            if (!parse_u32_arg(argv[++i], frames) || frames == 0u) {
-                print_json_error("Invalid --frames value (must be >= 1)");
+            if (!parse_u32_arg(argv[++i], frames) || frames == 0u || frames > kMaxFrames) {
+                print_json_error("Invalid --frames value (must be 1..256)");
                 return 1;
             }
         } else if (arg == "--width" && i + 1 < argc) {
-            if (!parse_u32_arg(argv[++i], width) || width == 0u) {
-                print_json_error("Invalid --width value (must be >= 1)");
+            if (!parse_u32_arg(argv[++i], width) || width == 0u || width > kMaxDimension) {
+                print_json_error("Invalid --width value (must be 1..8192)");
                 return 1;
             }
         } else if (arg == "--height" && i + 1 < argc) {
-            if (!parse_u32_arg(argv[++i], height) || height == 0u) {
-                print_json_error("Invalid --height value (must be >= 1)");
+            if (!parse_u32_arg(argv[++i], height) || height == 0u || height > kMaxDimension) {
+                print_json_error("Invalid --height value (must be 1..8192)");
                 return 1;
             }
         } else if (arg == "--fuzz-ticks" && i + 1 < argc) {
-            if (!parse_u32_arg(argv[++i], ticks) || ticks == 0u) {
-                print_json_error("Invalid --fuzz-ticks value (must be >= 1)");
+            if (!parse_u32_arg(argv[++i], ticks) || ticks == 0u || ticks > kMaxTicks) {
+                print_json_error("Invalid --fuzz-ticks value (must be 1..10000000)");
                 return 1;
             }
             fuzz_mode = true;
@@ -1200,6 +1414,11 @@ int cmd_module_run(int argc, char** argv) {
 
     if (dll_paths.empty()) {
         print_json_error("Missing required argument: <dll_path>");
+        return 1;
+    }
+
+    if (!export_wav_path.empty() && ticks > kMaxWavTicks) {
+        print_json_error("Invalid --ticks with --export-wav (must be <= 36000 / 10 min)");
         return 1;
     }
 
@@ -1977,13 +2196,13 @@ int cmd_render_3d_demo(int argc, char** argv) {
         } else if (arg == "--obj" && i + 1 < argc) {
             obj_path = argv[++i];
         } else if (arg == "--width" && i + 1 < argc) {
-            if (!parse_u32_arg(argv[++i], width) || width == 0u) {
-                print_json_error("Invalid --width value (must be >= 1)");
+            if (!parse_u32_arg(argv[++i], width) || width == 0u || width > kMaxDimension) {
+                print_json_error("Invalid --width value (must be 1..8192)");
                 return 1;
             }
         } else if (arg == "--height" && i + 1 < argc) {
-            if (!parse_u32_arg(argv[++i], height) || height == 0u) {
-                print_json_error("Invalid --height value (must be >= 1)");
+            if (!parse_u32_arg(argv[++i], height) || height == 0u || height > kMaxDimension) {
+                print_json_error("Invalid --height value (must be 1..8192)");
                 return 1;
             }
         } else {
@@ -2237,7 +2456,16 @@ int cmd_diff_png(int argc, char** argv) {
 
     const u32 w = pic_a.width;
     const u32 h = pic_a.height;
-    const usize pixel_count = static_cast<usize>(w) * static_cast<usize>(h);
+    const u64 pixel_count_u64 = static_cast<u64>(w) * static_cast<u64>(h);
+    if (pixel_count_u64 == 0u || pixel_count_u64 > (static_cast<u64>(SIZE_MAX) / 4u)) {
+        print_json_error("Image dimensions overflow pixel buffer size");
+        return 1;
+    }
+    const usize pixel_count = static_cast<usize>(pixel_count_u64);
+    if (pic_a.rgba.size() < pixel_count * 4u || pic_b.rgba.size() < pixel_count * 4u) {
+        print_json_error("Image pixel buffer is truncated");
+        return 1;
+    }
     std::vector<u8> diff_rgb;
     if (!out_diff_path.empty()) {
         diff_rgb.resize(pixel_count * 3u);
@@ -2404,8 +2632,8 @@ int cmd_benchmark(int argc, char** argv) {
     for (int i = 2; i < argc; ++i) {
         const std::string_view arg = argv[i];
         if (arg == "--ticks" && i + 1 < argc) {
-            if (!parse_u32_arg(argv[++i], ticks) || ticks == 0u) {
-                print_json_error("Invalid --ticks value (must be >= 1)");
+            if (!parse_u32_arg(argv[++i], ticks) || ticks == 0u || ticks > kMaxTicks) {
+                print_json_error("Invalid --ticks value (must be 1..10000000)");
                 return 1;
             }
         } else if (arg.size() >= 2 && arg[0] == '-' && arg[1] == '-') {
@@ -2526,8 +2754,16 @@ int cmd_scaffold(int argc, char** argv) {
         }
     }
 
+    if (!is_safe_relative_path(game_dir)) {
+        print_json_error("Invalid <game_dir>: must be a safe relative path without '..', ':', or leading '/'");
+        return 1;
+    }
     if (!is_safe_identifier(system_name)) {
-        print_json_error("Invalid <system_name>: use only alphanumeric, '_', or '-'");
+        print_json_error("Invalid <system_name>: use 1..64 chars [A-Za-z0-9_-] and avoid reserved device names");
+        return 1;
+    }
+    if (!is_safe_identifier(owner)) {
+        print_json_error("Invalid --owner: use 1..64 chars [A-Za-z0-9_-] and avoid reserved device names");
         return 1;
     }
 
@@ -2670,13 +2906,13 @@ int cmd_scaffold(int argc, char** argv) {
         << "}\n"
         << "\n"
         << "const GeaiSystemManifest kManifest = {\n"
-        << "    \"" << system_name << "\",\n"
-        << "    \"" << owner << "\",\n"
+        << "    \"" << cpp_string_escape(system_name) << "\",\n"
+        << "    \"" << cpp_string_escape(owner) << "\",\n"
         << "    " << phase_enum_name << ",\n"
         << "    GEAI_COMP_TRANSFORM,\n"
         << "    GEAI_COMP_NONE,\n"
         << "    nullptr,\n"
-        << "    \"" << owned_csv << "\",\n"
+        << "    \"" << cpp_string_escape(owned_csv) << "\",\n"
         << "    &sys_tick,\n"
         << "    nullptr,\n"
         << "    nullptr\n"
@@ -2688,7 +2924,7 @@ int cmd_scaffold(int argc, char** argv) {
         << "\n"
         << "const GeaiModuleExports kExports = {\n"
         << "    GEAI_MODULE_API_VERSION,\n"
-        << "    \"" << system_name << "\",\n"
+        << "    \"" << cpp_string_escape(system_name) << "\",\n"
         << "    1u,\n"
         << "    &get_manifest,\n"
         << "    &mod_init,\n"

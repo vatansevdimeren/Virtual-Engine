@@ -659,15 +659,17 @@ LlmClient::LlmClient(LlmConfig config, std::unique_ptr<HttpTransport> transport)
 std::string LlmClient::tidy(std::string text) const {
     constexpr std::string_view kReplacement = "[key]";
     const std::string& key = config_.api_key;
-    if (key.size() >= 4u) {
+    if (!key.empty()) {
         for (usize at = text.find(key); at != std::string::npos; at = text.find(key, at + kReplacement.size())) {
             text.replace(at, key.size(), kReplacement);
         }
         // The text may have been cut off in the middle of the key.
-        for (usize n = std::min(key.size() - 1u, text.size()); n >= 4u; --n) {
-            if (text.compare(text.size() - n, n, key, 0, n) == 0) {
-                text.replace(text.size() - n, n, kReplacement);
-                break;
+        if (key.size() >= 4u) {
+            for (usize n = std::min(key.size() - 1u, text.size()); n >= 4u; --n) {
+                if (text.compare(text.size() - n, n, key, 0, n) == 0) {
+                    text.replace(text.size() - n, n, kReplacement);
+                    break;
+                }
             }
         }
     }
@@ -685,12 +687,30 @@ std::string LlmClient::tidy(std::string text) const {
 LlmResult check_config(const LlmConfig& config) {
     using S = LlmResult::Status;
     const ProviderInfo& p = info(config.provider);
+    for (const unsigned char ch : config.base_url) {
+        if (ch <= 0x20u || ch == 0x7Fu || ch == '\\') {
+            return failure(S::BadConfig, "\"" + config.base_url + "\" adresinde geçersiz karakter var");
+        }
+    }
     if (!starts_with(config.base_url, "https://") && !starts_with(config.base_url, "http://")) {
         return failure(S::BadConfig, "\"" + config.base_url + "\" adresi https:// ya da http:// ile başlamalı");
     }
     const usize host = config.base_url.find("://") + 3u;
     if (config.base_url.substr(host, config.base_url.find_first_of("/?#", host) - host).find('@') != std::string::npos) {
         return failure(S::BadConfig, "\"" + config.base_url + "\" adresinde kullanıcı adı (\"@\") olamaz");
+    }
+    if (!config.model.empty()) {
+        if (config.model.find("..") != std::string::npos) {
+            return failure(S::BadConfig, "model adında geçersiz yol segmenti (\"..\") var");
+        }
+        for (const unsigned char ch : config.model) {
+            const bool allowed = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+                                 (ch >= '0' && ch <= '9') ||
+                                 ch == '.' || ch == '_' || ch == ':' || ch == '/' || ch == '-';
+            if (!allowed) {
+                return failure(S::BadConfig, "model adında geçersiz karakter var");
+            }
+        }
     }
     if (config.api_key.empty() && config.provider != Provider::Compatible) {
         return failure(S::BadConfig, std::string("API anahtarı yok: ") + p.key_variable +
@@ -867,6 +887,7 @@ LlmResult LlmClient::complete(const LlmRequest& request, const CancelToken& canc
                               const std::function<void(const LlmProgress&)>& on_progress) {
     using S = LlmResult::Status;
     if (LlmResult bad = check_config(config_); !bad.ok()) {
+        bad.attempts = 1u;
         return bad;
     }
     if (config_.model.empty()) {
@@ -953,6 +974,7 @@ LlmResult LlmClient::list_models(std::vector<std::string>& out, const CancelToke
     using S = LlmResult::Status;
     out.clear();
     if (LlmResult bad = check_config(config_); !bad.ok()) {
+        bad.attempts = 1u;
         return bad;
     }
     const bool gemini = config_.provider == Provider::Gemini;

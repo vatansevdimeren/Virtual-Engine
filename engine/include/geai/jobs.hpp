@@ -83,7 +83,7 @@ public:
 
 private:
     struct Impl;
-    Impl* impl_ = nullptr;
+    std::atomic<Impl*> impl_{nullptr};
 };
 
 }  // namespace geai::jobs

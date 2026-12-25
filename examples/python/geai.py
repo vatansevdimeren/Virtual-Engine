@@ -198,9 +198,19 @@ def load(path=None):
     return _library
 
 
+_MAX_READ_RETRIES = 8
+_MAX_TEXT_BUFFER_BYTES = 64 * 1024 * 1024
+_MAX_QUERY_ITEMS = (64 * 1024 * 1024) // ctypes.sizeof(c_uint64)
+_MAX_RENDER_DIM = 16384
+_MAX_AUDIO_FRAMES = 44100 * 60
+
+
 def last_error():
     """Text of the last failure on this thread."""
-    return load().geai_last_error().decode("utf-8", "replace")
+    raw = load().geai_last_error()
+    if not raw:
+        return ""
+    return raw.decode("utf-8", "replace")
 
 
 def _check(code):
@@ -211,13 +221,21 @@ def _check(code):
 def _read_text(call, size=16384):
     """call(buffer, size, out_written) -> text, with the size the library asks for."""
     written = c_size_t()
-    while True:
+    for _ in range(_MAX_READ_RETRIES):
+        if size <= 0 or size > _MAX_TEXT_BUFFER_BYTES:
+            raise Error(OUT_OF_MEMORY, f"text buffer size {size} exceeds cap of {_MAX_TEXT_BUFFER_BYTES} bytes")
         buffer = ctypes.create_string_buffer(size)
         code = call(buffer, size, byref(written))
         if code != BUFFER_TOO_SMALL:
             _check(code)
+            if written.value > size:
+                raise Error(BUFFER_TOO_SMALL, "library reported written size larger than buffer")
             return buffer.raw[:written.value].decode("utf-8")
-        size = written.value
+        next_size = written.value
+        if next_size <= size or next_size > _MAX_TEXT_BUFFER_BYTES:
+            raise Error(BUFFER_TOO_SMALL, f"invalid required buffer size {next_size} (previous {size})")
+        size = next_size
+    raise Error(BUFFER_TOO_SMALL, f"text buffer did not stabilize after {_MAX_READ_RETRIES} retries")
 
 
 def _read_list(item, call):
@@ -314,13 +332,19 @@ class World(_Handle):
         """Ids of the active entities that touch the box, in ascending order."""
         total = c_uint32()
         capacity = 256
-        while True:
+        for _ in range(_MAX_READ_RETRIES):
+            if capacity <= 0 or capacity > _MAX_QUERY_ITEMS:
+                raise Error(OUT_OF_MEMORY, f"query_box capacity {capacity} exceeds cap of {_MAX_QUERY_ITEMS}")
             ids = (c_uint64 * capacity)()
             _check(self._lib.geai_query_box(self._handle, min_x, min_y, max_x, max_y, tag_mask, ignore,
                                             ids, capacity, byref(total)))
             if total.value <= capacity:
                 return ids[:total.value]
-            capacity = total.value
+            next_capacity = total.value
+            if next_capacity <= capacity or next_capacity > _MAX_QUERY_ITEMS:
+                raise Error(BUFFER_TOO_SMALL, f"invalid query_box capacity {next_capacity} (previous {capacity})")
+            capacity = next_capacity
+        raise Error(BUFFER_TOO_SMALL, f"query_box did not stabilize after {_MAX_READ_RETRIES} retries")
 
     def step(self, ticks=1, dt=1.0 / 60.0):
         _check(self._lib.geai_step(self._handle, ticks, dt))
@@ -417,14 +441,21 @@ class Game(_Handle):
     def hot_reload(self, blueprint):
         """Compiles and hot-reloads a new blueprint into this running game, preserving live state."""
         data = _blueprint_bytes(blueprint)
-        diag_buf = ctypes.create_string_buffer(16384)
+        size = 16384
+        diag_buf = ctypes.create_string_buffer(size)
         diag_size = c_size_t()
-        code = self._lib.geai_game_hot_reload(self._handle, data, len(data), diag_buf, len(diag_buf), byref(diag_size))
+        code = self._lib.geai_game_hot_reload(self._handle, data, len(data), diag_buf, size, byref(diag_size))
         if code == INVALID_BLUEPRINT:
-            diag = json.loads(diag_buf.value.decode("utf-8")) if diag_buf.value else validate(data)
+            if diag_buf.value and diag_size.value <= size:
+                diag = json.loads(diag_buf.value.decode("utf-8"))
+            else:
+                diag = validate(data)
             raise BlueprintError(last_error(), diag)
         _check(code)
         self._update()
+        if diag_size.value > size:
+            # Diagnostics (e.g. many warnings) exceeded the initial buffer; fetch full diagnostics via _read_text.
+            return validate(data)
         return json.loads(diag_buf.value.decode("utf-8")) if diag_buf.value else {"ok": True}
 
     def restart(self):
@@ -453,6 +484,10 @@ class Game(_Handle):
 
     def poll_audio_pcm(self, frame_count=735, buffer=None):
         """Renders frame_count stereo 44.1 kHz int16 PCM frames (frame_count * 4 bytes)."""
+        if isinstance(frame_count, bool) or not isinstance(frame_count, int):
+            raise ValueError("frame_count must be an integer")
+        if not (0 <= frame_count <= _MAX_AUDIO_FRAMES):
+            raise ValueError(f"frame_count must be in 0..{_MAX_AUDIO_FRAMES}, got {frame_count}")
         byte_len = frame_count * 4
         if buffer is None:
             buffer = bytearray(byte_len)
@@ -472,8 +507,15 @@ class Game(_Handle):
 
     def render(self, width, height, buffer=None):
         """RGB bytes, row by row from the top. Pass a bytearray of the right size to use it again."""
+        if isinstance(width, bool) or isinstance(height, bool) or not isinstance(width, int) or not isinstance(height, int):
+            raise ValueError("width and height must be integers")
+        if not (0 < width <= _MAX_RENDER_DIM) or not (0 < height <= _MAX_RENDER_DIM):
+            raise ValueError(f"width and height must be in 1..{_MAX_RENDER_DIM}, got ({width}, {height})")
+        required = width * height * 3
         if buffer is None:
-            buffer = bytearray(width * height * 3)
+            buffer = bytearray(required)
+        elif len(buffer) < required:
+            raise ValueError(f"buffer must be at least {required} bytes for {width}x{height} RGB")
         view = (c_uint8 * len(buffer)).from_buffer(buffer)
         _check(self._lib.geai_game_render(self._handle, width, height, view, len(buffer)))
         return buffer

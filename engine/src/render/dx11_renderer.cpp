@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -56,6 +57,13 @@ static_assert(offsetof(MeshVertex3D, u) == 40, "MeshVertex3D::u offset");
 
 inline constexpr f32 kPi = 3.14159265358979323846f;
 inline constexpr u32 kStripDividerPx = 2u;
+inline constexpr u32 kMaxRenderTargetDim = 16384u;
+inline constexpr u64 kMaxTextureBytes = 256ULL * 1024ULL * 1024ULL;
+inline constexpr u32 kMaxStripFrameDim = 8192u;
+inline constexpr u32 kMaxStripFrames = 256u;
+inline constexpr u64 kMaxStripWidth = 32768ULL;
+inline constexpr u32 kMaxProceduralSubdiv = 512u;
+inline constexpr usize kMaxObjVertices = 2'000'000u;
 
 // Font atlas layout: 96 glyphs (ASCII 32..127) in a 16x6 grid of 6x10 pixel cells.
 inline constexpr u32 kFontCols = 16u;
@@ -137,6 +145,26 @@ Mat4 mat4_perspective_fov_lh(f32 fov_deg, f32 aspect, f32 near_z, f32 far_z) noe
     return out;
 }
 
+bool parse_single_obj_index(const std::string& str, usize count, i32& out_idx) noexcept {
+    if (str.empty()) {
+        return false;
+    }
+    errno = 0;
+    char* end_ptr = nullptr;
+    const long idx = std::strtol(str.c_str(), &end_ptr, 10);
+    if (errno == ERANGE || end_ptr == str.c_str() || *end_ptr != '\0' || idx == 0) {
+        return false;
+    }
+    const i64 resolved = (idx > 0) ? (static_cast<i64>(idx) - 1)
+                                   : (static_cast<i64>(count) + static_cast<i64>(idx));
+    if (resolved < 0 || static_cast<usize>(resolved) >= count ||
+        resolved > static_cast<i64>((std::numeric_limits<i32>::max)())) {
+        return false;
+    }
+    out_idx = static_cast<i32>(resolved);
+    return true;
+}
+
 bool parse_obj_index(const std::string& token,
                      usize vert_count,
                      usize uv_count,
@@ -153,21 +181,9 @@ bool parse_obj_index(const std::string& token,
 
     const usize slash1 = token.find('/');
     const std::string v_str = (slash1 == std::string::npos) ? token : token.substr(0, slash1);
-    if (v_str.empty()) {
+    if (!parse_single_obj_index(v_str, vert_count, out_v)) {
         return false;
     }
-
-    char* end_ptr = nullptr;
-    const long v_idx = std::strtol(v_str.c_str(), &end_ptr, 10);
-    if (end_ptr == v_str.c_str() || v_idx == 0) {
-        return false;
-    }
-    const i64 resolved_v = (v_idx > 0) ? (static_cast<i64>(v_idx) - 1)
-                                       : (static_cast<i64>(vert_count) + static_cast<i64>(v_idx));
-    if (resolved_v < 0 || static_cast<usize>(resolved_v) >= vert_count) {
-        return false;
-    }
-    out_v = static_cast<i32>(resolved_v);
 
     if (slash1 != std::string::npos) {
         const usize slash2 = token.find('/', slash1 + 1);
@@ -175,29 +191,15 @@ bool parse_obj_index(const std::string& token,
                                        ? token.substr(slash1 + 1)
                                        : token.substr(slash1 + 1, slash2 - slash1 - 1);
         if (!vt_str.empty()) {
-            end_ptr = nullptr;
-            const long vt_idx = std::strtol(vt_str.c_str(), &end_ptr, 10);
-            if (end_ptr != vt_str.c_str() && vt_idx != 0) {
-                const i64 resolved_vt = (vt_idx > 0)
-                                            ? (static_cast<i64>(vt_idx) - 1)
-                                            : (static_cast<i64>(uv_count) + static_cast<i64>(vt_idx));
-                if (resolved_vt >= 0 && static_cast<usize>(resolved_vt) < uv_count) {
-                    out_vt = static_cast<i32>(resolved_vt);
-                }
+            if (!parse_single_obj_index(vt_str, uv_count, out_vt)) {
+                return false;
             }
         }
         if (slash2 != std::string::npos) {
             const std::string vn_str = token.substr(slash2 + 1);
             if (!vn_str.empty()) {
-                end_ptr = nullptr;
-                const long vn_idx = std::strtol(vn_str.c_str(), &end_ptr, 10);
-                if (end_ptr != vn_str.c_str() && vn_idx != 0) {
-                    const i64 resolved_vn = (vn_idx > 0)
-                                                ? (static_cast<i64>(vn_idx) - 1)
-                                                : (static_cast<i64>(norm_count) + static_cast<i64>(vn_idx));
-                    if (resolved_vn >= 0 && static_cast<usize>(resolved_vn) < norm_count) {
-                        out_vn = static_cast<i32>(resolved_vn);
-                    }
+                if (!parse_single_obj_index(vn_str, norm_count, out_vn)) {
+                    return false;
                 }
             }
         }
@@ -1222,8 +1224,8 @@ void build_sphere_mesh(f32 radius,
     out_v.clear();
     out_i.clear();
 
-    const u32 n_rings = std::max(rings, 3u);
-    const u32 n_sectors = std::max(sectors, 3u);
+    const u32 n_rings = std::clamp(rings, 3u, kMaxProceduralSubdiv);
+    const u32 n_sectors = std::clamp(sectors, 3u, kMaxProceduralSubdiv);
     const f32 rad = std::max(radius, 1e-4f);
 
     out_v.reserve(static_cast<usize>(n_rings + 1u) * static_cast<usize>(n_sectors + 1u));
@@ -1289,7 +1291,7 @@ void build_cylinder_mesh(f32 radius,
     out_v.clear();
     out_i.clear();
 
-    const u32 segs = std::max(segments, 3u);
+    const u32 segs = std::clamp(segments, 3u, kMaxProceduralSubdiv);
     const f32 rad = std::max(radius, 1e-4f);
     const f32 hh = std::max(height, 1e-4f) * 0.5f;
 
@@ -1387,7 +1389,8 @@ bool load_obj_mesh(const std::string& obj_text,
 
         if (tag == "v") {
             Vec3 p{};
-            if (!(ls >> p.x >> p.y >> p.z)) {
+            if (!(ls >> p.x >> p.y >> p.z) ||
+                !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
                 out_error = "Invalid vertex on OBJ line " + std::to_string(line_num);
                 out_v.clear();
                 out_i.clear();
@@ -1397,7 +1400,7 @@ bool load_obj_mesh(const std::string& obj_text,
         } else if (tag == "vt") {
             f32 u = 0.0f;
             f32 v = 0.0f;
-            if (!(ls >> u >> v)) {
+            if (!(ls >> u >> v) || !std::isfinite(u) || !std::isfinite(v)) {
                 out_error = "Invalid texcoord on OBJ line " + std::to_string(line_num);
                 out_v.clear();
                 out_i.clear();
@@ -1406,7 +1409,8 @@ bool load_obj_mesh(const std::string& obj_text,
             texcoords.emplace_back(u, v);
         } else if (tag == "vn") {
             Vec3 n{};
-            if (!(ls >> n.x >> n.y >> n.z)) {
+            if (!(ls >> n.x >> n.y >> n.z) ||
+                !std::isfinite(n.x) || !std::isfinite(n.y) || !std::isfinite(n.z)) {
                 out_error = "Invalid normal on OBJ line " + std::to_string(line_num);
                 out_v.clear();
                 out_i.clear();
@@ -1437,6 +1441,12 @@ bool load_obj_mesh(const std::string& obj_text,
 
             // Fan-triangulate (handles triangles, quads, and convex n-gons).
             for (usize k = 1u; k + 1u < face_refs.size(); ++k) {
+                if (out_v.size() + 3u > kMaxObjVertices) {
+                    out_error = "OBJ mesh exceeds maximum vertex count (2000000).";
+                    out_v.clear();
+                    out_i.clear();
+                    return false;
+                }
                 const FaceRef& r0 = face_refs[0u];
                 const FaceRef& r1 = face_refs[k];
                 const FaceRef& r2 = face_refs[k + 1u];
@@ -1839,13 +1849,23 @@ struct Dx11Renderer::Impl {
             f32 cur_x = td.x;
             f32 cur_y = td.y;
             for (char ch : td.text) {
+                if (ch == '\r') {
+                    continue;
+                }
                 if (ch == '\n') {
                     cur_x = td.x;
                     cur_y += line_h;
                     continue;
                 }
+                if (ch == '\t') {
+                    cur_x += adv_x * 4.0f;
+                    continue;
+                }
                 const unsigned char uch = static_cast<unsigned char>(ch);
-                const u32 glyph_idx = (uch >= 32u && uch <= 127u) ? static_cast<u32>(uch - 32u) : 95u;
+                if (uch < 32u) {
+                    continue;
+                }
+                const u32 glyph_idx = (uch <= 127u) ? static_cast<u32>(uch - 32u) : 95u;
                 const u32 col = glyph_idx % kFontCols;
                 const u32 row = glyph_idx / kFontCols;
 
@@ -2077,8 +2097,9 @@ bool Dx11Renderer::init(const GpuConfig& config, std::string& out_error) {
     shutdown();
     out_error.clear();
 
-    if (config.width == 0u || config.height == 0u) {
-        out_error = "Invalid render target dimensions (must be > 0).";
+    if (config.width == 0u || config.width > kMaxRenderTargetDim ||
+        config.height == 0u || config.height > kMaxRenderTargetDim) {
+        out_error = "Invalid render target dimensions (must be 1..16384).";
         return false;
     }
 
@@ -2595,8 +2616,9 @@ bool Dx11Renderer::resize(u32 new_width, u32 new_height, std::string& out_error)
         out_error = "Renderer is not initialized.";
         return false;
     }
-    if (new_width == 0u || new_height == 0u) {
-        out_error = "Invalid resize dimensions (must be > 0).";
+    if (new_width == 0u || new_width > kMaxRenderTargetDim ||
+        new_height == 0u || new_height > kMaxRenderTargetDim) {
+        out_error = "Invalid resize dimensions (must be 1..16384).";
         return false;
     }
 
@@ -2612,12 +2634,26 @@ bool Dx11Renderer::resize(u32 new_width, u32 new_height, std::string& out_error)
                                                             DXGI_FORMAT_UNKNOWN,
                                                             0u);
         if (FAILED(hr)) {
+            impl_->release_size_dependent_targets();
+            impl_->initialized = false;
+            impl_->width = 0u;
+            impl_->height = 0u;
+            impl_->bloom_width = 0u;
+            impl_->bloom_height = 0u;
+            impl_->frame_finalized = true;
             out_error = hr_message("IDXGISwapChain::ResizeBuffers failed", hr);
             return false;
         }
     }
 
     if (!impl_->create_size_dependent_targets(new_width, new_height, out_error)) {
+        impl_->release_size_dependent_targets();
+        impl_->initialized = false;
+        impl_->width = 0u;
+        impl_->height = 0u;
+        impl_->bloom_width = 0u;
+        impl_->bloom_height = 0u;
+        impl_->frame_finalized = true;
         return false;
     }
 
@@ -2692,7 +2728,14 @@ void Dx11Renderer::reset_default_post_shader() {
 }
 
 u32 Dx11Renderer::create_texture_rgba8(u32 tex_w, u32 tex_h, const u8* rgba_pixels, bool pixel_art) {
-    if (!is_initialized() || tex_w == 0u || tex_h == 0u || rgba_pixels == nullptr) {
+    if (!is_initialized() ||
+        tex_w == 0u || tex_w > kMaxRenderTargetDim ||
+        tex_h == 0u || tex_h > kMaxRenderTargetDim ||
+        rgba_pixels == nullptr) {
+        return 0u;
+    }
+    const u64 total_bytes = static_cast<u64>(tex_w) * static_cast<u64>(tex_h) * 4ULL;
+    if (total_bytes > kMaxTextureBytes) {
         return 0u;
     }
     const usize pitch_64 = static_cast<usize>(tex_w) * 4u;
@@ -3161,7 +3204,11 @@ void Dx11Renderer::draw_ui_rect_screen(f32 x_px,
                                        f32 g,
                                        f32 b,
                                        f32 a) {
-    if (!is_initialized() || w_px <= 0.0f || h_px <= 0.0f) {
+    if (!is_initialized() ||
+        !std::isfinite(x_px) || !std::isfinite(y_px) ||
+        !std::isfinite(w_px) || !std::isfinite(h_px) ||
+        !std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b) || !std::isfinite(a) ||
+        w_px <= 0.0f || h_px <= 0.0f) {
         return;
     }
     impl_->pending_ui_rects.push_back(UiRectDraw{x_px, y_px, w_px, h_px, r, g, b, a});
@@ -3176,7 +3223,9 @@ void Dx11Renderer::draw_text_screen(f32 x_px,
                                     f32 b,
                                     f32 a,
                                     std::string_view text) {
-    if (!is_initialized() || text.empty()) {
+    if (!is_initialized() || text.empty() ||
+        !std::isfinite(x_px) || !std::isfinite(y_px) || !std::isfinite(scale) ||
+        !std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b) || !std::isfinite(a)) {
         return;
     }
     TextDraw td{};
@@ -3501,23 +3550,64 @@ bool Dx11Renderer::save_png(const std::string& /*path_utf8*/) {
 // ============================================================================
 
 void KeyframeStrip::init(u32 frame_w, u32 frame_h, u32 max_frames) {
+    frame_w_ = 0u;
+    frame_h_ = 0u;
+    max_frames_ = 0u;
+    frame_count_ = 0u;
+    pixels_.clear();
+
+    if (frame_w == 0u || frame_w > kMaxStripFrameDim ||
+        frame_h == 0u || frame_h > kMaxStripFrameDim ||
+        max_frames == 0u || max_frames > kMaxStripFrames) {
+        return;
+    }
+
+    const u64 frame_pixels = static_cast<u64>(frame_w) * static_cast<u64>(frame_h);
+    if (frame_pixels > ((std::numeric_limits<u64>::max)() / 3ULL)) {
+        return;
+    }
+    const u64 frame_bytes = frame_pixels * 3ULL;
+    if (frame_bytes > ((std::numeric_limits<u64>::max)() / static_cast<u64>(max_frames))) {
+        return;
+    }
+    const u64 total_bytes = frame_bytes * static_cast<u64>(max_frames);
+    if (total_bytes > static_cast<u64>((std::numeric_limits<usize>::max)())) {
+        return;
+    }
+
+    const u64 divider_total = (max_frames > 1u)
+                                  ? static_cast<u64>(max_frames - 1u) * static_cast<u64>(kStripDividerPx)
+                                  : 0ULL;
+    const u64 strip_w = static_cast<u64>(max_frames) * static_cast<u64>(frame_w) + divider_total;
+    if (strip_w == 0ULL || strip_w > kMaxStripWidth) {
+        return;
+    }
+
     frame_w_ = frame_w;
     frame_h_ = frame_h;
     max_frames_ = max_frames;
-    frame_count_ = 0u;
-    pixels_.clear();
-    if (frame_w > 0u && frame_h > 0u && max_frames > 0u) {
-        const usize frame_bytes = static_cast<usize>(frame_w) * static_cast<usize>(frame_h) * 3u;
-        pixels_.reserve(frame_bytes * static_cast<usize>(max_frames));
-    }
+    pixels_.reserve(static_cast<usize>(total_bytes));
 }
 
 void KeyframeStrip::push_frame(const u8* rgb24) {
-    if (rgb24 == nullptr || frame_w_ == 0u || frame_h_ == 0u || frame_count_ >= max_frames_) {
+    if (rgb24 == nullptr ||
+        frame_w_ == 0u || frame_w_ > kMaxStripFrameDim ||
+        frame_h_ == 0u || frame_h_ > kMaxStripFrameDim ||
+        max_frames_ == 0u || max_frames_ > kMaxStripFrames ||
+        frame_count_ >= max_frames_) {
         return;
     }
-    const usize frame_bytes = static_cast<usize>(frame_w_) * static_cast<usize>(frame_h_) * 3u;
+
+    const u64 frame_bytes_64 = static_cast<u64>(frame_w_) * static_cast<u64>(frame_h_) * 3ULL;
+    if (frame_bytes_64 == 0ULL || frame_bytes_64 > static_cast<u64>((std::numeric_limits<usize>::max)())) {
+        return;
+    }
+    const usize frame_bytes = static_cast<usize>(frame_bytes_64);
     const usize old_size = pixels_.size();
+    if (old_size > (std::numeric_limits<usize>::max)() - frame_bytes) {
+        return;
+    }
+
     pixels_.resize(old_size + frame_bytes);
     std::memcpy(pixels_.data() + old_size, rgb24, frame_bytes);
     ++frame_count_;
@@ -3529,18 +3619,37 @@ void KeyframeStrip::clear() noexcept {
 }
 
 bool KeyframeStrip::save_png(const std::string& path_utf8) const {
-    if (frame_count_ == 0u || frame_w_ == 0u || frame_h_ == 0u) {
+    if (frame_count_ == 0u || frame_count_ > kMaxStripFrames ||
+        frame_w_ == 0u || frame_w_ > kMaxStripFrameDim ||
+        frame_h_ == 0u || frame_h_ > kMaxStripFrameDim) {
         return false;
     }
 
-    const u32 divider_total = (frame_count_ > 1u) ? (frame_count_ - 1u) * kStripDividerPx : 0u;
-    const u32 strip_w = frame_count_ * frame_w_ + divider_total;
-    const u32 strip_h = frame_h_;
-    const usize row_bytes = static_cast<usize>(strip_w) * 3u;
-    const usize frame_row_bytes = static_cast<usize>(frame_w_) * 3u;
-    const usize frame_bytes = frame_row_bytes * static_cast<usize>(frame_h_);
+    const u64 divider_total = (frame_count_ > 1u)
+                                  ? static_cast<u64>(frame_count_ - 1u) * static_cast<u64>(kStripDividerPx)
+                                  : 0ULL;
+    const u64 strip_w_64 = static_cast<u64>(frame_count_) * static_cast<u64>(frame_w_) + divider_total;
+    if (strip_w_64 == 0ULL || strip_w_64 > kMaxStripWidth) {
+        return false;
+    }
 
-    std::vector<u8> stitched(row_bytes * static_cast<usize>(strip_h), 0u);
+    const u64 row_bytes_64 = strip_w_64 * 3ULL;
+    const u64 stitched_bytes_64 = row_bytes_64 * static_cast<u64>(frame_h_);
+    const u64 frame_row_bytes_64 = static_cast<u64>(frame_w_) * 3ULL;
+    const u64 frame_bytes_64 = frame_row_bytes_64 * static_cast<u64>(frame_h_);
+    const u64 expected_pixels_64 = frame_bytes_64 * static_cast<u64>(frame_count_);
+    if (stitched_bytes_64 > static_cast<u64>((std::numeric_limits<usize>::max)()) ||
+        expected_pixels_64 > static_cast<u64>(pixels_.size())) {
+        return false;
+    }
+
+    const u32 strip_w = static_cast<u32>(strip_w_64);
+    const u32 strip_h = frame_h_;
+    const usize row_bytes = static_cast<usize>(row_bytes_64);
+    const usize frame_row_bytes = static_cast<usize>(frame_row_bytes_64);
+    const usize frame_bytes = static_cast<usize>(frame_bytes_64);
+
+    std::vector<u8> stitched(static_cast<usize>(stitched_bytes_64), 0u);
     for (usize i = 0; i + 2u < stitched.size(); i += 3u) {
         stitched[i + 0u] = 16u;
         stitched[i + 1u] = 18u;
@@ -3548,11 +3657,11 @@ bool KeyframeStrip::save_png(const std::string& path_utf8) const {
     }
 
     for (u32 f = 0; f < frame_count_; ++f) {
-        const u32 dst_x = f * (frame_w_ + kStripDividerPx);
+        const usize dst_x = static_cast<usize>(f) * (static_cast<usize>(frame_w_) + static_cast<usize>(kStripDividerPx));
         const u8* src_frame = pixels_.data() + static_cast<usize>(f) * frame_bytes;
         for (u32 y = 0; y < frame_h_; ++y) {
             const u8* src_row = src_frame + static_cast<usize>(y) * frame_row_bytes;
-            u8* dst_row = stitched.data() + static_cast<usize>(y) * row_bytes + static_cast<usize>(dst_x) * 3u;
+            u8* dst_row = stitched.data() + static_cast<usize>(y) * row_bytes + dst_x * 3u;
             std::memcpy(dst_row, src_row, frame_row_bytes);
         }
     }

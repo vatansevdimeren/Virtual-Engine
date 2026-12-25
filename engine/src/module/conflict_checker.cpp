@@ -62,14 +62,71 @@ bool is_valid_phase_value(GeaiSystemPhase p) noexcept {
     return v >= static_cast<i32>(GEAI_PHASE_INPUT) && v <= static_cast<i32>(GEAI_PHASE_UI);
 }
 
+bool is_windows_reserved_name(std::string_view lower_seg) noexcept {
+    const usize dot = lower_seg.find('.');
+    const std::string_view base = (dot == std::string_view::npos) ? lower_seg : lower_seg.substr(0, dot);
+    if (base == "con" || base == "prn" || base == "aux" || base == "nul") {
+        return true;
+    }
+    if (base.size() == 4 &&
+        (base.compare(0, 3, "com") == 0 || base.compare(0, 3, "lpt") == 0) &&
+        base[3] >= '1' && base[3] <= '9') {
+        return true;
+    }
+    return false;
+}
+
+bool try_double_to_u64(f64 num, u64& out) noexcept {
+    constexpr f64 kU64UpperBound = 18446744073709551616.0;  // 2^64 (exact in IEEE-754 f64)
+    if (!std::isfinite(num) || num < 0.0 || num >= kU64UpperBound || std::floor(num) != num) {
+        return false;
+    }
+    out = static_cast<u64>(num);
+    return true;
+}
+
+bool is_path_within(const std::filesystem::path& child, const std::filesystem::path& parent) {
+    auto pit = parent.begin();
+    auto cit = child.begin();
+    while (pit != parent.end()) {
+        if (pit->empty()) {
+            ++pit;
+            continue;
+        }
+        if (cit == child.end()) {
+            return false;
+        }
+#if defined(_WIN32)
+        if (to_lower_ascii(pit->string()) != to_lower_ascii(cit->string())) {
+            return false;
+        }
+#else
+        if (*pit != *cit) {
+            return false;
+        }
+#endif
+        ++pit;
+        ++cit;
+    }
+    return true;
+}
+
 // Normalizes a relative path by collapsing `.` and `..` segments and converting
 // backslashes to forward slashes. Rejects absolute paths (POSIX `/...`, UNC
-// `\\...`, Windows drive `C:...`) and escaping `..` traversal.
+// `\\...`, Windows drive `C:...`), NTFS ADS colons, control chars, reserved
+// Windows device names, trailing dot/space segments, and escaping `..` traversal.
 // Returns true on success with `out_normalized` set (lowercased ASCII).
 // If the trimmed input is empty, returns true with `out_normalized` empty.
 bool normalize_relative_path(std::string_view raw_path, std::string& out_normalized, std::string& out_reason) {
     out_normalized.clear();
     out_reason.clear();
+
+    for (unsigned char ch : raw_path) {
+        if (ch < 0x20u) {
+            out_reason = "Path contains control or null characters";
+            return false;
+        }
+    }
 
     const std::string cleaned = trim(raw_path);
     if (cleaned.empty()) {
@@ -79,18 +136,15 @@ bool normalize_relative_path(std::string_view raw_path, std::string& out_normali
     std::string slash_path;
     slash_path.reserve(cleaned.size());
     for (unsigned char ch : cleaned) {
+        if (ch == ':') {
+            out_reason = "Colons (drive letters or NTFS alternate data streams) are not permitted";
+            return false;
+        }
         slash_path.push_back(ch == '\\' ? '/' : static_cast<char>(ch));
     }
 
     if (slash_path[0] == '/') {
         out_reason = "Absolute or UNC paths are not permitted";
-        return false;
-    }
-
-    if (slash_path.size() >= 2 &&
-        std::isalpha(static_cast<unsigned char>(slash_path[0])) &&
-        slash_path[1] == ':') {
-        out_reason = "Drive-qualified absolute paths are not permitted";
         return false;
     }
 
@@ -110,7 +164,16 @@ bool normalize_relative_path(std::string_view raw_path, std::string& out_normali
                 }
                 segments.pop_back();
             } else {
-                segments.push_back(to_lower_ascii(seg));
+                if (seg.back() == '.' || seg.back() == ' ') {
+                    out_reason = "Path segment must not end with '.' or space";
+                    return false;
+                }
+                std::string lower_seg = to_lower_ascii(seg);
+                if (is_windows_reserved_name(lower_seg)) {
+                    out_reason = "Windows reserved device names are not permitted";
+                    return false;
+                }
+                segments.push_back(std::move(lower_seg));
             }
         }
         if (next == std::string::npos) {
@@ -193,11 +256,12 @@ u64 parse_component_mask_strict(const geai::json::Value& value,
                                 std::vector<std::string>& out_invalid) {
     if (value.is_number()) {
         const f64 num = value.as_number(-1.0);
-        if (num < 0.0 || !std::isfinite(num) || std::floor(num) != num) {
+        u64 mask = 0ULL;
+        if (!try_double_to_u64(num, mask)) {
             out_invalid.push_back(std::to_string(num));
             return 0ULL;
         }
-        return static_cast<u64>(num);
+        return mask;
     }
     if (value.is_string()) {
         const auto parts = split_csv(value.as_string().c_str());
@@ -225,8 +289,9 @@ u64 parse_component_mask_strict(const geai::json::Value& value,
                 }
             } else if (item.is_number()) {
                 const f64 num = item.as_number(-1.0);
-                if (num >= 0.0 && std::isfinite(num) && std::floor(num) == num) {
-                    mask |= static_cast<u64>(num);
+                u64 bit = 0ULL;
+                if (try_double_to_u64(num, bit)) {
+                    mask |= bit;
                 } else {
                     out_invalid.push_back(std::to_string(num));
                 }
@@ -281,12 +346,12 @@ bool parse_spec_object(const geai::json::Value& obj, AgentSystemSpec& out, std::
     if (const auto* phase_val = obj.find("phase")) {
         if (phase_val->is_number()) {
             const f64 num = phase_val->as_number(-1.0);
-            const i64 p = static_cast<i64>(num);
             if (!std::isfinite(num) || std::floor(num) != num ||
-                p < static_cast<i64>(GEAI_PHASE_INPUT) || p > static_cast<i64>(GEAI_PHASE_UI)) {
+                num < static_cast<f64>(GEAI_PHASE_INPUT) || num > static_cast<f64>(GEAI_PHASE_UI)) {
                 out.has_invalid_phase = true;
                 out.invalid_phase_detail = "Manifest '" + out.name + "' has invalid numeric phase " + std::to_string(num);
             } else {
+                const i64 p = static_cast<i64>(num);
                 out.phase = static_cast<GeaiSystemPhase>(p);
             }
         } else if (phase_val->is_string()) {
@@ -325,13 +390,40 @@ bool parse_spec_object(const geai::json::Value& obj, AgentSystemSpec& out, std::
 }
 
 bool read_file_text(const std::filesystem::path& path, std::string& out_text) {
+    constexpr usize kMaxManifestFileBytes = 32u * 1024u * 1024u;
+    out_text.clear();
+
+    std::error_code ec;
+    const auto fsize = std::filesystem::file_size(path, ec);
+    if (!ec && fsize > static_cast<std::uintmax_t>(kMaxManifestFileBytes)) {
+        return false;
+    }
+
     std::ifstream ifs(path, std::ios::binary);
     if (!ifs) {
         return false;
     }
-    std::ostringstream oss;
-    oss << ifs.rdbuf();
-    out_text = oss.str();
+
+    std::string buf;
+    if (!ec && fsize > 0) {
+        buf.reserve(static_cast<usize>(fsize));
+    }
+    char chunk[8192];
+    while (ifs) {
+        ifs.read(chunk, static_cast<std::streamsize>(sizeof(chunk)));
+        const std::streamsize got = ifs.gcount();
+        if (got > 0) {
+            const usize ugot = static_cast<usize>(got);
+            if (ugot > kMaxManifestFileBytes - buf.size()) {
+                return false;
+            }
+            buf.append(chunk, ugot);
+        }
+    }
+    if (ifs.bad()) {
+        return false;
+    }
+    out_text = std::move(buf);
     return true;
 }
 
@@ -414,10 +506,8 @@ bool parse_phase(std::string_view text, GeaiSystemPhase& out_phase) noexcept {
 u64 parse_component_mask(const geai::json::Value& value) noexcept {
     if (value.is_number()) {
         const f64 num = value.as_number(0.0);
-        if (num < 0.0 || !std::isfinite(num)) {
-            return 0ULL;
-        }
-        return static_cast<u64>(num);
+        u64 mask = 0ULL;
+        return try_double_to_u64(num, mask) ? mask : 0ULL;
     }
     if (value.is_string()) {
         const auto parts = split_csv(value.as_string().c_str());
@@ -440,8 +530,9 @@ u64 parse_component_mask(const geai::json::Value& value) noexcept {
                 }
             } else if (item.is_number()) {
                 const f64 num = item.as_number(0.0);
-                if (num >= 0.0 && std::isfinite(num)) {
-                    mask |= static_cast<u64>(num);
+                u64 bit = 0ULL;
+                if (try_double_to_u64(num, bit)) {
+                    mask |= bit;
                 }
             }
         }
@@ -836,6 +927,8 @@ bool verify_owned_files_exist(const std::vector<AgentSystemSpec>& systems,
                               ConflictReport& report) {
     bool all_ok = true;
     const std::filesystem::path root(repo_root);
+    std::error_code root_ec;
+    const std::filesystem::path canonical_root = std::filesystem::weakly_canonical(root, root_ec);
 
     for (const auto& s : systems) {
         for (const auto& raw_file : s.owned_files) {
@@ -860,7 +953,22 @@ bool verify_owned_files_exist(const std::vector<AgentSystemSpec>& systems,
 
             std::error_code ec;
             const std::filesystem::path full_path = root / std::filesystem::path(normalized);
-            if (!std::filesystem::exists(full_path, ec) || ec) {
+            const std::filesystem::path canonical_full = std::filesystem::weakly_canonical(full_path, ec);
+            if (root_ec || ec || !is_path_within(canonical_full, canonical_root)) {
+                all_ok = false;
+                if (!has_invalid_path_hazard(report, s.name, raw_file)) {
+                    report.hazards.push_back(Hazard{
+                        HazardKind::InvalidOwnedFilePath,
+                        s.name,
+                        raw_file,
+                        "System '" + s.name + "' has owned file path '" + raw_file +
+                            "' that escapes repository root '" + repo_root + "'",
+                    });
+                }
+                continue;
+            }
+
+            if (!std::filesystem::exists(canonical_full, ec) || ec) {
                 all_ok = false;
                 report.hazards.push_back(Hazard{
                     HazardKind::MissingOwnedFile,

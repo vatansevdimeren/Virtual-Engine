@@ -152,6 +152,33 @@ std::string header(HINTERNET request, DWORD which) {
     return to_utf8(value);
 }
 
+bool is_valid_header_name(std::string_view name) noexcept {
+    if (name.empty()) {
+        return false;
+    }
+    for (const unsigned char c : name) {
+        const bool is_alpha = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+        const bool is_digit = (c >= '0' && c <= '9');
+        const bool is_tchar = is_alpha || is_digit ||
+                              c == '!' || c == '#' || c == '$' || c == '%' || c == '&' ||
+                              c == '\'' || c == '*' || c == '+' || c == '-' || c == '.' ||
+                              c == '^' || c == '_' || c == '`' || c == '|' || c == '~';
+        if (!is_tchar) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool is_valid_header_value(std::string_view value) noexcept {
+    for (const char c : value) {
+        if (c == '\r' || c == '\n' || c == '\0') {
+            return false;
+        }
+    }
+    return true;
+}
+
 class WinHttpTransport final : public HttpTransport {
 public:
     HttpResponse send(const HttpRequest& request, const std::function<bool(std::string_view)>& on_data,
@@ -163,6 +190,9 @@ public:
             return response;
         };
 
+        if (request.url.find('\0') != std::string::npos) {
+            return fail(ERROR_WINHTTP_INVALID_URL);
+        }
         const std::wstring url = to_wide(request.url);
         URL_COMPONENTS parts{};
         parts.dwStructSize = sizeof(parts);
@@ -172,11 +202,21 @@ public:
         if (url.empty() || WinHttpCrackUrl(url.c_str(), 0, 0, &parts) == FALSE || parts.dwHostNameLength == 0) {
             return fail(ERROR_WINHTTP_INVALID_URL);
         }
+        if (parts.nScheme != INTERNET_SCHEME_HTTP && parts.nScheme != INTERNET_SCHEME_HTTPS) {
+            return fail(ERROR_WINHTTP_UNRECOGNIZED_SCHEME);
+        }
         const std::wstring host(parts.lpszHostName, parts.dwHostNameLength);
+        std::wstring lower_host = host;
+        for (wchar_t& ch : lower_host) {
+            if (ch >= L'A' && ch <= L'Z') {
+                ch = static_cast<wchar_t>(ch - L'A' + L'a');
+            }
+        }
         std::wstring path(parts.lpszUrlPath, parts.dwUrlPathLength);
         path.append(parts.lpszExtraInfo, parts.dwExtraInfoLength);
         const bool secure = parts.nScheme == INTERNET_SCHEME_HTTPS;
-        const bool local = host == L"localhost" || host == L"127.0.0.1" || host == L"[::1]" || host == L"::1";
+        const bool local = lower_host == L"localhost" || lower_host == L"127.0.0.1" ||
+                           lower_host == L"[::1]" || lower_host == L"::1";
 
         // Declared before the handles, so that it outlives all callbacks.
         Operation op;
@@ -192,7 +232,9 @@ public:
         DWORD protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
         if (WinHttpSetOption(session.h, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols, sizeof(protocols)) == FALSE) {
             protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;  // Windows 10 has no TLS 1.3
-            WinHttpSetOption(session.h, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols, sizeof(protocols));
+            if (WinHttpSetOption(session.h, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols, sizeof(protocols)) == FALSE) {
+                return fail(GetLastError());
+            }
         }
         const int connect_ms = static_cast<int>(std::min<u32>(request.connect_timeout_ms, 0x7FFFFFFFu));
         const int idle_ms = static_cast<int>(std::min<u32>(request.idle_timeout_ms, 0x7FFFFFFFu));
@@ -218,6 +260,9 @@ public:
             return fail(GetLastError());
         }
         for (const auto& [name, value] : request.headers) {
+            if (!is_valid_header_name(name) || !is_valid_header_value(value)) {
+                return fail(ERROR_INVALID_PARAMETER);
+            }
             const std::wstring line = to_wide(name + ": " + value);
             if (WinHttpAddRequestHeaders(http.h, line.c_str(), static_cast<DWORD>(line.size()),
                                          WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE) == FALSE) {

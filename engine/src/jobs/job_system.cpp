@@ -279,6 +279,28 @@ struct JobSystem::Impl {
 
         g_worker_tls = prev_tls;
     }
+
+    static void destroy(Impl* impl, u32 started_threads) noexcept {
+        if (impl == nullptr) {
+            return;
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(impl->wake_mutex);
+            impl->stop_requested.value.store(true, std::memory_order_release);
+        }
+        impl->wake_cv.notify_all();
+
+        for (u32 i = 0u; i < started_threads; ++i) {
+            if (impl->threads[i].joinable()) {
+                impl->threads[i].join();
+            }
+        }
+
+        delete[] impl->threads;
+        delete[] impl->queues;
+        delete impl;
+    }
 };
 
 #if defined(_MSC_VER)
@@ -294,7 +316,7 @@ JobSystem::~JobSystem() noexcept {
 }
 
 bool JobSystem::init(u32 worker_count) {
-    if (impl_ != nullptr) {
+    if (impl_.load(std::memory_order_acquire) != nullptr) {
         return false;
     }
 
@@ -330,42 +352,36 @@ bool JobSystem::init(u32 worker_count) {
     impl->sleeping_workers.value.store(0u, std::memory_order_relaxed);
     impl->stop_requested.value.store(false, std::memory_order_relaxed);
 
-    impl_ = impl;
+    u32 started = 0u;
+    try {
+        for (; started < count; ++started) {
+            impl->threads[started] = std::thread([impl, idx = started]() noexcept { impl->worker_loop(idx); });
+        }
+    } catch (...) {
+        Impl::destroy(impl, started);
+        return false;
+    }
 
-    for (u32 i = 0u; i < count; ++i) {
-        impl->threads[i] = std::thread([impl, i]() noexcept { impl->worker_loop(i); });
+    Impl* expected = nullptr;
+    if (!impl_.compare_exchange_strong(expected, impl, std::memory_order_release, std::memory_order_relaxed)) {
+        Impl::destroy(impl, count);
+        return false;
     }
 
     return true;
 }
 
 void JobSystem::shutdown() noexcept {
-    if (impl_ == nullptr) {
+    Impl* impl = impl_.exchange(nullptr, std::memory_order_acq_rel);
+    if (impl == nullptr) {
         return;
     }
-
-    Impl* impl = impl_;
-    impl_ = nullptr;
-
-    {
-        std::lock_guard<std::mutex> lock(impl->wake_mutex);
-        impl->stop_requested.value.store(true, std::memory_order_release);
-    }
-    impl->wake_cv.notify_all();
-
-    for (u32 i = 0u; i < impl->worker_count; ++i) {
-        if (impl->threads[i].joinable()) {
-            impl->threads[i].join();
-        }
-    }
-
-    delete[] impl->threads;
-    delete[] impl->queues;
-    delete impl;
+    Impl::destroy(impl, impl->worker_count);
 }
 
 bool JobSystem::dispatch(JobFn fn, void* user_data, JobCounter* counter) noexcept {
-    if (impl_ == nullptr || fn == nullptr) {
+    Impl* impl = impl_.load(std::memory_order_acquire);
+    if (impl == nullptr || fn == nullptr) {
         return false;
     }
 
@@ -376,13 +392,14 @@ bool JobSystem::dispatch(JobFn fn, void* user_data, JobCounter* counter) noexcep
     item.start_index = 0u;
     item.end_index = 1u;
 
-    impl_->enqueue_item(item, true);
+    impl->enqueue_item(item, true);
     return true;
 }
 
 bool JobSystem::parallel_for(u32 item_count, u32 batch_size, JobFn fn, void* user_data,
                              JobCounter* counter) noexcept {
-    if (impl_ == nullptr || fn == nullptr) {
+    Impl* impl = impl_.load(std::memory_order_acquire);
+    if (impl == nullptr || fn == nullptr) {
         return false;
     }
     if (item_count == 0u) {
@@ -390,15 +407,13 @@ bool JobSystem::parallel_for(u32 item_count, u32 batch_size, JobFn fn, void* use
     }
 
     if (batch_size == 0u) {
-        const u32 target_chunks = impl_->worker_count * 4u;
-        batch_size = (item_count + target_chunks - 1u) / target_chunks;
-        if (batch_size == 0u) {
-            batch_size = 1u;
-        }
+        const u64 target_chunks = static_cast<u64>(impl->worker_count) * 4ULL;
+        const u64 computed = (static_cast<u64>(item_count) + target_chunks - 1ULL) / target_chunks;
+        batch_size = (computed == 0ULL) ? 1u : static_cast<u32>(computed);
     }
 
     u32 chunk_count = 0u;
-    for (u32 start = 0u; start < item_count; start += batch_size) {
+    for (u32 start = 0u; start < item_count;) {
         const u32 remaining = item_count - start;
         const u32 end = (remaining < batch_size) ? (start + remaining) : (start + batch_size);
 
@@ -409,39 +424,41 @@ bool JobSystem::parallel_for(u32 item_count, u32 batch_size, JobFn fn, void* use
         item.start_index = start;
         item.end_index = end;
 
-        impl_->enqueue_item(item, false);
+        impl->enqueue_item(item, false);
         ++chunk_count;
+        start = end;
     }
 
     if (chunk_count == 1u) {
-        impl_->wake_one();
+        impl->wake_one();
     } else if (chunk_count > 1u) {
-        impl_->wake_all();
+        impl->wake_all();
     }
 
     return true;
 }
 
 void JobSystem::wait(const JobCounter& counter) noexcept {
-    if (impl_ == nullptr) {
+    Impl* impl = impl_.load(std::memory_order_acquire);
+    if (impl == nullptr) {
         return;
     }
 
-    const u32 preferred = (g_worker_tls.owner == impl_)
+    const u32 preferred = (g_worker_tls.owner == impl)
                               ? g_worker_tls.worker_index
-                              : (impl_->next_queue.value.load(std::memory_order_relaxed) % impl_->worker_count);
+                              : (impl->next_queue.value.load(std::memory_order_relaxed) % impl->worker_count);
 
     JobItem item{};
     u32 empty_spins = 0u;
     while (!counter.is_complete()) {
         bool stole = false;
-        if (impl_->try_pop_any(preferred, item, stole)) {
+        if (impl->try_pop_any(preferred, item, stole)) {
             empty_spins = 0u;
             if (stole) {
-                impl_->steals_performed.value.fetch_add(1u, std::memory_order_relaxed);
+                impl->steals_performed.value.fetch_add(1u, std::memory_order_relaxed);
             }
             execute_item(item);
-            impl_->jobs_executed.value.fetch_add(1u, std::memory_order_relaxed);
+            impl->jobs_executed.value.fetch_add(1u, std::memory_order_relaxed);
             continue;
         }
 
@@ -457,22 +474,24 @@ void JobSystem::wait(const JobCounter& counter) noexcept {
 
 JobStats JobSystem::stats() const noexcept {
     JobStats out{};
-    if (impl_ == nullptr) {
+    const Impl* impl = impl_.load(std::memory_order_acquire);
+    if (impl == nullptr) {
         return out;
     }
-    out.worker_count = impl_->worker_count;
-    out.jobs_submitted = impl_->jobs_submitted.value.load(std::memory_order_relaxed);
-    out.jobs_executed = impl_->jobs_executed.value.load(std::memory_order_relaxed);
-    out.steals_performed = impl_->steals_performed.value.load(std::memory_order_relaxed);
+    out.worker_count = impl->worker_count;
+    out.jobs_submitted = impl->jobs_submitted.value.load(std::memory_order_relaxed);
+    out.jobs_executed = impl->jobs_executed.value.load(std::memory_order_relaxed);
+    out.steals_performed = impl->steals_performed.value.load(std::memory_order_relaxed);
     return out;
 }
 
 u32 JobSystem::worker_count() const noexcept {
-    return (impl_ != nullptr) ? impl_->worker_count : 0u;
+    const Impl* impl = impl_.load(std::memory_order_acquire);
+    return (impl != nullptr) ? impl->worker_count : 0u;
 }
 
 bool JobSystem::is_initialized() const noexcept {
-    return impl_ != nullptr;
+    return impl_.load(std::memory_order_acquire) != nullptr;
 }
 
 }  // namespace geai::jobs

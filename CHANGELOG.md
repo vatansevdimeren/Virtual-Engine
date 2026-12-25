@@ -1,0 +1,25 @@
+# Changelog
+
+All notable changes to **GameEngineForAI** are documented in this file.
+
+## [1.0.0] - 2026-12-25
+
+### Added
+- **Lock-Free `JobSystem` (`geai::jobs`)**: Cache-line-aligned Vyukov MPMC ring-queue work-stealing thread pool with `dispatch`, deterministic `parallel_for`, cooperative `wait`, and zero hot-path heap allocations.
+- **Memory Telemetry (`geai::memory`)**: `MemoryTracker::export_memory_stats_json()` and `LinearArena::peak_used_bytes()` / `allocation_count()`.
+- **Module ABI v4 (`module_api.h`, `geai_module`)**: Inter-DLL deterministic `GeaiEvent` bus (`publish_event`/`poll_events`), 3D callbacks (`set_camera_3d`, `emit_mesh_3d`, `emit_light_3d`), spatial audio (`emit_sfx_spatial`, `set_music_state`), additive blending (`GEAI_BLEND_ADDITIVE`), `MultiModuleSnapshot` save/restore, `compute_parallel_batches()`, and real 2-DLL integration & corrupt-DLL atomic rollback tests (`test_mod_a`, `test_mod_b`).
+- **DirectX 11 2D/3D GPU Renderer (`geai_gpu`)**: Additive blending, procedural `SpriteAtlasBuilder`, WIC PNG texture loader, 2D ray-tested shadow occluders (`Occluder2D`), GPU timestamp timing (`gpu_frame_ms`), post-tonemap `draw_ui_rect_screen`, `Mat4` per-draw 3D transforms, `build_sphere_mesh`, `build_cylinder_mesh`, UV `.obj` loader, `Fog3D`, up to 8 dynamic `PointLight3D`s, and `draw_3d_debug_box`.
+- **Spatial Audio (`geai::audio`)**: Constant-power stereo panning (`play_panned`), `compute_spatial_2d()` distance attenuation, soft-clipping limiter, and headless `--export-wav` output.
+- **CLI-First Agent Tooling (`geai_agent.exe`)**: `--record-inputs`, `--replay-inputs`, `--fuzz-ticks`, `--verify-snapshot`, `diff-png`, `inspect-dll`, `benchmark`, `verify-conflicts --check-files --mermaid`, `scaffold --3d --with-shader`, XInput gamepad support, `F1` telemetry overlay, and `M`/`+`/`-` audio controls.
+- **Polyglot Bindings (`geai.dll`, `engine_api.h`)**: Added `geai_game_hot_reload`, `geai_game_load_level`, `geai_game_set_variable`, `geai_blueprint_reference`, `geai_blueprint_example`, and `geai_game_poll_audio_pcm` with updated Python (`benchmark_rl.py` 64-env benchmark), TypeScript (`examples/typescript/`), and C# (`examples/csharp/`) wrappers.
+- **Showcase Games**: Upgraded **Neon Crypt** (2.5D Action-Roguelike: 7 modular `systems/*.cpp` files, 4 stone pillars, Boss Phase 3 teleport + laser, spatial SFX, HDR bloom) and added **Cyber Arena 3D** (`games/cyber_arena/`: 3-system 3D Action Arena DLL).
+- **Packaging & Docs**: `tools/package_release.ps1` (1.55 MB portable Windows x64 ZIP), `docs/VS2022_SETUP.md`, `docs/ARCHITECTURE.md`, `SECURITY.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`.
+
+## [0.3.0] - 2026-12-24
+- Hardened Module ABI v3, atomic hot-reload, PID/Unicode-safe shadow DLLs, `MultiModuleOrchestrator`, multi-pass DX11 `R16G16B16A16_FLOAT` HDR + 9-tap separable Gaussian Bloom + ACES tonemapping, GPU 5×9 bitmap text HUD, WASAPI live audio in `geai_agent --window`, and 7-file modular Neon Crypt split.
+
+## [0.2.0] - 2026-12-24
+- Initial v2 Agent-Swarm architecture: hot-reloadable C++20 DLL host, multi-agent conflict checker, DirectX 11 GPU renderer with headless PNG/KeyframeStrip capture, `geai_agent.exe`, `AGENTS.md`, GitHub Actions CI, and Neon Crypt prototype.
+
+## [0.1.0] - 2026-12-24
+- Bare-metal C++20 core (`geai_core`), custom allocators, SoA ECS with `memcpy` snapshots, deterministic SIMD 2D physics, procedural chiptune audio, declarative `geai.blueprint/1` studio (`geai_studio`), automated playtester, 7 sample games, `geai.dll` C ABI, and MIT License.
