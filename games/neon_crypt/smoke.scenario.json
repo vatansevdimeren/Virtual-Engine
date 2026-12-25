@@ -1,0 +1,17 @@
+{
+  "name": "neon_crypt_combat_smoke",
+  "ticks": 180,
+  "inputs": [
+    { "start_tick": 0, "end_tick": 60, "actions": ["move_right", "fire"], "mouse_world_x": 6.0, "mouse_world_y": 0.0 },
+    { "start_tick": 61, "end_tick": 120, "actions": ["move_up", "dash", "fire"], "mouse_world_x": 4.0, "mouse_world_y": 2.0 },
+    { "start_tick": 121, "end_tick": 179, "actions": ["move_left", "fire"], "mouse_world_x": 0.0, "mouse_world_y": 0.0 }
+  ],
+  "assertions": {
+    "min_quads": 100,
+    "min_lights": 4,
+    "min_sfx": 1,
+    "max_anomalies": 0,
+    "require_state_change": true,
+    "require_deterministic": true
+  }
+}

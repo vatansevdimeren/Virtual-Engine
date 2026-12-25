@@ -37,7 +37,7 @@ struct GameDesignSpec {
     std::vector<LevelIdea> levels;
 
     json::Value to_json() const;
-    std::string to_text() const;      // For the user (Turkish labels)
+    std::string to_text() const;      // For the user (English labels)
 };
 
 // Strict: every member is required and nothing else is allowed.

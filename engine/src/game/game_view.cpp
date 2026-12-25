@@ -762,12 +762,12 @@ bool draw_game(SoftwareRenderer& canvas, const GameRuntime& game, u32 width, u32
     const bool won = game.status() == Status::Won;
     const std::string& custom = won ? bp.win_text : bp.lose_text;
     i32 y = h / 3;
-    y += draw_text_block(canvas, w / 2, y, w - 40, 4, won ? "KAZANDIN!" : "OYUN B\xC4\xB0TT\xC4\xB0",
+    y += draw_text_block(canvas, w / 2, y, w - 40, 4, won ? "YOU WIN!" : "GAME OVER",
                          won ? Color{120, 230, 130} : Color{240, 110, 100});
     y += 8;
     y += draw_text_block(canvas, w / 2, y, w - 40, 2, expand(custom), {255, 255, 255});
     y += 8;
-    (void)draw_text_block(canvas, w / 2, y, w - 40, 1, "Tekrar oynamak i\xC3\xA7in Enter ya da R", {190, 190, 200});
+    (void)draw_text_block(canvas, w / 2, y, w - 40, 1, "Press Enter or R to play again", {190, 190, 200});
     return true;
 }
 

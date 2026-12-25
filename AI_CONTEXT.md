@@ -5,7 +5,7 @@
 ---
 
 ## 1. What This Repo Is
-**Virtual Engine (`GameEngineForAI` v1.3.0)** — Zero-dependency, bare-metal **C++20** AI-First Deterministic Game Engine (2D / 2.5D / 3D) built for **15–40 parallel AI coding agents** with **zero MCP servers** and **zero extra API keys** required.
+**Virtual Engine (`GameEngineForAI` v2.1.0)** — Zero-dependency, bare-metal **C++20** AI-First Deterministic Game Engine (2D / 2.5D / 3D) built for **15–40 parallel AI coding agents** with **zero MCP servers** and **zero extra API keys** required.
 
 - **Build Standard:** C++20 & C11, MSVC `/W4 /WX /permissive- /fp:precise` (**0 warnings**, **0 memory leaks**, **0 third-party deps**).
 - **Determinism:** Fixed 60 Hz, `/fp:precise` (`-fno-fast-math -ffp-contract=off`), `PCG32`, FNV-1a 64-bit hashes, `LinearArena` `memcpy` snapshots.
@@ -22,8 +22,21 @@ cmd /c '"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Bu
 # Multi-agent conflict & ownership gate (must exit 0 before merge)
 .\build\release\geai_agent.exe verify-conflicts games\neon_crypt\manifests --check-files --repo-root .
 
-# Headless DLL run + determinism + snapshot + DX11 HDR PNG strip for Vision QA
-.\build\release\geai_agent.exe module-run build\release\neon_crypt.dll --ticks 180 --frames 4 --debug --verify-determinism --verify-snapshot --out strip.png
+# Discover every engine capability, callback, preset & anti-slop gate in one compact JSON
+.\build\release\geai_agent.exe capabilities
+
+# Create user-configurable art direction & anti-slop quality contract (presets: tactical_clean, pixel_art, noir, cozy_pastel, retro_crt, cyberpunk, custom)
+.\build\release\geai_agent.exe style-init games\my_game\style.json --preset pixel_art
+
+# Generate deterministic procedural textures & 4-frame pixel-art spritesheets driven by style.json
+.\build\release\geai_agent.exe asset-gen games\my_game\assets\brick.png --kind brick --size 64 --style games\my_game\style.json
+
+# Scaffold a complete non-slop multi-agent starter game (with style.json + manifests)
+.\build\release\geai_agent.exe new-game games\my_game --name my_game --style pixel_art [--3d]
+
+# Headless DLL run + determinism + snapshot + DX11 HDR PNG strip + anti-slop visual audit
+.\build\release\geai_agent.exe module-run build\release\neon_crypt.dll --ticks 180 --frames 4 --style noir --debug --verify-determinism --verify-snapshot --out strip.png
+.\build\release\geai_agent.exe audit-visual strip.png --frames 4 --style noir
 
 # Scaffold a new conflict-free agent system + manifest
 .\build\release\geai_agent.exe scaffold games\my_game my_sys --phase simulation --owner agent-my-sys [--3d] [--with-shader]
@@ -59,7 +72,18 @@ Open **only** the row matching your task:
 | **Rollback Netcode** | `net.hpp` | header-only | `test_save_net.cpp` |
 | **Spatial Audio & WAV** | `audio.hpp`, `audio_output.hpp` | `audio/*.cpp`, `platform/audio_output.cpp` | `test_audio.cpp` |
 | **DX11 2D/3D GPU** | `gpu_renderer.hpp`, `sprite_atlas.hpp` | `render/dx11_renderer.cpp` | `test_gpu_renderer.cpp` |
-| **ABI v4 Hot-Reload** | `module_api.h`, `module_host.hpp` | `module/module_host.cpp` | `test_module_v2.cpp` |
+| **ABI v4.1 Hot-Reload** | `module_api.h`, `module_host.hpp` | `module/module_host.cpp` | `test_module_v2.cpp` |
+| **Style & Anti-Slop QA** | `style.hpp`, `anti_slop.hpp`, `vector_art.hpp` | header-only | `test_style_audit.cpp` |
+| **Scene/Assets/Input/Level/QA** | `scene.hpp`, `materials_assets.hpp`, `input_map.hpp`, `level_kit.hpp`, `sequencer_qa.hpp` | header-only | `test_agent_suite.cpp` |
+| **glTF 2.0 / GLB 3D Loader** | `gltf.hpp` | header-only | `test_gltf.cpp` |
+| **Behavior Tree / Utility / Boids** | `behavior_ai.hpp` | header-only | `test_behavior_ai.cpp` |
+| **Skeletal Anim & LBS Skinning** | `skeleton.hpp` | header-only | `test_skeleton.cpp` |
+| **RPG Dialogue / Quest / Loot** | `rpg_systems.hpp` | header-only | `test_rpg_systems.cpp` |
+| **Audio DSP (Reverb/Delay/FM)** | `audio_dsp.hpp` | header-only | `test_audio_dsp.cpp` |
+| **Camera Rig / i18n / Profiler** | `camera_i18n.hpp` | header-only | `test_camera_i18n.cpp` |
+| **3D Terrain & Biome Scatter** | `terrain.hpp` | header-only | `test_terrain.cpp` |
+| **3D Splines & Trigger Volumes** | `splines_triggers.hpp` | header-only | `test_splines_triggers.cpp` |
+| **2D Quadtree & 3D BVH Spatial** | `spatial.hpp` | header-only | `test_spatial.cpp` |
 | **Conflict Checker** | `conflict_checker.hpp` | `module/conflict_checker.cpp` | `test_module_v2.cpp` |
 | **Agent CLI (`geai_agent`)** | — | `main_agent.cpp` | `agent_*` CTests |
 | **Observer & PNG** | `observer.hpp`, `image.hpp` | `observer/*.cpp` | `test_observer.cpp` |

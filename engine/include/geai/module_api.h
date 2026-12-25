@@ -216,13 +216,53 @@ typedef struct GeaiDrawText {
 
 /* Button bitmask flags for GeaiHostContext::buttons and prev_buttons */
 enum GeaiButtonBit {
-    GEAI_BTN_LEFT   = 1u << 0,
-    GEAI_BTN_RIGHT  = 1u << 1,
-    GEAI_BTN_UP     = 1u << 2,
-    GEAI_BTN_DOWN   = 1u << 3,
-    GEAI_BTN_ACTION = 1u << 4,
-    GEAI_BTN_DASH   = 1u << 5
+    GEAI_BTN_LEFT     = 1u << 0,
+    GEAI_BTN_RIGHT    = 1u << 1,
+    GEAI_BTN_UP       = 1u << 2,
+    GEAI_BTN_DOWN     = 1u << 3,
+    GEAI_BTN_ACTION   = 1u << 4,
+    GEAI_BTN_DASH     = 1u << 5,
+    GEAI_BTN_JUMP     = 1u << 6,
+    GEAI_BTN_INTERACT = 1u << 7,
+    GEAI_BTN_PAUSE    = 1u << 8
 };
+
+/* Post-processing parameters configurable by modules or user style.json */
+typedef struct GeaiPostProcess {
+    uint32_t enable_bloom;
+    float bloom_threshold;
+    float bloom_intensity;
+    float exposure;
+    float vignette;
+} GeaiPostProcess;
+
+/* 3D atmospheric fog parameters */
+typedef struct GeaiFog3D {
+    uint32_t enabled;
+    float start;
+    float end;
+    float r;
+    float g;
+    float b;
+} GeaiFog3D;
+
+/* User-configured art direction & game-feel profile (from style.json / --style) */
+typedef struct GeaiArtStyle {
+    uint32_t pixel_art;
+    float bg_r, bg_g, bg_b;
+    float primary_r, primary_g, primary_b;
+    float secondary_r, secondary_g, secondary_b;
+    float accent_r, accent_g, accent_b;
+    float danger_r, danger_g, danger_b;
+    float ambient;
+    float bloom_intensity;
+    float exposure;
+    float vignette;
+    float screen_shake_scale;
+    float hitstop_ms;
+    float particle_density;
+    float camera_smoothing;
+} GeaiArtStyle;
 
 /* Mouse button bitmask flags for GeaiHostContext::mouse_buttons */
 enum GeaiMouseButtonBit {
@@ -263,6 +303,15 @@ typedef struct GeaiHostContext {
     void* event_user; /* Opaque pointer passed to publish_event / poll_events */
     /* Screen-space post-tonemap UI rectangle in virtual [0..640] x [0..360] coordinates. */
     void (*emit_ui_rect)(void* user, float x, float y, float w, float h, float r, float g, float b, float a);
+    /* v4.1 rich asset, shadow, post-FX & user-style extensions (append-only, all nullable). */
+    uint32_t (*create_texture_rgba8)(void* user, uint32_t w, uint32_t h, const uint8_t* rgba, uint32_t pixel_art);
+    uint32_t (*load_texture_png)(void* user, const char* path_utf8, uint32_t pixel_art);
+    uint32_t (*load_mesh_obj)(void* user, const char* path_utf8, float r, float g, float b);
+    void (*emit_occluder_2d)(void* user, float min_x, float min_y, float max_x, float max_y);
+    void (*set_post_process)(void* user, const GeaiPostProcess* pp);
+    void (*set_fog_3d)(void* user, const GeaiFog3D* fog);
+    const GeaiArtStyle* art_style; /* User-selected style.json profile (nullable) */
+    float mouse_wheel;             /* Mouse wheel delta for zoom/cycling */
 } GeaiHostContext;
 
 /* ============================================================================

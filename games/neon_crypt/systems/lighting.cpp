@@ -19,13 +19,37 @@ int nc_tick_lighting(GeaiHostContext* ctx) {
     s->cam_x += (target_cx - s->cam_x) * 0.14f;
     s->cam_y += (target_cy - s->cam_y) * 0.14f;
 
-    const float shake_amp = s->cam_shake * s->cam_shake * 0.65f;
+    const GeaiArtStyle* st = ctx->art_style;
+    const float shake_scale = st ? st->screen_shake_scale : 1.0f;
+    const float shake_amp = s->cam_shake * s->cam_shake * 0.65f * shake_scale;
     const float shake_x = std::sin(s->elapsed * 67.0f) * shake_amp;
     const float shake_y = std::cos(s->elapsed * 83.0f) * shake_amp;
-    const float ambient = (s->game_over != 0u) ? 0.12f : 0.22f;
+    const float base_ambient = st ? st->ambient : 0.22f;
+    const float ambient = (s->game_over != 0u) ? (base_ambient * 0.55f) : base_ambient;
 
     set_camera_2d(ctx, s->cam_x + shake_x, s->cam_y + shake_y,
                   kWorldHalfW * 2.0f, kWorldHalfH * 2.0f, ambient);
+
+    // Emit 2D shadow occluders for the 4 crypt pillars (DX11 real-time 2D shadow casting)
+    if (ctx->emit_occluder_2d) {
+        for (uint32_t i = 0u; i < kPillarCount; ++i) {
+            const float px = kPillarPositions[i].x;
+            const float py = kPillarPositions[i].y;
+            ctx->emit_occluder_2d(ctx->render_user,
+                                  px - kPillarHalfW, py - kPillarHalfH,
+                                  px + kPillarHalfW, py + kPillarHalfH);
+        }
+    }
+
+    const float p_r = st ? st->primary_r : 0.25f;
+    const float p_g = st ? st->primary_g : 0.92f;
+    const float p_b = st ? st->primary_b : 1.00f;
+    const float a_r = st ? st->accent_r  : 1.00f;
+    const float a_g = st ? st->accent_g  : 0.52f;
+    const float a_b = st ? st->accent_b  : 0.14f;
+    const float d_r = st ? st->danger_r  : 1.00f;
+    const float d_g = st ? st->danger_g  : 0.16f;
+    const float d_b = st ? st->danger_b  : 0.62f;
 
     // 2. Prioritized Point Lights (STRICT cap <= 64)
     uint32_t lights_emitted = 0u;
@@ -34,24 +58,24 @@ int nc_tick_lighting(GeaiHostContext* ctx) {
     for (uint32_t i = 0u; i < kBrazierCount && lights_emitted < kMaxGpuLights; ++i) {
         const Vec2& bp = kBrazierPositions[i];
         const float flicker = 0.86f + 0.14f * std::sin(s->elapsed * 12.3f + static_cast<float>(i) * 2.1f);
-        emit_light(ctx, bp.x, bp.y, 8.8f * flicker, 1.55f * flicker, 1.0f, 0.52f, 0.14f);
+        emit_light(ctx, bp.x, bp.y, 8.8f * flicker, 1.55f * flicker, a_r, a_g, a_b);
         ++lights_emitted;
     }
 
-    // Priority 2: Player cyan/white torch light (always kept)
+    // Priority 2: Player torch light (tinted by user style primary)
     if (lights_emitted < kMaxGpuLights && s->game_over == 0u) {
-        emit_light(ctx, s->player_x, s->player_y, 7.8f, 1.90f, 0.25f, 0.92f, 1.0f);
+        emit_light(ctx, s->player_x, s->player_y, 7.8f, 1.90f, p_r, p_g, p_b);
         ++lights_emitted;
     }
 
-    // Priority 3: Necromancer Boss pulsing magenta/crimson aura (always kept)
+    // Priority 3: Necromancer Boss pulsing aura (tinted by user style danger)
     if (lights_emitted < kMaxGpuLights) {
         const bool enraged = (s->boss_phase >= 3u);
         const float boss_pulse = 0.9f + (enraged ? 0.22f : 0.15f) * std::sin(s->elapsed * (enraged ? 7.5f : 4.5f));
         emit_light(ctx, s->boss_x, s->boss_y,
                    (enraged ? 11.2f : 9.2f) * boss_pulse,
                    (enraged ? 2.35f : 1.95f) * boss_pulse,
-                   1.0f, enraged ? 0.12f : 0.16f, enraged ? 0.45f : 0.82f);
+                   d_r, enraged ? d_g * 0.75f : d_g, d_b);
         ++lights_emitted;
     }
 

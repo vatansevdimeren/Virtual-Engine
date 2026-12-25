@@ -39,7 +39,7 @@ bool is_folder(const std::string& path);
 // Appends the ending, such as ".json", unless the name already has it in upper or lower case.
 std::string with_ending(std::string path, std::string_view ending);
 std::string join_path(const std::string& folder, const std::string& name);
-// "Altın Tepeler!" -> "altin_tepeler"
+// "Golden Hills!" -> "golden_hills"
 std::string file_name_from_title(std::string_view title);
 
 // "games/game.json", "_shot", ".png" -> "games/game_shot.png"

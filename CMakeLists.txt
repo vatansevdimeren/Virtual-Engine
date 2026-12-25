@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 
 project(GameEngineForAI
-    VERSION 1.3.0
+    VERSION 2.1.0
     DESCRIPTION "Bare-Metal C++20 AI-First Deterministic Game Engine"
     LANGUAGES C CXX
 )
@@ -171,7 +171,7 @@ add_library(geai_gpu STATIC
 )
 target_link_libraries(geai_gpu PUBLIC geai_core PRIVATE geai_build_options)
 if(WIN32)
-    target_link_libraries(geai_gpu PRIVATE d3d11 d3dcompiler dxgi)
+    target_link_libraries(geai_gpu PRIVATE d3d11 d3dcompiler dxgi gdi32)
 endif()
 
 # ============================================================================
@@ -307,8 +307,28 @@ if(GEAI_BUILD_TESTS)
     geai_add_test(test_nav_procgen "tests/test_nav_procgen.cpp")
     geai_add_test(test_anim_ui "tests/test_anim_ui.cpp")
     geai_add_test(test_save_net "tests/test_save_net.cpp")
+    geai_add_test(test_style_audit "tests/test_style_audit.cpp")
+    geai_add_test(test_agent_suite "tests/test_agent_suite.cpp")
+    target_link_libraries(test_agent_suite PRIVATE geai_gpu geai_platform)
+    geai_add_test(test_gltf "tests/test_gltf.cpp")
+    geai_add_test(test_behavior_ai "tests/test_behavior_ai.cpp")
+    geai_add_test(test_skeleton "tests/test_skeleton.cpp")
+    geai_add_test(test_rpg_systems "tests/test_rpg_systems.cpp")
+    geai_add_test(test_audio_dsp "tests/test_audio_dsp.cpp")
+    geai_add_test(test_camera_i18n "tests/test_camera_i18n.cpp")
+    geai_add_test(test_terrain "tests/test_terrain.cpp")
+    geai_add_test(test_splines_triggers "tests/test_splines_triggers.cpp")
+    geai_add_test(test_spatial "tests/test_spatial.cpp")
 
     if(TARGET geai_agent)
+        add_test(NAME agent_capabilities
+            COMMAND geai_agent capabilities)
+        add_test(NAME agent_style_init
+            COMMAND geai_agent style-init agent_test.style.json --preset noir --overwrite)
+        add_test(NAME agent_asset_gen
+            COMMAND geai_agent asset-gen agent_test_brick.png --kind brick --size 64 --style pixel_art --seed 42)
+        add_test(NAME agent_asset_gen_hd_hero
+            COMMAND geai_agent asset-gen agent_test_hd_hero.png --kind hd_hero --size 256 --style tactical_clean)
         add_test(NAME agent_verify_neon_crypt_conflicts
             COMMAND geai_agent verify-conflicts "${CMAKE_CURRENT_SOURCE_DIR}/games/neon_crypt/manifests" --check-files --repo-root "${CMAKE_CURRENT_SOURCE_DIR}")
         add_test(NAME agent_verify_neon_crypt_mermaid
@@ -342,6 +362,13 @@ if(GEAI_BUILD_TESTS)
                 COMMAND geai_agent context-dump $<TARGET_FILE:neon_crypt> --ticks 60)
             add_test(NAME agent_context_window_neon_crypt
                 COMMAND geai_agent module-run $<TARGET_FILE:neon_crypt> --ticks 60 --frames 2 --context-window --out agent_neon_context.png)
+            add_test(NAME agent_run_neon_crypt_noir_style
+                COMMAND geai_agent module-run $<TARGET_FILE:neon_crypt> --ticks 120 --frames 4 --style noir --verify-determinism --out agent_neon_noir_strip.png)
+            add_test(NAME agent_audit_visual_neon_crypt
+                COMMAND geai_agent audit-visual agent_neon_crypt_strip.png --frames 4 --style tactical_clean)
+            set_tests_properties(agent_audit_visual_neon_crypt PROPERTIES DEPENDS agent_run_neon_crypt)
+            add_test(NAME agent_test_scenario_neon_crypt
+                COMMAND geai_agent test-scenario $<TARGET_FILE:neon_crypt> "${CMAKE_CURRENT_SOURCE_DIR}/games/neon_crypt/smoke.scenario.json")
         endif()
         if(TARGET cyber_arena)
             add_test(NAME agent_verify_cyber_arena_conflicts

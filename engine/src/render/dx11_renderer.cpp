@@ -65,15 +65,18 @@ inline constexpr u64 kMaxStripWidth = 32768ULL;
 inline constexpr u32 kMaxProceduralSubdiv = 512u;
 inline constexpr usize kMaxObjVertices = 2'000'000u;
 
-// Font atlas layout: 96 glyphs (ASCII 32..127) in a 16x6 grid of 6x10 pixel cells.
+// Font atlas layout: 96 glyphs (ASCII 32..127) in a 16x6 grid of HD 24x40 TrueType cells
+// (logical character box stays 5x9 * scale so all HUD layouts remain pixel-aligned).
 inline constexpr u32 kFontCols = 16u;
 inline constexpr u32 kFontRows = 6u;
 inline constexpr u32 kGlyphW = 5u;
 inline constexpr u32 kGlyphH = 9u;
-inline constexpr u32 kFontCellW = 6u;
-inline constexpr u32 kFontCellH = 10u;
-inline constexpr u32 kFontAtlasW = kFontCols * kFontCellW;  // 96
-inline constexpr u32 kFontAtlasH = kFontRows * kFontCellH;  // 60
+inline constexpr u32 kGlyphAtlasW = 20u;
+inline constexpr u32 kGlyphAtlasH = 36u;
+inline constexpr u32 kFontCellW = 24u;
+inline constexpr u32 kFontCellH = 40u;
+inline constexpr u32 kFontAtlasW = kFontCols * kFontCellW;  // 384
+inline constexpr u32 kFontAtlasH = kFontRows * kFontCellH;  // 240
 
 // ============================================================================
 // Left-handed vector / matrix helpers for 3D pass & OBJ loader
@@ -660,16 +663,53 @@ struct PSIn {
     float2 uv        : TEXCOORD1;
 };
 
+float ggx_spec(float3 n, float3 v, float3 l, float roughness, float3 f0) {
+    float3 h = normalize(l + v);
+    float ndh = max(dot(n, h), 0.0f);
+    float ndv = max(dot(n, v), 0.001f);
+    float ndl = max(dot(n, l), 0.001f);
+    float vdh = max(dot(v, h), 0.0f);
+
+    float a = roughness * roughness;
+    float a2 = a * a;
+    float denom = (ndh * ndh * (a2 - 1.0f) + 1.0f);
+    float d = a2 / max(3.14159265f * denom * denom, 0.0001f);
+
+    float k = (roughness + 1.0f);
+    k = (k * k) * 0.125f;
+    float gv = ndv / (ndv * (1.0f - k) + k);
+    float gl = ndl / (ndl * (1.0f - k) + k);
+    float g = gv * gl;
+
+    float fres = pow(1.0f - vdh, 5.0f);
+    float3 f = f0 + (1.0f - f0) * fres;
+    float3 spec = (d * g * f) / max(4.0f * ndv * ndl, 0.001f);
+    return max(max(spec.r, spec.g), spec.b);
+}
+
 float4 main(PSIn input) : SV_TARGET {
     float4 tex_sample = g_mesh_tex.Sample(g_mesh_samp, input.uv);
     float4 base = tex_sample * input.color;
 
     float3 n = normalize(input.normal);
     float3 l = normalize(light_dir.xyz);
+    float3 view_dir = normalize(point_meta.yzw - input.world_pos);
     float ndl = max(dot(n, l), 0.0f);
     float ambient = max(light_dir.w, 0.0f);
-    float hemi = ambient + (ambient * 0.45f) * n.y;
-    float3 light_accum = float3(hemi + ndl * 0.90f, hemi + ndl * 0.90f, hemi + ndl * 0.90f);
+
+    // Sky-to-ground hemisphere ambient + subtle ground-plane contact occlusion
+    float sky_t = saturate(n.y * 0.5f + 0.5f);
+    float3 ground_amb = float3(ambient * 0.65f, ambient * 0.62f, ambient * 0.72f);
+    float3 sky_amb    = float3(ambient * 1.15f, ambient * 1.25f, ambient * 1.48f);
+    float contact_ao  = saturate(0.76f + 0.24f * saturate(input.world_pos.y * 0.5f));
+    float3 light_accum = lerp(ground_amb, sky_amb, sky_t) * contact_ao + float3(ndl, ndl, ndl) * 0.92f;
+
+    // Cook-Torrance GGX key specular + Schlick Fresnel rim highlight
+    const float roughness = 0.36f;
+    const float3 f0 = lerp(float3(0.04f, 0.04f, 0.04f), base.rgb, 0.25f);
+    float spec_key = ggx_spec(n, view_dir, l, roughness, f0) * ndl * 0.42f;
+    float fresnel = pow(1.0f - saturate(dot(n, view_dir)), 3.2f) * 0.24f;
+    float3 spec_accum = float3(spec_key, spec_key, spec_key) + (base.rgb + sky_amb) * fresnel;
 
     uint count = (uint)point_meta.x;
     for (uint i = 0u; i < 8u; ++i) {
@@ -683,10 +723,12 @@ float4 main(PSIn input) : SV_TARGET {
         att = att * att;
         float3 pl_dir = (dist > 0.0001f) ? (to_light / dist) : float3(0.0f, 1.0f, 0.0f);
         float pl_ndl = max(dot(n, pl_dir), 0.0f);
-        light_accum += point_lights[i].color_int.rgb * (point_lights[i].color_int.w * att * (0.25f + 0.75f * pl_ndl));
+        float pl_spec = ggx_spec(n, view_dir, pl_dir, roughness, f0) * 0.45f;
+        light_accum += point_lights[i].color_int.rgb * (point_lights[i].color_int.w * att * (0.22f + 0.78f * pl_ndl));
+        spec_accum += point_lights[i].color_int.rgb * (point_lights[i].color_int.w * att * pl_spec);
     }
 
-    float3 lit = base.rgb * light_accum;
+    float3 lit = base.rgb * light_accum + spec_accum;
 
     if (fog_color_enable.w > 0.5f) {
         float cam_dist = length(input.world_pos - point_meta.yzw);
@@ -805,8 +847,46 @@ float3 tonemap_aces(float3 x) {
     return saturate((x * (a * x + b)) / (x * (c * x + d) + e));
 }
 
+float3 sample_scene_fxaa(float2 uv, float2 inv_res) {
+    float3 rgb_m  = g_scene_tex.Sample(g_linear_clamp, uv).rgb;
+    float3 rgb_nw = g_scene_tex.Sample(g_linear_clamp, uv + float2(-inv_res.x, -inv_res.y)).rgb;
+    float3 rgb_ne = g_scene_tex.Sample(g_linear_clamp, uv + float2( inv_res.x, -inv_res.y)).rgb;
+    float3 rgb_sw = g_scene_tex.Sample(g_linear_clamp, uv + float2(-inv_res.x,  inv_res.y)).rgb;
+    float3 rgb_se = g_scene_tex.Sample(g_linear_clamp, uv + float2( inv_res.x,  inv_res.y)).rgb;
+
+    const float3 luma_w = float3(0.299f, 0.587f, 0.114f);
+    float luma_m  = dot(rgb_m,  luma_w);
+    float luma_nw = dot(rgb_nw, luma_w);
+    float luma_ne = dot(rgb_ne, luma_w);
+    float luma_sw = dot(rgb_sw, luma_w);
+    float luma_se = dot(rgb_se, luma_w);
+
+    float luma_min = min(luma_m, min(min(luma_nw, luma_ne), min(luma_sw, luma_se)));
+    float luma_max = max(luma_m, max(max(luma_nw, luma_ne), max(luma_sw, luma_se)));
+    if ((luma_max - luma_min) < max(0.0312f, luma_max * 0.125f)) {
+        return rgb_m;
+    }
+
+    float2 dir;
+    dir.x = -((luma_nw + luma_ne) - (luma_sw + luma_se));
+    dir.y =  ((luma_nw + luma_sw) - (luma_ne + luma_se));
+    float dir_reduce = max((luma_nw + luma_ne + luma_sw + luma_se) * 0.03125f, 1.0f / 128.0f);
+    float rcp_dir_min = 1.0f / (min(abs(dir.x), abs(dir.y)) + dir_reduce);
+    dir = clamp(dir * rcp_dir_min, float2(-4.0f, -4.0f), float2(4.0f, 4.0f)) * inv_res;
+
+    float3 rgb_a = 0.5f * (
+        g_scene_tex.Sample(g_linear_clamp, uv + dir * (1.0f / 3.0f - 0.5f)).rgb +
+        g_scene_tex.Sample(g_linear_clamp, uv + dir * (2.0f / 3.0f - 0.5f)).rgb);
+    float3 rgb_b = rgb_a * 0.5f + 0.25f * (
+        g_scene_tex.Sample(g_linear_clamp, uv + dir * -0.5f).rgb +
+        g_scene_tex.Sample(g_linear_clamp, uv + dir *  0.5f).rgb);
+
+    float luma_b = dot(rgb_b, luma_w);
+    return (luma_b < luma_min || luma_b > luma_max) ? rgb_a : rgb_b;
+}
+
 float4 main(PSIn input) : SV_TARGET {
-    float3 hdr = g_scene_tex.Sample(g_linear_clamp, input.uv).rgb;
+    float3 hdr = sample_scene_fxaa(input.uv, params1.xy);
     float3 bloom = g_bloom_tex.Sample(g_linear_clamp, input.uv).rgb;
     float3 color = hdr + bloom * (params0.z * params1.w);
     color *= max(params0.y, 0.001f);
@@ -940,21 +1020,92 @@ bool ensure_dynamic_buffer(ID3D11Device* device,
 
 void build_font_atlas_rgba8(std::vector<u8>& out_rgba) {
     out_rgba.assign(static_cast<usize>(kFontAtlasW) * static_cast<usize>(kFontAtlasH) * 4u, 0u);
-    for (u32 glyph_idx = 0; glyph_idx < 96u; ++glyph_idx) {
+
+    // Primary path: Windows GDI TrueType anti-aliased Consolas atlas (zero third-party deps)
+    bool gdi_ok = false;
+    HDC mem_dc = CreateCompatibleDC(nullptr);
+    if (mem_dc) {
+        BITMAPINFO bmi{};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = static_cast<LONG>(kFontAtlasW);
+        bmi.bmiHeader.biHeight = -static_cast<LONG>(kFontAtlasH);  // top-down
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+
+        void* dib_bits = nullptr;
+        HBITMAP dib = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &dib_bits, nullptr, 0);
+        if (dib && dib_bits) {
+            HGDIOBJ old_bmp = SelectObject(mem_dc, dib);
+            HFONT font = CreateFontW(
+                -30, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                ANSI_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
+                ANTIALIASED_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
+            if (font) {
+                HGDIOBJ old_font = SelectObject(mem_dc, font);
+                std::memset(dib_bits, 0, static_cast<usize>(kFontAtlasW) * static_cast<usize>(kFontAtlasH) * 4u);
+                SetBkMode(mem_dc, TRANSPARENT);
+                SetTextColor(mem_dc, RGB(255, 255, 255));
+
+                for (u32 glyph_idx = 0u; glyph_idx < 96u; ++glyph_idx) {
+                    const u32 col = glyph_idx % kFontCols;
+                    const u32 row = glyph_idx / kFontCols;
+                    RECT rc{};
+                    rc.left = static_cast<LONG>(col * kFontCellW);
+                    rc.top = static_cast<LONG>(row * kFontCellH);
+                    rc.right = rc.left + static_cast<LONG>(kGlyphAtlasW);
+                    rc.bottom = rc.top + static_cast<LONG>(kGlyphAtlasH);
+                    wchar_t ch = static_cast<wchar_t>(32u + glyph_idx);
+                    DrawTextW(mem_dc, &ch, 1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                }
+
+                GdiFlush();
+                const auto* src = static_cast<const u8*>(dib_bits);
+                const usize px_count = static_cast<usize>(kFontAtlasW) * static_cast<usize>(kFontAtlasH);
+                for (usize i = 0u; i < px_count; ++i) {
+                    const u8 cov = std::max({src[i * 4u + 0u], src[i * 4u + 1u], src[i * 4u + 2u]});
+                    if (cov > 0u) {
+                        out_rgba[i * 4u + 0u] = 255u;
+                        out_rgba[i * 4u + 1u] = 255u;
+                        out_rgba[i * 4u + 2u] = 255u;
+                        out_rgba[i * 4u + 3u] = cov;
+                    }
+                }
+                gdi_ok = true;
+                SelectObject(mem_dc, old_font);
+                DeleteObject(font);
+            }
+            SelectObject(mem_dc, old_bmp);
+            DeleteObject(dib);
+        }
+        DeleteDC(mem_dc);
+    }
+
+    if (gdi_ok) {
+        return;
+    }
+
+    // Fallback: 4x upscaled built-in 5x9 bitmap font
+    for (u32 glyph_idx = 0u; glyph_idx < 96u; ++glyph_idx) {
         const u32 col = glyph_idx % kFontCols;
         const u32 row = glyph_idx / kFontCols;
         const u32 base_x = col * kFontCellW;
         const u32 base_y = row * kFontCellH;
         const geai::observer::font::Glyph& g = geai::observer::font::kGlyphs[glyph_idx];
-        for (u32 gy = 0; gy < kGlyphH; ++gy) {
+        for (u32 gy = 0u; gy < kGlyphH; ++gy) {
             const u8 bits = g.rows[gy];
-            for (u32 gx = 0; gx < kGlyphW; ++gx) {
+            for (u32 gx = 0u; gx < kGlyphW; ++gx) {
                 if ((bits & (1u << (4u - gx))) != 0u) {
-                    const usize px = (static_cast<usize>(base_y + gy) * kFontAtlasW + (base_x + gx)) * 4u;
-                    out_rgba[px + 0u] = 255u;
-                    out_rgba[px + 1u] = 255u;
-                    out_rgba[px + 2u] = 255u;
-                    out_rgba[px + 3u] = 255u;
+                    for (u32 sy = 0u; sy < 4u; ++sy) {
+                        for (u32 sx = 0u; sx < 4u; ++sx) {
+                            const usize px = (static_cast<usize>(base_y + gy * 4u + sy) * kFontAtlasW +
+                                              (base_x + gx * 4u + sx)) * 4u;
+                            out_rgba[px + 0u] = 255u;
+                            out_rgba[px + 1u] = 255u;
+                            out_rgba[px + 2u] = 255u;
+                            out_rgba[px + 3u] = 255u;
+                        }
+                    }
                 }
             }
         }
@@ -1873,8 +2024,8 @@ struct Dx11Renderer::Impl {
                 const f32 py0 = static_cast<f32>(row * kFontCellH);
                 const f32 u0 = px0 / static_cast<f32>(kFontAtlasW);
                 const f32 v0 = py0 / static_cast<f32>(kFontAtlasH);
-                const f32 u1 = (px0 + static_cast<f32>(kGlyphW)) / static_cast<f32>(kFontAtlasW);
-                const f32 v1 = (py0 + static_cast<f32>(kGlyphH)) / static_cast<f32>(kFontAtlasH);
+                const f32 u1 = (px0 + static_cast<f32>(kGlyphAtlasW)) / static_cast<f32>(kFontAtlasW);
+                const f32 v1 = (py0 + static_cast<f32>(kGlyphAtlasH)) / static_cast<f32>(kFontAtlasH);
 
                 const f32 x0 = cur_x;
                 const f32 y0 = cur_y;
@@ -1929,7 +2080,7 @@ struct Dx11Renderer::Impl {
         ID3D11Buffer* vbs[1] = {hud_vb.Get()};
         ID3D11Buffer* cbs[1] = {hud_cb.Get()};
         ID3D11ShaderResourceView* srvs[1] = {font_srv.Get()};
-        ID3D11SamplerState* samps[1] = {sampler_point_clamp.Get()};
+        ID3D11SamplerState* samps[1] = {sampler_linear_clamp.Get()};
 
         context->IASetInputLayout(hud_layout.Get());
         context->IASetVertexBuffers(0u, 1u, vbs, &stride, &offset);

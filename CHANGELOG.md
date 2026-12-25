@@ -2,6 +2,57 @@
 
 All notable changes to **GameEngineForAI** are documented in this file.
 
+## [2.1.0] - 2026-12-25
+
+### Added
+- **Cook-Torrance GGX PBR 3D Shader (`dx11_renderer.cpp`)**: Upgraded DX11 3D lighting to GGX microfacet specular distribution + Schlick Fresnel rim + sky/ground hemisphere ambient + ground contact ambient occlusion.
+- **3D Heightmap Terrain, Biome Coloring & Prop Scatter (`geai/terrain.hpp`)**: Deterministic fBm terrain grid with optional radial island falloff, exact bilinear `sample_height` & central-difference `sample_normal`, slope/altitude biome mesh generation, and deterministic foliage/rock `scatter_props`.
+- **3D Splines & Trigger Volumes (`geai/splines_triggers.hpp`)**: Centripetal/uniform Catmull-Rom `Spline3D` with analytic tangents and arc-length constant-speed sampling, Cubic Bezier evaluation, and deterministic `TriggerWorld` (`Box`/`Sphere`, `Enter`/`Stay`/`Exit` edge events + bitmask filtering).
+- **2D Quadtree & 3D BVH Broadphase (`geai/spatial.hpp`)**: Flat index-based `Quadtree2D` (`query_aabb`, `query_radius`) and median-split `Bvh3D` (`query_aabb`, slab `raycast`) returning sorted deterministic IDs.
+- **100% English-First Final Cleanup**: Replaced the last remaining hardcoded Turkish win/lose/replay banners in `game_view.cpp` (`"YOU WIN!"`, `"GAME OVER"`, `"Press Enter or R to play again"`) and cleaned up stale comments.
+- **Tests**: Added `test_terrain`, `test_splines_triggers`, `test_spatial` (**68 CTests** total).
+
+## [2.0.0] - 2026-12-25
+
+### Added
+- **Master Engine Architecture Blueprint (`docs/ENGINE_MASTER_BLUEPRINT.md`)**: Complete 22-subsystem specification comparing Unity/Unreal/Godot to Virtual Engine's AI-Agent-Native architecture.
+- **6 New Zero-Dependency C++20 Engine Subsystems (Built in Parallel by 6 Disjoint Workers)**:
+  - **glTF 2.0 / `.glb` Binary 3D Mesh Loader (`geai/gltf.hpp`)**: Strict bounds-checked GLB JSON/BIN parser supporting packed & interleaved attributes (`POSITION`, `NORMAL`, `TEXCOORD_0`, `COLOR_0`), U8/U16/U32 indices, auto-normals, and `build_test_glb`; transparently supported in `geai_agent` `load_mesh_obj` for `.glb` paths.
+  - **Game AI Suite (`geai/behavior_ai.hpp`)**: Fixed-capacity typed `Blackboard`, index-based `BehaviorTree` (`Sequence`, `Selector`, `Parallel`, `Inverter`, `Repeater`, `Cooldown`, `Condition`, `Action`), `UtilityScorer` response curves, and 2D/3D `steering` (`seek`, `flee`, `arrive`, `pursue`, `evade`, `wander`, Boids flocking).
+  - **Skeletal Animation & Skinning (`geai/skeleton.hpp`)**: `Quat` (`slerp`/`nlerp`/`to_mat4`), 64-bone `Skeleton`, `AnimClip` keyframe sampling, crossfade pose blending, and 4-bone CPU Linear-Blend Skinning (`skin_mesh`).
+  - **RPG Systems (`geai/rpg_systems.hpp`)**: Flag-gated branching `DialogueTree` + JSON loader, `QuestLog` with saturating objectives & auto-completion, deterministic `LootTable` with pity timer, and `StatSheet` with timed buffs/debuffs/DoT ticks.
+  - **Real-Time Audio DSP & FM Synth (`geai/audio_dsp.hpp`)**: `BiquadFilter` (LP/HP/BP), zero-heap stereo `SchroederReverb`, `PingPongDelay`, `SoftLimiter`, and ADSR 2-operator `FmSynthVoice`.
+  - **Cinemachine Camera Rig, i18n & Chrome-Trace Profiler (`geai/camera_i18n.hpp`)**: `CameraRig2D` (spring follow, look-ahead, deadzone, quadratic trauma shake, target-group framing), `CameraRig3D`, `LocaleTable` (`{var}` interpolation + fallback), and `FrameProfiler` (`chrome://tracing` JSON export).
+- **Tests**: Added 6 new CTest suites (`test_gltf`, `test_behavior_ai`, `test_skeleton`, `test_rpg_systems`, `test_audio_dsp`, `test_camera_i18n`) -> **65 CTests** total.
+
+## [1.5.0] - 2026-12-25
+
+### Added
+- **HD TrueType Anti-Aliased Font Engine (`dx11_renderer.cpp`)**: Upgraded DX11 HUD/UI typography from 5×9 bitmap pixels to a 384×240 GDI TrueType anti-aliased `Consolas` atlas with linear filtering (zero third-party deps, zero GDI handle leaks, automatic bitmap fallback).
+- **GPU FXAA + 3D Blinn-Phong Specular & Fresnel Rim (`dx11_renderer.cpp`)**: Smooths 2D/3D edges in post-processing and adds dimensional specular/rim lighting to all 3D geometry.
+- **4× SSAA HD Vector/SDF Art Rasterizer (`geai/vector_art.hpp`)**: Generates smooth 256×256–1024×1024 anti-aliased sprites (`hd_hero`, `hd_enemy`, `hd_orb`, `hd_tile`, `hd_crate`) and supports declarative `--vector-json <recipe.json>` recipes; `--window` defaults to 1280×720 HD and `StyleProfile::pixel_art` defaults to `false`.
+- **Complete "Human -> AI-Agent Native" Toolset**:
+  - **Scene Graph & Prefabs (`geai/scene.hpp`)**: UUID-addressed DAG, atomic RFC 6902 JSON patching with cycle/schema gate, transactional rollback (`scene-validate`, `scene-patch`).
+  - **Declarative Materials & Central Asset Manifest (`geai/materials_assets.hpp`)**: `material.json` + `assets.manifest.json` integrity validator (`asset-verify`).
+  - **Declarative Input Action Map (`geai/input_map.hpp`)**: `input_map.json` action-to-binding mapper (`input-validate`).
+  - **Level Auto-Tiler & Reachability Gate (`geai/level_kit.hpp`)**: 4-bit cardinal wall auto-tiling + shortest-path spawn-to-goal reachability verifier (`level-validate`).
+  - **Declarative Sequencer & Automated Scenario QA (`geai/sequencer_qa.hpp`)**: Keyframe `timeline.json` evaluator + scripted playtest assertion runner (`test-scenario`, tested on `games/neon_crypt/smoke.scenario.json`).
+- **Tests**: Added `test_agent_suite` + `agent_asset_gen_hd_hero` + `agent_test_scenario_neon_crypt` (**59 CTests** total).
+
+## [1.4.0] - 2026-12-25
+
+### Added
+- **User-Configurable Art Direction & Anti-Slop Contract (`geai/style.hpp`)**: `StyleProfile` with 7 curated presets (`tactical_clean`, `pixel_art`, `noir`, `cozy_pastel`, `retro_crt`, `cyberpunk`, `custom`), full palette/post-FX/fog/game-feel controls, and configurable anti-slop QA thresholds (`quality_gate`).
+- **ABI v4.1 Rich Asset, Shadow, Post-FX & Style Callbacks (`module_api.h`)**: Append-only backward-compatible `GeaiHostContext` extensions: `create_texture_rgba8`, `load_texture_png`, `load_mesh_obj`, `emit_occluder_2d` (real-time DX11 2D shadows), `set_post_process`, `set_fog_3d`, `art_style` (`GeaiArtStyle*`), `mouse_wheel`, and `GEAI_BTN_JUMP`/`INTERACT`/`PAUSE`.
+- **5 New Agent CLI Tools (`geai_agent`)**:
+  - `capabilities` — compact JSON discovery of every engine capability, callback, preset, and anti-slop gate.
+  - `style-init <out.style.json> [--preset <name>]` — generates user-editable art direction & QA contracts.
+  - `asset-gen <out.png> --kind <brick|metal|wood|grass|water|grid|hero_sheet|enemy_sheet>` — deterministic procedural PNG texture & 4-frame pixel-art sprite sheet generator driven by `style.json`.
+  - `audit-visual <image.png> [--frames N] [--style <file|preset>]` — deterministic anti-slop visual QA auditor (`BLACK_SCREEN`, `LOW_COLOR_VARIETY`, `MONOCHROME_SLOP`, `LOW_CONTRAST`, `LOW_DETAIL_PRIMITIVES`, `FROZEN_FRAMES`, 0–100 score).
+  - `new-game <dir> --name <game> [--style <preset>] [--3d]` — scaffolds a complete non-slop multi-agent starter game with `style.json` and manifests.
+- **`neon_crypt` User-Style & 2D Shadow Upgrade**: `lighting.cpp` now adapts ambient, camera shake, and light palette to `--style` (`ctx->art_style`) and emits real-time 2D shadow occluders for all 4 crypt pillars.
+- **New Tests**: `test_style_audit` + 5 new `agent_*` CTests (**56 CTests** total).
+
 ## [1.3.0] - 2026-12-25
 
 ### Added
