@@ -2,6 +2,25 @@
 
 All notable changes to **GameEngineForAI** are documented in this file.
 
+## [3.0.0] - 2026-12-26
+
+### Added
+- **DX11 3D GPU Renderer v3.0 (`dx11_renderer.cpp`, `gpu_renderer.hpp`)**:
+  - **Directional 3D Shadow Mapping**: `1024×1024` `D32_FLOAT` shadow map pass (`begin_shadow_pass`/`draw_shadow_caster`/`end_shadow_pass`) with 3×3 PCF soft shadow filtering and slope-scaled bias.
+  - **Procedural 3D Skybox Pass**: `set_skybox_3d` / `draw_skybox_3d` rendering Rayleigh zenith-to-horizon-to-ground atmospheric gradient with glowing sun disc and Mie halo.
+  - **PBR Normal / ORM / Emissive Maps**: `draw_3d_mesh_pbr` with `Material3D` (`roughness`, `metallic`, `emissive`, `normal_scale`, `albedo_tex_id`, `normal_tex_id`, `orm_tex_id`) and screen-space cotangent-frame normal perturbation.
+  - **Hardware GPU Instancing & 3D Billboard Particles**: `draw_3d_mesh_instanced` (single `DrawIndexedInstanced` call for batched props/foliage) and `draw_3d_billboards` (camera-facing alpha/additive 3D particles with depth-read-only testing).
+- **ABI v4.2 Host Callbacks (`module_api.h`, `main_agent.cpp`)**: Append-only `set_skybox_3d`, `emit_mesh_3d_pbr` (with automatic consecutive GPU instancing batching), `emit_billboard_3d`, `create_mesh_3d` (procedural terrain/skinned mesh upload), `load_mesh_glb`, `load_wav_clip`, and `play_wav_clip`.
+- **5 New Zero-Dependency C++20 Subsystems**:
+  - **Advanced 3D Physics (`geai/physics_advanced.hpp`)**: 15-axis OBB SAT, sphere-OBB, triangle mesh / Moller-Trumbore raycast, bilinear `HeightmapCollider`, and swept Continuous Collision Detection (`sweep_sphere_aabb`, `sweep_sphere_triangle`).
+  - **HD UI Layout & Interactive Widgets (`geai/ui_layout.hpp`)**: Flex row/column + Grid auto-layout solver, 9-slice panels, buttons, sliders, checkboxes, progress bars, and wheel-scrollable clipped `scroll_list`.
+  - **Deterministic Rollback & State-Sync Netcode (`geai/netcode.hpp`)**: `RollbackSession` (prediction, misprediction detection, deterministic snapshot rollback & resimulation, FNV-1a desync detection) + `SnapshotInterpolator` (lerp + shortest-arc yaw wrap).
+  - **Asset Packer & `.gpak` Archive (`geai/pak_archive.hpp` + `geai_agent package`)**: IEEE CRC32-verified binary `.gpak` archive writer/reader with traversal guards + one-click `geai_agent package <dll> --out <dir> [--assets <dir>]` game exporter.
+  - **Cross-Platform HAL (`geai/platform_hal.hpp`)**: Zero-dependency OS/Backend detection, `SystemInfo`, `HighResClock`, RAII `DynamicLibrary` (Win32/POSIX), `PlatformPaths`, and abstract `IWindowBackend`/`IAudioBackend`/`IRenderBackend` interfaces.
+- **3D Showcase Game (`games/apex_horizon/`)**: Full multi-system ABI v4.2 3D canyon rover showcase combining procedural heightmap terrain, directional shadows, golden-hour procedural skybox, PBR materials, GPU-instanced canyon rocks/spires, 3D billboard dust/nitro particles, and HD HUD.
+- **100% English Blueprint Games**: Renamed all legacy Turkish blueprint `.json` files in `games/` to clean English names (`golden_hills.json`, `star_watch.json`, `crate_master.json`, `midnight_run.json`, `ghost_maze.json`, `brick_breaker.json`, `double_tennis.json`).
+- **Tests**: Added `test_physics_advanced`, `test_ui_layout`, `test_netcode`, `test_pak_archive`, `test_platform_hal`, plus `apex_horizon` conflict/run/qa-gate/package CTests (**89 CTests** total).
+
 ## [2.3.0] - 2026-12-26
 
 ### Added

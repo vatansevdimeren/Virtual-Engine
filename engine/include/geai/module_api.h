@@ -246,6 +246,42 @@ typedef struct GeaiFog3D {
     float b;
 } GeaiFog3D;
 
+/* 3D procedural skybox parameters (ABI v4.2) */
+typedef struct GeaiSkybox3D {
+    uint32_t enabled;
+    float zenith_r, zenith_g, zenith_b;
+    float horizon_r, horizon_g, horizon_b;
+    float ground_r, ground_g, ground_b;
+    float sun_dir_x, sun_dir_y, sun_dir_z;
+    float sun_r, sun_g, sun_b;
+    float sun_intensity;
+} GeaiSkybox3D;
+
+/* 3D PBR mesh instance with material maps & shadow casting (ABI v4.2) */
+typedef struct GeaiMesh3DPbrInstance {
+    uint32_t mesh_id;
+    float model_mat4[16];
+    float r, g, b, a;
+    float roughness;
+    float metallic;
+    float emissive;
+    float normal_scale;
+    uint32_t albedo_tex_id;
+    uint32_t normal_tex_id;
+    uint32_t orm_tex_id;
+    uint32_t cast_shadow;
+} GeaiMesh3DPbrInstance;
+
+/* 3D camera-facing billboard particle primitive (ABI v4.2) */
+typedef struct GeaiBillboard3D {
+    float x, y, z;
+    float size;
+    float r, g, b, a;
+    float emissive;
+    uint32_t texture_id;
+    uint32_t blend_mode; /* 0 = alpha, 1 = additive */
+} GeaiBillboard3D;
+
 /* User-configured art direction & game-feel profile (from style.json / --style) */
 typedef struct GeaiArtStyle {
     uint32_t pixel_art;
@@ -312,6 +348,21 @@ typedef struct GeaiHostContext {
     void (*set_fog_3d)(void* user, const GeaiFog3D* fog);
     const GeaiArtStyle* art_style; /* User-selected style.json profile (nullable) */
     float mouse_wheel;             /* Mouse wheel delta for zoom/cycling */
+    /* v4.2 3D PBR, Shadows, Skybox, Instancing, Billboards, GLB, Procedural Mesh & WAV (append-only, all nullable). */
+    void (*set_skybox_3d)(void* user, const GeaiSkybox3D* sky);
+    void (*emit_mesh_3d_pbr)(void* user, const GeaiMesh3DPbrInstance* mesh);
+    void (*emit_billboard_3d)(void* user, const GeaiBillboard3D* bb);
+    uint32_t (*create_mesh_3d)(void* user,
+                               const float* pos_xyz,
+                               const float* norm_xyz,
+                               const float* uv_xy,
+                               const float* col_rgba,
+                               uint32_t vert_count,
+                               const uint32_t* indices,
+                               uint32_t index_count);
+    uint32_t (*load_mesh_glb)(void* user, const char* path_utf8);
+    uint32_t (*load_wav_clip)(void* user, const char* path_utf8);
+    void (*play_wav_clip)(void* user, uint32_t clip_id, float volume, float pan);
 } GeaiHostContext;
 
 /* ============================================================================

@@ -386,9 +386,9 @@ int main() {
     test_never_twice();
     test_player_of_own_size();
     test_levels();
-    test_random("altin_tepeler.json");
-    test_random("kasa_ustasi.json");
-    test_random("gece_yarisi.json");
+    test_random("golden_hills.json");
+    test_random("crate_master.json");
+    test_random("midnight_run.json");
     test_in_the_game();
     return test::finish("test_editor");
 }

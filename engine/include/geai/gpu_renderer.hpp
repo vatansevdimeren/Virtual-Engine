@@ -143,6 +143,65 @@ struct Fog3D {
     f32 b = 0.09f;
 };
 
+struct Skybox3D {
+    bool enabled = false;
+    f32 zenith_r = 0.08f;
+    f32 zenith_g = 0.18f;
+    f32 zenith_b = 0.42f;
+    f32 horizon_r = 0.52f;
+    f32 horizon_g = 0.68f;
+    f32 horizon_b = 0.88f;
+    f32 ground_r = 0.14f;
+    f32 ground_g = 0.16f;
+    f32 ground_b = 0.19f;
+    Vec3 sun_dir{0.4f, 0.7f, -0.5f};
+    f32 sun_r = 1.0f;
+    f32 sun_g = 0.94f;
+    f32 sun_b = 0.82f;
+    f32 sun_intensity = 2.2f;
+};
+
+struct Material3D {
+    f32 roughness = 0.36f;
+    f32 metallic = 0.15f;
+    f32 emissive = 0.0f;
+    f32 normal_scale = 1.0f;
+    u32 albedo_tex_id = 0u;
+    u32 normal_tex_id = 0u;
+    u32 orm_tex_id = 0u;  // R = AO, G = Roughness, B = Metallic
+};
+
+struct ShadowConfig3D {
+    bool enabled = false;
+    Vec3 light_dir{0.4f, 0.8f, -0.4f};
+    Vec3 focus_pos{0.0f, 0.0f, 0.0f};
+    f32 ortho_half_size = 32.0f;
+    f32 near_z = 0.5f;
+    f32 far_z = 120.0f;
+    f32 bias = 0.0025f;
+    f32 strength = 0.72f;
+};
+
+struct MeshInstance3D {
+    Mat4 model{};
+    f32 r = 1.0f;
+    f32 g = 1.0f;
+    f32 b = 1.0f;
+    f32 a = 1.0f;
+};
+
+struct Billboard3D {
+    Vec3 pos{};
+    f32 size = 1.0f;
+    f32 r = 1.0f;
+    f32 g = 1.0f;
+    f32 b = 1.0f;
+    f32 a = 1.0f;
+    f32 emissive = 0.0f;
+    u32 texture_id = 0u;
+    BlendMode blend = BlendMode::Alpha;
+};
+
 struct Camera2D {
     f32 center_x = 0.0f;
     f32 center_y = 0.0f;
@@ -249,6 +308,18 @@ public:
     void set_fog_3d(const Fog3D& fog);
     const Fog3D& fog_3d() const noexcept;
 
+    void set_skybox_3d(const Skybox3D& sky);
+    const Skybox3D& skybox_3d() const noexcept;
+    void draw_skybox_3d(const Camera3D& cam);
+
+    void begin_shadow_pass(const ShadowConfig3D& cfg);
+    void draw_shadow_caster(const MeshVertex3D* verts,
+                            u32 vert_count,
+                            const u32* indices,
+                            u32 index_count,
+                            const Mat4* model_matrix = nullptr);
+    void end_shadow_pass();
+
     bool compile_custom_2d_shader(const std::string& hlsl_source, std::string& out_compiler_error);
     void reset_default_2d_shader();
 
@@ -287,6 +358,33 @@ public:
                       u32 light_count = 0,
                       const Mat4* model_matrix = nullptr,
                       u32 texture_id = 0u);
+
+    void draw_3d_mesh_pbr(const Camera3D& cam,
+                          const MeshVertex3D* verts,
+                          u32 vert_count,
+                          const u32* indices,
+                          u32 index_count,
+                          const Material3D& material,
+                          Vec3 light_dir = {0.4f, 0.8f, -0.4f},
+                          const PointLight3D* lights = nullptr,
+                          u32 light_count = 0,
+                          const Mat4* model_matrix = nullptr);
+
+    void draw_3d_mesh_instanced(const Camera3D& cam,
+                                const MeshVertex3D* verts,
+                                u32 vert_count,
+                                const u32* indices,
+                                u32 index_count,
+                                const MeshInstance3D* instances,
+                                u32 instance_count,
+                                const Material3D& material,
+                                Vec3 light_dir = {0.4f, 0.8f, -0.4f},
+                                const PointLight3D* lights = nullptr,
+                                u32 light_count = 0);
+
+    void draw_3d_billboards(const Camera3D& cam,
+                            const Billboard3D* billboards,
+                            u32 count);
 
     void draw_3d_debug_box(const Camera3D& cam,
                            Vec3 min_p,

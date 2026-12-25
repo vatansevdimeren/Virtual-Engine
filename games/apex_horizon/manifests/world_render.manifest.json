@@ -1,0 +1,9 @@
+{
+  "name": "world_render",
+  "owner_agent": "agent-world-render",
+  "phase": "render",
+  "reads": ["transform", "velocity", "particles", "light", "camera", "ui"],
+  "writes": ["camera", "light", "ui"],
+  "after": ["vehicle_sim"],
+  "owned_files": ["games/apex_horizon/systems/world_render.cpp"]
+}

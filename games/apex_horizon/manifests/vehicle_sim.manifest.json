@@ -1,0 +1,9 @@
+{
+  "name": "vehicle_sim",
+  "owner_agent": "agent-vehicle-sim",
+  "phase": "simulation",
+  "reads": ["transform", "velocity", "collider", "particles"],
+  "writes": ["transform", "velocity", "particles", "audio"],
+  "after": [],
+  "owned_files": ["games/apex_horizon/systems/vehicle_sim.cpp"]
+}

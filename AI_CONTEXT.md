@@ -5,7 +5,7 @@
 ---
 
 ## 1. What This Repo Is
-**Virtual Engine (`GameEngineForAI` v2.3.0)** — Zero-dependency, bare-metal **C++20** AI-First Deterministic Game Engine (2D / 2.5D / 3D) built for **15–40 parallel AI coding agents** with **zero MCP servers** and **zero extra API keys** required.
+**Virtual Engine (`GameEngineForAI` v3.0.0)** — Zero-dependency, bare-metal **C++20** AI-First Deterministic Game Engine (2D / 2.5D / 3D) built for **15–40 parallel AI coding agents** with **zero MCP servers** and **zero extra API keys** required.
 
 - **Build Standard:** C++20 & C11, MSVC `/W4 /WX /permissive- /fp:precise` (**0 warnings**, **0 memory leaks**, **0 third-party deps**).
 - **Determinism:** Fixed 60 Hz, `/fp:precise` (`-fno-fast-math -ffp-contract=off`), `PCG32`, FNV-1a 64-bit hashes, `LinearArena` `memcpy` snapshots.
@@ -16,7 +16,7 @@
 ## 2. Build, Test & Agent Gate Commands (Windows / VS 2022)
 
 ```powershell
-# Build & run all 80 CTests (presets: debug, release, release-avx2)
+# Build & run all 89 CTests (presets: debug, release, release-avx2)
 cmd /c '"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" >nul && cmake --build --preset release && ctest --preset release --output-on-failure'
 
 # Multi-agent conflict & ownership gate (must exit 0 before merge)
@@ -38,7 +38,10 @@ cmd /c '"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Bu
 .\build\release\geai_agent.exe asset-cook raw_sprite.png cooked_sprite.png --width 128 --height 128
 
 # All-in-one Master QA Gate (conflicts + determinism + scenario assertions + anti-slop visual audit)
-.\build\release\geai_agent.exe qa-gate build\release\neon_crypt.dll --manifests games\neon_crypt\manifests --scenario games\neon_crypt\smoke.scenario.json --repo-root . --style tactical_clean --out qa_strip.png
+.\build\release\geai_agent.exe qa-gate build\release\apex_horizon.dll --manifests games\apex_horizon\manifests --scenario games\apex_horizon\smoke.scenario.json --repo-root . --style tactical_clean --out qa_strip.png
+
+# Package a gameplay DLL + assets (.gpak) + runner into a standalone playable folder
+.\build\release\geai_agent.exe package build\release\apex_horizon.dll --out dist\apex_horizon --assets games\apex_horizon\manifests --name apex_horizon
 
 # Headless DLL run + determinism + snapshot + DX11 HDR PNG strip + anti-slop visual audit
 .\build\release\geai_agent.exe module-run build\release\neon_crypt.dll --ticks 180 --frames 4 --style noir --debug --verify-determinism --verify-snapshot --out strip.png

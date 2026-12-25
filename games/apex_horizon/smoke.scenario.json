@@ -1,0 +1,16 @@
+{
+  "name": "apex_horizon_showcase_smoke",
+  "ticks": 180,
+  "inputs": [
+    { "start_tick": 0, "end_tick": 60, "actions": [] },
+    { "start_tick": 61, "end_tick": 120, "actions": ["move_up", "dash"] },
+    { "start_tick": 121, "end_tick": 179, "actions": ["move_up", "move_right"] }
+  ],
+  "assertions": {
+    "min_lights": 2,
+    "min_sfx": 1,
+    "max_anomalies": 0,
+    "require_state_change": true,
+    "require_deterministic": true
+  }
+}

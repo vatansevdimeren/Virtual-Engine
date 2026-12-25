@@ -13,6 +13,7 @@
 #include "geai/memory.hpp"
 #include "geai/module_api.h"
 #include "geai/module_host.hpp"
+#include "geai/pak_archive.hpp"
 #include "geai/picture.hpp"
 #include "geai/scene.hpp"
 #include "geai/sequencer_qa.hpp"
@@ -20,6 +21,7 @@
 #include "geai/types.hpp"
 #include "geai/ui.hpp"
 #include "geai/vector_art.hpp"
+#include "geai/wav_loader.hpp"
 #include "geai/window.hpp"
 
 #include <algorithm>
@@ -509,9 +511,12 @@ struct FrameCaptureBuffer {
     std::vector<geai::gpu::TextDraw> texts;
     std::vector<UiRectDraw> ui_rects;
     std::vector<GeaiMesh3DInstance> meshes_3d;
+    std::vector<GeaiMesh3DPbrInstance> meshes_3d_pbr;
+    std::vector<geai::gpu::Billboard3D> billboards_3d;
     std::vector<geai::gpu::PointLight3D> lights_3d;
     std::vector<DeferredTexture> textures;        // 1-based handles returned to DLLs
     std::vector<BuiltinMesh3D> custom_meshes;     // 100-based handles returned to DLLs
+    geai::audio::wav::SampleMixer wav_mixer;
     geai::gpu::Camera2D camera{};
     geai::gpu::Camera3D camera_3d{};
     f32 target_aspect = 16.0f / 9.0f;
@@ -524,6 +529,8 @@ struct FrameCaptureBuffer {
     geai::gpu::PostProcessConfig post_process_override{};
     bool has_fog_3d_override = false;
     geai::gpu::Fog3D fog_3d_override{};
+    bool has_skybox_3d_override = false;
+    geai::gpu::Skybox3D skybox_3d_override{};
     GeaiArtStyle art_style{};
     bool has_art_style = false;
     u32 music_track_id = geai::audio::Mixer::kNoMusic;
@@ -540,6 +547,8 @@ struct FrameCaptureBuffer {
         texts.clear();
         ui_rects.clear();
         meshes_3d.clear();
+        meshes_3d_pbr.clear();
+        billboards_3d.clear();
         lights_3d.clear();
         has_camera_3d = false;
     }
@@ -958,6 +967,133 @@ void cb_set_fog_3d(void* user, const GeaiFog3D* fog) {
     buf->has_fog_3d_override = true;
 }
 
+void cb_set_skybox_3d(void* user, const GeaiSkybox3D* sky) {
+    if (!user || !sky) {
+        return;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    buf->skybox_3d_override.enabled = (sky->enabled != 0u);
+    buf->skybox_3d_override.zenith_r = std::clamp(sky->zenith_r, 0.0f, 4.0f);
+    buf->skybox_3d_override.zenith_g = std::clamp(sky->zenith_g, 0.0f, 4.0f);
+    buf->skybox_3d_override.zenith_b = std::clamp(sky->zenith_b, 0.0f, 4.0f);
+    buf->skybox_3d_override.horizon_r = std::clamp(sky->horizon_r, 0.0f, 4.0f);
+    buf->skybox_3d_override.horizon_g = std::clamp(sky->horizon_g, 0.0f, 4.0f);
+    buf->skybox_3d_override.horizon_b = std::clamp(sky->horizon_b, 0.0f, 4.0f);
+    buf->skybox_3d_override.ground_r = std::clamp(sky->ground_r, 0.0f, 4.0f);
+    buf->skybox_3d_override.ground_g = std::clamp(sky->ground_g, 0.0f, 4.0f);
+    buf->skybox_3d_override.ground_b = std::clamp(sky->ground_b, 0.0f, 4.0f);
+    buf->skybox_3d_override.sun_dir = {sky->sun_dir_x, sky->sun_dir_y, sky->sun_dir_z};
+    buf->skybox_3d_override.sun_r = std::clamp(sky->sun_r, 0.0f, 4.0f);
+    buf->skybox_3d_override.sun_g = std::clamp(sky->sun_g, 0.0f, 4.0f);
+    buf->skybox_3d_override.sun_b = std::clamp(sky->sun_b, 0.0f, 4.0f);
+    buf->skybox_3d_override.sun_intensity = std::clamp(sky->sun_intensity, 0.0f, 10.0f);
+    buf->has_skybox_3d_override = true;
+}
+
+void cb_emit_mesh_3d_pbr(void* user, const GeaiMesh3DPbrInstance* mesh) {
+    if (!user || !mesh) {
+        return;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (buf->meshes_3d_pbr.size() >= kMaxFrameMeshes3D * 4u) {
+        ++buf->anomalies;
+        return;
+    }
+    buf->meshes_3d_pbr.push_back(*mesh);
+}
+
+void cb_emit_billboard_3d(void* user, const GeaiBillboard3D* bb) {
+    if (!user || !bb) {
+        return;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (buf->billboards_3d.size() >= kMaxFrameQuads) {
+        ++buf->anomalies;
+        return;
+    }
+    geai::gpu::Billboard3D out{};
+    out.pos = {bb->x, bb->y, bb->z};
+    out.size = bb->size;
+    out.r = bb->r;
+    out.g = bb->g;
+    out.b = bb->b;
+    out.a = bb->a;
+    out.emissive = bb->emissive;
+    out.texture_id = bb->texture_id;
+    out.blend = (bb->blend_mode == static_cast<uint32_t>(GEAI_BLEND_ADDITIVE))
+                    ? geai::gpu::BlendMode::Additive
+                    : geai::gpu::BlendMode::Alpha;
+    buf->billboards_3d.push_back(out);
+}
+
+uint32_t cb_create_mesh_3d(void* user,
+                           const float* pos_xyz,
+                           const float* norm_xyz,
+                           const float* uv_xy,
+                           const float* col_rgba,
+                           uint32_t vert_count,
+                           const uint32_t* indices,
+                           uint32_t index_count) {
+    if (!user || !pos_xyz || !indices || vert_count == 0u || index_count < 3u || vert_count > 500000u) {
+        return 0u;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (buf->custom_meshes.size() >= 128u) {
+        ++buf->anomalies;
+        return 0u;
+    }
+    BuiltinMesh3D mesh{};
+    mesh.verts.resize(vert_count);
+    for (uint32_t i = 0u; i < vert_count; ++i) {
+        auto& v = mesh.verts[i];
+        v.px = pos_xyz[i * 3u + 0u];
+        v.py = pos_xyz[i * 3u + 1u];
+        v.pz = pos_xyz[i * 3u + 2u];
+        v.nx = norm_xyz ? norm_xyz[i * 3u + 0u] : 0.0f;
+        v.ny = norm_xyz ? norm_xyz[i * 3u + 1u] : 1.0f;
+        v.nz = norm_xyz ? norm_xyz[i * 3u + 2u] : 0.0f;
+        v.r = col_rgba ? col_rgba[i * 4u + 0u] : 1.0f;
+        v.g = col_rgba ? col_rgba[i * 4u + 1u] : 1.0f;
+        v.b = col_rgba ? col_rgba[i * 4u + 2u] : 1.0f;
+        v.a = col_rgba ? col_rgba[i * 4u + 3u] : 1.0f;
+        v.u = uv_xy ? uv_xy[i * 2u + 0u] : 0.0f;
+        v.v = uv_xy ? uv_xy[i * 2u + 1u] : 0.0f;
+    }
+    mesh.indices.assign(indices, indices + index_count);
+    buf->custom_meshes.push_back(std::move(mesh));
+    return 100u + static_cast<uint32_t>(buf->custom_meshes.size() - 1u);
+}
+
+uint32_t cb_load_mesh_glb(void* user, const char* path_utf8) {
+    return cb_load_mesh_obj(user, path_utf8, 1.0f, 1.0f, 1.0f);
+}
+
+uint32_t cb_load_wav_clip(void* user, const char* path_utf8) {
+    if (!user || !path_utf8 || path_utf8[0] == '\0') {
+        return 0u;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (buf->wav_mixer.clip_count() >= 128u) {
+        return 0u;
+    }
+    geai::audio::wav::AudioClip clip{};
+    std::string err;
+    if (!geai::audio::wav::load_wav_file(path_utf8, clip, err)) {
+        return 0u;
+    }
+    return buf->wav_mixer.add_clip(std::move(clip)) + 1u;  // 1-based handle
+}
+
+void cb_play_wav_clip(void* user, uint32_t clip_id, float volume, float pan) {
+    if (!user || clip_id == 0u) {
+        return;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (buf->wav_mixer.play(clip_id - 1u, std::clamp(volume, 0.0f, 2.0f), std::clamp(pan, -1.0f, 1.0f), 1.0f, false)) {
+        ++buf->sfx_events;
+    }
+}
+
 void init_host_context(GeaiHostContext& ctx, FrameCaptureBuffer& capture) noexcept {
     ctx = GeaiHostContext{};
     ctx.api_version = GEAI_MODULE_API_VERSION;
@@ -994,6 +1130,13 @@ void init_host_context(GeaiHostContext& ctx, FrameCaptureBuffer& capture) noexce
     ctx.set_fog_3d = &cb_set_fog_3d;
     ctx.art_style = capture.has_art_style ? &capture.art_style : nullptr;
     ctx.mouse_wheel = 0.0f;
+    ctx.set_skybox_3d = &cb_set_skybox_3d;
+    ctx.emit_mesh_3d_pbr = &cb_emit_mesh_3d_pbr;
+    ctx.emit_billboard_3d = &cb_emit_billboard_3d;
+    ctx.create_mesh_3d = &cb_create_mesh_3d;
+    ctx.load_mesh_glb = &cb_load_mesh_glb;
+    ctx.load_wav_clip = &cb_load_wav_clip;
+    ctx.play_wav_clip = &cb_play_wav_clip;
 }
 
 void draw_captured_ui(geai::gpu::Dx11Renderer& renderer,
@@ -1043,9 +1186,11 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
     }
     renderer.set_post_process(pp);
 
+    const bool has_any_3d = !capture.meshes_3d.empty() || !capture.meshes_3d_pbr.empty() || !capture.billboards_3d.empty();
+
     if (capture.has_fog_3d_override) {
         renderer.set_fog_3d(capture.fog_3d_override);
-    } else if (!capture.meshes_3d.empty()) {
+    } else if (has_any_3d) {
         geai::gpu::Fog3D fog{};
         fog.enabled = true;
         fog.start = 18.0f;
@@ -1056,25 +1201,68 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
         renderer.set_fog_3d(fog);
     }
 
+    if (capture.has_skybox_3d_override) {
+        renderer.set_skybox_3d(capture.skybox_3d_override);
+    } else {
+        geai::gpu::Skybox3D sky{};
+        sky.enabled = false;
+        renderer.set_skybox_3d(sky);
+    }
+
     renderer.begin_frame(capture.clear_r, capture.clear_g, capture.clear_b);
 
-    if (!capture.meshes_3d.empty()) {
+    if (has_any_3d) {
         mesh_cache.init();
         const geai::gpu::Camera3D cam3d = capture.has_camera_3d ? capture.camera_3d : geai::gpu::Camera3D{};
+        const geai::gpu::Vec3 sun_dir = capture.has_skybox_3d_override
+                                            ? capture.skybox_3d_override.sun_dir
+                                            : geai::gpu::Vec3{0.45f, 0.85f, -0.45f};
+
+        // 1. Directional Shadow Map Pass
+        geai::gpu::ShadowConfig3D scfg{};
+        scfg.enabled = true;
+        scfg.light_dir = sun_dir;
+        scfg.focus_pos = cam3d.target;
+        scfg.ortho_half_size = 36.0f;
+        scfg.near_z = 0.5f;
+        scfg.far_z = 140.0f;
+        renderer.begin_shadow_pass(scfg);
+        auto resolve_mesh = [&](u32 mesh_id) -> const BuiltinMesh3D& {
+            if (mesh_id >= 100u && (mesh_id - 100u) < capture.custom_meshes.size()) {
+                return capture.custom_meshes[mesh_id - 100u];
+            }
+            return mesh_cache.meshes[mesh_id < 4u ? mesh_id : 0u];
+        };
+        for (const auto& inst : capture.meshes_3d) {
+            const auto& base = resolve_mesh(inst.mesh_id);
+            geai::gpu::Mat4 model{};
+            std::memcpy(model.m, inst.model_mat4, sizeof(model.m));
+            renderer.draw_shadow_caster(base.verts.data(), static_cast<u32>(base.verts.size()),
+                                        base.indices.data(), static_cast<u32>(base.indices.size()), &model);
+        }
+        for (const auto& inst : capture.meshes_3d_pbr) {
+            if (inst.cast_shadow == 0u) continue;
+            const auto& base = resolve_mesh(inst.mesh_id);
+            geai::gpu::Mat4 model{};
+            std::memcpy(model.m, inst.model_mat4, sizeof(model.m));
+            renderer.draw_shadow_caster(base.verts.data(), static_cast<u32>(base.verts.size()),
+                                        base.indices.data(), static_cast<u32>(base.indices.size()), &model);
+        }
+        renderer.end_shadow_pass();
+
+        // 2. Procedural 3D Skybox Pass
+        if (capture.has_skybox_3d_override && capture.skybox_3d_override.enabled) {
+            renderer.draw_skybox_3d(cam3d);
+        }
+
         const geai::gpu::PointLight3D* l3d =
             capture.lights_3d.empty() ? nullptr : capture.lights_3d.data();
         const u32 l3d_count = static_cast<u32>(
             std::min<usize>(capture.lights_3d.size(), geai::gpu::kMaxPointLights3D));
 
+        // 3. Legacy v4 3D meshes
         for (const auto& inst : capture.meshes_3d) {
-            const BuiltinMesh3D* base_ptr = nullptr;
-            if (inst.mesh_id >= 100u && (inst.mesh_id - 100u) < capture.custom_meshes.size()) {
-                base_ptr = &capture.custom_meshes[inst.mesh_id - 100u];
-            } else {
-                const u32 mid = inst.mesh_id < 4u ? inst.mesh_id : 0u;
-                base_ptr = &mesh_cache.meshes[mid];
-            }
-            const auto& base = *base_ptr;
+            const auto& base = resolve_mesh(inst.mesh_id);
             geai::gpu::Mat4 model{};
             std::memcpy(model.m, inst.model_mat4, sizeof(model.m));
 
@@ -1093,20 +1281,88 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
 
             const u32 gpu_tex = resolve_gpu_texture(renderer, capture, inst.texture_id);
             renderer.draw_3d_mesh(
-                cam3d,
-                vptr,
-                static_cast<u32>(base.verts.size()),
-                base.indices.data(),
-                static_cast<u32>(base.indices.size()),
-                {0.45f, 0.85f, -0.45f},
-                l3d,
-                l3d_count,
-                &model,
-                gpu_tex);
+                cam3d, vptr, static_cast<u32>(base.verts.size()),
+                base.indices.data(), static_cast<u32>(base.indices.size()),
+                sun_dir, l3d, l3d_count, &model, gpu_tex);
+        }
+
+        // 4. v4.2 PBR 3D meshes (auto-batched into GPU Instancing when consecutive meshes share mesh_id + material!)
+        usize pbr_i = 0u;
+        std::vector<geai::gpu::MeshInstance3D> inst_batch;
+        while (pbr_i < capture.meshes_3d_pbr.size()) {
+            const auto& first = capture.meshes_3d_pbr[pbr_i];
+            usize pbr_end = pbr_i + 1u;
+            while (pbr_end < capture.meshes_3d_pbr.size()) {
+                const auto& cur = capture.meshes_3d_pbr[pbr_end];
+                if (cur.mesh_id != first.mesh_id ||
+                    cur.albedo_tex_id != first.albedo_tex_id ||
+                    cur.normal_tex_id != first.normal_tex_id ||
+                    cur.orm_tex_id != first.orm_tex_id ||
+                    cur.roughness != first.roughness ||
+                    cur.metallic != first.metallic ||
+                    cur.emissive != first.emissive) {
+                    break;
+                }
+                ++pbr_end;
+            }
+            const auto& base = resolve_mesh(first.mesh_id);
+            geai::gpu::Material3D mat{};
+            mat.roughness = first.roughness;
+            mat.metallic = first.metallic;
+            mat.emissive = first.emissive;
+            mat.normal_scale = first.normal_scale;
+            mat.albedo_tex_id = resolve_gpu_texture(renderer, capture, first.albedo_tex_id);
+            mat.normal_tex_id = resolve_gpu_texture(renderer, capture, first.normal_tex_id);
+            mat.orm_tex_id = resolve_gpu_texture(renderer, capture, first.orm_tex_id);
+
+            const usize batch_count = pbr_end - pbr_i;
+            if (batch_count >= 2u) {
+                inst_batch.resize(batch_count);
+                for (usize k = 0u; k < batch_count; ++k) {
+                    const auto& src = capture.meshes_3d_pbr[pbr_i + k];
+                    std::memcpy(inst_batch[k].model.m, src.model_mat4, sizeof(inst_batch[k].model.m));
+                    inst_batch[k].r = src.r;
+                    inst_batch[k].g = src.g;
+                    inst_batch[k].b = src.b;
+                    inst_batch[k].a = src.a;
+                }
+                renderer.draw_3d_mesh_instanced(
+                    cam3d, base.verts.data(), static_cast<u32>(base.verts.size()),
+                    base.indices.data(), static_cast<u32>(base.indices.size()),
+                    inst_batch.data(), static_cast<u32>(batch_count),
+                    mat, sun_dir, l3d, l3d_count);
+            } else {
+                geai::gpu::Mat4 model{};
+                std::memcpy(model.m, first.model_mat4, sizeof(model.m));
+                const bool tinted = (first.r != 1.0f || first.g != 1.0f || first.b != 1.0f || first.a != 1.0f);
+                const geai::gpu::MeshVertex3D* vptr = base.verts.data();
+                if (tinted) {
+                    mesh_cache.tinted_scratch = base.verts;
+                    for (auto& v : mesh_cache.tinted_scratch) {
+                        v.r *= first.r; v.g *= first.g; v.b *= first.b; v.a *= first.a;
+                    }
+                    vptr = mesh_cache.tinted_scratch.data();
+                }
+                renderer.draw_3d_mesh_pbr(
+                    cam3d, vptr, static_cast<u32>(base.verts.size()),
+                    base.indices.data(), static_cast<u32>(base.indices.size()),
+                    mat, sun_dir, l3d, l3d_count, &model);
+            }
+            pbr_i = pbr_end;
+        }
+
+        // 5. 3D Billboard Particles
+        if (!capture.billboards_3d.empty()) {
+            for (auto& bb : capture.billboards_3d) {
+                if (bb.texture_id != 0u) {
+                    bb.texture_id = resolve_gpu_texture(renderer, capture, bb.texture_id);
+                }
+            }
+            renderer.draw_3d_billboards(cam3d, capture.billboards_3d.data(), static_cast<u32>(capture.billboards_3d.size()));
         }
     }
 
-    if (!capture.quads.empty() || capture.meshes_3d.empty()) {
+    if (!capture.quads.empty() || !has_any_3d) {
         for (auto& q : capture.quads) {
             if (q.texture_id != 0u) {
                 q.texture_id = resolve_gpu_texture(renderer, capture, q.texture_id);
@@ -3863,8 +4119,10 @@ int cmd_capabilities() {
         << "\"asset_generators\":[\"hd_hero\",\"hd_enemy\",\"hd_orb\",\"hd_tile\",\"hd_crate\",\"vector_json\",\"brick\",\"metal\",\"wood\",\"grass\",\"water\",\"grid\",\"hero_sheet\",\"enemy_sheet\"],"
         << "\"host_callbacks\":["
         << "\"set_camera_2d\",\"emit_quad\",\"emit_light\",\"emit_occluder_2d\",\"emit_debug_box\",\"emit_text\",\"emit_ui_rect\","
-        << "\"set_camera_3d\",\"emit_mesh_3d\",\"emit_light_3d\",\"set_post_process\",\"set_fog_3d\","
-        << "\"create_texture_rgba8\",\"load_texture_png\",\"load_mesh_obj\","
+        << "\"set_camera_3d\",\"emit_mesh_3d\",\"emit_mesh_3d_pbr\",\"emit_billboard_3d\","
+        << "\"emit_light_3d\",\"set_skybox_3d\",\"set_post_process\",\"set_fog_3d\","
+        << "\"create_texture_rgba8\",\"load_texture_png\",\"load_mesh_obj\",\"load_mesh_glb\","
+        << "\"create_mesh_3d\",\"load_wav_clip\",\"play_wav_clip\","
         << "\"emit_sfx\",\"emit_sfx_spatial\",\"set_music_state\","
         << "\"publish_event\",\"poll_events\",\"art_style\""
         << "],"
@@ -4856,6 +5114,73 @@ int main(int argc, char** argv) {
     }
     if (cmd == "qa-gate") {
         return cmd_qa_gate(argc, argv);
+    }
+    if (cmd == "package") {
+        // Usage: geai_agent package <dll_path> --out <dir> [--assets <dir>] [--name <game_name>]
+        if (argc < 4) {
+            print_json_error("Usage: geai_agent package <dll_path> --out <dir> [--assets <dir>] [--name <game_name>]");
+            return 1;
+        }
+        const std::filesystem::path dll_path = argv[2];
+        std::filesystem::path out_dir;
+        std::filesystem::path assets_dir;
+        std::string game_name = dll_path.stem().string();
+        for (int i = 3; i < argc; ++i) {
+            const std::string_view a = argv[i];
+            if (a == "--out" && i + 1 < argc) {
+                out_dir = argv[++i];
+            } else if (a == "--assets" && i + 1 < argc) {
+                assets_dir = argv[++i];
+            } else if (a == "--name" && i + 1 < argc) {
+                game_name = argv[++i];
+            }
+        }
+        if (out_dir.empty() || !std::filesystem::exists(dll_path)) {
+            print_json_error("Missing --out <dir> or DLL does not exist.");
+            return 1;
+        }
+        std::error_code ec;
+        std::filesystem::create_directories(out_dir, ec);
+        if (ec) {
+            print_json_error("Failed to create output directory: " + ec.message());
+            return 1;
+        }
+        const std::filesystem::path dst_dll = out_dir / dll_path.filename();
+        std::filesystem::copy_file(dll_path, dst_dll, std::filesystem::copy_options::overwrite_existing, ec);
+        if (ec) {
+            print_json_error("Failed to copy DLL: " + ec.message());
+            return 1;
+        }
+        // Copy host runner executable if accessible
+        std::filesystem::path exe_path = argv[0];
+        if (std::filesystem::exists(exe_path)) {
+            std::filesystem::copy_file(exe_path, out_dir / exe_path.filename(),
+                                       std::filesystem::copy_options::overwrite_existing, ec);
+        }
+        // Pack assets into assets.gpak if --assets provided
+        size_t packed_entries = 0u;
+        if (!assets_dir.empty() && std::filesystem::exists(assets_dir)) {
+            geai::pak::PakWriter writer;
+            std::string pak_err;
+            if (!writer.add_directory(assets_dir.string(), "assets", pak_err) ||
+                !writer.write_to_file((out_dir / "assets.gpak").string(), pak_err)) {
+                print_json_error("Failed to pack assets.gpak: " + pak_err);
+                return 1;
+            }
+            packed_entries = writer.entry_count();
+        }
+        // Write one-click play.bat launcher
+        {
+            std::ofstream bat(out_dir / "play.bat", std::ios::binary);
+            bat << "@echo off\r\n"
+                << "cd /d \"%~dp0\"\r\n"
+                << "geai_agent.exe module-run \"" << dll_path.filename().string() << "\" --window\r\n";
+        }
+        std::cout << "{\"ok\":true,\"game\":\"" << json_escape(game_name)
+                  << "\",\"out_dir\":\"" << json_escape(out_dir.generic_string())
+                  << "\",\"dll\":\"" << json_escape(dll_path.filename().string())
+                  << "\",\"pak_entries\":" << packed_entries << "}\n";
+        return 0;
     }
     if (cmd == "input-validate") {
         return cmd_input_validate(argc, argv);

@@ -207,6 +207,13 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/games/cyber_arena/cyber_arena_module.cpp"
     set_target_properties(cyber_arena PROPERTIES PREFIX "")
 endif()
 
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/games/apex_horizon/apex_horizon_module.cpp")
+    add_library(apex_horizon SHARED "${CMAKE_CURRENT_SOURCE_DIR}/games/apex_horizon/apex_horizon_module.cpp")
+    target_include_directories(apex_horizon PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/engine/include")
+    target_link_libraries(apex_horizon PRIVATE geai_build_options)
+    set_target_properties(apex_horizon PROPERTIES PREFIX "")
+endif()
+
 # ============================================================================
 # Studio: geai_studio (interview, build, play, live changes)
 # ============================================================================
@@ -333,6 +340,11 @@ if(GEAI_BUILD_TESTS)
         target_link_libraries(test_udp_transport PRIVATE ws2_32)
     endif()
     geai_add_test(test_game_templates "tests/test_game_templates.cpp")
+    geai_add_test(test_physics_advanced "tests/test_physics_advanced.cpp")
+    geai_add_test(test_ui_layout "tests/test_ui_layout.cpp")
+    geai_add_test(test_netcode "tests/test_netcode.cpp")
+    geai_add_test(test_pak_archive "tests/test_pak_archive.cpp")
+    geai_add_test(test_platform_hal "tests/test_platform_hal.cpp")
 
     if(TARGET geai_agent)
         add_test(NAME agent_capabilities
@@ -398,6 +410,16 @@ if(GEAI_BUILD_TESTS)
             add_test(NAME agent_fuzz_cyber_arena
                 COMMAND geai_agent module-run $<TARGET_FILE:cyber_arena> --fuzz-ticks 300 --seed 7 --out agent_cyber_arena_fuzz.png)
         endif()
+        if(TARGET apex_horizon)
+            add_test(NAME agent_verify_apex_horizon_conflicts
+                COMMAND geai_agent verify-conflicts "${CMAKE_CURRENT_SOURCE_DIR}/games/apex_horizon/manifests" --check-files --repo-root "${CMAKE_CURRENT_SOURCE_DIR}")
+            add_test(NAME agent_run_apex_horizon
+                COMMAND geai_agent module-run $<TARGET_FILE:apex_horizon> --ticks 180 --frames 4 --width 1280 --height 720 --verify-determinism --verify-snapshot --profile --out agent_apex_horizon_strip.png)
+            add_test(NAME agent_qa_gate_apex_horizon
+                COMMAND geai_agent qa-gate $<TARGET_FILE:apex_horizon> --manifests "${CMAKE_CURRENT_SOURCE_DIR}/games/apex_horizon/manifests" --scenario "${CMAKE_CURRENT_SOURCE_DIR}/games/apex_horizon/smoke.scenario.json" --repo-root "${CMAKE_CURRENT_SOURCE_DIR}" --style tactical_clean --out agent_apex_qa_gate.png)
+            add_test(NAME agent_package_apex_horizon
+                COMMAND geai_agent package $<TARGET_FILE:apex_horizon> --out agent_pkg_apex_horizon --assets "${CMAKE_CURRENT_SOURCE_DIR}/games/apex_horizon/manifests" --name apex_horizon)
+        endif()
     endif()
 
     if(GEAI_BUILD_SHARED)
@@ -420,7 +442,7 @@ if(GEAI_BUILD_TESTS)
 
     if(TARGET geai_studio)
         add_test(NAME studio_check_sample
-            COMMAND geai_studio check "${CMAKE_CURRENT_SOURCE_DIR}/games/yildiz_nobeti.json")
+            COMMAND geai_studio check "${CMAKE_CURRENT_SOURCE_DIR}/games/star_watch.json")
         add_test(NAME studio_rejects_unknown_command COMMAND geai_studio nonsense)
         set_tests_properties(studio_rejects_unknown_command PROPERTIES WILL_FAIL TRUE)
     endif()
