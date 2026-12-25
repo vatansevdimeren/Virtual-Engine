@@ -5,7 +5,7 @@
 ---
 
 ## 1. What This Repo Is
-**Virtual Engine (`GameEngineForAI` v1.2.0)** — Zero-dependency, bare-metal **C++20** AI-First Deterministic Game Engine (2D / 2.5D / 3D) built for **15–40 parallel AI coding agents** with **zero MCP servers** and **zero extra API keys** required.
+**Virtual Engine (`GameEngineForAI` v1.3.0)** — Zero-dependency, bare-metal **C++20** AI-First Deterministic Game Engine (2D / 2.5D / 3D) built for **15–40 parallel AI coding agents** with **zero MCP servers** and **zero extra API keys** required.
 
 - **Build Standard:** C++20 & C11, MSVC `/W4 /WX /permissive- /fp:precise` (**0 warnings**, **0 memory leaks**, **0 third-party deps**).
 - **Determinism:** Fixed 60 Hz, `/fp:precise` (`-fno-fast-math -ffp-contract=off`), `PCG32`, FNV-1a 64-bit hashes, `LinearArena` `memcpy` snapshots.
@@ -28,7 +28,8 @@ cmd /c '"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Bu
 # Scaffold a new conflict-free agent system + manifest
 .\build\release\geai_agent.exe scaffold games\my_game my_sys --phase simulation --owner agent-my-sys [--3d] [--with-shader]
 
-# Inspect DLL, benchmark, diff PNGs, or check HLSL shader
+# Inspect live context (low-token JSON), DLL, benchmark, diff PNGs, or check HLSL shader
+.\build\release\geai_agent.exe context-dump build\release\neon_crypt.dll --ticks 60
 .\build\release\geai_agent.exe inspect-dll build\release\neon_crypt.dll
 .\build\release\geai_agent.exe benchmark build\release\neon_crypt.dll --ticks 3600
 .\build\release\geai_agent.exe diff-png a.png b.png --out diff.png --threshold 0.0

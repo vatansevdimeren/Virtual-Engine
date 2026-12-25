@@ -2,6 +2,12 @@
 
 All notable changes to **GameEngineForAI** are documented in this file.
 
+## [1.3.0] - 2026-12-25
+
+### Added
+- **Live Interactive Engine Context Window (`F2` / `--context-window`)**: Zero-heap right-docked `geai::ui::UiContext` DX11 panel displaying live `TICK`, `HASH`, `FPS`, `CPU`/`GPU ms`, draw/light/event counts, `MemoryTracker` live/peak KB, anomaly/reload counters, and scheduled systems DAG — with clickable controls in `--window` mode (`PAUSE`/`RESUME`, `STEP +1`, `SAVE SNAP`, `RESTORE SNAP`, `HOT-RELOAD`, `SCREENSHOT`, `DEBUG HITBOX`, `HDR BLOOM`, `VOLUME` slider) and mouse-capture guard.
+- **`geai_agent context-dump <dll> [--ticks N]`**: Compact low-token JSON live context snapshot for AI coding agents (`50 CTests` total).
+
 ## [1.2.0] - 2026-12-25
 
 ### Added

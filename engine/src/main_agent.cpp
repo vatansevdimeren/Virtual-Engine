@@ -8,6 +8,7 @@
 #include "geai/module_host.hpp"
 #include "geai/picture.hpp"
 #include "geai/types.hpp"
+#include "geai/ui.hpp"
 #include "geai/window.hpp"
 
 #include <algorithm>
@@ -358,7 +359,8 @@ void print_usage() {
         << "                                   [--shader file.hlsl] [--verify-determinism]\n"
         << "                                   [--verify-snapshot] [--fuzz-ticks N] [--seed S]\n"
         << "                                   [--record-inputs file.bin] [--replay-inputs file.bin]\n"
-        << "                                   [--export-wav file.wav] [--profile] [--window]\n"
+        << "                                   [--export-wav file.wav] [--profile] [--window] [--context-window]\n"
+        << "  geai_agent context-dump <dll_path> [dll_path2 ...] [--ticks N]\n"
         << "  geai_agent render-3d-demo [--out demo3d.png] [--width W] [--height H] [--obj mesh.obj]\n"
         << "  geai_agent check-shader <hlsl_file> [--entry main] [--profile ps_5_0]\n"
         << "  geai_agent diff-png <a.png> <b.png> [--out diff.png] [--threshold T]\n"
@@ -837,10 +839,11 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
                            BuiltinMeshCache& mesh_cache,
                            bool debug,
                            f32 sim_time_sec,
-                           bool call_end_frame = true) {
+                           bool call_end_frame = true,
+                           bool auto_3d_bloom = true) {
     geai::gpu::PostProcessConfig pp = renderer.post_process();
     pp.time_sec = sim_time_sec;
-    if (!capture.meshes_3d.empty()) {
+    if (auto_3d_bloom && !capture.meshes_3d.empty()) {
         pp.enable_bloom = true;
     }
     renderer.set_post_process(pp);
@@ -915,6 +918,199 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
     if (call_end_frame) {
         renderer.end_frame();
     }
+}
+
+// ============================================================================
+// Live Interactive Engine Context Window (Zero-Heap UiContext Overlay)
+// ============================================================================
+
+struct ContextWindowParams {
+    u64 tick = 0u;
+    u64 state_hash = 0u;
+    double fps = 60.0;
+    double cpu_ms = 0.0;
+    double gpu_ms = 0.0;
+    u32 quads = 0u;
+    u32 meshes_3d = 0u;
+    u32 lights = 0u;
+    u32 events = 0u;
+    u64 anomalies = 0u;
+    u32 reloads = 0u;
+    const std::vector<geai::module::ScheduledSystem>* schedule = nullptr;
+    bool interactive = false;
+    geai::ui::UiInput ui_input{};
+};
+
+struct ContextWindowActions {
+    bool toggle_pause = false;
+    bool step_once = false;
+    bool save_snap = false;
+    bool restore_snap = false;
+    bool hot_reload = false;
+    bool screenshot = false;
+    bool debug_toggled = false;
+    bool bloom_toggled = false;
+    bool volume_changed = false;
+};
+
+void compute_context_panel_rect(u32 screen_w,
+                                u32 screen_h,
+                                f32& out_x,
+                                f32& out_y,
+                                f32& out_w,
+                                f32& out_h) noexcept {
+    const f32 sw = static_cast<f32>(screen_w);
+    const f32 sh = static_cast<f32>(screen_h);
+    out_w = std::min(std::max(228.0f, sw * 0.24f), std::min(300.0f, sw * 0.42f));
+    out_x = sw - out_w - 8.0f;
+    out_y = (sh >= 480.0f) ? 88.0f : std::max(8.0f, sh * 0.11f);
+    const f32 desired_h = 336.0f;
+    const f32 avail_h = (sh > out_y + 8.0f) ? (sh - out_y - 8.0f) : sh;
+    out_h = std::min(desired_h, avail_h);
+}
+
+ContextWindowActions draw_context_window(geai::gpu::Dx11Renderer& renderer,
+                                         geai::ui::UiContext& ui_ctx,
+                                         const ContextWindowParams& params,
+                                         bool& paused,
+                                         bool& debug,
+                                         bool& bloom_enabled,
+                                         f32& master_volume) {
+    ContextWindowActions actions{};
+    f32 panel_x = 0.0f;
+    f32 panel_y = 0.0f;
+    f32 panel_w = 0.0f;
+    f32 panel_h = 0.0f;
+    compute_context_panel_rect(renderer.width(), renderer.height(), panel_x, panel_y, panel_w, panel_h);
+
+    geai::ui::UiDrawCmd cmd_buf[256];
+    geai::ui::UiTheme theme{};
+    theme.panel[0] = 0.05f;
+    theme.panel[1] = 0.08f;
+    theme.panel[2] = 0.14f;
+    theme.panel[3] = 0.90f;
+    theme.border[0] = 0.22f;
+    theme.border[1] = 0.72f;
+    theme.border[2] = 0.90f;
+    theme.border[3] = 0.95f;
+    theme.padding = 3.0f;
+    theme.font_scale = 1.0f;
+
+    geai::ui::UiInput in = params.ui_input;
+    in.screen_w = static_cast<f32>(renderer.width());
+    in.screen_h = static_cast<f32>(renderer.height());
+    ui_ctx.begin(in, cmd_buf, 256u, theme);
+    ui_ctx.begin_panel(panel_x, panel_y, panel_w, panel_h, "ENGINE CONTEXT [F2]");
+
+    char line[64];
+    const u32 hash32 = static_cast<u32>(params.state_hash & 0xFFFFFFFFULL);
+    std::snprintf(line, sizeof(line), "TICK: %llu  HASH: 0x%08x",
+                  static_cast<unsigned long long>(params.tick),
+                  static_cast<unsigned int>(hash32));
+    ui_ctx.label(line);
+
+    std::snprintf(line, sizeof(line), "FPS:%.1f CPU:%.2fms GPU:%.2fms",
+                  params.fps, params.cpu_ms, params.gpu_ms);
+    ui_ctx.label(line);
+
+    std::snprintf(line, sizeof(line), "Q:%u 3D:%u L:%u EV:%u",
+                  static_cast<unsigned int>(params.quads),
+                  static_cast<unsigned int>(params.meshes_3d),
+                  static_cast<unsigned int>(params.lights),
+                  static_cast<unsigned int>(params.events));
+    ui_ctx.label(line);
+
+    const auto mem = geai::memory::MemoryTracker::instance().get_total_stats();
+    const u64 cur_kb = static_cast<u64>(mem.current_bytes / 1024u);
+    const u64 peak_kb = static_cast<u64>(mem.peak_bytes / 1024u);
+    std::snprintf(line, sizeof(line), "MEM: %lluKB / PEAK %lluKB",
+                  static_cast<unsigned long long>(cur_kb),
+                  static_cast<unsigned long long>(peak_kb));
+    ui_ctx.label(line);
+
+    std::snprintf(line, sizeof(line), "ANOM: %llu  RELOADS: %u",
+                  static_cast<unsigned long long>(params.anomalies),
+                  static_cast<unsigned int>(params.reloads));
+    ui_ctx.label(line);
+
+    const usize sys_count = params.schedule ? params.schedule->size() : 0u;
+    std::snprintf(line, sizeof(line), "SYSTEMS (%u):", static_cast<unsigned int>(sys_count));
+    ui_ctx.label(line);
+
+    if (params.schedule && !params.schedule->empty()) {
+        char sys_buf[64]{};
+        usize pos = 0u;
+        constexpr usize kMaxChars = 34u;
+        auto append_str = [&](std::string_view sv) noexcept {
+            for (char ch : sv) {
+                if (pos >= kMaxChars) {
+                    break;
+                }
+                sys_buf[pos++] = ch;
+            }
+        };
+        append_str("> ");
+        const usize show_n = std::min<usize>(params.schedule->size(), 5u);
+        for (usize i = 0u; i < show_n && pos < kMaxChars; ++i) {
+            if (i > 0u) {
+                append_str(", ");
+            }
+            append_str((*params.schedule)[i].name);
+        }
+        if (params.schedule->size() > 5u || pos >= kMaxChars) {
+            if (pos > kMaxChars - 3u) {
+                pos = kMaxChars - 3u;
+            }
+            sys_buf[pos++] = '.';
+            sys_buf[pos++] = '.';
+            sys_buf[pos++] = '.';
+        }
+        sys_buf[pos] = '\0';
+        ui_ctx.label(sys_buf);
+    }
+
+    const f32 btn_h = (panel_h >= 320.0f) ? 18.0f : 15.0f;
+    bool tmp_debug = debug;
+    bool tmp_bloom = bloom_enabled;
+    f32 tmp_vol = master_volume;
+
+    if (ui_ctx.button(1u, paused ? "RESUME" : "PAUSE", 0.0f, btn_h) && params.interactive) {
+        paused = !paused;
+        actions.toggle_pause = true;
+    }
+    if (ui_ctx.button(2u, "STEP +1", 0.0f, btn_h) && params.interactive) {
+        if (paused) {
+            actions.step_once = true;
+        }
+    }
+    if (ui_ctx.button(3u, "SAVE SNAP", 0.0f, btn_h) && params.interactive) {
+        actions.save_snap = true;
+    }
+    if (ui_ctx.button(4u, "RESTORE SNAP", 0.0f, btn_h) && params.interactive) {
+        actions.restore_snap = true;
+    }
+    if (ui_ctx.button(5u, "HOT-RELOAD", 0.0f, btn_h) && params.interactive) {
+        actions.hot_reload = true;
+    }
+    if (ui_ctx.button(6u, "SCREENSHOT", 0.0f, btn_h) && params.interactive) {
+        actions.screenshot = true;
+    }
+    if (ui_ctx.checkbox(7u, "DEBUG HITBOX", tmp_debug) && params.interactive) {
+        debug = tmp_debug;
+        actions.debug_toggled = true;
+    }
+    if (ui_ctx.checkbox(8u, "HDR BLOOM", tmp_bloom) && params.interactive) {
+        bloom_enabled = tmp_bloom;
+        actions.bloom_toggled = true;
+    }
+    if (ui_ctx.slider(9u, "VOLUME", tmp_vol, 0.0f, 1.0f, 0.0f) && params.interactive) {
+        master_volume = tmp_vol;
+        actions.volume_changed = true;
+    }
+
+    ui_ctx.end_panel();
+    ui_ctx.flush_to_renderer(renderer);
+    return actions;
 }
 
 // ============================================================================
@@ -1134,6 +1330,7 @@ struct WindowState {
     i32 mouse_y = 0;
     u32 mouse_buttons = 0u;
     bool f1_pressed = false;
+    bool f2_pressed = false;
     bool f3_pressed = false;
     bool f12_pressed = false;
     bool esc_pressed = false;
@@ -1216,6 +1413,8 @@ LRESULT CALLBACK agent_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (!is_repeat) {
                 if (wp == VK_F1) {
                     state->f1_pressed = true;
+                } else if (wp == VK_F2) {
+                    state->f2_pressed = true;
                 } else if (wp == VK_F3) {
                     state->f3_pressed = true;
                 } else if (wp == VK_F12) {
@@ -1382,6 +1581,7 @@ int cmd_module_run(int argc, char** argv) {
     u32 height = 360u;
     bool debug = false;
     bool window_mode = false;
+    bool context_window = false;
     bool verify_determinism = false;
     bool verify_snapshot = false;
     bool fuzz_mode = false;
@@ -1441,6 +1641,8 @@ int cmd_module_run(int argc, char** argv) {
             debug = true;
         } else if (arg == "--window") {
             window_mode = true;
+        } else if (arg == "--context-window") {
+            context_window = true;
         } else if (arg == "--verify-determinism") {
             verify_determinism = true;
         } else if (arg == "--verify-snapshot") {
@@ -1631,9 +1833,51 @@ int cmd_module_run(int argc, char** argv) {
         u64 total_ticks = 0u;
         u32 total_reloads = 0u;
         bool show_stats = false;
+        bool show_context_window = context_window;
+        bool paused = false;
+        bool step_once = false;
+        bool bloom_enabled = renderer.post_process().enable_bloom;
+        bool bloom_user_override = false;
+        geai::module::MultiModuleSnapshot live_snap;
+        u64 live_snap_tick = 0u;
+        bool has_live_snap = false;
+        geai::ui::UiContext ui_ctx;
+        u32 prev_ui_mouse_buttons = 0u;
         bool take_screenshot = false;
         bool running = true;
         int tick_error = 0;
+
+        auto do_hot_reload = [&]() {
+            std::string reload_err;
+            const u32 reloaded = orchestrator.check_and_reload_all(ctx, reload_err);
+            if (reloaded > 0u) {
+                total_reloads += reloaded;
+                std::cerr << "[geai_agent] Hot-reloaded " << reloaded
+                          << " module(s) (total=" << total_reloads << ")\n";
+            }
+            if (!reload_err.empty()) {
+                std::cerr << "[geai_agent] Hot-reload warning: " << reload_err << '\n';
+            }
+
+            if (!shader_path.empty()) {
+                std::error_code ec;
+                const auto cur_mtime = fs::last_write_time(shader_path, ec);
+                if (!ec && cur_mtime > shader_mtime) {
+                    std::string new_src;
+                    std::string io_err;
+                    if (read_text_file(shader_path, new_src, io_err)) {
+                        std::string compile_err;
+                        if (renderer.compile_custom_post_shader(new_src, compile_err)) {
+                            shader_mtime = cur_mtime;
+                            shader_source = std::move(new_src);
+                            std::cerr << "[geai_agent] Hot-reloaded shader: " << shader_path << '\n';
+                        } else {
+                            std::cerr << "[geai_agent] Shader reload failed: " << compile_err << '\n';
+                        }
+                    }
+                }
+            }
+        };
 
         while (running && !win_state.should_close) {
             MSG msg{};
@@ -1652,6 +1896,10 @@ int cmd_module_run(int argc, char** argv) {
             if (win_state.f1_pressed) {
                 win_state.f1_pressed = false;
                 show_stats = !show_stats;
+            }
+            if (win_state.f2_pressed) {
+                win_state.f2_pressed = false;
+                show_context_window = !show_context_window;
             }
             if (win_state.f3_pressed) {
                 win_state.f3_pressed = false;
@@ -1710,47 +1958,39 @@ int cmd_module_run(int argc, char** argv) {
             }
             accumulator = std::min(accumulator + elapsed, kMaxAccumulator);
 
-            bool stepped = false;
+            bool should_render = false;
             while (accumulator >= kDt) {
                 accumulator -= kDt;
-                stepped = true;
+                should_render = true;
+
+                if (paused && !step_once) {
+                    continue;
+                }
+                const bool stepping_while_paused = paused && step_once;
+                if (stepping_while_paused) {
+                    step_once = false;
+                }
 
                 if (total_ticks > 0u && (total_ticks % 30u) == 0u) {
-                    std::string reload_err;
-                    const u32 reloaded = orchestrator.check_and_reload_all(ctx, reload_err);
-                    if (reloaded > 0u) {
-                        total_reloads += reloaded;
-                        std::cerr << "[geai_agent] Hot-reloaded " << reloaded
-                                  << " module(s) (total=" << total_reloads << ")\n";
-                    }
-                    if (!reload_err.empty()) {
-                        std::cerr << "[geai_agent] Hot-reload warning: " << reload_err << '\n';
-                    }
-
-                    if (!shader_path.empty()) {
-                        std::error_code ec;
-                        const auto cur_mtime = fs::last_write_time(shader_path, ec);
-                        if (!ec && cur_mtime > shader_mtime) {
-                            std::string new_src;
-                            std::string io_err;
-                            if (read_text_file(shader_path, new_src, io_err)) {
-                                std::string compile_err;
-                                if (renderer.compile_custom_post_shader(new_src, compile_err)) {
-                                    shader_mtime = cur_mtime;
-                                    shader_source = std::move(new_src);
-                                    std::cerr << "[geai_agent] Hot-reloaded shader: " << shader_path << '\n';
-                                } else {
-                                    std::cerr << "[geai_agent] Shader reload failed: " << compile_err << '\n';
-                                }
-                            }
-                        }
-                    }
+                    do_hot_reload();
                 }
 
                 const u32 cur_w = win_state.client_w > 0u ? win_state.client_w : width;
                 const u32 cur_h = win_state.client_h > 0u ? win_state.client_h : height;
                 const f32 nx = (static_cast<f32>(win_state.mouse_x) / static_cast<f32>(cur_w)) - 0.5f;
                 const f32 ny = 0.5f - (static_cast<f32>(win_state.mouse_y) / static_cast<f32>(cur_h));
+
+                bool mouse_over_context = false;
+                if (show_context_window) {
+                    f32 px = 0.0f;
+                    f32 py = 0.0f;
+                    f32 pw = 0.0f;
+                    f32 ph = 0.0f;
+                    compute_context_panel_rect(cur_w, cur_h, px, py, pw, ph);
+                    const f32 mx = static_cast<f32>(win_state.mouse_x);
+                    const f32 my = static_cast<f32>(win_state.mouse_y);
+                    mouse_over_context = (mx >= px && mx <= px + pw && my >= py && my <= py + ph);
+                }
 
                 u32 buttons = poll_win32_buttons(hwnd);
                 if (GetForegroundWindow() == hwnd) {
@@ -1763,7 +2003,9 @@ int cmd_module_run(int argc, char** argv) {
 
                 ctx.prev_buttons = ctx.buttons;
                 ctx.buttons = buttons;
-                ctx.mouse_buttons = (GetForegroundWindow() == hwnd) ? win_state.mouse_buttons : 0u;
+                ctx.mouse_buttons = (GetForegroundWindow() == hwnd && !mouse_over_context)
+                                        ? win_state.mouse_buttons
+                                        : 0u;
                 ctx.mouse_x = static_cast<f32>(win_state.mouse_x);
                 ctx.mouse_y = static_cast<f32>(win_state.mouse_y);
                 ctx.mouse_world_x = capture.camera.center_x + nx * capture.camera.view_width;
@@ -1795,20 +2037,28 @@ int cmd_module_run(int argc, char** argv) {
 
                 sim_time += kDt;
                 ++total_ticks;
+                if (stepping_while_paused) {
+                    break;
+                }
             }
 
-            if (stepped && running) {
+            if (should_render && running) {
                 render_captured_frame(
                     renderer,
                     capture,
                     mesh_cache,
                     debug,
                     static_cast<f32>(sim_time),
-                    false);
+                    false,
+                    !bloom_user_override);
+
+                if (!bloom_user_override) {
+                    bloom_enabled = renderer.post_process().enable_bloom;
+                }
 
                 if (show_stats) {
                     const auto& st = renderer.stats();
-                    renderer.draw_ui_rect_screen(8.0f, 8.0f, 410.0f, 62.0f, 0.04f, 0.06f, 0.11f, 0.82f);
+                    renderer.draw_ui_rect_screen(8.0f, 8.0f, 420.0f, 62.0f, 0.04f, 0.06f, 0.11f, 0.82f);
                     char line1[128];
                     std::snprintf(line1, sizeof(line1),
                                   "FPS: %.1f | TICK: %.2fms | GPU: %.2fms",
@@ -1823,13 +2073,77 @@ int cmd_module_run(int argc, char** argv) {
                     char line3[128];
                     const char* audio_tag = !audio_opened ? " [NO AUDIO]" : (audio_muted ? " [MUTED]" : "");
                     std::snprintf(line3, sizeof(line3),
-                                  "VOL:%u%%%s | F1:STATS F3:DBG M:MUTE +/-:VOL",
+                                  "VOL:%u%%%s | F1:STATS F2:CTX F3:DBG M:MUTE",
                                   static_cast<unsigned>(std::lround(master_volume * 100.0f)),
                                   audio_tag);
                     renderer.draw_text_screen(14.0f, 14.0f, 1.4f, 0.35f, 1.0f, 0.85f, 1.0f, line1);
                     renderer.draw_text_screen(14.0f, 32.0f, 1.4f, 0.85f, 0.92f, 1.0f, 1.0f, line2);
                     renderer.draw_text_screen(14.0f, 50.0f, 1.3f, 0.72f, 0.78f, 0.90f, 1.0f, line3);
                 }
+
+                const u32 cur_ui_mouse =
+                    (GetForegroundWindow() == hwnd && (win_state.mouse_buttons & GEAI_MOUSE_LMB) != 0u)
+                        ? geai::ui::kMouseLeft
+                        : 0u;
+
+                if (show_context_window) {
+                    ContextWindowParams cwp{};
+                    cwp.tick = total_ticks;
+                    cwp.state_hash = orchestrator.combined_state_hash(ctx);
+                    cwp.fps = fps_smooth;
+                    cwp.cpu_ms = last_tick_ms;
+                    cwp.gpu_ms = static_cast<double>(renderer.stats().gpu_frame_ms);
+                    cwp.quads = static_cast<u32>(capture.quads.size());
+                    cwp.meshes_3d = static_cast<u32>(capture.meshes_3d.size());
+                    cwp.lights = static_cast<u32>(capture.lights.size() + capture.lights_3d.size());
+                    cwp.events = static_cast<u32>(orchestrator.events().size());
+                    cwp.anomalies = capture.anomalies;
+                    cwp.reloads = total_reloads;
+                    cwp.schedule = &orchestrator.schedule();
+                    cwp.interactive = true;
+                    cwp.ui_input.mouse_x = static_cast<f32>(win_state.mouse_x);
+                    cwp.ui_input.mouse_y = static_cast<f32>(win_state.mouse_y);
+                    cwp.ui_input.mouse_buttons = cur_ui_mouse;
+                    cwp.ui_input.prev_mouse_buttons = prev_ui_mouse_buttons;
+
+                    const ContextWindowActions act = draw_context_window(
+                        renderer, ui_ctx, cwp, paused, debug, bloom_enabled, master_volume);
+
+                    if (act.step_once) {
+                        step_once = true;
+                    }
+                    if (act.save_snap) {
+                        if (orchestrator.save_all_snapshots(live_snap)) {
+                            live_snap_tick = total_ticks;
+                            has_live_snap = true;
+                            std::cerr << "[geai_agent] Saved live snapshot at tick " << live_snap_tick << '\n';
+                        }
+                    }
+                    if (act.restore_snap && has_live_snap) {
+                        if (orchestrator.restore_all_snapshots(live_snap)) {
+                            total_ticks = live_snap_tick;
+                            sim_time = static_cast<double>(total_ticks) * kDt;
+                            std::cerr << "[geai_agent] Restored live snapshot to tick " << total_ticks << '\n';
+                        }
+                    }
+                    if (act.hot_reload) {
+                        do_hot_reload();
+                    }
+                    if (act.screenshot) {
+                        take_screenshot = true;
+                    }
+                    if (act.bloom_toggled) {
+                        bloom_user_override = true;
+                        geai::gpu::PostProcessConfig pp = renderer.post_process();
+                        pp.enable_bloom = bloom_enabled;
+                        renderer.set_post_process(pp);
+                    }
+                    if (act.volume_changed) {
+                        audio_muted = (master_volume <= 0.001f);
+                        mixer.set_volume(audio_muted ? 0.0f : master_volume);
+                    }
+                }
+                prev_ui_mouse_buttons = cur_ui_mouse;
 
                 renderer.end_frame();
 
@@ -2057,7 +2371,32 @@ int cmd_module_run(int argc, char** argv) {
                 mesh_cache,
                 debug,
                 static_cast<f32>(t) * (1.0f / 60.0f),
-                true);
+                !context_window);
+
+            if (context_window) {
+                geai::ui::UiContext headless_ui;
+                ContextWindowParams cwp{};
+                cwp.tick = static_cast<u64>(t + 1u);
+                cwp.state_hash = orchestrator.combined_state_hash(ctx);
+                cwp.fps = 60.0;
+                cwp.cpu_ms = us * 0.001;
+                cwp.gpu_ms = static_cast<double>(renderer.stats().gpu_frame_ms);
+                cwp.quads = static_cast<u32>(capture.quads.size());
+                cwp.meshes_3d = static_cast<u32>(capture.meshes_3d.size());
+                cwp.lights = static_cast<u32>(capture.lights.size() + capture.lights_3d.size());
+                cwp.events = static_cast<u32>(orchestrator.events().size());
+                cwp.anomalies = capture.anomalies;
+                cwp.reloads = 0u;
+                cwp.schedule = &orchestrator.schedule();
+                cwp.interactive = false;
+                bool dummy_paused = false;
+                bool dummy_debug = debug;
+                bool dummy_bloom = renderer.post_process().enable_bloom;
+                f32 dummy_vol = 0.8f;
+                draw_context_window(
+                    renderer, headless_ui, cwp, dummy_paused, dummy_debug, dummy_bloom, dummy_vol);
+                renderer.end_frame();
+            }
 
             if (!renderer.readback_rgb24(rgb24)) {
                 capture.mixer = nullptr;
@@ -3095,6 +3434,117 @@ int cmd_scaffold(int argc, char** argv) {
     return 0;
 }
 
+// ============================================================================
+// Command 9: context-dump (Low-Token Engine Telemetry & Schedule Dump)
+// ============================================================================
+
+int cmd_context_dump(int argc, char** argv) {
+    std::vector<std::string> dll_paths;
+    u32 ticks = 60u;
+
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--ticks" && i + 1 < argc) {
+            if (!parse_u32_arg(argv[++i], ticks) || ticks == 0u || ticks > kMaxTicks) {
+                print_json_error("Invalid --ticks value (must be 1..10000000)");
+                return 1;
+            }
+        } else if (arg.size() >= 2 && arg[0] == '-' && arg[1] == '-') {
+            print_json_error("Unknown or incomplete argument: " + std::string(arg));
+            return 1;
+        } else {
+            dll_paths.emplace_back(arg);
+        }
+    }
+
+    if (dll_paths.empty()) {
+        print_json_error("Missing required argument: <dll_path>");
+        return 1;
+    }
+
+    geai::module::MultiModuleOrchestrator orchestrator;
+    std::string err;
+    for (const auto& path : dll_paths) {
+        if (!orchestrator.load_module(path, kModulePersistentBytes, err)) {
+            orchestrator.unload_all(nullptr);
+            print_json_error(err);
+            return 1;
+        }
+    }
+
+    if (!orchestrator.finalize_schedule(err)) {
+        orchestrator.unload_all(nullptr);
+        print_json_error(err);
+        return 1;
+    }
+
+    FrameCaptureBuffer capture;
+    GeaiHostContext ctx{};
+    init_host_context(ctx, capture);
+
+    const int init_rc = orchestrator.init_all(ctx);
+    if (init_rc != 0) {
+        orchestrator.unload_all(&ctx);
+        print_json_error("Module init_all returned non-zero status: " + std::to_string(init_rc));
+        return 1;
+    }
+
+    for (u32 t = 0u; t < ticks; ++t) {
+        ctx.prev_buttons = ctx.buttons;
+        ctx.buttons = 0u;
+        ctx.mouse_buttons = 0u;
+        ctx.tick = t;
+        ctx.dt = 1.0f / 60.0f;
+        capture.clear_frame();
+
+        const int rc = orchestrator.tick_all(ctx);
+        if (rc != 0) {
+            orchestrator.unload_all(&ctx);
+            print_json_error("Module tick_all returned non-zero status: " + std::to_string(rc));
+            return 1;
+        }
+    }
+
+    const u64 state_hash = orchestrator.combined_state_hash(ctx);
+    const auto& sched = orchestrator.schedule();
+    const auto batches = orchestrator.compute_parallel_batches();
+    const usize events_last_tick = orchestrator.events().size();
+    const std::string mem_json = geai::memory::MemoryTracker::instance().export_memory_stats_json();
+
+    std::cout << "{\"ok\":true"
+              << ",\"command\":\"context-dump\""
+              << ",\"modules\":[";
+    for (usize i = 0u; i < dll_paths.size(); ++i) {
+        if (i > 0u) std::cout << ',';
+        std::cout << '"' << json_escape(dll_paths[i]) << '"';
+    }
+    std::cout << "],\"schedule\":[";
+    for (usize i = 0u; i < sched.size(); ++i) {
+        if (i > 0u) std::cout << ',';
+        std::cout << '"' << json_escape(sched[i].name) << '"';
+    }
+    std::cout << "],\"parallel_batches\":" << batches.size()
+              << ",\"tick\":" << ticks
+              << ",\"state_hash\":\"" << format_hex_u64(state_hash) << "\""
+              << ",\"anomalies\":" << capture.anomalies
+              << ",\"events_last_tick\":" << events_last_tick
+              << ",\"sfx_events\":" << capture.sfx_events
+              << ",\"draw_stats\":{"
+              << "\"quads\":" << capture.quads.size()
+              << ",\"meshes_3d\":" << capture.meshes_3d.size()
+              << ",\"lights_2d\":" << capture.lights.size()
+              << ",\"lights_3d\":" << capture.lights_3d.size()
+              << ",\"texts\":" << capture.texts.size()
+              << ",\"ui_rects\":" << capture.ui_rects.size()
+              << "}"
+              << ",\"memory_stats\":" << mem_json
+              << ",\"controls\":[\"F1:stats\",\"F2:context-window\",\"F3:debug\",\"F12:screenshot\",\"M:mute\"]"
+              << "}\n";
+
+    orchestrator.unload_all(&ctx);
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -3131,6 +3581,9 @@ int main(int argc, char** argv) {
     }
     if (cmd == "scaffold") {
         return cmd_scaffold(argc, argv);
+    }
+    if (cmd == "context-dump") {
+        return cmd_context_dump(argc, argv);
     }
 
     print_json_error("Unknown command: " + std::string(cmd));

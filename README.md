@@ -1,4 +1,4 @@
-# Virtual Engine (`GameEngineForAI` v1.2.0)
+# Virtual Engine (`GameEngineForAI` v1.3.0)
 
 [![CI](https://github.com/vatansevdimeren/Virtual-Engine/actions/workflows/ci.yml/badge.svg)](https://github.com/vatansevdimeren/Virtual-Engine/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -25,7 +25,8 @@ A **zero-dependency, bare-metal C++20 AI-First Game Engine** built for **15–40
   - **3D**: Per-draw `Mat4` transforms, procedural cube/plane/sphere/cylinder + UV `.obj` mesh loader, up to 8 dynamic 3D point lights, `Fog3D`, 3D wireframe debug boxes, and **Headless Offscreen PNG + Keyframe Contact Strip** capture (Hardware GPU with automatic WARP fallback) for automated Vision-QA.
 - **CLI-First Agent Command Processor (`geai_agent.exe`)**: Designed for any AI agent or developer with **no MCP and no extra API key**:
   - `verify-conflicts <dir> [--check-files] [--repo-root <dir>] [--mermaid]`
-  - `module-run <dll> [dll2 ...] [--ticks N] [--frames K] [--debug] [--shader file.hlsl] [--verify-determinism] [--verify-snapshot] [--fuzz-ticks N --seed S] [--record-inputs file.bin] [--replay-inputs file.bin] [--export-wav file.wav] [--profile] [--window]`
+  - `module-run <dll> [dll2 ...] [--ticks N] [--frames K] [--debug] [--context-window] [--shader file.hlsl] [--verify-determinism] [--verify-snapshot] [--fuzz-ticks N --seed S] [--record-inputs file.bin] [--replay-inputs file.bin] [--export-wav file.wav] [--profile] [--window]`
+  - `context-dump <dll> [dll2 ...] [--ticks 60]` (compact low-token live context snapshot JSON)
   - `diff-png <a.png> <b.png> [--out diff.png] [--threshold T]`
   - `inspect-dll <dll_path>` | `benchmark <dll_path> [--ticks 3600]`
   - `scaffold <game_dir> <system_name> --phase <phase> --owner <agent> [--3d] [--with-shader]`
@@ -38,15 +39,15 @@ A **zero-dependency, bare-metal C++20 AI-First Game Engine** built for **15–40
 ## Quick Start (Windows / Visual Studio 2022)
 
 ```powershell
-# Configure, build, and run all 48 CTests (Debug, Release, or Release-AVX2)
+# Configure, build, and run all 50 CTests (Debug, Release, or Release-AVX2)
 cmd /c '"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" && cmake --preset release && cmake --build --preset release && ctest --preset release --output-on-failure'
 ```
 
 ### Play the v1.0 Showcase Games (60 FPS DirectX 11 + Spatial Audio + Live Hot-Reload)
 
 ```powershell
-# 2.5D Action-Roguelike (7-system modular DLL + HDR Bloom shader + spatial SFX)
-.\build\release\geai_agent.exe module-run build\release\neon_crypt.dll --shader games\neon_crypt\shaders\neon_crypt.hlsl --window
+# 2.5D Action-Roguelike (7-system modular DLL + HDR Bloom shader + spatial SFX + Live Context Window)
+.\build\release\geai_agent.exe module-run build\release\neon_crypt.dll --shader games\neon_crypt\shaders\neon_crypt.hlsl --context-window --window
 
 # 3D Action Arena (3D meshes + 6 dynamic 3D point lights + fog + HDR Bloom)
 .\build\release\geai_agent.exe module-run build\release\cyber_arena.dll --window
@@ -55,7 +56,9 @@ cmd /c '"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Bu
 .\build\release\geai_studio.exe play games\altin_tepeler.json
 ```
 
-Controls in `geai_agent --window`: **WASD / Arrows** move, **Mouse + LMB / Space** aim & fire, **RMB / Shift** dash, **F1** telemetry overlay, **F3** debug hitboxes, **F12** PNG screenshot, **M / + / -** mute & volume, **Esc** quit (XInput gamepads supported).
+Controls in `geai_agent --window`: **WASD / Arrows** move, **Mouse + LMB / Space** aim & fire, **RMB / Shift** dash, **F1** telemetry overlay, **F2** interactive **Engine Context Window** (Pause/Step/Snapshot/Restore/Hot-Reload/Bloom/Volume), **F3** debug hitboxes, **F12** PNG screenshot, **M / + / -** mute & volume, **Esc** quit (XInput gamepads supported).
+
+![Live Interactive Engine Context Window (F2)](docs/media/neon_crypt_context_window.png)
 
 ### Package a Portable Zero-Dependency Windows Release
 
