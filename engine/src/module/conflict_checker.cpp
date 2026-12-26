@@ -366,21 +366,26 @@ bool parse_spec_object(const geai::json::Value& obj, AgentSystemSpec& out, std::
     }
 
     if (const auto* rm = obj.find("reads_mask")) {
-        out.reads_mask = parse_component_mask_strict(*rm, out.invalid_components);
-    } else if (const auto* r = obj.find("reads")) {
-        out.reads_mask = parse_component_mask_strict(*r, out.invalid_components);
+        out.reads_mask |= parse_component_mask_strict(*rm, out.invalid_components);
+    }
+    if (const auto* r = obj.find("reads")) {
+        out.reads_mask |= parse_component_mask_strict(*r, out.invalid_components);
     }
 
     if (const auto* wm = obj.find("writes_mask")) {
-        out.writes_mask = parse_component_mask_strict(*wm, out.invalid_components);
-    } else if (const auto* w = obj.find("writes")) {
-        out.writes_mask = parse_component_mask_strict(*w, out.invalid_components);
+        out.writes_mask |= parse_component_mask_strict(*wm, out.invalid_components);
+    }
+    if (const auto* w = obj.find("writes")) {
+        out.writes_mask |= parse_component_mask_strict(*w, out.invalid_components);
     }
 
     if (const auto* after_val = obj.find("after")) {
-        out.after = parse_string_list(after_val);
-    } else if (const auto* after_sys = obj.find("after_systems")) {
-        out.after = parse_string_list(after_sys);
+        auto list = parse_string_list(after_val);
+        out.after.insert(out.after.end(), list.begin(), list.end());
+    }
+    if (const auto* after_sys = obj.find("after_systems")) {
+        auto list = parse_string_list(after_sys);
+        out.after.insert(out.after.end(), list.begin(), list.end());
     }
 
     out.owned_files = parse_string_list(obj.find("owned_files"));

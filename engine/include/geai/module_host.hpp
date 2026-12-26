@@ -1,6 +1,7 @@
 #pragma once
 
 #include "geai/conflict_checker.hpp"
+#include "geai/jobs.hpp"
 #include "geai/memory.hpp"
 #include "geai/module_api.h"
 #include "geai/types.hpp"
@@ -95,6 +96,13 @@ struct ParallelBatch {
     std::vector<usize> schedule_indices;
 };
 
+struct SystemTiming {
+    std::string name;
+    u64 calls = 0u;
+    f64 total_us = 0.0;
+    f64 max_us = 0.0;
+};
+
 struct MultiModuleSnapshot {
     struct ModuleState {
         std::string module_name;
@@ -136,6 +144,12 @@ public:
     // module in its first scheduled phase order.
     int tick_all(GeaiHostContext& base_ctx);
 
+    // Executes one tick using compute_parallel_batches() and the provided
+    // JobSystem. Independent batches with size > 1 execute in parallel while
+    // buffering events and timings per item so the resulting state hash and
+    // event order are bit-exact identical to tick_all().
+    int tick_all_parallel(GeaiHostContext& base_ctx, geai::jobs::JobSystem& jobs);
+
     // Checks every loaded module for newer DLLs and performs atomic hot-reload.
     // If any module reloaded, re-runs finalize_schedule(). Returns the number
     // of modules successfully reloaded.
@@ -171,6 +185,9 @@ public:
     const conflict::ConflictReport& schedule_report() const noexcept { return report_; }
     usize module_count() const noexcept { return modules_.size(); }
     const std::vector<ScheduledSystem>& schedule() const noexcept { return schedule_; }
+    bool schedule_valid() const noexcept { return schedule_valid_; }
+    const std::vector<SystemTiming>& system_timings() const noexcept { return system_timings_; }
+    std::string export_chrome_trace_json() const;
 
 private:
     struct ModuleSlot {
@@ -189,8 +206,10 @@ private:
 
     std::vector<ModuleSlot> modules_;
     std::vector<ScheduledSystem> schedule_;
+    std::vector<SystemTiming> system_timings_;
     std::vector<GeaiEvent> events_;
     conflict::ConflictReport report_;
+    bool schedule_valid_ = false;
     memory::LinearArena state_arena_;
 };
 

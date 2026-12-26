@@ -1,0 +1,122 @@
+#include "agent/agent_common.hpp"
+
+#include "geai/json.hpp"
+
+#include <iostream>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace geai::agent {
+
+namespace {
+
+int dispatch_daemon_subcommand(int argc, char** argv) {
+    if (argc < 2) {
+        print_json_error("daemon exec requires at least one subcommand argument");
+        return 1;
+    }
+    const std::string_view sub = argv[1];
+    if (sub == "capabilities") return cmd_capabilities();
+    if (sub == "style-init") return cmd_style_init(argc, argv);
+    if (sub == "asset-gen") return cmd_asset_gen(argc, argv);
+    if (sub == "audit-visual") return cmd_audit_visual(argc, argv);
+    if (sub == "new-game") return cmd_new_game(argc, argv);
+    if (sub == "scene-validate") return cmd_scene_validate(argc, argv);
+    if (sub == "scene-patch") return cmd_scene_patch(argc, argv);
+    if (sub == "asset-verify") return cmd_asset_verify(argc, argv);
+    if (sub == "asset-cook") return cmd_asset_cook(argc, argv);
+    if (sub == "qa-gate") return cmd_qa_gate(argc, argv);
+    if (sub == "package") return cmd_package(argc, argv);
+    if (sub == "input-validate") return cmd_input_validate(argc, argv);
+    if (sub == "level-validate") return cmd_level_validate(argc, argv);
+    if (sub == "test-scenario") return cmd_test_scenario(argc, argv);
+    if (sub == "verify-conflicts") return cmd_verify_conflicts(argc, argv);
+    if (sub == "module-run") return cmd_module_run(argc, argv);
+    if (sub == "render-3d-demo") return cmd_render_3d_demo(argc, argv);
+    if (sub == "check-shader") return cmd_check_shader(argc, argv);
+    if (sub == "diff-png") return cmd_diff_png(argc, argv);
+    if (sub == "inspect-dll") return cmd_inspect_dll(argc, argv);
+    if (sub == "benchmark") return cmd_benchmark(argc, argv);
+    if (sub == "scaffold") return cmd_scaffold(argc, argv);
+    if (sub == "context-dump") return cmd_context_dump(argc, argv);
+    print_json_error("Unknown daemon subcommand: " + std::string(sub));
+    return 1;
+}
+
+}  // namespace
+
+// ============================================================================
+// Command: daemon (Persistent Newline-Delimited JSON-RPC over stdin/stdout)
+// ============================================================================
+
+int cmd_daemon(int /*argc*/, char** argv) {
+    std::string line;
+    const std::string prog_name = (argv != nullptr && argv[0] != nullptr) ? std::string(argv[0]) : "geai_agent";
+
+    while (std::getline(std::cin, line)) {
+        // Trim whitespace
+        usize start = 0u;
+        while (start < line.size() && (line[start] == ' ' || line[start] == '\t' || line[start] == '\r')) {
+            ++start;
+        }
+        usize end = line.size();
+        while (end > start && (line[end - 1u] == ' ' || line[end - 1u] == '\t' || line[end - 1u] == '\r')) {
+            --end;
+        }
+        if (start == end) {
+            continue;
+        }
+        const std::string_view trimmed(line.data() + start, end - start);
+
+        geai::json::Value req;
+        geai::json::ParseError perr{};
+        if (!geai::json::parse(trimmed, req, perr) || !req.is_object()) {
+            std::cout << "{\"ok\":false,\"error\":\"Invalid JSON request: "
+                      << json_escape(perr.message) << "\"}\n" << std::flush;
+            continue;
+        }
+
+        const std::string_view cmd = req.string_at("cmd");
+        if (cmd == "ping") {
+            std::cout << "{\"ok\":true,\"pong\":true,\"version\":\"4.0.0\"}\n" << std::flush;
+            continue;
+        }
+        if (cmd == "quit" || cmd == "exit") {
+            std::cout << "{\"ok\":true,\"bye\":true}\n" << std::flush;
+            return 0;
+        }
+        if (cmd == "capabilities") {
+            (void)cmd_capabilities();
+            std::cout << std::flush;
+            continue;
+        }
+
+        // Support either {"cmd":"exec","args":["verify-conflicts",...]} or {"cmd":"verify-conflicts","args":[...]}
+        std::vector<std::string> storage;
+        storage.push_back(prog_name);
+        if (cmd != "exec") {
+            storage.emplace_back(cmd);
+        }
+        if (const geai::json::Value* args = req.find("args"); args != nullptr && args->is_array()) {
+            for (usize i = 0u; i < args->size(); ++i) {
+                const auto& item = (*args)[i];
+                if (item.is_string()) {
+                    storage.emplace_back(item.as_string());
+                }
+            }
+        }
+
+        std::vector<char*> c_argv;
+        c_argv.reserve(storage.size());
+        for (auto& s : storage) {
+            c_argv.push_back(s.data());
+        }
+        (void)dispatch_daemon_subcommand(static_cast<int>(c_argv.size()), c_argv.data());
+        std::cout << std::flush;
+    }
+
+    return 0;
+}
+
+}  // namespace geai::agent

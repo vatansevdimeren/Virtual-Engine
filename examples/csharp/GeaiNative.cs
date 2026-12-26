@@ -184,8 +184,11 @@ namespace GameEngineForAI
         public static uint SecondPlayer(GeaiButton buttons) => ((uint)buttons) << 16;
 
         // ====================================================================
-        // Error reporting
+        // Error reporting & ABI versioning
         // ====================================================================
+
+        [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern uint geai_api_version();
 
         [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
         public static extern IntPtr geai_last_error();
@@ -269,6 +272,9 @@ namespace GameEngineForAI
 
         [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
         public static extern GeaiResult geai_step(IntPtr world, uint numSteps, float dt);
+
+        [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern GeaiResult geai_world_step_batch(IntPtr world, uint numSteps, float dt);
 
         [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
         public static extern GeaiResult geai_list_collisions(
@@ -375,6 +381,13 @@ namespace GameEngineForAI
             uint buttons,
             float pointerX,
             float pointerY,
+            out GeaiGameInfo outInfo);
+
+        [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern GeaiResult geai_game_step_batch(
+            IntPtr game,
+            [In] uint[] buttonsPerTick,
+            uint tickCount,
             out GeaiGameInfo outInfo);
 
         [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
@@ -486,20 +499,114 @@ namespace GameEngineForAI
             ReadUtf8((byte[]? buf, nuint size, out nuint written) => geai_blueprint_example(buf, size, out written));
     }
 
+    /// <summary>Safe IDisposable wrapper around a native GeaiWorld* handle.</summary>
+    public sealed class GeaiWorldHandle : IDisposable
+    {
+        private IntPtr _handle;
+
+        public IntPtr DangerousHandle => _handle;
+
+        public GeaiWorldHandle()
+        {
+            _handle = GeaiNative.geai_world_create(IntPtr.Zero);
+            if (_handle == IntPtr.Zero)
+            {
+                throw new InvalidOperationException($"geai_world_create failed: {GeaiNative.GetLastError()}");
+            }
+        }
+
+        public GeaiWorldHandle(in GeaiWorldConfig config)
+        {
+            _handle = GeaiNative.geai_world_create(in config);
+            if (_handle == IntPtr.Zero)
+            {
+                throw new InvalidOperationException($"geai_world_create failed: {GeaiNative.GetLastError()}");
+            }
+        }
+
+        public void Step(uint numSteps = 1, float dt = 1f / 60f)
+        {
+            Check(GeaiNative.geai_step(_handle, numSteps, dt));
+        }
+
+        public ulong SpawnEntity(in GeaiEntityDesc desc)
+        {
+            ulong id = GeaiNative.geai_spawn_entity(_handle, in desc);
+            if (id == 0)
+            {
+                throw new InvalidOperationException($"geai_spawn_entity failed: {GeaiNative.GetLastError()}");
+            }
+            return id;
+        }
+
+        public void DestroyEntity(ulong entityId) => Check(GeaiNative.geai_destroy_entity(_handle, entityId));
+
+        public GeaiEntityState GetEntity(ulong entityId)
+        {
+            Check(GeaiNative.geai_get_entity(_handle, entityId, out GeaiEntityState state));
+            return state;
+        }
+
+        public void Save(uint slot = 0) => Check(GeaiNative.geai_snapshot_save(_handle, slot));
+
+        public void Restore(uint slot = 0) => Check(GeaiNative.geai_snapshot_restore(_handle, slot));
+
+        public string ObserveJson() =>
+            GeaiNative.ReadUtf8((byte[]? buf, nuint size, out nuint written) =>
+                GeaiNative.geai_observe_json(_handle, buf, size, out written));
+
+        public ulong StateHash => GeaiNative.geai_state_hash(_handle);
+
+        public ulong Tick => GeaiNative.geai_world_tick(_handle);
+
+        public uint EntityCount => GeaiNative.geai_world_entity_count(_handle);
+
+        private static void Check(GeaiResult res)
+        {
+            if (res != GeaiResult.Ok)
+            {
+                throw new InvalidOperationException($"GEAI world call failed ({res}): {GeaiNative.GetLastError()}");
+            }
+        }
+
+        public void Dispose()
+        {
+            if (_handle != IntPtr.Zero)
+            {
+                GeaiNative.geai_world_destroy(_handle);
+                _handle = IntPtr.Zero;
+            }
+            GC.SuppressFinalize(this);
+        }
+
+        ~GeaiWorldHandle() => Dispose();
+    }
+
     /// <summary>Safe IDisposable wrapper around a native GeaiGame* handle.</summary>
     public sealed class GeaiGameHandle : IDisposable
     {
         private IntPtr _handle;
+        private uint _lastRenderWidth = 640;
+        private uint _lastRenderHeight = 480;
 
         public IntPtr DangerousHandle => _handle;
 
         public GeaiGameHandle(string blueprintJson)
         {
             byte[] bytes = Encoding.UTF8.GetBytes(blueprintJson);
-            GeaiResult res = GeaiNative.geai_game_create(bytes, (nuint)bytes.Length, out _handle, null, 0, out _);
+            byte[] diagBuf = new byte[16384];
+            GeaiResult res = GeaiNative.geai_game_create(
+                bytes,
+                (nuint)bytes.Length,
+                out _handle,
+                diagBuf,
+                (nuint)diagBuf.Length,
+                out nuint diagSize);
             if (res != GeaiResult.Ok || _handle == IntPtr.Zero)
             {
-                throw new InvalidOperationException($"geai_game_create failed ({res}): {GeaiNative.GetLastError()}");
+                string diag = DecodeDiagnostics(diagBuf, diagSize);
+                string detail = string.IsNullOrEmpty(diag) ? GeaiNative.GetLastError() : diag;
+                throw new InvalidOperationException($"geai_game_create failed ({res}): {detail}");
             }
         }
 
@@ -512,7 +619,20 @@ namespace GameEngineForAI
         public void HotReload(string blueprintJson)
         {
             byte[] bytes = Encoding.UTF8.GetBytes(blueprintJson);
-            Check(GeaiNative.geai_game_hot_reload(_handle, bytes, (nuint)bytes.Length, null, 0, out _));
+            byte[] diagBuf = new byte[65536];
+            GeaiResult res = GeaiNative.geai_game_hot_reload(
+                _handle,
+                bytes,
+                (nuint)bytes.Length,
+                diagBuf,
+                (nuint)diagBuf.Length,
+                out nuint diagSize);
+            if (res != GeaiResult.Ok)
+            {
+                string diag = DecodeDiagnostics(diagBuf, diagSize);
+                string detail = string.IsNullOrEmpty(diag) ? GeaiNative.GetLastError() : diag;
+                throw new InvalidOperationException($"geai_game_hot_reload failed ({res}): {detail}");
+            }
         }
 
         public void LoadLevel(uint levelIndex) => Check(GeaiNative.geai_game_load_level(_handle, levelIndex));
@@ -538,12 +658,65 @@ namespace GameEngineForAI
 
         public byte[] RenderRgb24(uint width, uint height)
         {
-            byte[] rgb = new byte[width * height * 3];
+            ulong byteCount = (ulong)width * (ulong)height * 3UL;
+            if (byteCount > int.MaxValue)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(width),
+                    $"RGB24 buffer size ({byteCount} bytes) for {width}x{height} exceeds maximum managed array length.");
+            }
+            byte[] rgb = new byte[(int)byteCount];
             Check(GeaiNative.geai_game_render(_handle, width, height, rgb, (nuint)rgb.Length));
+            _lastRenderWidth = width;
+            _lastRenderHeight = height;
             return rgb;
         }
 
+        public (float X, float Y) PixelToWorld(float px, float py) =>
+            PixelToWorld(_lastRenderWidth, _lastRenderHeight, px, py);
+
+        public (float X, float Y) PixelToWorld(uint width, uint height, float px, float py)
+        {
+            Check(GeaiNative.geai_game_pixel_to_world(_handle, width, height, px, py, out float wx, out float wy));
+            return (wx, wy);
+        }
+
+        public void Save(uint slot = 0) => Check(GeaiNative.geai_game_snapshot_save(_handle, slot));
+
+        public void Restore(uint slot = 0) => Check(GeaiNative.geai_game_snapshot_restore(_handle, slot));
+
+        public string Playtest(out uint errors, GeaiPlaytestConfig? config = null)
+        {
+            if (config.HasValue)
+            {
+                GeaiPlaytestConfig cfg = config.Value;
+                Check(GeaiNative.geai_game_playtest(_handle, in cfg, out errors));
+            }
+            else
+            {
+                Check(GeaiNative.geai_game_playtest(_handle, IntPtr.Zero, out errors));
+            }
+            return GeaiNative.ReadUtf8((byte[]? buf, nuint size, out nuint written) =>
+                GeaiNative.geai_game_playtest_json(_handle, buf, size, out written));
+        }
+
         public ulong StateHash => GeaiNative.geai_game_state_hash(_handle);
+
+        private static string DecodeDiagnostics(byte[] buffer, nuint reportedSize)
+        {
+            int len = reportedSize > 0 && reportedSize <= (nuint)buffer.Length
+                ? (int)reportedSize
+                : Array.IndexOf(buffer, (byte)0);
+            if (len < 0)
+            {
+                len = buffer.Length;
+            }
+            if (len > 0 && buffer[len - 1] == 0)
+            {
+                len--;
+            }
+            return len > 0 ? Encoding.UTF8.GetString(buffer, 0, len) : string.Empty;
+        }
 
         private static void Check(GeaiResult res)
         {

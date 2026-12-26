@@ -49,6 +49,7 @@ extern "C" {
 // call needs the handle for itself. Functions without a handle can be called from any thread.
 // ============================================================================
 
+#define GEAI_API_VERSION 4u
 #define GEAI_MAX_SNAPSHOT_SLOTS 16u
 
 // Tag filter that accepts everything. Where a function takes a tag_mask, combine GEAI_TAG_BIT() of
@@ -154,6 +155,9 @@ typedef struct GeaiCollision {
     uint64_t tick;
 } GeaiCollision;
 
+// ABI version (matches GEAI_API_VERSION).
+GEAI_API uint32_t geai_api_version(void);
+
 // Text of the last failure on the calling thread, "" if there was none; never NULL. Calls that
 // succeed leave it alone, so look at it only after an error. The library owns the text; it is valid
 // until the next call on this thread. The wording may change: branch on GeaiResult instead.
@@ -226,6 +230,15 @@ GEAI_API GeaiResult geai_query_box(const GeaiWorld* world,
 // Always advances num_steps ticks. Returns GEAI_ERR_CAPACITY if in any of them the scene was too
 // dense for the physics scratch memory, so that some collisions were left unresolved.
 GEAI_API GeaiResult geai_step(GeaiWorld* world, uint32_t num_steps, float dt);
+
+// Steps `count` independent GeaiWorld instances for `substeps` fixed ticks of `dt` seconds each.
+// Uses the engine job system to step worlds in parallel when count >= 4.
+// Returns GEAI_OK when count == 0. Returns GEAI_ERR_INVALID_ARG if worlds or any element is NULL,
+// or if dt is not finite or <= 0. Returns GEAI_ERR_CAPACITY if any world left collisions unresolved.
+GEAI_API GeaiResult geai_world_step_batch(GeaiWorld* const* worlds,
+                                          uint32_t count,
+                                          float dt,
+                                          uint32_t substeps);
 
 // Collisions of the last tick, in ascending (entity_a, entity_b) order. At most 4096 are kept. They may
 // name entities destroyed since.
@@ -384,6 +397,16 @@ GEAI_API GeaiResult geai_game_step(GeaiGame* game,
                                    float pointer_x,
                                    float pointer_y,
                                    GeaiGameInfo* out_info);
+
+// Steps `count` independent GeaiGame instances for up to `ticks` ticks each.
+// `buttons_per_game` may be NULL (meaning 0 buttons for every game).
+// Uses the engine job system to step games in parallel when count >= 4.
+// Returns GEAI_OK when count == 0. Returns GEAI_ERR_INVALID_ARG if games or any element is NULL,
+// or if any buttons entry contains bits outside GeaiButton.
+GEAI_API GeaiResult geai_game_step_batch(GeaiGame* const* games,
+                                         const uint32_t* buttons_per_game,
+                                         uint32_t count,
+                                         uint32_t ticks);
 
 GEAI_API GeaiResult geai_game_info(const GeaiGame* game, GeaiGameInfo* out_info);
 

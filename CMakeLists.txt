@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 
 project(GameEngineForAI
-    VERSION 3.2.0
+    VERSION 4.0.0
     DESCRIPTION "Bare-Metal C++20 AI-First Deterministic Game Engine"
     LANGUAGES C CXX
 )
@@ -190,6 +190,7 @@ if(GEAI_BUILD_CLI AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/main_agent.
         "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/cmd_runtime.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/cmd_assets.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/cmd_qa.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/cmd_daemon.cpp"
     )
     target_include_directories(geai_agent PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/engine/src")
     target_link_libraries(geai_agent PRIVATE geai_core geai_platform geai_module geai_gpu geai_build_options)
@@ -357,6 +358,9 @@ if(GEAI_BUILD_TESTS)
     geai_add_test(test_netcode "tests/test_netcode.cpp")
     geai_add_test(test_pak_archive "tests/test_pak_archive.cpp")
     geai_add_test(test_platform_hal "tests/test_platform_hal.cpp")
+    geai_add_test(test_resource_cache "tests/test_resource_cache.cpp")
+    geai_add_test(test_prefab "tests/test_prefab.cpp")
+    geai_add_test(test_audio_3d "tests/test_audio_3d.cpp")
 
     if(TARGET geai_agent)
         add_test(NAME agent_capabilities

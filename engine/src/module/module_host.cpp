@@ -3,9 +3,12 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <iomanip>
 #include <limits>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -19,6 +22,9 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <dlfcn.h>
+#include <unistd.h>
 #endif
 
 namespace geai::module {
@@ -128,6 +134,8 @@ std::string format_win32_error(DWORD code) {
     return msg;
 }
 
+#endif  // GEAI_PLATFORM_WINDOWS
+
 bool get_file_mtime_ns(const std::filesystem::path& p, i64& out_ns) noexcept {
     std::error_code ec;
     const auto ft = std::filesystem::last_write_time(p, ec);
@@ -141,7 +149,11 @@ bool get_file_mtime_ns(const std::filesystem::path& p, i64& out_ns) noexcept {
 
 void release_shadow_library(void* handle, const std::filesystem::path& shadow_path) noexcept {
     if (handle != nullptr) {
+#if GEAI_PLATFORM_WINDOWS
         FreeLibrary(static_cast<HMODULE>(handle));
+#else
+        dlclose(handle);
+#endif
     }
     if (!shadow_path.empty()) {
         std::error_code ec;
@@ -185,19 +197,31 @@ bool shadow_load_dll(const std::filesystem::path& src_fs_path,
         return false;
     }
 
-    const std::filesystem::path shadow_dir = temp_root / L"geai_shadows";
+    const std::filesystem::path shadow_dir = temp_root / "geai_shadows";
     std::filesystem::create_directories(shadow_dir, ec);
     if (ec) {
-        out_error = "Failed to create shadow directory '" + wide_to_utf8(shadow_dir.wstring()) +
+        out_error = "Failed to create shadow directory '" + shadow_dir.string() +
                     "': " + ec.message();
         return false;
     }
 
     const u64 counter = g_shadow_counter.fetch_add(1ULL, std::memory_order_relaxed);
+#if GEAI_PLATFORM_WINDOWS
     const DWORD pid = GetCurrentProcessId();
     const std::wstring shadow_filename =
         src_fs_path.stem().wstring() + L"_pid" + std::to_wstring(pid) + L"_" +
         std::to_wstring(counter) + L".dll";
+#elif defined(__APPLE__)
+    const auto pid = static_cast<u64>(getpid());
+    const std::string shadow_filename =
+        src_fs_path.stem().string() + "_pid" + std::to_string(pid) + "_" +
+        std::to_string(counter) + ".dylib";
+#else
+    const auto pid = static_cast<u64>(getpid());
+    const std::string shadow_filename =
+        src_fs_path.stem().string() + "_pid" + std::to_string(pid) + "_" +
+        std::to_string(counter) + ".so";
+#endif
     const std::filesystem::path shadow_fs_path = shadow_dir / shadow_filename;
 
     std::filesystem::copy_file(
@@ -207,6 +231,7 @@ bool shadow_load_dll(const std::filesystem::path& src_fs_path,
         return false;
     }
 
+#if GEAI_PLATFORM_WINDOWS
     const std::wstring shadow_w = shadow_fs_path.wstring();
     HMODULE mod = LoadLibraryExW(
         shadow_w.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -222,22 +247,48 @@ bool shadow_load_dll(const std::filesystem::path& src_fs_path,
     }
 
     const FARPROC raw_sym = GetProcAddress(mod, GEAI_MODULE_ENTRY_SYMBOL);
-    if (raw_sym == nullptr) {
-        release_shadow_library(static_cast<void*>(mod), shadow_fs_path);
-        out_error = "Missing entry point symbol '" GEAI_MODULE_ENTRY_SYMBOL "' in: " + display_path;
+    void* raw_handle = static_cast<void*>(mod);
+    void* raw_entry = reinterpret_cast<void*>(raw_sym);
+#else
+    const std::string shadow_s = shadow_fs_path.string();
+    (void)dlerror();
+    void* mod = dlopen(shadow_s.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (mod == nullptr) {
+        const char* dlerr = dlerror();
+        std::error_code rm_ec;
+        (void)std::filesystem::remove(shadow_fs_path, rm_ec);
+        out_error = "dlopen failed for '" + shadow_s + "': " +
+                    (dlerr != nullptr ? dlerr : "unknown error");
         return false;
     }
 
-    const auto entry_fn = reinterpret_cast<GeaiModuleEntryFn>(reinterpret_cast<void*>(raw_sym));
+    (void)dlerror();
+    void* raw_entry = dlsym(mod, GEAI_MODULE_ENTRY_SYMBOL);
+    void* raw_handle = mod;
+#endif
+    if (raw_entry == nullptr) {
+#if !GEAI_PLATFORM_WINDOWS
+        const char* dlerr = dlerror();
+        std::string extra = (dlerr != nullptr) ? (": " + std::string(dlerr)) : std::string();
+#else
+        std::string extra;
+#endif
+        release_shadow_library(raw_handle, shadow_fs_path);
+        out_error = "Missing entry point symbol '" GEAI_MODULE_ENTRY_SYMBOL "' in: " +
+                    display_path + extra;
+        return false;
+    }
+
+    const auto entry_fn = reinterpret_cast<GeaiModuleEntryFn>(raw_entry);
     const GeaiModuleExports* exp = entry_fn();
     if (exp == nullptr) {
-        release_shadow_library(static_cast<void*>(mod), shadow_fs_path);
+        release_shadow_library(raw_handle, shadow_fs_path);
         out_error = "Entry point returned null GeaiModuleExports for: " + display_path;
         return false;
     }
 
     if (exp->api_version != GEAI_MODULE_API_VERSION) {
-        release_shadow_library(static_cast<void*>(mod), shadow_fs_path);
+        release_shadow_library(raw_handle, shadow_fs_path);
         out_error = "API version mismatch in '" + display_path + "': expected " +
                     std::to_string(GEAI_MODULE_API_VERSION) + ", got " +
                     std::to_string(exp->api_version);
@@ -246,7 +297,7 @@ bool shadow_load_dll(const std::filesystem::path& src_fs_path,
 
     constexpr u32 kMaxSystemsPerModule = 4096u;
     if (exp->system_count > kMaxSystemsPerModule) {
-        release_shadow_library(static_cast<void*>(mod), shadow_fs_path);
+        release_shadow_library(raw_handle, shadow_fs_path);
         out_error = "Module '" + display_path + "' exceeds maximum system count (" +
                     std::to_string(exp->system_count) + " > " +
                     std::to_string(kMaxSystemsPerModule) + ")";
@@ -268,7 +319,7 @@ bool shadow_load_dll(const std::filesystem::path& src_fs_path,
         const conflict::ConflictReport report = conflict::analyze_manifests(
             collected.data(), static_cast<u32>(collected.size()));
         if (!report.ok) {
-            release_shadow_library(static_cast<void*>(mod), shadow_fs_path);
+            release_shadow_library(raw_handle, shadow_fs_path);
             out_error = "Manifest validation failed for '" + display_path + "': ";
             if (!report.hazards.empty()) {
                 out_error += conflict::hazard_kind_name(report.hazards[0].kind);
@@ -279,7 +330,7 @@ bool shadow_load_dll(const std::filesystem::path& src_fs_path,
         }
     }
 
-    out_handle = static_cast<void*>(mod);
+    out_handle = raw_handle;
     out_exports = exp;
     out_shadow_path = shadow_fs_path;
     out_manifests = std::move(collected);
@@ -287,7 +338,77 @@ bool shadow_load_dll(const std::filesystem::path& src_fs_path,
     return true;
 }
 
-#endif  // GEAI_PLATFORM_WINDOWS
+std::string json_escape(std::string_view sv) {
+    std::string out;
+    out.reserve(sv.size() + 4);
+    for (unsigned char c : sv) {
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20u) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned int>(c));
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+        }
+    }
+    return out;
+}
+
+void record_timing_sample(SystemTiming& timing, f64 elapsed_us) noexcept {
+    timing.calls += 1u;
+    timing.total_us += elapsed_us;
+    if (elapsed_us > timing.max_us) {
+        timing.max_us = elapsed_us;
+    }
+}
+
+struct ParallelEventSink {
+    std::vector<GeaiEvent>* bucket = nullptr;
+    const std::vector<GeaiEvent>* read_events = nullptr;
+};
+
+int cb_parallel_publish_event(void* user, const GeaiEvent* ev) noexcept {
+    if (user == nullptr || ev == nullptr) {
+        return -1;
+    }
+    auto* sink = static_cast<ParallelEventSink*>(user);
+    if (sink->bucket == nullptr) {
+        return -1;
+    }
+    if (sink->bucket->size() >= MultiModuleOrchestrator::kMaxEventsPerTick) {
+        return -2;
+    }
+    sink->bucket->push_back(*ev);
+    return 0;
+}
+
+uint32_t cb_parallel_poll_events(void* user, const GeaiEvent** out_events) noexcept {
+    if (out_events != nullptr) {
+        *out_events = nullptr;
+    }
+    if (user == nullptr) {
+        return 0u;
+    }
+    const auto* sink = static_cast<const ParallelEventSink*>(user);
+    if (sink->read_events == nullptr) {
+        return 0u;
+    }
+    const u32 count = static_cast<u32>(sink->read_events->size());
+    if (out_events != nullptr && count > 0u) {
+        *out_events = sink->read_events->data();
+    }
+    return count;
+}
 
 }  // namespace
 
@@ -338,11 +459,6 @@ bool ModuleHost::load(const std::string& dll_path, std::string& out_error) {
     out_error.clear();
     unload(nullptr);
 
-#if !GEAI_PLATFORM_WINDOWS
-    (void)dll_path;
-    out_error = "ModuleHost dynamic DLL loading is only implemented on Windows";
-    return false;
-#else
     if (dll_path.empty()) {
         out_error = "DLL path is empty";
         return false;
@@ -351,14 +467,17 @@ bool ModuleHost::load(const std::string& dll_path, std::string& out_error) {
         out_error = "DLL path contains embedded null byte";
         return false;
     }
+#if GEAI_PLATFORM_WINDOWS
     if (dll_path.size() >= 2 &&
         ((dll_path[0] == '\\' && dll_path[1] == '\\') ||
          (dll_path[0] == '/' && dll_path[1] == '/'))) {
         out_error = "UNC DLL paths are not permitted";
         return false;
     }
-
     const std::filesystem::path src_fs_path(utf8_to_wide(dll_path));
+#else
+    const std::filesystem::path src_fs_path(dll_path);
+#endif
 
     void* new_handle = nullptr;
     const GeaiModuleExports* new_exports = nullptr;
@@ -385,16 +504,11 @@ bool ModuleHost::load(const std::string& dll_path, std::string& out_error) {
     manifests_ = std::move(new_manifests);
     loaded_mtime_ns_ = new_mtime_ns;
     return true;
-#endif
 }
 
 bool ModuleHost::check_and_reload(GeaiHostContext* ctx, std::string& out_error) {
     out_error.clear();
 
-#if !GEAI_PLATFORM_WINDOWS
-    (void)ctx;
-    return false;
-#else
     if (!is_loaded() || source_fs_path_.empty()) {
         return false;
     }
@@ -429,13 +543,26 @@ bool ModuleHost::check_and_reload(GeaiHostContext* ctx, std::string& out_error) 
         return false;
     }
 
-    // Run on_hot_reload on the NEW DLL while preserving persistent_state.
+    // Transactional on_hot_reload: back up persistent_state before calling
+    // the new module's migration hook. On failure, restore the exact bytes,
+    // unload the new library, and keep the old live module running untouched.
     if (new_exports != nullptr && new_exports->on_hot_reload != nullptr) {
+        std::vector<u8> state_backup;
+        const bool has_state_buf =
+            (ctx != nullptr && ctx->persistent_state != nullptr && ctx->persistent_capacity > 0);
+        if (has_state_buf) {
+            state_backup.resize(ctx->persistent_capacity);
+            std::memcpy(state_backup.data(), ctx->persistent_state, ctx->persistent_capacity);
+        }
+
         const int rc = new_exports->on_hot_reload(ctx);
         if (rc != 0) {
+            if (has_state_buf) {
+                std::memcpy(ctx->persistent_state, state_backup.data(), state_backup.size());
+            }
             release_shadow_library(new_handle, new_shadow_path);
             out_error = "on_hot_reload failed with code " + std::to_string(rc) +
-                        " (kept previous live module)";
+                        " (restored persistent state and kept previous live module)";
             return false;
         }
     }
@@ -453,7 +580,6 @@ bool ModuleHost::check_and_reload(GeaiHostContext* ctx, std::string& out_error) 
 
     release_shadow_library(old_handle, old_shadow_path);
     return true;
-#endif
 }
 
 void ModuleHost::unload(GeaiHostContext* ctx) {
@@ -461,14 +587,9 @@ void ModuleHost::unload(GeaiHostContext* ctx) {
         exports_->on_shutdown(ctx);
     }
 
-#if GEAI_PLATFORM_WINDOWS
     release_shadow_library(lib_handle_, shadow_path_);
     lib_handle_ = nullptr;
     shadow_path_.clear();
-#else
-    lib_handle_ = nullptr;
-    shadow_path_.clear();
-#endif
 
     exports_ = nullptr;
     manifests_.clear();
@@ -565,7 +686,9 @@ bool MultiModuleOrchestrator::load_module(const std::string& dll_path,
 bool MultiModuleOrchestrator::finalize_schedule(std::string& out_error) {
     out_error.clear();
     schedule_.clear();
+    system_timings_.clear();
     report_ = conflict::ConflictReport{};
+    schedule_valid_ = false;
 
     struct SystemOrigin {
         usize module_index = 0;
@@ -624,6 +747,7 @@ bool MultiModuleOrchestrator::finalize_schedule(std::string& out_error) {
     }
 
     schedule_.reserve(report_.execution_order.size());
+    system_timings_.reserve(report_.execution_order.size());
     for (const auto& name : report_.execution_order) {
         auto it = origins.find(name);
         if (it == origins.end()) {
@@ -639,8 +763,13 @@ bool MultiModuleOrchestrator::finalize_schedule(std::string& out_error) {
         entry.after = it->second.after;
         entry.tick_fn = it->second.tick_fn;
         schedule_.push_back(std::move(entry));
+
+        SystemTiming timing;
+        timing.name = name;
+        system_timings_.push_back(std::move(timing));
     }
 
+    schedule_valid_ = true;
     return true;
 }
 
@@ -680,7 +809,9 @@ int MultiModuleOrchestrator::init_all(GeaiHostContext& base_ctx) {
         }
     }
 
-    for (auto& slot : modules_) {
+    std::vector<u8> initialized(modules_.size(), 0u);
+    for (usize i = 0; i < modules_.size(); ++i) {
+        ModuleSlot& slot = modules_[i];
         const GeaiModuleExports* exp = slot.host.exports();
         if (exp == nullptr || exp->on_init == nullptr) {
             continue;
@@ -688,14 +819,31 @@ int MultiModuleOrchestrator::init_all(GeaiHostContext& base_ctx) {
         GeaiHostContext mod_ctx = make_module_ctx(base_ctx, slot);
         const int rc = exp->on_init(&mod_ctx);
         if (rc != 0) {
+            // Roll back already-initialized modules in reverse order.
+            for (usize j = i; j > 0; --j) {
+                if (initialized[j - 1] == 0u) {
+                    continue;
+                }
+                ModuleSlot& prev = modules_[j - 1];
+                const GeaiModuleExports* prev_exp = prev.host.exports();
+                if (prev_exp != nullptr && prev_exp->on_shutdown != nullptr) {
+                    GeaiHostContext prev_ctx = make_module_ctx(base_ctx, prev);
+                    prev_exp->on_shutdown(&prev_ctx);
+                }
+            }
             return rc;
         }
+        initialized[i] = 1u;
     }
 
     return 0;
 }
 
 int MultiModuleOrchestrator::tick_all(GeaiHostContext& base_ctx) {
+    if (!schedule_valid_ && !report_.ok) {
+        return -1;
+    }
+
     events_.clear();
 
     if (schedule_.empty()) {
@@ -714,14 +862,22 @@ int MultiModuleOrchestrator::tick_all(GeaiHostContext& base_ctx) {
         return 0;
     }
 
+    using Clock = std::chrono::steady_clock;
     std::vector<u8> module_fallback_ticked(modules_.size(), 0);
-    for (const auto& entry : schedule_) {
+    for (usize idx = 0; idx < schedule_.size(); ++idx) {
+        const auto& entry = schedule_[idx];
         ModuleSlot& slot = modules_[entry.module_index];
         GeaiHostContext mod_ctx = make_module_ctx(base_ctx, slot);
 
         if (slot.has_per_system_tick) {
             if (entry.tick_fn != nullptr) {
+                const auto t0 = Clock::now();
                 const int rc = entry.tick_fn(&mod_ctx);
+                const auto t1 = Clock::now();
+                if (idx < system_timings_.size()) {
+                    const f64 elapsed_us = std::chrono::duration<f64, std::micro>(t1 - t0).count();
+                    record_timing_sample(system_timings_[idx], elapsed_us);
+                }
                 if (rc != 0) {
                     return rc;
                 }
@@ -731,7 +887,13 @@ int MultiModuleOrchestrator::tick_all(GeaiHostContext& base_ctx) {
                 module_fallback_ticked[entry.module_index] = 1;
                 const GeaiModuleExports* exp = slot.host.exports();
                 if (exp != nullptr && exp->on_tick != nullptr) {
+                    const auto t0 = Clock::now();
                     const int rc = exp->on_tick(&mod_ctx);
+                    const auto t1 = Clock::now();
+                    if (idx < system_timings_.size()) {
+                        const f64 elapsed_us = std::chrono::duration<f64, std::micro>(t1 - t0).count();
+                        record_timing_sample(system_timings_[idx], elapsed_us);
+                    }
                     if (rc != 0) {
                         return rc;
                     }
@@ -741,6 +903,183 @@ int MultiModuleOrchestrator::tick_all(GeaiHostContext& base_ctx) {
     }
 
     return 0;
+}
+
+int MultiModuleOrchestrator::tick_all_parallel(GeaiHostContext& base_ctx,
+                                               geai::jobs::JobSystem& jobs) {
+    if (!schedule_valid_ && !report_.ok) {
+        return -1;
+    }
+    if (!jobs.is_initialized() || schedule_.empty()) {
+        return tick_all(base_ctx);
+    }
+
+    events_.clear();
+
+    using Clock = std::chrono::steady_clock;
+    const auto batches = compute_parallel_batches();
+    std::vector<u8> module_fallback_ticked(modules_.size(), 0);
+
+    for (const auto& batch : batches) {
+        // Filter out already-ticked fallback modules before dispatch so
+        // parallel workers never race on module_fallback_ticked.
+        std::vector<usize> runnable;
+        runnable.reserve(batch.schedule_indices.size());
+        for (usize sched_idx : batch.schedule_indices) {
+            const ScheduledSystem& entry = schedule_[sched_idx];
+            ModuleSlot& slot = modules_[entry.module_index];
+            if (slot.has_per_system_tick) {
+                if (entry.tick_fn != nullptr) {
+                    runnable.push_back(sched_idx);
+                }
+            } else {
+                if (module_fallback_ticked[entry.module_index] == 0) {
+                    module_fallback_ticked[entry.module_index] = 1;
+                    const GeaiModuleExports* exp = slot.host.exports();
+                    if (exp != nullptr && exp->on_tick != nullptr) {
+                        runnable.push_back(sched_idx);
+                    }
+                }
+            }
+        }
+
+        if (runnable.empty()) {
+            continue;
+        }
+
+        if (runnable.size() == 1u) {
+            const usize sched_idx = runnable[0];
+            const ScheduledSystem& entry = schedule_[sched_idx];
+            ModuleSlot& slot = modules_[entry.module_index];
+            GeaiHostContext mod_ctx = make_module_ctx(base_ctx, slot);
+
+            const auto t0 = Clock::now();
+            const int rc = slot.has_per_system_tick
+                               ? entry.tick_fn(&mod_ctx)
+                               : slot.host.exports()->on_tick(&mod_ctx);
+            const auto t1 = Clock::now();
+            if (sched_idx < system_timings_.size()) {
+                const f64 elapsed_us = std::chrono::duration<f64, std::micro>(t1 - t0).count();
+                record_timing_sample(system_timings_[sched_idx], elapsed_us);
+            }
+            if (rc != 0) {
+                return rc;
+            }
+            continue;
+        }
+
+        struct ParallelBatchContext {
+            MultiModuleOrchestrator* self = nullptr;
+            const GeaiHostContext* base_ctx = nullptr;
+            const std::vector<usize>* runnable = nullptr;
+            const std::vector<GeaiEvent>* read_events = nullptr;
+            std::vector<std::vector<GeaiEvent>>* event_buckets = nullptr;
+            std::vector<ParallelEventSink>* sinks = nullptr;
+            std::vector<int>* return_codes = nullptr;
+            std::vector<f64>* elapsed_us = nullptr;
+        };
+
+        const usize count = runnable.size();
+        const std::vector<GeaiEvent> read_snapshot = events_;
+        std::vector<std::vector<GeaiEvent>> event_buckets(count);
+        std::vector<ParallelEventSink> sinks(count);
+        std::vector<int> return_codes(count, 0);
+        std::vector<f64> elapsed_us(count, 0.0);
+
+        for (usize k = 0; k < count; ++k) {
+            sinks[k].bucket = &event_buckets[k];
+            sinks[k].read_events = &read_snapshot;
+        }
+
+        ParallelBatchContext pctx{
+            this,
+            &base_ctx,
+            &runnable,
+            &read_snapshot,
+            &event_buckets,
+            &sinks,
+            &return_codes,
+            &elapsed_us,
+        };
+
+        auto job_fn = [](void* user_data, u32 start_index, u32 end_index) noexcept {
+            auto* ctx = static_cast<ParallelBatchContext*>(user_data);
+            for (u32 k = start_index; k < end_index; ++k) {
+                const usize sched_idx = (*ctx->runnable)[k];
+                const ScheduledSystem& entry = ctx->self->schedule_[sched_idx];
+                ModuleSlot& slot = ctx->self->modules_[entry.module_index];
+
+                GeaiHostContext mod_ctx = ctx->self->make_module_ctx(*ctx->base_ctx, slot);
+                if (ctx->base_ctx->publish_event == nullptr) {
+                    mod_ctx.publish_event = &cb_parallel_publish_event;
+                    mod_ctx.poll_events = &cb_parallel_poll_events;
+                    mod_ctx.event_user = &(*ctx->sinks)[k];
+                }
+
+                const auto t0 = Clock::now();
+                const int rc = slot.has_per_system_tick
+                                   ? entry.tick_fn(&mod_ctx)
+                                   : slot.host.exports()->on_tick(&mod_ctx);
+                const auto t1 = Clock::now();
+
+                (*ctx->return_codes)[k] = rc;
+                (*ctx->elapsed_us)[k] = std::chrono::duration<f64, std::micro>(t1 - t0).count();
+            }
+        };
+
+        geai::jobs::JobCounter counter;
+        if (!jobs.parallel_for(static_cast<u32>(count), 1u, job_fn, &pctx, &counter)) {
+            job_fn(&pctx, 0u, static_cast<u32>(count));
+        } else {
+            jobs.wait(counter);
+        }
+
+        // Deterministically commit buffered events and timings in exact schedule order.
+        for (usize k = 0; k < count; ++k) {
+            const usize sched_idx = runnable[k];
+            if (sched_idx < system_timings_.size()) {
+                record_timing_sample(system_timings_[sched_idx], elapsed_us[k]);
+            }
+            for (const auto& ev : event_buckets[k]) {
+                if (events_.size() >= kMaxEventsPerTick) {
+                    break;
+                }
+                events_.push_back(ev);
+            }
+        }
+        for (usize k = 0; k < count; ++k) {
+            if (return_codes[k] != 0) {
+                return return_codes[k];
+            }
+        }
+    }
+
+    return 0;
+}
+
+std::string MultiModuleOrchestrator::export_chrome_trace_json() const {
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(3);
+    oss << "{\"traceEvents\":[";
+
+    f64 cursor_us = 0.0;
+    for (usize i = 0; i < system_timings_.size(); ++i) {
+        const SystemTiming& t = system_timings_[i];
+        const f64 avg_us = (t.calls > 0u) ? (t.total_us / static_cast<f64>(t.calls)) : 0.0;
+        if (i > 0) {
+            oss << ",";
+        }
+        oss << "{\"name\":\"" << json_escape(t.name)
+            << "\",\"cat\":\"system\",\"ph\":\"X\",\"ts\":" << cursor_us
+            << ",\"dur\":" << avg_us
+            << ",\"pid\":1,\"tid\":1,\"args\":{\"calls\":" << t.calls
+            << ",\"total_us\":" << t.total_us
+            << ",\"max_us\":" << t.max_us << "}}";
+        cursor_us += avg_us;
+    }
+
+    oss << "]}";
+    return oss.str();
 }
 
 u32 MultiModuleOrchestrator::check_and_reload_all(GeaiHostContext& base_ctx, std::string& out_errors) {
@@ -761,8 +1100,21 @@ u32 MultiModuleOrchestrator::check_and_reload_all(GeaiHostContext& base_ctx, std
     }
 
     if (reloaded > 0) {
+        // Preserve previous valid schedule metadata before attempting rebuild.
+        const std::vector<ScheduledSystem> prev_schedule = schedule_;
+        const std::vector<SystemTiming> prev_timings = system_timings_;
+        const conflict::ConflictReport prev_report = report_;
         std::string sched_err;
         if (!finalize_schedule(sched_err)) {
+            // Restore previous snapshot metadata but keep schedule_valid_ = false
+            // (and report_.ok = false) so tick_all() refuses to execute dangling
+            // pointers or silently fall back to unscheduled raw on_tick.
+            const conflict::ConflictReport failed_report = report_;
+            schedule_ = prev_schedule;
+            system_timings_ = prev_timings;
+            report_ = failed_report.ok ? prev_report : failed_report;
+            report_.ok = false;
+            schedule_valid_ = false;
             if (!out_errors.empty()) {
                 out_errors += "\n";
             }
@@ -912,8 +1264,10 @@ void MultiModuleOrchestrator::unload_all(GeaiHostContext* base_ctx) {
     }
     modules_.clear();
     schedule_.clear();
+    system_timings_.clear();
     events_.clear();
     report_ = conflict::ConflictReport{};
+    schedule_valid_ = false;
     state_arena_.shutdown();
 }
 

@@ -349,12 +349,153 @@ export interface GeaiAgentResult {
   json: unknown | null;
 }
 
+export type GeaiStylePreset =
+  | "tactical_clean"
+  | "pixel_art"
+  | "noir"
+  | "cozy_pastel"
+  | "retro_crt"
+  | "cyberpunk"
+  | "custom";
+
+export type GeaiGameTemplate = "topdown" | "platformer" | "fps3d" | "racing3d";
+
+export type GeaiSystemPhase =
+  | "input"
+  | "ai"
+  | "simulation"
+  | "physics"
+  | "post_physics"
+  | "render"
+  | "ui";
+
+export type GeaiAssetKind =
+  | "hd_hero"
+  | "hd_enemy"
+  | "hd_orb"
+  | "hd_tile"
+  | "hd_crate"
+  | "brick"
+  | "metal"
+  | "wood"
+  | "grass"
+  | "water"
+  | "grid"
+  | "hero_sheet"
+  | "enemy_sheet";
+
+export interface GeaiNewGameOptions {
+  template?: GeaiGameTemplate;
+  style?: GeaiStylePreset | string;
+}
+
+export interface GeaiScaffoldOptions {
+  phase: GeaiSystemPhase;
+  owner: string;
+  is3d?: boolean;
+  withShader?: boolean;
+}
+
+export interface GeaiAssetGenOptions {
+  kind?: GeaiAssetKind;
+  vectorJson?: string;
+  size?: number;
+  style?: GeaiStylePreset | string;
+  seed?: bigint | number;
+}
+
+export interface GeaiAssetCookOptions {
+  tolerance?: number;
+  noRemoveBg?: boolean;
+  noCrop?: boolean;
+  width?: number;
+  height?: number;
+  pixelArt?: boolean;
+}
+
+export interface GeaiAuditVisualOptions {
+  frames?: number;
+  style?: GeaiStylePreset | string;
+}
+
+export interface GeaiQaGateOptions {
+  manifests: string;
+  scenario: string;
+  style?: GeaiStylePreset | string;
+  outPath?: string;
+  repoRoot?: string;
+}
+
+export interface GeaiPackageGameOptions {
+  outPath: string;
+  assetsDir?: string;
+  name?: string;
+}
+
+export interface GeaiVerifyConflictsOptions {
+  checkFiles?: boolean;
+  repoRoot?: string;
+  mermaid?: boolean;
+}
+
 export interface GeaiModuleRunOptions {
   ticks?: number;
   frames?: number;
+  width?: number;
+  height?: number;
   debug?: boolean;
   shaderPath?: string;
-  outPath: string;
+  style?: GeaiStylePreset | string;
+  verifyDeterminism?: boolean;
+  verifySnapshot?: boolean;
+  fuzzTicks?: number;
+  seed?: bigint | number;
+  recordInputs?: string;
+  replayInputs?: string;
+  exportWav?: string;
+  profile?: boolean;
+  trace?: boolean;
+  window?: boolean;
+  contextWindow?: boolean;
+  outPath?: string;
+}
+
+export interface GeaiRender3dDemoOptions {
+  outPath?: string;
+  width?: number;
+  height?: number;
+  objPath?: string;
+}
+
+export interface GeaiCheckShaderOptions {
+  entry?: string;
+  profile?: string;
+}
+
+export interface GeaiDiffPngOptions {
+  outPath?: string;
+  threshold?: number;
+}
+
+export interface GeaiDaemonRequest {
+  id?: string | number;
+  method?: string;
+  cmd?: string;
+  params?: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
+export interface GeaiDaemonResponse {
+  id?: string | number | null;
+  ok?: boolean;
+  result?: unknown;
+  error?: string | { code?: number; message?: string };
+  [key: string]: unknown;
+}
+
+export interface GeaiDaemonClientOptions {
+  agentPath?: string;
+  cwd?: string;
 }
 
 export interface GeaiClientOptions {
@@ -387,23 +528,73 @@ function assertSafePositionalPath(value: string, label: string): void {
   }
 }
 
+function normalizeDllList(dlls: string | readonly string[]): string[] {
+  const list = typeof dlls === "string" ? [dlls] : [...dlls];
+  if (list.length === 0) {
+    throw new Error("At least one DLL path is required");
+  }
+  for (const dll of list) {
+    assertSafePositionalPath(dll, "dllPath");
+  }
+  return list;
+}
+
+const SINGLE_PATH_COMMANDS = new Set([
+  "style-init",
+  "asset-gen",
+  "asset-verify",
+  "audit-visual",
+  "new-game",
+  "scene-validate",
+  "input-validate",
+  "level-validate",
+  "qa-gate",
+  "package",
+  "verify-conflicts",
+  "module-run",
+  "context-dump",
+  "check-shader",
+  "inspect-dll",
+  "benchmark",
+  "scaffold",
+]);
+
+const TWO_PATH_COMMANDS = new Set([
+  "asset-cook",
+  "scene-patch",
+  "test-scenario",
+  "diff-png",
+]);
+
+const PATH_VALUE_FLAGS = new Set([
+  "--out",
+  "--shader",
+  "--manifests",
+  "--scenario",
+  "--repo-root",
+  "--assets",
+  "--vector-json",
+  "--record-inputs",
+  "--replay-inputs",
+  "--export-wav",
+  "--obj",
+]);
+
 function validateAgentArgs(args: readonly string[]): void {
   if (args.length === 0) {
     return;
   }
   const cmd = args[0];
-  if (
-    (cmd === "verify-conflicts" || cmd === "module-run" || cmd === "check-shader") &&
-    args.length >= 2
-  ) {
-    const label =
-      cmd === "verify-conflicts" ? "manifestDir" : cmd === "module-run" ? "dllPath" : "shaderPath";
-    assertSafePositionalPath(args[1], label);
+  if ((SINGLE_PATH_COMMANDS.has(cmd) || TWO_PATH_COMMANDS.has(cmd)) && args.length >= 2) {
+    assertSafePositionalPath(args[1], `${cmd} path`);
+  }
+  if (TWO_PATH_COMMANDS.has(cmd) && args.length >= 3) {
+    assertSafePositionalPath(args[2], `${cmd} second path`);
   }
   for (let i = 1; i < args.length; i++) {
     const flag = args[i];
-    if ((flag === "--out" || flag === "--shader") && i + 1 < args.length) {
-      assertSafePositionalPath(args[i + 1], flag === "--out" ? "outPath" : "shaderPath");
+    if (PATH_VALUE_FLAGS.has(flag) && i + 1 < args.length) {
+      assertSafePositionalPath(args[i + 1], flag);
       i++;
     }
   }
@@ -629,20 +820,224 @@ export class GeaiClient {
     }
   }
 
-  verifyConflicts(manifestDir: string): Promise<GeaiAgentResult> {
-    assertSafePositionalPath(manifestDir, "manifestDir");
-    return this.runAgent(["verify-conflicts", manifestDir]);
+  capabilities(): Promise<GeaiAgentResult> {
+    return this.runAgent(["capabilities"]);
   }
 
-  moduleRun(dllPath: string, options: GeaiModuleRunOptions): Promise<GeaiAgentResult> {
+  styleInit(outPath: string, preset?: GeaiStylePreset): Promise<GeaiAgentResult> {
+    assertSafePositionalPath(outPath, "outPath");
+    const args = ["style-init", outPath];
+    if (preset !== undefined) {
+      args.push("--preset", preset);
+    }
+    return this.runAgent(args);
+  }
+
+  newGame(dir: string, name: string, options: GeaiNewGameOptions = {}): Promise<GeaiAgentResult> {
+    assertSafePositionalPath(dir, "dir");
+    const args = ["new-game", dir, "--name", name];
+    if (options.template !== undefined) {
+      args.push("--template", options.template);
+    }
+    if (options.style !== undefined) {
+      args.push("--style", options.style);
+    }
+    return this.runAgent(args);
+  }
+
+  scaffold(dir: string, name: string, options: GeaiScaffoldOptions): Promise<GeaiAgentResult> {
+    assertSafePositionalPath(dir, "dir");
+    assertSafePositionalPath(name, "name");
+    const args = ["scaffold", dir, name, "--phase", options.phase, "--owner", options.owner];
+    if (options.is3d) {
+      args.push("--3d");
+    }
+    if (options.withShader) {
+      args.push("--with-shader");
+    }
+    return this.runAgent(args);
+  }
+
+  assetGen(outPath: string, options: GeaiAssetGenOptions = {}): Promise<GeaiAgentResult> {
+    assertSafePositionalPath(outPath, "outPath");
+    const args = ["asset-gen", outPath];
+    if (options.kind !== undefined) {
+      args.push("--kind", options.kind);
+    }
+    if (options.vectorJson !== undefined) {
+      assertSafePositionalPath(options.vectorJson, "vectorJson");
+      args.push("--vector-json", options.vectorJson);
+    }
+    if (options.size !== undefined) {
+      args.push("--size", String(options.size));
+    }
+    if (options.style !== undefined) {
+      args.push("--style", options.style);
+    }
+    if (options.seed !== undefined) {
+      args.push("--seed", String(options.seed));
+    }
+    return this.runAgent(args);
+  }
+
+  assetCook(
+    inPath: string,
+    outPath: string,
+    options: GeaiAssetCookOptions = {},
+  ): Promise<GeaiAgentResult> {
+    assertSafePositionalPath(inPath, "inPath");
+    assertSafePositionalPath(outPath, "outPath");
+    const args = ["asset-cook", inPath, outPath];
+    if (options.tolerance !== undefined) {
+      args.push("--tolerance", String(options.tolerance));
+    }
+    if (options.noRemoveBg) {
+      args.push("--no-remove-bg");
+    }
+    if (options.noCrop) {
+      args.push("--no-crop");
+    }
+    if (options.width !== undefined) {
+      args.push("--width", String(options.width));
+    }
+    if (options.height !== undefined) {
+      args.push("--height", String(options.height));
+    }
+    if (options.pixelArt) {
+      args.push("--pixel-art");
+    }
+    return this.runAgent(args);
+  }
+
+  assetVerify(manifestPath: string, repoRoot?: string): Promise<GeaiAgentResult> {
+    assertSafePositionalPath(manifestPath, "manifestPath");
+    const args = ["asset-verify", manifestPath];
+    if (repoRoot !== undefined) {
+      assertSafePositionalPath(repoRoot, "repoRoot");
+      args.push("--repo-root", repoRoot);
+    }
+    return this.runAgent(args);
+  }
+
+  auditVisual(imagePath: string, options: GeaiAuditVisualOptions = {}): Promise<GeaiAgentResult> {
+    assertSafePositionalPath(imagePath, "imagePath");
+    const args = ["audit-visual", imagePath];
+    if (options.frames !== undefined) {
+      args.push("--frames", String(options.frames));
+    }
+    if (options.style !== undefined) {
+      args.push("--style", options.style);
+    }
+    return this.runAgent(args);
+  }
+
+  sceneValidate(scenePath: string): Promise<GeaiAgentResult> {
+    assertSafePositionalPath(scenePath, "scenePath");
+    return this.runAgent(["scene-validate", scenePath]);
+  }
+
+  scenePatch(scenePath: string, patchPath: string, outPath?: string): Promise<GeaiAgentResult> {
+    assertSafePositionalPath(scenePath, "scenePath");
+    assertSafePositionalPath(patchPath, "patchPath");
+    const args = ["scene-patch", scenePath, patchPath];
+    if (outPath !== undefined) {
+      assertSafePositionalPath(outPath, "outPath");
+      args.push("--out", outPath);
+    }
+    return this.runAgent(args);
+  }
+
+  inputValidate(inputMapPath: string): Promise<GeaiAgentResult> {
+    assertSafePositionalPath(inputMapPath, "inputMapPath");
+    return this.runAgent(["input-validate", inputMapPath]);
+  }
+
+  levelValidate(levelPath: string): Promise<GeaiAgentResult> {
+    assertSafePositionalPath(levelPath, "levelPath");
+    return this.runAgent(["level-validate", levelPath]);
+  }
+
+  testScenario(dllPath: string, scenarioPath: string): Promise<GeaiAgentResult> {
+    assertSafePositionalPath(dllPath, "dllPath");
+    assertSafePositionalPath(scenarioPath, "scenarioPath");
+    return this.runAgent(["test-scenario", dllPath, scenarioPath]);
+  }
+
+  qaGate(dllPath: string, options: GeaiQaGateOptions): Promise<GeaiAgentResult> {
+    assertSafePositionalPath(dllPath, "dllPath");
+    assertSafePositionalPath(options.manifests, "manifests");
+    assertSafePositionalPath(options.scenario, "scenario");
+    const args = [
+      "qa-gate",
+      dllPath,
+      "--manifests",
+      options.manifests,
+      "--scenario",
+      options.scenario,
+    ];
+    if (options.style !== undefined) {
+      args.push("--style", options.style);
+    }
+    if (options.outPath !== undefined) {
+      assertSafePositionalPath(options.outPath, "outPath");
+      args.push("--out", options.outPath);
+    }
+    if (options.repoRoot !== undefined) {
+      assertSafePositionalPath(options.repoRoot, "repoRoot");
+      args.push("--repo-root", options.repoRoot);
+    }
+    return this.runAgent(args);
+  }
+
+  packageGame(dllPath: string, options: GeaiPackageGameOptions): Promise<GeaiAgentResult> {
     assertSafePositionalPath(dllPath, "dllPath");
     assertSafePositionalPath(options.outPath, "outPath");
-    const args = ["module-run", dllPath];
+    const args = ["package", dllPath, "--out", options.outPath];
+    if (options.assetsDir !== undefined) {
+      assertSafePositionalPath(options.assetsDir, "assetsDir");
+      args.push("--assets", options.assetsDir);
+    }
+    if (options.name !== undefined) {
+      args.push("--name", options.name);
+    }
+    return this.runAgent(args);
+  }
+
+  verifyConflicts(
+    manifestDir: string,
+    options: GeaiVerifyConflictsOptions = {},
+  ): Promise<GeaiAgentResult> {
+    assertSafePositionalPath(manifestDir, "manifestDir");
+    const args = ["verify-conflicts", manifestDir];
+    if (options.checkFiles) {
+      args.push("--check-files");
+    }
+    if (options.repoRoot !== undefined) {
+      assertSafePositionalPath(options.repoRoot, "repoRoot");
+      args.push("--repo-root", options.repoRoot);
+    }
+    if (options.mermaid) {
+      args.push("--mermaid");
+    }
+    return this.runAgent(args);
+  }
+
+  moduleRun(
+    dlls: string | readonly string[],
+    options: GeaiModuleRunOptions = {},
+  ): Promise<GeaiAgentResult> {
+    const args = ["module-run", ...normalizeDllList(dlls)];
     if (options.ticks !== undefined) {
       args.push("--ticks", String(options.ticks));
     }
     if (options.frames !== undefined) {
       args.push("--frames", String(options.frames));
+    }
+    if (options.width !== undefined) {
+      args.push("--width", String(options.width));
+    }
+    if (options.height !== undefined) {
+      args.push("--height", String(options.height));
     }
     if (options.debug) {
       args.push("--debug");
@@ -651,18 +1046,254 @@ export class GeaiClient {
       assertSafePositionalPath(options.shaderPath, "shaderPath");
       args.push("--shader", options.shaderPath);
     }
-    args.push("--out", options.outPath);
+    if (options.style !== undefined) {
+      args.push("--style", options.style);
+    }
+    if (options.verifyDeterminism) {
+      args.push("--verify-determinism");
+    }
+    if (options.verifySnapshot) {
+      args.push("--verify-snapshot");
+    }
+    if (options.fuzzTicks !== undefined) {
+      args.push("--fuzz-ticks", String(options.fuzzTicks));
+    }
+    if (options.seed !== undefined) {
+      args.push("--seed", String(options.seed));
+    }
+    if (options.recordInputs !== undefined) {
+      assertSafePositionalPath(options.recordInputs, "recordInputs");
+      args.push("--record-inputs", options.recordInputs);
+    }
+    if (options.replayInputs !== undefined) {
+      assertSafePositionalPath(options.replayInputs, "replayInputs");
+      args.push("--replay-inputs", options.replayInputs);
+    }
+    if (options.exportWav !== undefined) {
+      assertSafePositionalPath(options.exportWav, "exportWav");
+      args.push("--export-wav", options.exportWav);
+    }
+    if (options.profile) {
+      args.push("--profile");
+    }
+    if (options.trace) {
+      args.push("--trace");
+    }
+    if (options.window) {
+      args.push("--window");
+    }
+    if (options.contextWindow) {
+      args.push("--context-window");
+    }
+    if (options.outPath !== undefined) {
+      assertSafePositionalPath(options.outPath, "outPath");
+      args.push("--out", options.outPath);
+    }
     return this.runAgent(args);
   }
 
-  render3dDemo(outPngPath: string): Promise<GeaiAgentResult> {
-    assertSafePositionalPath(outPngPath, "outPath");
-    return this.runAgent(["render-3d-demo", "--out", outPngPath]);
+  contextDump(dlls: string | readonly string[], ticks?: number): Promise<GeaiAgentResult> {
+    const args = ["context-dump", ...normalizeDllList(dlls)];
+    if (ticks !== undefined) {
+      args.push("--ticks", String(ticks));
+    }
+    return this.runAgent(args);
   }
 
-  checkShader(hlslPath: string): Promise<GeaiAgentResult> {
+  render3dDemo(options: string | GeaiRender3dDemoOptions = {}): Promise<GeaiAgentResult> {
+    const opts: GeaiRender3dDemoOptions =
+      typeof options === "string" ? { outPath: options } : options;
+    const args = ["render-3d-demo"];
+    if (opts.outPath !== undefined) {
+      assertSafePositionalPath(opts.outPath, "outPath");
+      args.push("--out", opts.outPath);
+    }
+    if (opts.width !== undefined) {
+      args.push("--width", String(opts.width));
+    }
+    if (opts.height !== undefined) {
+      args.push("--height", String(opts.height));
+    }
+    if (opts.objPath !== undefined) {
+      assertSafePositionalPath(opts.objPath, "objPath");
+      args.push("--obj", opts.objPath);
+    }
+    return this.runAgent(args);
+  }
+
+  checkShader(hlslPath: string, options: GeaiCheckShaderOptions = {}): Promise<GeaiAgentResult> {
     assertSafePositionalPath(hlslPath, "shaderPath");
-    return this.runAgent(["check-shader", hlslPath]);
+    const args = ["check-shader", hlslPath];
+    if (options.entry !== undefined) {
+      args.push("--entry", options.entry);
+    }
+    if (options.profile !== undefined) {
+      args.push("--profile", options.profile);
+    }
+    return this.runAgent(args);
+  }
+
+  diffPng(
+    aPath: string,
+    bPath: string,
+    options: GeaiDiffPngOptions = {},
+  ): Promise<GeaiAgentResult> {
+    assertSafePositionalPath(aPath, "aPath");
+    assertSafePositionalPath(bPath, "bPath");
+    const args = ["diff-png", aPath, bPath];
+    if (options.outPath !== undefined) {
+      assertSafePositionalPath(options.outPath, "outPath");
+      args.push("--out", options.outPath);
+    }
+    if (options.threshold !== undefined) {
+      args.push("--threshold", String(options.threshold));
+    }
+    return this.runAgent(args);
+  }
+
+  inspectDll(dllPath: string): Promise<GeaiAgentResult> {
+    assertSafePositionalPath(dllPath, "dllPath");
+    return this.runAgent(["inspect-dll", dllPath]);
+  }
+
+  benchmark(dlls: string | readonly string[], ticks?: number): Promise<GeaiAgentResult> {
+    const args = ["benchmark", ...normalizeDllList(dlls)];
+    if (ticks !== undefined) {
+      args.push("--ticks", String(ticks));
+    }
+    return this.runAgent(args);
+  }
+}
+
+// ============================================================================
+// GeaiDaemonClient: Persistent `geai_agent daemon` JSON-RPC Client
+// ============================================================================
+
+export class GeaiDaemonClient {
+  private readonly agentPath: string;
+  private readonly cwd?: string;
+
+  private proc: ChildProcessWithoutNullStreams | null = null;
+  private rl: ReadlineInterface | null = null;
+  private stderrBuffer = "";
+  private nextId = 1;
+  private pending: Array<{
+    resolve: (line: string) => void;
+    reject: (err: Error) => void;
+  }> = [];
+
+  constructor(options: GeaiDaemonClientOptions = {}) {
+    const ext = process.platform === "win32" ? ".exe" : "";
+    this.agentPath = options.agentPath ?? `build/debug/geai_agent${ext}`;
+    this.cwd = options.cwd;
+  }
+
+  /** Rolling tail of stderr captured from the running `geai_agent daemon` process. */
+  get stderr(): string {
+    return this.stderrBuffer;
+  }
+
+  /** Launches `geai_agent daemon` over persistent stdin/stdout pipes. */
+  start(): void {
+    if (this.proc) {
+      return;
+    }
+    this.stderrBuffer = "";
+    const child = spawn(this.agentPath, ["daemon"], {
+      cwd: this.cwd,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+
+    child.stderr?.on("data", (chunk: Buffer | string) => {
+      const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+      this.stderrBuffer += text;
+      if (this.stderrBuffer.length > MAX_STDERR_BUFFER_CHARS) {
+        this.stderrBuffer = this.stderrBuffer.slice(-MAX_STDERR_BUFFER_CHARS);
+      }
+    });
+
+    const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
+    rl.on("line", (line) => {
+      const waiter = this.pending.shift();
+      if (waiter) {
+        waiter.resolve(line);
+      }
+    });
+
+    child.on("exit", (code, signal) => {
+      const err = new Error(`geai_agent daemon exited (code=${code}, signal=${signal})`);
+      while (this.pending.length > 0) {
+        this.pending.shift()?.reject(err);
+      }
+      this.proc = null;
+      this.rl = null;
+    });
+
+    child.on("error", (err) => {
+      while (this.pending.length > 0) {
+        this.pending.shift()?.reject(err);
+      }
+      this.proc = null;
+      this.rl = null;
+    });
+
+    this.proc = child;
+    this.rl = rl;
+  }
+
+  /** Sends a JSON-RPC request line and parses the newline-delimited JSON response. */
+  async send<T = GeaiDaemonResponse>(req: GeaiDaemonRequest): Promise<T> {
+    if (!this.proc) {
+      this.start();
+    }
+    const proc = this.proc;
+    if (!proc) {
+      throw new Error("Failed to start geai_agent daemon");
+    }
+    const payload: GeaiDaemonRequest =
+      req.id === undefined ? { id: this.nextId++, ...req } : req;
+    const encoded = JSON.stringify(payload);
+    assertSingleLineNoNull(encoded, "JSON-RPC daemon request");
+
+    const raw = await new Promise<string>((resolve, reject) => {
+      this.pending.push({ resolve, reject });
+      proc.stdin.write(`${encoded}\n`, (err) => {
+        if (err) {
+          const idx = this.pending.findIndex((p) => p.resolve === resolve);
+          if (idx >= 0) {
+            this.pending.splice(idx, 1);
+          }
+          reject(err);
+        }
+      });
+    });
+    return parseGeaiJson<T>(raw);
+  }
+
+  /** Sends a `ping` health check to the daemon. */
+  ping(): Promise<GeaiDaemonResponse> {
+    return this.send<GeaiDaemonResponse>({ method: "ping" });
+  }
+
+  /** Closes stdin and terminates the daemon subprocess cleanly. */
+  async close(): Promise<void> {
+    if (!this.proc) {
+      return;
+    }
+    const proc = this.proc;
+    this.rl?.close();
+    this.rl = null;
+    this.proc = null;
+    try {
+      proc.stdin.end();
+    } catch {
+      // Stdin may already be closed.
+    }
+    proc.kill();
+    const err = new Error("geai_agent daemon closed");
+    while (this.pending.length > 0) {
+      this.pending.shift()?.reject(err);
+    }
   }
 }
 

@@ -835,8 +835,15 @@ std::string Window::clipboard_text() const {
     if (impl_->hwnd == nullptr || OpenClipboard(impl_->hwnd) == 0) {
         return text;
     }
+    struct ClipboardGuard {
+        ~ClipboardGuard() { CloseClipboard(); }
+    } clipboard_guard;
     if (const HANDLE handle = GetClipboardData(CF_UNICODETEXT)) {
         if (const auto* wide = static_cast<const wchar_t*>(GlobalLock(handle))) {
+            struct UnlockGuard {
+                HANDLE handle;
+                ~UnlockGuard() { GlobalUnlock(handle); }
+            } unlock_guard{handle};
             // The clipboard belongs to other programs: do not rely on the terminator.
             const usize capacity = GlobalSize(handle) / sizeof(wchar_t);
             usize length = 0u;
@@ -850,10 +857,8 @@ std::string Window::clipboard_text() const {
                 text.resize(static_cast<usize>(n));
                 WideCharToMultiByte(CP_UTF8, 0, wide, static_cast<int>(length), text.data(), n, nullptr, nullptr);
             }
-            GlobalUnlock(handle);
         }
     }
-    CloseClipboard();
     return text;
 }
 

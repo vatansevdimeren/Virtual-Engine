@@ -311,10 +311,11 @@ std::string normalize_slashes(std::string path) {
 
 void print_usage() {
     std::cout
-        << "geai_agent - GameEngineForAI v3.1 (ABI v4.2) CLI-First Agent Processor & Live DX11 Host\n"
+        << "geai_agent - GameEngineForAI v4.0 (ABI v4.2) CLI-First Agent Processor & Live DX11 Host\n"
         << "\n"
         << "Usage:\n"
         << "  geai_agent capabilities\n"
+        << "  geai_agent daemon  (persistent newline-delimited JSON-RPC over stdin/stdout)\n"
         << "  geai_agent style-init <out.style.json> [--preset tactical_clean|pixel_art|noir|cozy_pastel|retro_crt|cyberpunk|custom]\n"
         << "  geai_agent asset-gen <out.png> --kind <hd_hero|hd_enemy|hd_orb|hd_tile|hd_crate|brick|metal|wood|grass|water|grid|hero_sheet|enemy_sheet>\n"
         << "                                   [--vector-json <recipe.json>] [--size N] [--style <file.json|preset>] [--seed S]\n"

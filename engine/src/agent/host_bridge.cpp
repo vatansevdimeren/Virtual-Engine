@@ -612,11 +612,21 @@ void mix_wav_clips_into_pcm(FrameCaptureBuffer& capture, std::span<i16> stereo_p
     if (stereo_pcm.empty() || capture.wav_mixer.active_voices() == 0u) {
         return;
     }
-    std::vector<i16> wav_buf(stereo_pcm.size(), 0);
-    capture.wav_mixer.render(wav_buf);
-    for (usize i = 0u; i < stereo_pcm.size(); ++i) {
-        const i32 mixed = static_cast<i32>(stereo_pcm[i]) + static_cast<i32>(wav_buf[i]);
-        stereo_pcm[i] = static_cast<i16>(std::clamp(mixed, -32768, 32767));
+    i16 chunk[1024]{};
+    usize offset = 0u;
+    while (offset < stereo_pcm.size()) {
+        const usize n = std::min<usize>(stereo_pcm.size() - offset, 1024u);
+        const usize aligned = n & ~usize{1u};
+        if (aligned == 0u) {
+            break;
+        }
+        std::span<i16> chunk_span(chunk, aligned);
+        capture.wav_mixer.render(chunk_span);
+        for (usize i = 0u; i < aligned; ++i) {
+            const i32 mixed = static_cast<i32>(stereo_pcm[offset + i]) + static_cast<i32>(chunk[i]);
+            stereo_pcm[offset + i] = static_cast<i16>(std::clamp(mixed, -32768, 32767));
+        }
+        offset += aligned;
     }
 }
 

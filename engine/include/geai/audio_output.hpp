@@ -33,9 +33,17 @@ public:
     // Connects to the default device anew. Happens by itself when the user chooses another one.
     void reconnect() noexcept;
 
+    using PostMixFn = void (*)(void* user, i16* stereo_pcm, usize sample_count) noexcept;
+
+    // Optional real-time callback invoked on the audio thread right after mixer_->render().
+    // Must not block or allocate. Pass (nullptr, nullptr) to clear before destroying user data.
+    void set_post_mix_callback(PostMixFn fn, void* user) noexcept;
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
+    PostMixFn post_mix_ = nullptr;
+    void* post_mix_user_ = nullptr;
 };
 
 }  // namespace geai::platform

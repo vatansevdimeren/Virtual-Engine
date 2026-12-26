@@ -85,6 +85,9 @@ int main(int argc, char** argv) {
     if (cmd == "context-dump") {
         return cmd_context_dump(argc, argv);
     }
+    if (cmd == "daemon") {
+        return cmd_daemon(argc, argv);
+    }
 
     print_json_error("Unknown command: " + std::string(cmd));
     return 1;

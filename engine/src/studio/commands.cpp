@@ -46,7 +46,7 @@ Provider setup (any one is enough):
     (OpenAI and Gemini also require a model: GEAI_MODEL or --model)
   - A local server such as Ollama or LM Studio; Ollama is detected automatically
   - geai.config.json in this folder:
-    {"provider": "anthropic", "api_key": "...", "model": "claude-opus-5-6"}
+    {"provider": "anthropic", "api_key": "...", "model": "claude-sonnet-4-6"}
 )TEXT";
 
 struct Arguments {

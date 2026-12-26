@@ -151,9 +151,12 @@ _RESULT_FUNCTIONS = {
     "geai_game_snapshot_restore": [_Game, c_uint32],
     "geai_game_playtest": [_Game, POINTER(PlaytestConfig), _Count],
     "geai_game_playtest_json": [_Game, c_char_p, c_size_t, _Size],
+    "geai_world_step_batch": [POINTER(_World), c_uint32, c_float, c_uint32],
+    "geai_game_step_batch": [POINTER(_Game), POINTER(c_uint32), c_uint32, c_uint32],
 }
 
 _OTHER_FUNCTIONS = {
+    "geai_api_version": (c_uint32, []),
     "geai_last_error": (c_char_p, []),
     "geai_world_create": (_World, [POINTER(WorldConfig)]),
     "geai_world_destroy": (None, [_World]),
@@ -542,3 +545,32 @@ class Game(_Handle):
         PlaytestConfig and returns the report as a dict."""
         _check(self._lib.geai_game_playtest(self._handle, byref(PlaytestConfig(**config)), None))
         return json.loads(_read_text(lambda *buffer: self._lib.geai_game_playtest_json(self._handle, *buffer)))
+
+
+def api_version():
+    """Returns the native C ABI version integer (4 for v4.0)."""
+    return int(load().geai_api_version())
+
+
+def step_world_batch(worlds, dt=1.0 / 60.0, substeps=1):
+    """Steps a list of World instances in parallel across the C++ JobSystem in one native call."""
+    n = len(worlds)
+    if n == 0:
+        return
+    arr = (_World * n)(*(w._handle for w in worlds))
+    _check(load().geai_world_step_batch(arr, n, dt, substeps))
+
+
+def step_game_batch(games, buttons=None, ticks=1):
+    """Steps a list of Game instances in parallel across the C++ JobSystem in one native call."""
+    n = len(games)
+    if n == 0:
+        return
+    g_arr = (_Game * n)(*(g._handle for g in games))
+    b_arr = None
+    if buttons is not None:
+        if len(buttons) != n:
+            raise ValueError(f"buttons length ({len(buttons)}) must match games length ({n})")
+        b_arr = (c_uint32 * n)(*buttons)
+    _check(load().geai_game_step_batch(g_arr, b_arr, n, ticks))
+

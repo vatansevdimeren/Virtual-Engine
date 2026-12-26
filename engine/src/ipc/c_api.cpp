@@ -1,11 +1,13 @@
 #include "c_api_error.hpp"
 
 #include "geai/ecs.hpp"
+#include "geai/jobs.hpp"
 #include "geai/memory.hpp"
 #include "geai/observer.hpp"
 #include "geai/physics.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -175,9 +177,56 @@ bool is_list_valid(const T* out, uint32_t capacity, const uint32_t* out_total) n
 
 constexpr std::string_view kInvalidList = "out_total is NULL, or the list is NULL and capacity is not 0";
 
+geai::jobs::JobSystem& batch_job_system() {
+    static geai::jobs::JobSystem sys;
+    static const bool initialized = sys.init(0u);
+    (void)initialized;
+    return sys;
+}
+
+bool step_single_world(GeaiWorld* world, uint32_t substeps, float dt) {
+    bool complete = true;
+    for (uint32_t i = 0; i < substeps; ++i) {
+        const auto stats = geai::physics::step_physics(world->world,
+                                                       world->frame_alloc,
+                                                       dt,
+                                                       world->collisions,
+                                                       world->physics_config);
+        complete = complete && stats.is_complete();
+        world->world.advance_tick(1ULL);
+        (void)world->anomaly_detector.update(world->world, world->anomaly_config);
+    }
+    return complete;
+}
+
+struct WorldBatchContext {
+    GeaiWorld* const* worlds = nullptr;
+    float dt = 0.0f;
+    uint32_t substeps = 0u;
+    std::atomic<bool> all_complete{true};
+    std::atomic<bool> any_exception{false};
+};
+
+void world_batch_job(void* user_data, geai::u32 start_index, geai::u32 end_index) noexcept {
+    auto* ctx = static_cast<WorldBatchContext*>(user_data);
+    for (geai::u32 i = start_index; i < end_index; ++i) {
+        try {
+            if (!step_single_world(ctx->worlds[i], ctx->substeps, ctx->dt)) {
+                ctx->all_complete.store(false, std::memory_order_relaxed);
+            }
+        } catch (...) {
+            ctx->any_exception.store(true, std::memory_order_relaxed);
+        }
+    }
+}
+
 }  // namespace
 
 extern "C" {
+
+uint32_t geai_api_version(void) {
+    return GEAI_API_VERSION;
+}
 
 const char* geai_last_error(void) {
     return geai::ipc::g_last_error;
@@ -482,19 +531,62 @@ GeaiResult geai_step(GeaiWorld* world, uint32_t num_steps, float dt) {
     }
 
     return guarded([&]() -> GeaiResult {
-        bool complete = true;
-        for (uint32_t i = 0; i < num_steps; ++i) {
-            const auto stats = geai::physics::step_physics(world->world,
-                                                           world->frame_alloc,
-                                                           dt,
-                                                           world->collisions,
-                                                           world->physics_config);
-            complete = complete && stats.is_complete();
-            world->world.advance_tick(1ULL);
-            (void)world->anomaly_detector.update(world->world, world->anomaly_config);
-        }
+        const bool complete = step_single_world(world, num_steps, dt);
         return complete ? GEAI_OK
                         : fail(GEAI_ERR_CAPACITY, "the scene is too dense: some collisions were not resolved", {});
+    });
+}
+
+GeaiResult geai_world_step_batch(GeaiWorld* const* worlds,
+                                 uint32_t count,
+                                 float dt,
+                                 uint32_t substeps) {
+    if (count == 0u) {
+        return GEAI_OK;
+    }
+    if (worlds == nullptr) {
+        return invalid_arg("worlds is NULL");
+    }
+    if (!(dt > 0.0f) || !std::isfinite(dt)) {
+        return invalid_arg("dt must be finite and greater than 0");
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        if (worlds[i] == nullptr) {
+            return invalid_arg("worlds contains a NULL element");
+        }
+    }
+    if (substeps == 0u) {
+        return GEAI_OK;
+    }
+
+    return guarded([&]() -> GeaiResult {
+        WorldBatchContext ctx{};
+        ctx.worlds = worlds;
+        ctx.dt = dt;
+        ctx.substeps = substeps;
+
+        if (count >= 4u) {
+            geai::jobs::JobSystem& jobs = batch_job_system();
+            if (jobs.is_initialized()) {
+                geai::jobs::JobCounter counter{};
+                if (jobs.parallel_for(count, 1u, &world_batch_job, &ctx, &counter)) {
+                    jobs.wait(counter);
+                } else {
+                    world_batch_job(&ctx, 0u, count);
+                }
+            } else {
+                world_batch_job(&ctx, 0u, count);
+            }
+        } else {
+            world_batch_job(&ctx, 0u, count);
+        }
+
+        if (ctx.any_exception.load(std::memory_order_relaxed)) {
+            return fail(GEAI_ERR_OUT_OF_MEMORY, "batch step failed with exception", {});
+        }
+        return ctx.all_complete.load(std::memory_order_relaxed)
+                   ? GEAI_OK
+                   : fail(GEAI_ERR_CAPACITY, "the scene is too dense: some collisions were not resolved", {});
     });
 }
 

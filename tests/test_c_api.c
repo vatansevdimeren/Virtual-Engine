@@ -825,6 +825,108 @@ static void test_audio_pcm(void) {
     geai_game_destroy(game);
 }
 
+static void test_api_version_and_batch_step(void) {
+    GeaiWorld* worlds[8];
+    GeaiWorld* ref_worlds[8];
+    GeaiGame* games[4];
+    GeaiGame* ref_games[4];
+    const uint32_t buttons[4] = {0u, GEAI_BUTTON_RIGHT, GEAI_BUTTON_LEFT, GEAI_BUTTON_RIGHT | GEAI_BUTTON_JUMP};
+    uint32_t bad_buttons[4] = {0u, 256u, 0u, 0u};
+    GeaiWorld* with_null[4];
+    GeaiGame* game_with_null[4];
+    int i;
+
+    memset(worlds, 0, sizeof(worlds));
+    memset(ref_worlds, 0, sizeof(ref_worlds));
+    memset(games, 0, sizeof(games));
+    memset(ref_games, 0, sizeof(ref_games));
+
+    CHECK(geai_api_version() == GEAI_API_VERSION);
+    CHECK(geai_api_version() == 4u);
+
+    /* World batch validation */
+    CHECK(geai_world_step_batch(NULL, 0u, 1.0f / 60.0f, 1u) == GEAI_OK);
+    CHECK(geai_world_step_batch(NULL, 1u, 1.0f / 60.0f, 1u) == GEAI_ERR_INVALID_ARG);
+    CHECK(geai_world_step_batch(worlds, 1u, 0.0f, 1u) == GEAI_ERR_INVALID_ARG);
+    CHECK(geai_world_step_batch(worlds, 1u, -1.0f, 1u) == GEAI_ERR_INVALID_ARG);
+    CHECK(geai_world_step_batch(worlds, 1u, NAN, 1u) == GEAI_ERR_INVALID_ARG);
+    CHECK(geai_world_step_batch(worlds, 1u, INFINITY, 1u) == GEAI_ERR_INVALID_ARG);
+
+    for (i = 0; i < 8; ++i) {
+        GeaiEntityDesc a;
+        GeaiEntityDesc b;
+        worlds[i] = geai_world_create(NULL);
+        ref_worlds[i] = geai_world_create(NULL);
+        CHECK(worlds[i] != NULL && ref_worlds[i] != NULL);
+
+        memset(&a, 0, sizeof(a));
+        memset(&b, 0, sizeof(b));
+        a.pos_x = -2.0f - (float)i * 0.25f;
+        a.vel_x = 3.0f + (float)i * 0.5f;
+        a.half_w = 0.5f;
+        a.half_h = 0.5f;
+        a.tag = GEAI_TAG_PLAYER;
+
+        b.pos_x = 2.0f + (float)i * 0.25f;
+        b.vel_x = -2.5f;
+        b.half_w = 0.5f;
+        b.half_h = 0.5f;
+        b.tag = GEAI_TAG_ENEMY;
+
+        CHECK(geai_spawn_entity(worlds[i], &a) != 0 && geai_spawn_entity(worlds[i], &b) != 0);
+        CHECK(geai_spawn_entity(ref_worlds[i], &a) != 0 && geai_spawn_entity(ref_worlds[i], &b) != 0);
+    }
+
+    with_null[0] = worlds[0];
+    with_null[1] = NULL;
+    with_null[2] = worlds[2];
+    with_null[3] = worlds[3];
+    CHECK(geai_world_step_batch(with_null, 4u, 1.0f / 60.0f, 1u) == GEAI_ERR_INVALID_ARG);
+    CHECK(geai_world_step_batch(worlds, 8u, 1.0f / 60.0f, 0u) == GEAI_OK);
+    CHECK(geai_world_tick(worlds[0]) == 0u);
+
+    CHECK(geai_world_step_batch(worlds, 8u, 1.0f / 60.0f, 20u) == GEAI_OK);
+    for (i = 0; i < 8; ++i) {
+        CHECK(geai_step(ref_worlds[i], 20u, 1.0f / 60.0f) == GEAI_OK);
+        CHECK(geai_world_tick(worlds[i]) == 20u);
+        CHECK(geai_state_hash(worlds[i]) == geai_state_hash(ref_worlds[i]));
+        geai_world_destroy(worlds[i]);
+        geai_world_destroy(ref_worlds[i]);
+    }
+
+    /* Game batch validation */
+    CHECK(geai_game_step_batch(NULL, NULL, 0u, 1u) == GEAI_OK);
+    CHECK(geai_game_step_batch(NULL, NULL, 1u, 1u) == GEAI_ERR_INVALID_ARG);
+
+    for (i = 0; i < 4; ++i) {
+        games[i] = load_game();
+        ref_games[i] = load_game();
+    }
+
+    game_with_null[0] = games[0];
+    game_with_null[1] = games[1];
+    game_with_null[2] = NULL;
+    game_with_null[3] = games[3];
+    CHECK(geai_game_step_batch(game_with_null, buttons, 4u, 1u) == GEAI_ERR_INVALID_ARG);
+    CHECK(geai_game_step_batch(games, bad_buttons, 4u, 1u) == GEAI_ERR_INVALID_ARG);
+    CHECK(geai_game_step_batch(games, buttons, 4u, 0u) == GEAI_OK);
+
+    CHECK(geai_game_step_batch(games, buttons, 4u, 30u) == GEAI_OK);
+    for (i = 0; i < 4; ++i) {
+        CHECK(geai_game_step(ref_games[i], 30u, buttons[i], 0.0f, 0.0f, NULL) == GEAI_OK);
+        CHECK(geai_game_state_hash(games[i]) == geai_game_state_hash(ref_games[i]));
+    }
+
+    /* NULL buttons_per_game means 0 buttons for all games. */
+    CHECK(geai_game_step_batch(games, NULL, 4u, 10u) == GEAI_OK);
+    for (i = 0; i < 4; ++i) {
+        CHECK(geai_game_step(ref_games[i], 10u, 0u, 0.0f, 0.0f, NULL) == GEAI_OK);
+        CHECK(geai_game_state_hash(games[i]) == geai_game_state_hash(ref_games[i]));
+        geai_game_destroy(games[i]);
+        geai_game_destroy(ref_games[i]);
+    }
+}
+
 /* Counts the heap allocations of the whole process, the library included. Only debug builds can. */
 static long g_allocations = 0;
 
@@ -922,6 +1024,7 @@ int main(void) {
     test_blueprint_docs();
     test_level_var_and_hot_reload();
     test_audio_pcm();
+    test_api_version_and_batch_step();
     test_agent_loop();
     if (g_failures == 0) {
         printf("[PASS] test_c_api: all checks passed\n");

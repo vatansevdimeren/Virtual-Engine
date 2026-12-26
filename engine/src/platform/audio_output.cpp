@@ -109,9 +109,23 @@ struct AudioOutput::Impl {
     HANDLE changed = nullptr;
     HANDLE wanted = nullptr;     // Set by the device when it needs more sound
     std::atomic<bool> has_device{false};
+    std::atomic_flag callback_lock{};
+    PostMixFn post_mix = nullptr;
+    void* post_mix_user = nullptr;
     std::thread thread;
     i64 silent_since = 0;        // Up to when the mixer was rendered without a device
     i16 scratch[kScratchFrames * kChannels]{};
+
+    void invoke_post_mix(i16* stereo_pcm, usize sample_count) noexcept {
+        while (callback_lock.test_and_set(std::memory_order_acquire)) {
+        }
+        const PostMixFn fn = post_mix;
+        void* const user = post_mix_user;
+        if (fn != nullptr) {
+            fn(user, stereo_pcm, sample_count);
+        }
+        callback_lock.clear(std::memory_order_release);
+    }
 
     ~Impl() {
         for (const HANDLE event : {stop, changed, wanted}) {
@@ -174,7 +188,9 @@ struct AudioOutput::Impl {
             silent_since += static_cast<i64>(frames) * frequency / audio::kSampleRate;
             while (frames > 0u) {
                 const u32 n = std::min(frames, kScratchFrames);
-                mixer->render(std::span<i16>(scratch, static_cast<usize>(n) * kChannels));
+                const usize samples = static_cast<usize>(n) * kChannels;
+                mixer->render(std::span<i16>(scratch, samples));
+                invoke_post_mix(scratch, samples);
                 frames -= n;
             }
             if (now >= end) {
@@ -274,7 +290,10 @@ struct AudioOutput::Impl {
         if (FAILED(output->GetBuffer(frames, &data)) || data == nullptr) {
             return false;
         }
-        mixer->render(std::span<i16>(reinterpret_cast<i16*>(data), static_cast<usize>(frames) * kChannels));
+        i16* const pcm = reinterpret_cast<i16*>(data);
+        const usize samples = static_cast<usize>(frames) * kChannels;
+        mixer->render(std::span<i16>(pcm, samples));
+        invoke_post_mix(pcm, samples);
         return SUCCEEDED(output->ReleaseBuffer(frames, 0u));
     }
 };
@@ -293,6 +312,8 @@ bool AudioOutput::open(audio::Mixer& mixer) {
         return false;
     }
     impl->mixer = &mixer;
+    impl->post_mix = post_mix_;
+    impl->post_mix_user = post_mix_user_;
     try {
         impl->thread = std::thread([p = impl.get()] { p->run(); });
     } catch (const std::system_error&) {
@@ -324,6 +345,18 @@ void AudioOutput::reconnect() noexcept {
     }
 }
 
+void AudioOutput::set_post_mix_callback(PostMixFn fn, void* user) noexcept {
+    post_mix_ = fn;
+    post_mix_user_ = user;
+    if (impl_ != nullptr) {
+        while (impl_->callback_lock.test_and_set(std::memory_order_acquire)) {
+        }
+        impl_->post_mix = fn;
+        impl_->post_mix_user = user;
+        impl_->callback_lock.clear(std::memory_order_release);
+    }
+}
+
 #else  // !_WIN32
 
 struct AudioOutput::Impl {};
@@ -335,6 +368,10 @@ void AudioOutput::close() noexcept {}
 bool AudioOutput::is_open() const noexcept { return false; }
 bool AudioOutput::has_device() const noexcept { return false; }
 void AudioOutput::reconnect() noexcept {}
+void AudioOutput::set_post_mix_callback(PostMixFn fn, void* user) noexcept {
+    post_mix_ = fn;
+    post_mix_user_ = user;
+}
 
 #endif
 

@@ -2,6 +2,28 @@
 
 All notable changes to **GameEngineForAI** are documented in this file.
 
+## [4.0.0] - 2026-12-26
+
+### Added — 100-Task Production Engine Milestone
+- **Transactional Hot-Reload & True Parallel Batch Execution (`module_host.hpp`, `module_host.cpp`)**:
+  - Atomic `persistent_state` backup/rollback around `on_hot_reload()`, transactional schedule validation in `check_and_reload_all()`, clean `init_all()` rollback on failure.
+  - Multi-threaded `tick_all_parallel(ctx, jobs)` executing disjoint DAG batches via `geai::jobs::JobSystem` with deterministic event merging (bit-exact parity with `tick_all()`).
+  - Real POSIX `<dlfcn.h>` (`dlopen`/`dlsym`/`dlclose`) dynamic module loading for Linux/macOS parity.
+  - Per-system microsecond profiler (`SystemTiming`) + Chrome Trace / Perfetto JSON export (`export_chrome_trace_json()` + `geai_agent module-run --trace <file.json>`).
+- **Persistent JSON-RPC Daemon Mode (`engine/src/agent/cmd_daemon.cpp`)**: `geai_agent daemon` serves newline-delimited JSON-RPC (`ping`, `capabilities`, `exec`, `quit`) over stdin/stdout with zero cold-start overhead.
+- **Vectorized Batch RL C ABI (`engine_api.h`, `c_api.cpp`, `c_api_game.cpp`)**: `geai_api_version()`, `geai_world_step_batch()`, and `geai_game_step_batch()` stepping `N` worlds/games in parallel across `JobSystem` worker threads in one native call.
+- **Live WASAPI `.wav` Post-Mix Callback (`audio_output.hpp`, `audio_output.cpp`, `cmd_runtime.cpp`)**: Zero-allocation real-time post-mix hook mixing loaded `.wav` clips directly into live `--window` WASAPI audio output.
+- **3 New Production C++20 Subsystems**:
+  - `geai/resource_cache.hpp` — Ref-counted, generational `ResourceCache<T>` with LRU byte/entry eviction, in-place hot-reload, and JSON telemetry.
+  - `geai/prefab.hpp` — Declarative JSON `PrefabRegistry` with multi-level `"base"` inheritance, cycle detection, deep component override merging, and deterministic instantiation.
+  - `geai/audio_3d.hpp` — Full 3D Spatial Audio solver (`Listener3D`, `Emitter3D`, Inverse/Linear/Exponential rolloff, constant-power azimuth panning, Doppler pitch shift, occlusion LPF).
+- **Polyglot SDK v4.0 Parity**:
+  - `examples/typescript/geai.ts`: Full 24-command `GeaiClient` + persistent `GeaiDaemonClient`.
+  - `examples/csharp/GeaiNative.cs`: `GeaiWorldHandle`, overflow-safe `RenderRgb24`, full `HotReload` JSON diagnostics, `Save`/`Restore`/`Playtest`/`PixelToWorld`, and Batch RL P/Invokes.
+  - `examples/python/geai.py`: `api_version()`, `step_world_batch()`, `step_game_batch()`.
+- **Platform & Studio Robustness**: RAII clipboard guard in `window.cpp`, `conflict_checker.cpp` dual-field OR-merge, `level_editor.cpp` level-0 F7 guard, `commands.cpp` help cleanup.
+- **Clean Table-Only PDF Report**: `docs/Virtual_Engine_v4_Status_and_100_Tasks.pdf`.
+
 ## [3.1.0] - 2026-12-26
 
 ### Changed — Single-Responsibility Principle (SRP) Modular Architecture

@@ -4,11 +4,13 @@
 #include "geai/blueprint.hpp"
 #include "geai/game.hpp"
 #include "geai/game_view.hpp"
+#include "geai/jobs.hpp"
 #include "geai/json.hpp"
 #include "geai/observer.hpp"
 #include "geai/playtest.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <cmath>
 #include <cstring>
@@ -120,6 +122,40 @@ GeaiResult fail_invalid_blueprint(const game::Diagnostics& diagnostics) {
         detail = first->path.empty() ? first->message : first->path + ": " + first->message;
     }
     return fail(GEAI_ERR_INVALID_BLUEPRINT, "the blueprint has errors", detail);
+}
+
+jobs::JobSystem& game_batch_job_system() {
+    static jobs::JobSystem sys;
+    static const bool initialized = sys.init(0u);
+    (void)initialized;
+    return sys;
+}
+
+struct GameBatchContext {
+    GeaiGame* const* games = nullptr;
+    const uint32_t* buttons_per_game = nullptr;
+    uint32_t ticks = 0u;
+    std::atomic<bool> any_exception{false};
+};
+
+void game_batch_job(void* user_data, u32 start_index, u32 end_index) noexcept {
+    auto* ctx = static_cast<GameBatchContext*>(user_data);
+    for (u32 i = start_index; i < end_index; ++i) {
+        try {
+            GeaiGame* game = ctx->games[i];
+            const uint32_t buttons = (ctx->buttons_per_game != nullptr) ? ctx->buttons_per_game[i] : 0u;
+            game::InputFrame input{};
+            input.buttons = static_cast<u16>(buttons & kAllButtons);
+            input.buttons2 = static_cast<u16>(buttons >> 16u);
+            input.mouse = {0.0f, 0.0f};
+            for (uint32_t t = 0u; t < ctx->ticks && game->runtime.status() == game::Status::Playing; ++t) {
+                (void)game->runtime.tick(input);
+                enqueue_audio_effects(*game);
+            }
+        } catch (...) {
+            ctx->any_exception.store(true, std::memory_order_relaxed);
+        }
+    }
 }
 
 void fill_info(const game::GameRuntime& game, GeaiGameInfo& out) noexcept {
@@ -578,6 +614,58 @@ GeaiResult geai_game_step(GeaiGame* game,
         }
         if (out_info != nullptr) {
             fill_info(game->runtime, *out_info);
+        }
+        return GEAI_OK;
+    });
+}
+
+GeaiResult geai_game_step_batch(GeaiGame* const* games,
+                                const uint32_t* buttons_per_game,
+                                uint32_t count,
+                                uint32_t ticks) {
+    if (count == 0u) {
+        return GEAI_OK;
+    }
+    if (games == nullptr) {
+        return invalid_arg("games is NULL");
+    }
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (games[i] == nullptr) {
+            return invalid_arg("games contains a NULL element");
+        }
+        if (buttons_per_game != nullptr &&
+            (buttons_per_game[i] & ~(kAllButtons | GEAI_SECOND_PLAYER(kAllButtons))) != 0u) {
+            return invalid_arg("buttons has bits that are not a GeaiButton");
+        }
+    }
+    if (ticks == 0u) {
+        return GEAI_OK;
+    }
+
+    return guarded([&]() -> GeaiResult {
+        GameBatchContext ctx{};
+        ctx.games = games;
+        ctx.buttons_per_game = buttons_per_game;
+        ctx.ticks = ticks;
+
+        if (count >= 4u) {
+            jobs::JobSystem& js = game_batch_job_system();
+            if (js.is_initialized()) {
+                jobs::JobCounter counter{};
+                if (js.parallel_for(count, 1u, &game_batch_job, &ctx, &counter)) {
+                    js.wait(counter);
+                } else {
+                    game_batch_job(&ctx, 0u, count);
+                }
+            } else {
+                game_batch_job(&ctx, 0u, count);
+            }
+        } else {
+            game_batch_job(&ctx, 0u, count);
+        }
+
+        if (ctx.any_exception.load(std::memory_order_relaxed)) {
+            return fail(GEAI_ERR_OUT_OF_MEMORY, "batch step failed with exception", {});
         }
         return GEAI_OK;
     });

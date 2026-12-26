@@ -105,5 +105,6 @@ int cmd_inspect_dll(int argc, char** argv);
 int cmd_benchmark(int argc, char** argv);
 int cmd_scaffold(int argc, char** argv);
 int cmd_context_dump(int argc, char** argv);
+int cmd_daemon(int argc, char** argv);
 
 }  // namespace geai::agent

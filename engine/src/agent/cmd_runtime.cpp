@@ -420,6 +420,7 @@ int cmd_module_run(int argc, char** argv) {
     std::string record_inputs_path;
     std::string replay_inputs_path;
     std::string export_wav_path;
+    std::string trace_path;
 
     for (int i = 2; i < argc; ++i) {
         const std::string_view arg = argv[i];
@@ -469,6 +470,8 @@ int cmd_module_run(int argc, char** argv) {
             replay_inputs_path = argv[++i];
         } else if (arg == "--export-wav" && i + 1 < argc) {
             export_wav_path = argv[++i];
+        } else if (arg == "--trace" && i + 1 < argc) {
+            trace_path = argv[++i];
         } else if (arg == "--debug") {
             debug = true;
         } else if (arg == "--window") {
@@ -673,6 +676,14 @@ int cmd_module_run(int argc, char** argv) {
         bool audio_muted = false;
         mixer.set_volume(master_volume);
         geai::platform::AudioOutput audio_out;
+        audio_out.set_post_mix_callback(
+            [](void* user, i16* stereo_pcm, usize sample_count) noexcept {
+                if (user && stereo_pcm && sample_count > 0u) {
+                    mix_wav_clips_into_pcm(*static_cast<FrameCaptureBuffer*>(user),
+                                           std::span<i16>(stereo_pcm, sample_count));
+                }
+            },
+            &capture);
         const bool audio_opened = audio_out.open(mixer);
         if (audio_opened) {
             capture.mixer = &mixer;
@@ -1046,6 +1057,7 @@ int cmd_module_run(int argc, char** argv) {
 
         capture.mixer = nullptr;
         if (audio_opened) {
+            audio_out.set_post_mix_callback(nullptr, nullptr);
             audio_out.close();
         }
         renderer.shutdown();
@@ -1303,6 +1315,17 @@ int cmd_module_run(int argc, char** argv) {
             print_json_error(rec_err);
             return 1;
         }
+    }
+
+    if (!trace_path.empty()) {
+        std::ofstream tf(trace_path, std::ios::binary | std::ios::trunc);
+        if (!tf) {
+            renderer.shutdown();
+            orchestrator.unload_all(&ctx);
+            print_json_error("Failed to write Chrome trace JSON to: " + trace_path);
+            return 1;
+        }
+        tf << orchestrator.export_chrome_trace_json();
     }
 
     const bool used_warp = renderer.stats().used_warp;

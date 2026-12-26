@@ -649,7 +649,13 @@ void LevelEditor::handle(const platform::WindowEvent& event) {
                 case Key::RightClick:
                 case Key::Delete: remove(); return;
                 case Key::F9: undo(); return;
-                case Key::F7: show_level(level_ - 1u); return;  // Before the first: a very large number
+                case Key::F7:
+                    if (level_ == 0u) {
+                        say("Already at level 1");
+                        return;
+                    }
+                    show_level(level_ - 1u);
+                    return;
                 case Key::F8: show_level(level_ + 1u); return;
                 default: return;
             }
