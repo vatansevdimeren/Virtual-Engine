@@ -26,11 +26,13 @@ int dispatch_daemon_subcommand(int argc, char** argv) {
     if (sub == "scene-patch") return cmd_scene_patch(argc, argv);
     if (sub == "asset-verify") return cmd_asset_verify(argc, argv);
     if (sub == "asset-cook") return cmd_asset_cook(argc, argv);
+    if (sub == "asset-cook-3d") return cmd_asset_cook_3d(argc, argv);
     if (sub == "qa-gate") return cmd_qa_gate(argc, argv);
     if (sub == "package") return cmd_package(argc, argv);
     if (sub == "input-validate") return cmd_input_validate(argc, argv);
     if (sub == "level-validate") return cmd_level_validate(argc, argv);
     if (sub == "test-scenario") return cmd_test_scenario(argc, argv);
+    if (sub == "playtest-bot") return cmd_playtest_bot(argc, argv);
     if (sub == "verify-conflicts") return cmd_verify_conflicts(argc, argv);
     if (sub == "module-run") return cmd_module_run(argc, argv);
     if (sub == "render-3d-demo") return cmd_render_3d_demo(argc, argv);

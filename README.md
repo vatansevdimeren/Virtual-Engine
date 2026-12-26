@@ -1,4 +1,4 @@
-# Virtual Engine (`GameEngineForAI` v5.0.0 — AAA Architecture)
+# Virtual Engine (`GameEngineForAI` v6.0.0 — Full AAA Engine)
 
 [![CI](https://github.com/vatansevdimeren/Virtual-Engine/actions/workflows/ci.yml/badge.svg)](https://github.com/vatansevdimeren/Virtual-Engine/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)

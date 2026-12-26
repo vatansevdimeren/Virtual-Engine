@@ -1074,6 +1074,32 @@ void test_3d_v3_shadows_skybox_pbr_instancing_billboards() {
     CHECK(renderer.readback_rgb24(rgb_skin));
     CHECK(renderer.stats().triangles_3d == cube_i.size() / 3u);
 
+    // Phase B AAA: 3D Decals + Animated Gerstner Water + 32 Dynamic 3D Point Lights
+    geai::gpu::PointLight3D many_lights[32]{};
+    for (geai::u32 li = 0u; li < 32u; ++li) {
+        many_lights[li].pos = {-8.0f + static_cast<geai::f32>(li) * 0.5f, 2.0f, 0.0f};
+        many_lights[li].radius = 6.0f;
+        many_lights[li].r = 0.2f; many_lights[li].g = 0.7f; many_lights[li].b = 1.0f;
+        many_lights[li].intensity = 0.5f;
+    }
+    geai::gpu::Decal3D decal{};
+    decal.pos = {0.0f, 0.0f, 0.0f};
+    decal.width = 3.0f; decal.depth = 3.0f;
+    geai::gpu::WaterPlane3D water{};
+    water.center = {0.0f, -0.5f, 0.0f};
+    water.width = 30.0f; water.depth = 30.0f;
+    water.time_sec = 1.25f;
+
+    renderer.begin_frame(0.01f, 0.02f, 0.04f);
+    renderer.draw_3d_mesh_pbr(cam, plane_v.data(), static_cast<geai::u32>(plane_v.size()),
+                              plane_i.data(), static_cast<geai::u32>(plane_i.size()),
+                              mat, sky.sun_dir, many_lights, 32u);
+    renderer.draw_3d_decals(cam, &decal, 1u);
+    renderer.draw_3d_water(cam, water, sky.sun_dir);
+    std::vector<geai::u8> rgb_water;
+    CHECK(renderer.readback_rgb24(rgb_water));
+    CHECK(renderer.stats().triangles_3d > 1000u);
+
     renderer.shutdown();
 }
 

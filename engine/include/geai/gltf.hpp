@@ -329,25 +329,77 @@ inline void compute_normals(std::vector<gpu::MeshVertex3D>& vertices,
 }  // namespace detail
 
 // ============================================================================
-// glTF 2.0 Binary (.glb) Loader
+// glTF 2.0 Scene Data Structures (PBR + Embedded Images + Skins + Animations)
 // ============================================================================
 
-inline bool load_glb_memory(std::span<const u8> data,
-                            std::vector<gpu::MeshVertex3D>& out_v,
-                            std::vector<u32>& out_i,
-                            std::string& out_error) {
-    out_v.clear();
-    out_i.clear();
-    out_error.clear();
+struct GltfMaterial {
+    std::string name;
+    f32 base_color[4]{1.0f, 1.0f, 1.0f, 1.0f};
+    f32 metallic = 0.0f;
+    f32 roughness = 1.0f;
+    f32 emissive[3]{0.0f, 0.0f, 0.0f};
+    i32 albedo_image_idx = -1;
+    i32 normal_image_idx = -1;
+    i32 orm_image_idx = -1;
+};
 
+struct GltfEmbeddedImage {
+    std::string name;
+    std::string mime_type;
+    std::vector<u8> bytes;
+};
+
+struct GltfSkinVertexWeight {
+    u32 joints[4]{0u, 0u, 0u, 0u};
+    f32 weights[4]{1.0f, 0.0f, 0.0f, 0.0f};
+};
+
+struct GltfSkin {
+    std::string name;
+    std::vector<u32> joint_nodes;
+    std::vector<gpu::Mat4> inverse_bind_matrices;
+};
+
+struct GltfAnimChannel {
+    u32 target_node = 0u;
+    std::string path;  // "translation", "rotation", "scale"
+    std::vector<f32> times;
+    std::vector<f32> values;
+};
+
+struct GltfAnimClip {
+    std::string name;
+    f32 duration = 0.0f;
+    std::vector<GltfAnimChannel> channels;
+};
+
+struct GltfScene {
+    std::vector<gpu::MeshVertex3D> verts;
+    std::vector<GltfSkinVertexWeight> skin_weights;
+    std::vector<u32> indices;
+    std::vector<GltfMaterial> materials;
+    std::vector<GltfEmbeddedImage> images;
+    std::vector<GltfSkin> skins;
+    std::vector<GltfAnimClip> animations;
+    gpu::Vec3 bounds_min{};
+    gpu::Vec3 bounds_max{};
+};
+
+namespace detail {
+
+inline bool parse_glb_chunks(std::span<const u8> data,
+                             json::Value& out_root,
+                             std::span<const u8>& out_bin,
+                             std::string& out_error) {
+    out_bin = {};
     if (data.size() < 12u) {
         out_error = "GLB buffer too small for 12-byte header";
         return false;
     }
 
-    const u32 magic = detail::read_u32_le(data.data() + 0u);
-    const u32 version = detail::read_u32_le(data.data() + 4u);
-    const u32 total_length = detail::read_u32_le(data.data() + 8u);
+    const u32 magic = read_u32_le(data.data() + 0u);
+    const u32 version = read_u32_le(data.data() + 4u);
+    const u32 total_length = read_u32_le(data.data() + 8u);
 
     if (magic != kGlbMagic) {
         out_error = "invalid GLB magic";
@@ -362,7 +414,6 @@ inline bool load_glb_memory(std::span<const u8> data,
         return false;
     }
 
-    // Parse GLB chunks.
     bool has_json = false;
     bool has_bin = false;
     std::string_view json_slice;
@@ -375,8 +426,8 @@ inline bool load_glb_memory(std::span<const u8> data,
             out_error = "truncated GLB chunk header";
             return false;
         }
-        const u32 chunk_length = detail::read_u32_le(data.data() + offset);
-        const u32 chunk_type = detail::read_u32_le(data.data() + offset + 4u);
+        const u32 chunk_length = read_u32_le(data.data() + offset);
+        const u32 chunk_type = read_u32_le(data.data() + offset + 4u);
         offset += 8u;
 
         if (static_cast<usize>(chunk_length) > limit - offset) {
@@ -408,19 +459,434 @@ inline bool load_glb_memory(std::span<const u8> data,
         return false;
     }
 
-    // Trim GLB trailing 0x20 space padding (and tolerate trailing NUL padding).
     while (!json_slice.empty() && (json_slice.back() == ' ' || json_slice.back() == '\0')) {
         json_slice.remove_suffix(1u);
     }
 
-    json::Value root;
     json::ParseError parse_err;
-    if (!json::parse(json_slice, root, parse_err)) {
+    if (!json::parse(json_slice, out_root, parse_err)) {
         out_error = "failed to parse GLB JSON chunk: " + parse_err.message;
         return false;
     }
-    if (!root.is_object()) {
+    if (!out_root.is_object()) {
         out_error = "GLB JSON root must be an object";
+        return false;
+    }
+
+    out_bin = bin_slice;
+    return true;
+}
+
+inline i32 resolve_texture_image_index(const json::Value& root, const json::Value* tex_info) noexcept {
+    if (tex_info == nullptr || !tex_info->is_object()) {
+        return -1;
+    }
+    u64 tex_idx = 0;
+    if (!parse_nonneg_u64(tex_info->find("index"), tex_idx)) {
+        return -1;
+    }
+    const json::Value* textures = root.find("textures");
+    if (textures == nullptr || !textures->is_array() || tex_idx >= static_cast<u64>(textures->size())) {
+        return -1;
+    }
+    const json::Value& tex = (*textures)[static_cast<usize>(tex_idx)];
+    if (!tex.is_object()) {
+        return -1;
+    }
+    u64 img_idx = 0;
+    if (!parse_nonneg_u64(tex.find("source"), img_idx)) {
+        return -1;
+    }
+    const json::Value* images = root.find("images");
+    if (images == nullptr || !images->is_array() || img_idx >= static_cast<u64>(images->size())) {
+        return -1;
+    }
+    if (img_idx > static_cast<u64>(std::numeric_limits<i32>::max())) {
+        return -1;
+    }
+    return static_cast<i32>(img_idx);
+}
+
+inline bool read_f32_tuple(const json::Value* arr, f32* out, usize count) noexcept {
+    if (arr == nullptr || !arr->is_array() || arr->size() < count) {
+        return false;
+    }
+    for (usize i = 0; i < count; ++i) {
+        const json::Value& elem = (*arr)[i];
+        if (!elem.is_number()) {
+            return false;
+        }
+        const f32 v = static_cast<f32>(elem.as_number());
+        if (!std::isfinite(v)) {
+            return false;
+        }
+        out[i] = v;
+    }
+    return true;
+}
+
+inline bool load_mesh_prim_attributes(const json::Value& root,
+                                      const json::Value& prim0,
+                                      std::span<const u8> bin_slice,
+                                      std::vector<gpu::MeshVertex3D>& out_vertices,
+                                      std::vector<u32>& out_indices,
+                                      std::vector<GltfSkinVertexWeight>* out_skin_weights,
+                                      std::string& out_error) {
+    u64 mode = kModeTriangles;
+    if (!parse_optional_nonneg_u64(prim0, "mode", kModeTriangles, mode) ||
+        mode != kModeTriangles) {
+        out_error = "unsupported primitive mode (only TRIANGLES = 4 is supported)";
+        return false;
+    }
+
+    const json::Value* attributes = prim0.find("attributes");
+    if (attributes == nullptr || !attributes->is_object()) {
+        out_error = "primitive missing 'attributes' object";
+        return false;
+    }
+
+    // Required: POSITION (VEC3 FLOAT).
+    u64 pos_acc_idx = 0;
+    if (!parse_nonneg_u64(attributes->find("POSITION"), pos_acc_idx)) {
+        out_error = "primitive missing valid 'POSITION' attribute";
+        return false;
+    }
+
+    AccessorView pos_view;
+    if (!resolve_accessor(root, static_cast<usize>(pos_acc_idx), bin_slice, pos_view, out_error)) {
+        return false;
+    }
+    if (pos_view.component_type != kComponentFloat || pos_view.num_components != 3u) {
+        out_error = "POSITION accessor must be VEC3 FLOAT";
+        return false;
+    }
+
+    const usize vertex_count = pos_view.count;
+    if (vertex_count == 0u) {
+        out_error = "POSITION accessor has zero vertices";
+        return false;
+    }
+
+    std::vector<gpu::MeshVertex3D> vertices(vertex_count);
+    for (usize i = 0; i < vertex_count; ++i) {
+        const u8* p = pos_view.data + i * pos_view.stride;
+        const f32 px = read_f32_le(p + 0u);
+        const f32 py = read_f32_le(p + 4u);
+        const f32 pz = read_f32_le(p + 8u);
+        if (!std::isfinite(px) || !std::isfinite(py) || !std::isfinite(pz)) {
+            out_error = "POSITION contains non-finite coordinate";
+            return false;
+        }
+        vertices[i].px = px;
+        vertices[i].py = py;
+        vertices[i].pz = pz;
+    }
+
+    // Optional: NORMAL (VEC3 FLOAT).
+    bool has_normals = false;
+    if (const json::Value* norm_val = attributes->find("NORMAL"); norm_val != nullptr) {
+        u64 norm_acc_idx = 0;
+        if (!parse_nonneg_u64(norm_val, norm_acc_idx)) {
+            out_error = "invalid 'NORMAL' accessor index";
+            return false;
+        }
+        AccessorView norm_view;
+        if (!resolve_accessor(root, static_cast<usize>(norm_acc_idx), bin_slice, norm_view, out_error)) {
+            return false;
+        }
+        if (norm_view.component_type != kComponentFloat || norm_view.num_components != 3u) {
+            out_error = "NORMAL accessor must be VEC3 FLOAT";
+            return false;
+        }
+        if (norm_view.count != vertex_count) {
+            out_error = "NORMAL count does not match POSITION count";
+            return false;
+        }
+        for (usize i = 0; i < vertex_count; ++i) {
+            const u8* p = norm_view.data + i * norm_view.stride;
+            const f32 nx = read_f32_le(p + 0u);
+            const f32 ny = read_f32_le(p + 4u);
+            const f32 nz = read_f32_le(p + 8u);
+            if (!std::isfinite(nx) || !std::isfinite(ny) || !std::isfinite(nz)) {
+                out_error = "NORMAL contains non-finite component";
+                return false;
+            }
+            vertices[i].nx = nx;
+            vertices[i].ny = ny;
+            vertices[i].nz = nz;
+        }
+        has_normals = true;
+    }
+
+    // Optional: TEXCOORD_0 (VEC2 FLOAT).
+    if (const json::Value* uv_val = attributes->find("TEXCOORD_0"); uv_val != nullptr) {
+        u64 uv_acc_idx = 0;
+        if (!parse_nonneg_u64(uv_val, uv_acc_idx)) {
+            out_error = "invalid 'TEXCOORD_0' accessor index";
+            return false;
+        }
+        AccessorView uv_view;
+        if (!resolve_accessor(root, static_cast<usize>(uv_acc_idx), bin_slice, uv_view, out_error)) {
+            return false;
+        }
+        if (uv_view.component_type != kComponentFloat || uv_view.num_components != 2u) {
+            out_error = "TEXCOORD_0 accessor must be VEC2 FLOAT";
+            return false;
+        }
+        if (uv_view.count != vertex_count) {
+            out_error = "TEXCOORD_0 count does not match POSITION count";
+            return false;
+        }
+        for (usize i = 0; i < vertex_count; ++i) {
+            const u8* p = uv_view.data + i * uv_view.stride;
+            const f32 u = read_f32_le(p + 0u);
+            const f32 v = read_f32_le(p + 4u);
+            if (!std::isfinite(u) || !std::isfinite(v)) {
+                out_error = "TEXCOORD_0 contains non-finite coordinate";
+                return false;
+            }
+            vertices[i].u = u;
+            vertices[i].v = v;
+        }
+    }
+
+    // Optional: COLOR_0 (VEC3 or VEC4; FLOAT, UNSIGNED_BYTE normalized, or UNSIGNED_SHORT normalized).
+    if (const json::Value* col_val = attributes->find("COLOR_0"); col_val != nullptr) {
+        u64 col_acc_idx = 0;
+        if (!parse_nonneg_u64(col_val, col_acc_idx)) {
+            out_error = "invalid 'COLOR_0' accessor index";
+            return false;
+        }
+        AccessorView col_view;
+        if (!resolve_accessor(root, static_cast<usize>(col_acc_idx), bin_slice, col_view, out_error)) {
+            return false;
+        }
+        if (col_view.num_components != 3u && col_view.num_components != 4u) {
+            out_error = "COLOR_0 accessor must be VEC3 or VEC4";
+            return false;
+        }
+        if (col_view.component_type != kComponentFloat &&
+            col_view.component_type != kComponentUnsignedByte &&
+            col_view.component_type != kComponentUnsignedShort) {
+            out_error = "COLOR_0 accessor must be FLOAT, UNSIGNED_BYTE, or UNSIGNED_SHORT";
+            return false;
+        }
+        if (col_view.count != vertex_count) {
+            out_error = "COLOR_0 count does not match POSITION count";
+            return false;
+        }
+        for (usize i = 0; i < vertex_count; ++i) {
+            const u8* p = col_view.data + i * col_view.stride;
+            f32 r = 1.0f;
+            f32 g = 1.0f;
+            f32 b = 1.0f;
+            f32 a = 1.0f;
+            if (col_view.component_type == kComponentFloat) {
+                r = read_f32_le(p + 0u);
+                g = read_f32_le(p + 4u);
+                b = read_f32_le(p + 8u);
+                if (col_view.num_components == 4u) {
+                    a = read_f32_le(p + 12u);
+                }
+            } else if (col_view.component_type == kComponentUnsignedByte) {
+                constexpr f32 kInv255 = 1.0f / 255.0f;
+                r = static_cast<f32>(p[0u]) * kInv255;
+                g = static_cast<f32>(p[1u]) * kInv255;
+                b = static_cast<f32>(p[2u]) * kInv255;
+                if (col_view.num_components == 4u) {
+                    a = static_cast<f32>(p[3u]) * kInv255;
+                }
+            } else {
+                constexpr f32 kInv65535 = 1.0f / 65535.0f;
+                r = static_cast<f32>(read_u16_le(p + 0u)) * kInv65535;
+                g = static_cast<f32>(read_u16_le(p + 2u)) * kInv65535;
+                b = static_cast<f32>(read_u16_le(p + 4u)) * kInv65535;
+                if (col_view.num_components == 4u) {
+                    a = static_cast<f32>(read_u16_le(p + 6u)) * kInv65535;
+                }
+            }
+            if (!std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b) || !std::isfinite(a)) {
+                out_error = "COLOR_0 contains non-finite component";
+                return false;
+            }
+            vertices[i].r = r;
+            vertices[i].g = g;
+            vertices[i].b = b;
+            vertices[i].a = a;
+        }
+    }
+
+    // Optional: JOINTS_0 and WEIGHTS_0 (only parsed when caller requests skin weights).
+    if (out_skin_weights != nullptr) {
+        out_skin_weights->clear();
+        const json::Value* joints_val = attributes->find("JOINTS_0");
+        const json::Value* weights_val = attributes->find("WEIGHTS_0");
+        if (joints_val != nullptr || weights_val != nullptr) {
+            out_skin_weights->resize(vertex_count);
+            if (joints_val != nullptr) {
+                u64 j_acc_idx = 0;
+                if (!parse_nonneg_u64(joints_val, j_acc_idx)) {
+                    out_error = "invalid 'JOINTS_0' accessor index";
+                    return false;
+                }
+                AccessorView j_view;
+                if (!resolve_accessor(root, static_cast<usize>(j_acc_idx), bin_slice, j_view, out_error)) {
+                    return false;
+                }
+                if (j_view.num_components != 4u ||
+                    (j_view.component_type != kComponentUnsignedByte &&
+                     j_view.component_type != kComponentUnsignedShort)) {
+                    out_error = "JOINTS_0 accessor must be VEC4 UNSIGNED_BYTE or UNSIGNED_SHORT";
+                    return false;
+                }
+                if (j_view.count != vertex_count) {
+                    out_error = "JOINTS_0 count does not match POSITION count";
+                    return false;
+                }
+                for (usize i = 0; i < vertex_count; ++i) {
+                    const u8* p = j_view.data + i * j_view.stride;
+                    if (j_view.component_type == kComponentUnsignedByte) {
+                        for (usize k = 0; k < 4u; ++k) {
+                            (*out_skin_weights)[i].joints[k] = static_cast<u32>(p[k]);
+                        }
+                    } else {
+                        for (usize k = 0; k < 4u; ++k) {
+                            (*out_skin_weights)[i].joints[k] = static_cast<u32>(read_u16_le(p + k * 2u));
+                        }
+                    }
+                }
+            }
+            if (weights_val != nullptr) {
+                u64 w_acc_idx = 0;
+                if (!parse_nonneg_u64(weights_val, w_acc_idx)) {
+                    out_error = "invalid 'WEIGHTS_0' accessor index";
+                    return false;
+                }
+                AccessorView w_view;
+                if (!resolve_accessor(root, static_cast<usize>(w_acc_idx), bin_slice, w_view, out_error)) {
+                    return false;
+                }
+                if (w_view.num_components != 4u ||
+                    (w_view.component_type != kComponentFloat &&
+                     w_view.component_type != kComponentUnsignedByte &&
+                     w_view.component_type != kComponentUnsignedShort)) {
+                    out_error = "WEIGHTS_0 accessor must be VEC4 FLOAT, UNSIGNED_BYTE, or UNSIGNED_SHORT";
+                    return false;
+                }
+                if (w_view.count != vertex_count) {
+                    out_error = "WEIGHTS_0 count does not match POSITION count";
+                    return false;
+                }
+                for (usize i = 0; i < vertex_count; ++i) {
+                    const u8* p = w_view.data + i * w_view.stride;
+                    f32 w[4]{0.0f, 0.0f, 0.0f, 0.0f};
+                    if (w_view.component_type == kComponentFloat) {
+                        for (usize k = 0; k < 4u; ++k) {
+                            w[k] = read_f32_le(p + k * 4u);
+                        }
+                    } else if (w_view.component_type == kComponentUnsignedByte) {
+                        constexpr f32 kInv255 = 1.0f / 255.0f;
+                        for (usize k = 0; k < 4u; ++k) {
+                            w[k] = static_cast<f32>(p[k]) * kInv255;
+                        }
+                    } else {
+                        constexpr f32 kInv65535 = 1.0f / 65535.0f;
+                        for (usize k = 0; k < 4u; ++k) {
+                            w[k] = static_cast<f32>(read_u16_le(p + k * 2u)) * kInv65535;
+                        }
+                    }
+                    f32 sum = 0.0f;
+                    for (usize k = 0; k < 4u; ++k) {
+                        if (!std::isfinite(w[k])) {
+                            out_error = "WEIGHTS_0 contains non-finite component";
+                            return false;
+                        }
+                        sum += w[k];
+                    }
+                    if (sum > 1e-6f && std::fabs(sum - 1.0f) > 1e-4f) {
+                        const f32 inv_sum = 1.0f / sum;
+                        for (usize k = 0; k < 4u; ++k) {
+                            w[k] *= inv_sum;
+                        }
+                    }
+                    for (usize k = 0; k < 4u; ++k) {
+                        (*out_skin_weights)[i].weights[k] = w[k];
+                    }
+                }
+            }
+        }
+    }
+
+    // Optional: indices (SCALAR UNSIGNED_BYTE, UNSIGNED_SHORT, or UNSIGNED_INT).
+    std::vector<u32> indices;
+    if (const json::Value* idx_val = prim0.find("indices"); idx_val != nullptr) {
+        u64 idx_acc_idx = 0;
+        if (!parse_nonneg_u64(idx_val, idx_acc_idx)) {
+            out_error = "invalid 'indices' accessor index";
+            return false;
+        }
+        AccessorView idx_view;
+        if (!resolve_accessor(root, static_cast<usize>(idx_acc_idx), bin_slice, idx_view, out_error)) {
+            return false;
+        }
+        if (idx_view.num_components != 1u ||
+            (idx_view.component_type != kComponentUnsignedByte &&
+             idx_view.component_type != kComponentUnsignedShort &&
+             idx_view.component_type != kComponentUnsignedInt)) {
+            out_error = "indices accessor must be SCALAR UNSIGNED_BYTE, UNSIGNED_SHORT, or UNSIGNED_INT";
+            return false;
+        }
+
+        indices.resize(idx_view.count);
+        for (usize i = 0; i < idx_view.count; ++i) {
+            const u8* p = idx_view.data + i * idx_view.stride;
+            u32 idx = 0;
+            if (idx_view.component_type == kComponentUnsignedByte) {
+                idx = static_cast<u32>(p[0u]);
+            } else if (idx_view.component_type == kComponentUnsignedShort) {
+                idx = static_cast<u32>(read_u16_le(p));
+            } else {
+                idx = read_u32_le(p);
+            }
+            if (static_cast<usize>(idx) >= vertex_count) {
+                out_error = "mesh index out of vertex range";
+                return false;
+            }
+            indices[i] = idx;
+        }
+    } else {
+        indices.resize(vertex_count);
+        for (usize i = 0; i < vertex_count; ++i) {
+            indices[i] = static_cast<u32>(i);
+        }
+    }
+
+    if (!has_normals) {
+        compute_normals(vertices, indices);
+    }
+
+    out_vertices = std::move(vertices);
+    out_indices = std::move(indices);
+    return true;
+}
+
+}  // namespace detail
+
+// ============================================================================
+// glTF 2.0 Binary (.glb) Loader
+// ============================================================================
+
+inline bool load_glb_memory(std::span<const u8> data,
+                            std::vector<gpu::MeshVertex3D>& out_v,
+                            std::vector<u32>& out_i,
+                            std::string& out_error) {
+    out_v.clear();
+    out_i.clear();
+    out_error.clear();
+
+    json::Value root;
+    std::span<const u8> bin_slice;
+    if (!detail::parse_glb_chunks(data, root, bin_slice, out_error)) {
         return false;
     }
 
@@ -446,241 +912,373 @@ inline bool load_glb_memory(std::span<const u8> data,
         return false;
     }
 
-    u64 mode = kModeTriangles;
-    if (!detail::parse_optional_nonneg_u64(prim0, "mode", kModeTriangles, mode) ||
-        mode != kModeTriangles) {
-        out_error = "unsupported primitive mode (only TRIANGLES = 4 is supported)";
+    return detail::load_mesh_prim_attributes(root, prim0, bin_slice, out_v, out_i, nullptr, out_error);
+}
+
+inline bool load_glb_scene_memory(const u8* data,
+                                  usize size,
+                                  GltfScene& out_scene,
+                                  std::string& out_error) {
+    out_scene = GltfScene{};
+    out_error.clear();
+
+    if (data == nullptr || size < 12u) {
+        out_error = "GLB buffer is null or too small for 12-byte header";
         return false;
     }
 
-    const json::Value* attributes = prim0.find("attributes");
-    if (attributes == nullptr || !attributes->is_object()) {
-        out_error = "primitive missing 'attributes' object";
+    json::Value root;
+    std::span<const u8> bin_slice;
+    if (!detail::parse_glb_chunks(std::span<const u8>(data, size), root, bin_slice, out_error)) {
         return false;
     }
 
-    // Required: POSITION (VEC3 FLOAT).
-    u64 pos_acc_idx = 0;
-    if (!detail::parse_nonneg_u64(attributes->find("POSITION"), pos_acc_idx)) {
-        out_error = "primitive missing valid 'POSITION' attribute";
+    GltfScene scene;
+
+    // 1. Primary mesh primitive (with optional JOINTS_0 / WEIGHTS_0).
+    const json::Value* meshes = root.find("meshes");
+    if (meshes == nullptr || !meshes->is_array() || meshes->size() == 0u) {
+        out_error = "glTF JSON missing non-empty 'meshes' array";
+        return false;
+    }
+    const json::Value& mesh0 = (*meshes)[0u];
+    if (!mesh0.is_object()) {
+        out_error = "meshes[0] is not an object";
+        return false;
+    }
+    const json::Value* primitives = mesh0.find("primitives");
+    if (primitives == nullptr || !primitives->is_array() || primitives->size() == 0u) {
+        out_error = "meshes[0] missing non-empty 'primitives' array";
+        return false;
+    }
+    const json::Value& prim0 = (*primitives)[0u];
+    if (!prim0.is_object()) {
+        out_error = "meshes[0].primitives[0] is not an object";
         return false;
     }
 
-    detail::AccessorView pos_view;
-    if (!detail::resolve_accessor(root, static_cast<usize>(pos_acc_idx), bin_slice, pos_view, out_error)) {
-        return false;
-    }
-    if (pos_view.component_type != kComponentFloat || pos_view.num_components != 3u) {
-        out_error = "POSITION accessor must be VEC3 FLOAT";
+    if (!detail::load_mesh_prim_attributes(
+            root, prim0, bin_slice, scene.verts, scene.indices, &scene.skin_weights, out_error)) {
         return false;
     }
 
-    const usize vertex_count = pos_view.count;
-    if (vertex_count == 0u) {
-        out_error = "POSITION accessor has zero vertices";
-        return false;
-    }
-
-    std::vector<gpu::MeshVertex3D> vertices(vertex_count);
-    for (usize i = 0; i < vertex_count; ++i) {
-        const u8* p = pos_view.data + i * pos_view.stride;
-        const f32 px = detail::read_f32_le(p + 0u);
-        const f32 py = detail::read_f32_le(p + 4u);
-        const f32 pz = detail::read_f32_le(p + 8u);
-        if (!std::isfinite(px) || !std::isfinite(py) || !std::isfinite(pz)) {
-            out_error = "POSITION contains non-finite coordinate";
-            return false;
+    // Compute axis-aligned bounding box.
+    if (!scene.verts.empty()) {
+        scene.bounds_min = {scene.verts[0u].px, scene.verts[0u].py, scene.verts[0u].pz};
+        scene.bounds_max = scene.bounds_min;
+        for (const gpu::MeshVertex3D& v : scene.verts) {
+            if (v.px < scene.bounds_min.x) scene.bounds_min.x = v.px;
+            if (v.py < scene.bounds_min.y) scene.bounds_min.y = v.py;
+            if (v.pz < scene.bounds_min.z) scene.bounds_min.z = v.pz;
+            if (v.px > scene.bounds_max.x) scene.bounds_max.x = v.px;
+            if (v.py > scene.bounds_max.y) scene.bounds_max.y = v.py;
+            if (v.pz > scene.bounds_max.z) scene.bounds_max.z = v.pz;
         }
-        vertices[i].px = px;
-        vertices[i].py = py;
-        vertices[i].pz = pz;
     }
 
-    // Optional: NORMAL (VEC3 FLOAT).
-    bool has_normals = false;
-    if (const json::Value* norm_val = attributes->find("NORMAL"); norm_val != nullptr) {
-        u64 norm_acc_idx = 0;
-        if (!detail::parse_nonneg_u64(norm_val, norm_acc_idx)) {
-            out_error = "invalid 'NORMAL' accessor index";
-            return false;
-        }
-        detail::AccessorView norm_view;
-        if (!detail::resolve_accessor(root, static_cast<usize>(norm_acc_idx), bin_slice, norm_view, out_error)) {
-            return false;
-        }
-        if (norm_view.component_type != kComponentFloat || norm_view.num_components != 3u) {
-            out_error = "NORMAL accessor must be VEC3 FLOAT";
-            return false;
-        }
-        if (norm_view.count != vertex_count) {
-            out_error = "NORMAL count does not match POSITION count";
-            return false;
-        }
-        for (usize i = 0; i < vertex_count; ++i) {
-            const u8* p = norm_view.data + i * norm_view.stride;
-            const f32 nx = detail::read_f32_le(p + 0u);
-            const f32 ny = detail::read_f32_le(p + 4u);
-            const f32 nz = detail::read_f32_le(p + 8u);
-            if (!std::isfinite(nx) || !std::isfinite(ny) || !std::isfinite(nz)) {
-                out_error = "NORMAL contains non-finite component";
+    // 2. Embedded images from bufferViews.
+    const json::Value* buffer_views = root.find("bufferViews");
+    if (const json::Value* images = root.find("images"); images != nullptr && images->is_array()) {
+        scene.images.reserve(images->size());
+        for (usize i = 0; i < images->size(); ++i) {
+            const json::Value& img_obj = (*images)[i];
+            if (!img_obj.is_object()) {
+                out_error = "image entry is not an object";
                 return false;
             }
-            vertices[i].nx = nx;
-            vertices[i].ny = ny;
-            vertices[i].nz = nz;
-        }
-        has_normals = true;
-    }
-
-    // Optional: TEXCOORD_0 (VEC2 FLOAT).
-    if (const json::Value* uv_val = attributes->find("TEXCOORD_0"); uv_val != nullptr) {
-        u64 uv_acc_idx = 0;
-        if (!detail::parse_nonneg_u64(uv_val, uv_acc_idx)) {
-            out_error = "invalid 'TEXCOORD_0' accessor index";
-            return false;
-        }
-        detail::AccessorView uv_view;
-        if (!detail::resolve_accessor(root, static_cast<usize>(uv_acc_idx), bin_slice, uv_view, out_error)) {
-            return false;
-        }
-        if (uv_view.component_type != kComponentFloat || uv_view.num_components != 2u) {
-            out_error = "TEXCOORD_0 accessor must be VEC2 FLOAT";
-            return false;
-        }
-        if (uv_view.count != vertex_count) {
-            out_error = "TEXCOORD_0 count does not match POSITION count";
-            return false;
-        }
-        for (usize i = 0; i < vertex_count; ++i) {
-            const u8* p = uv_view.data + i * uv_view.stride;
-            const f32 u = detail::read_f32_le(p + 0u);
-            const f32 v = detail::read_f32_le(p + 4u);
-            if (!std::isfinite(u) || !std::isfinite(v)) {
-                out_error = "TEXCOORD_0 contains non-finite coordinate";
-                return false;
-            }
-            vertices[i].u = u;
-            vertices[i].v = v;
-        }
-    }
-
-    // Optional: COLOR_0 (VEC3 or VEC4; FLOAT, UNSIGNED_BYTE normalized, or UNSIGNED_SHORT normalized).
-    if (const json::Value* col_val = attributes->find("COLOR_0"); col_val != nullptr) {
-        u64 col_acc_idx = 0;
-        if (!detail::parse_nonneg_u64(col_val, col_acc_idx)) {
-            out_error = "invalid 'COLOR_0' accessor index";
-            return false;
-        }
-        detail::AccessorView col_view;
-        if (!detail::resolve_accessor(root, static_cast<usize>(col_acc_idx), bin_slice, col_view, out_error)) {
-            return false;
-        }
-        if (col_view.num_components != 3u && col_view.num_components != 4u) {
-            out_error = "COLOR_0 accessor must be VEC3 or VEC4";
-            return false;
-        }
-        if (col_view.component_type != kComponentFloat &&
-            col_view.component_type != kComponentUnsignedByte &&
-            col_view.component_type != kComponentUnsignedShort) {
-            out_error = "COLOR_0 accessor must be FLOAT, UNSIGNED_BYTE, or UNSIGNED_SHORT";
-            return false;
-        }
-        if (col_view.count != vertex_count) {
-            out_error = "COLOR_0 count does not match POSITION count";
-            return false;
-        }
-        for (usize i = 0; i < vertex_count; ++i) {
-            const u8* p = col_view.data + i * col_view.stride;
-            f32 r = 1.0f;
-            f32 g = 1.0f;
-            f32 b = 1.0f;
-            f32 a = 1.0f;
-            if (col_view.component_type == kComponentFloat) {
-                r = detail::read_f32_le(p + 0u);
-                g = detail::read_f32_le(p + 4u);
-                b = detail::read_f32_le(p + 8u);
-                if (col_view.num_components == 4u) {
-                    a = detail::read_f32_le(p + 12u);
+            GltfEmbeddedImage img;
+            img.name = std::string(img_obj.string_at("name"));
+            img.mime_type = std::string(img_obj.string_at("mimeType"));
+            if (const json::Value* bv_val = img_obj.find("bufferView"); bv_val != nullptr) {
+                u64 bv_idx = 0;
+                if (!detail::parse_nonneg_u64(bv_val, bv_idx)) {
+                    out_error = "image has invalid 'bufferView' index";
+                    return false;
                 }
-            } else if (col_view.component_type == kComponentUnsignedByte) {
-                constexpr f32 kInv255 = 1.0f / 255.0f;
-                r = static_cast<f32>(p[0u]) * kInv255;
-                g = static_cast<f32>(p[1u]) * kInv255;
-                b = static_cast<f32>(p[2u]) * kInv255;
-                if (col_view.num_components == 4u) {
-                    a = static_cast<f32>(p[3u]) * kInv255;
+                if (buffer_views == nullptr || !buffer_views->is_array() ||
+                    bv_idx >= static_cast<u64>(buffer_views->size())) {
+                    out_error = "image bufferView index out of range";
+                    return false;
                 }
-            } else {
-                constexpr f32 kInv65535 = 1.0f / 65535.0f;
-                r = static_cast<f32>(detail::read_u16_le(p + 0u)) * kInv65535;
-                g = static_cast<f32>(detail::read_u16_le(p + 2u)) * kInv65535;
-                b = static_cast<f32>(detail::read_u16_le(p + 4u)) * kInv65535;
-                if (col_view.num_components == 4u) {
-                    a = static_cast<f32>(detail::read_u16_le(p + 6u)) * kInv65535;
+                const json::Value& bv = (*buffer_views)[static_cast<usize>(bv_idx)];
+                if (!bv.is_object()) {
+                    out_error = "image bufferView entry is not an object";
+                    return false;
                 }
+                u64 bv_buffer = 0;
+                u64 bv_offset = 0;
+                u64 bv_length = 0;
+                if (!detail::parse_optional_nonneg_u64(bv, "buffer", 0u, bv_buffer) || bv_buffer != 0u) {
+                    out_error = "image bufferView references unsupported buffer index";
+                    return false;
+                }
+                if (!detail::parse_optional_nonneg_u64(bv, "byteOffset", 0u, bv_offset)) {
+                    out_error = "image bufferView has invalid 'byteOffset'";
+                    return false;
+                }
+                if (!detail::parse_nonneg_u64(bv.find("byteLength"), bv_length)) {
+                    out_error = "image bufferView missing valid 'byteLength'";
+                    return false;
+                }
+                const u64 bin_size = static_cast<u64>(bin_slice.size());
+                if (bv_offset > bin_size || bv_length > bin_size - bv_offset) {
+                    out_error = "image bufferView exceeds BIN chunk bounds";
+                    return false;
+                }
+                img.bytes.assign(bin_slice.data() + static_cast<usize>(bv_offset),
+                                 bin_slice.data() + static_cast<usize>(bv_offset + bv_length));
             }
-            if (!std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b) || !std::isfinite(a)) {
-                out_error = "COLOR_0 contains non-finite component";
+            scene.images.push_back(std::move(img));
+        }
+    }
+
+    // 3. PBR materials.
+    if (const json::Value* materials = root.find("materials"); materials != nullptr && materials->is_array()) {
+        scene.materials.reserve(materials->size());
+        for (usize i = 0; i < materials->size(); ++i) {
+            const json::Value& mat_obj = (*materials)[i];
+            if (!mat_obj.is_object()) {
+                out_error = "material entry is not an object";
                 return false;
             }
-            vertices[i].r = r;
-            vertices[i].g = g;
-            vertices[i].b = b;
-            vertices[i].a = a;
+            GltfMaterial mat;
+            mat.name = std::string(mat_obj.string_at("name"));
+            if (const json::Value* pbr = mat_obj.find("pbrMetallicRoughness"); pbr != nullptr && pbr->is_object()) {
+                (void)detail::read_f32_tuple(pbr->find("baseColorFactor"), mat.base_color, 4u);
+                if (const json::Value* m = pbr->find("metallicFactor"); m != nullptr && m->is_number()) {
+                    const f32 mv = static_cast<f32>(m->as_number());
+                    if (std::isfinite(mv)) {
+                        mat.metallic = mv;
+                    }
+                }
+                if (const json::Value* r = pbr->find("roughnessFactor"); r != nullptr && r->is_number()) {
+                    const f32 rv = static_cast<f32>(r->as_number());
+                    if (std::isfinite(rv)) {
+                        mat.roughness = rv;
+                    }
+                }
+                mat.albedo_image_idx = detail::resolve_texture_image_index(root, pbr->find("baseColorTexture"));
+                mat.orm_image_idx = detail::resolve_texture_image_index(root, pbr->find("metallicRoughnessTexture"));
+            }
+            (void)detail::read_f32_tuple(mat_obj.find("emissiveFactor"), mat.emissive, 3u);
+            mat.normal_image_idx = detail::resolve_texture_image_index(root, mat_obj.find("normalTexture"));
+            scene.materials.push_back(std::move(mat));
         }
     }
 
-    // Optional: indices (SCALAR UNSIGNED_BYTE, UNSIGNED_SHORT, or UNSIGNED_INT).
-    std::vector<u32> indices;
-    if (const json::Value* idx_val = prim0.find("indices"); idx_val != nullptr) {
-        u64 idx_acc_idx = 0;
-        if (!detail::parse_nonneg_u64(idx_val, idx_acc_idx)) {
-            out_error = "invalid 'indices' accessor index";
-            return false;
-        }
-        detail::AccessorView idx_view;
-        if (!detail::resolve_accessor(root, static_cast<usize>(idx_acc_idx), bin_slice, idx_view, out_error)) {
-            return false;
-        }
-        if (idx_view.num_components != 1u ||
-            (idx_view.component_type != kComponentUnsignedByte &&
-             idx_view.component_type != kComponentUnsignedShort &&
-             idx_view.component_type != kComponentUnsignedInt)) {
-            out_error = "indices accessor must be SCALAR UNSIGNED_BYTE, UNSIGNED_SHORT, or UNSIGNED_INT";
-            return false;
-        }
-
-        indices.resize(idx_view.count);
-        for (usize i = 0; i < idx_view.count; ++i) {
-            const u8* p = idx_view.data + i * idx_view.stride;
-            u32 idx = 0;
-            if (idx_view.component_type == kComponentUnsignedByte) {
-                idx = static_cast<u32>(p[0u]);
-            } else if (idx_view.component_type == kComponentUnsignedShort) {
-                idx = static_cast<u32>(detail::read_u16_le(p));
-            } else {
-                idx = detail::read_u32_le(p);
-            }
-            if (static_cast<usize>(idx) >= vertex_count) {
-                out_error = "mesh index out of vertex range";
+    // 4. Skins & inverse bind matrices.
+    if (const json::Value* skins = root.find("skins"); skins != nullptr && skins->is_array()) {
+        scene.skins.reserve(skins->size());
+        for (usize i = 0; i < skins->size(); ++i) {
+            const json::Value& skin_obj = (*skins)[i];
+            if (!skin_obj.is_object()) {
+                out_error = "skin entry is not an object";
                 return false;
             }
-            indices[i] = idx;
-        }
-    } else {
-        indices.resize(vertex_count);
-        for (usize i = 0; i < vertex_count; ++i) {
-            indices[i] = static_cast<u32>(i);
+            GltfSkin skin;
+            skin.name = std::string(skin_obj.string_at("name"));
+            if (const json::Value* joints = skin_obj.find("joints"); joints != nullptr && joints->is_array()) {
+                skin.joint_nodes.reserve(joints->size());
+                for (usize j = 0; j < joints->size(); ++j) {
+                    u64 node_idx = 0;
+                    if (!detail::parse_nonneg_u64(&(*joints)[j], node_idx) ||
+                        node_idx > static_cast<u64>(std::numeric_limits<u32>::max())) {
+                        out_error = "skin joint node index is invalid";
+                        return false;
+                    }
+                    skin.joint_nodes.push_back(static_cast<u32>(node_idx));
+                }
+            }
+            if (const json::Value* ibm_val = skin_obj.find("inverseBindMatrices"); ibm_val != nullptr) {
+                u64 ibm_acc_idx = 0;
+                if (!detail::parse_nonneg_u64(ibm_val, ibm_acc_idx)) {
+                    out_error = "skin has invalid 'inverseBindMatrices' accessor index";
+                    return false;
+                }
+                detail::AccessorView ibm_view;
+                if (!detail::resolve_accessor(root, static_cast<usize>(ibm_acc_idx), bin_slice, ibm_view, out_error)) {
+                    return false;
+                }
+                if (ibm_view.component_type != kComponentFloat || ibm_view.num_components != 16u) {
+                    out_error = "inverseBindMatrices accessor must be MAT4 FLOAT";
+                    return false;
+                }
+                skin.inverse_bind_matrices.resize(ibm_view.count);
+                for (usize m = 0; m < ibm_view.count; ++m) {
+                    const u8* p = ibm_view.data + m * ibm_view.stride;
+                    for (usize k = 0; k < 16u; ++k) {
+                        const f32 val = detail::read_f32_le(p + k * 4u);
+                        if (!std::isfinite(val)) {
+                            out_error = "inverseBindMatrices contains non-finite element";
+                            return false;
+                        }
+                        skin.inverse_bind_matrices[m].m[k] = val;
+                    }
+                }
+            }
+            scene.skins.push_back(std::move(skin));
         }
     }
 
-    if (!has_normals) {
-        detail::compute_normals(vertices, indices);
+    // 5. Keyframe animations.
+    if (const json::Value* anims = root.find("animations"); anims != nullptr && anims->is_array()) {
+        scene.animations.reserve(anims->size());
+        for (usize i = 0; i < anims->size(); ++i) {
+            const json::Value& anim_obj = (*anims)[i];
+            if (!anim_obj.is_object()) {
+                out_error = "animation entry is not an object";
+                return false;
+            }
+            const json::Value* samplers = anim_obj.find("samplers");
+            const json::Value* channels = anim_obj.find("channels");
+            if (samplers == nullptr || !samplers->is_array() ||
+                channels == nullptr || !channels->is_array()) {
+                out_error = "animation missing 'samplers' or 'channels' array";
+                return false;
+            }
+
+            GltfAnimClip clip;
+            clip.name = std::string(anim_obj.string_at("name"));
+            clip.channels.reserve(channels->size());
+
+            for (usize c = 0; c < channels->size(); ++c) {
+                const json::Value& ch_obj = (*channels)[c];
+                if (!ch_obj.is_object()) {
+                    out_error = "animation channel entry is not an object";
+                    return false;
+                }
+                u64 sampler_idx = 0;
+                if (!detail::parse_nonneg_u64(ch_obj.find("sampler"), sampler_idx) ||
+                    sampler_idx >= static_cast<u64>(samplers->size())) {
+                    out_error = "animation channel has invalid 'sampler' index";
+                    return false;
+                }
+                const json::Value& target = ch_obj.find("target") != nullptr
+                    ? *ch_obj.find("target")
+                    : ch_obj;
+                if (!target.is_object()) {
+                    out_error = "animation channel target is not an object";
+                    return false;
+                }
+
+                GltfAnimChannel ch;
+                u64 target_node = 0;
+                if (const json::Value* node_val = target.find("node"); node_val != nullptr) {
+                    if (!detail::parse_nonneg_u64(node_val, target_node) ||
+                        target_node > static_cast<u64>(std::numeric_limits<u32>::max())) {
+                        out_error = "animation channel target node index is invalid";
+                        return false;
+                    }
+                    ch.target_node = static_cast<u32>(target_node);
+                }
+                ch.path = std::string(target.string_at("path"));
+                if (ch.path != "translation" && ch.path != "rotation" && ch.path != "scale") {
+                    continue;  // Ignore unsupported paths such as "weights".
+                }
+
+                const json::Value& samp_obj = (*samplers)[static_cast<usize>(sampler_idx)];
+                if (!samp_obj.is_object()) {
+                    out_error = "animation sampler entry is not an object";
+                    return false;
+                }
+                u64 in_acc_idx = 0;
+                u64 out_acc_idx = 0;
+                if (!detail::parse_nonneg_u64(samp_obj.find("input"), in_acc_idx) ||
+                    !detail::parse_nonneg_u64(samp_obj.find("output"), out_acc_idx)) {
+                    out_error = "animation sampler missing valid 'input' or 'output'";
+                    return false;
+                }
+
+                detail::AccessorView in_view;
+                if (!detail::resolve_accessor(root, static_cast<usize>(in_acc_idx), bin_slice, in_view, out_error)) {
+                    return false;
+                }
+                if (in_view.component_type != kComponentFloat || in_view.num_components != 1u) {
+                    out_error = "animation sampler input accessor must be SCALAR FLOAT";
+                    return false;
+                }
+
+                detail::AccessorView out_view;
+                if (!detail::resolve_accessor(root, static_cast<usize>(out_acc_idx), bin_slice, out_view, out_error)) {
+                    return false;
+                }
+                if (out_view.component_type != kComponentFloat) {
+                    out_error = "animation sampler output accessor must be FLOAT";
+                    return false;
+                }
+                const u32 expected_comps = (ch.path == "rotation") ? 4u : 3u;
+                if (out_view.num_components != expected_comps) {
+                    out_error = "animation sampler output component count does not match path";
+                    return false;
+                }
+
+                ch.times.resize(in_view.count);
+                for (usize k = 0; k < in_view.count; ++k) {
+                    const f32 t = detail::read_f32_le(in_view.data + k * in_view.stride);
+                    if (!std::isfinite(t)) {
+                        out_error = "animation keyframe time is non-finite";
+                        return false;
+                    }
+                    ch.times[k] = t;
+                    if (t > clip.duration) {
+                        clip.duration = t;
+                    }
+                }
+
+                ch.values.resize(out_view.count * static_cast<usize>(out_view.num_components));
+                for (usize k = 0; k < out_view.count; ++k) {
+                    const u8* p = out_view.data + k * out_view.stride;
+                    for (u32 n = 0; n < out_view.num_components; ++n) {
+                        const f32 val = detail::read_f32_le(p + static_cast<usize>(n) * 4u);
+                        if (!std::isfinite(val)) {
+                            out_error = "animation keyframe value is non-finite";
+                            return false;
+                        }
+                        ch.values[k * static_cast<usize>(out_view.num_components) + static_cast<usize>(n)] = val;
+                    }
+                }
+
+                clip.channels.push_back(std::move(ch));
+            }
+            scene.animations.push_back(std::move(clip));
+        }
     }
 
-    out_v = std::move(vertices);
-    out_i = std::move(indices);
+    out_scene = std::move(scene);
     return true;
+}
+
+inline bool load_glb_scene_file(const std::string& path_utf8,
+                                GltfScene& out_scene,
+                                std::string& out_error) {
+    out_scene = GltfScene{};
+    out_error.clear();
+
+    std::ifstream file(path_utf8, std::ios::binary | std::ios::ate);
+    if (!file.is_open()) {
+        out_error = "failed to open GLB file: " + path_utf8;
+        return false;
+    }
+
+    const std::streampos end_pos = file.tellg();
+    if (end_pos <= 0) {
+        out_error = "GLB file is empty or unreadable: " + path_utf8;
+        return false;
+    }
+    const u64 file_size = static_cast<u64>(end_pos);
+    if (file_size > static_cast<u64>(kMaxGlbFileBytes)) {
+        out_error = "GLB file exceeds maximum allowed size";
+        return false;
+    }
+
+    std::vector<u8> bytes(static_cast<usize>(file_size));
+    file.seekg(0, std::ios::beg);
+    if (!file.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()))) {
+        out_error = "failed to read GLB file: " + path_utf8;
+        return false;
+    }
+
+    return load_glb_scene_memory(bytes.data(), bytes.size(), out_scene, out_error);
 }
 
 inline bool load_glb_file(const std::string& path,
@@ -1034,6 +1632,348 @@ inline std::vector<u8> build_test_glb(std::span<const gpu::MeshVertex3D> vertice
         std::memcpy(glb.data() + bin_pos, bin.data(), bin.size());
     }
 
+    return glb;
+}
+
+inline std::vector<u8> build_test_pbr_skinned_glb() {
+    std::vector<u8> bin;
+    json::Value buffer_views = json::Value::make_array();
+    json::Value accessors = json::Value::make_array();
+
+    auto add_bv = [&](usize byte_offset, usize byte_length, u32 target) -> usize {
+        json::Value bv = json::Value::make_object();
+        bv.set("buffer", json::Value::make_number(0.0));
+        bv.set("byteOffset", json::Value::make_number(static_cast<f64>(byte_offset)));
+        bv.set("byteLength", json::Value::make_number(static_cast<f64>(byte_length)));
+        if (target != 0u) {
+            bv.set("target", json::Value::make_number(static_cast<f64>(target)));
+        }
+        const usize idx = buffer_views.size();
+        buffer_views.push_back(std::move(bv));
+        return idx;
+    };
+
+    auto add_acc = [&](usize bv_idx, u32 comp_type, usize count, const char* type_str) -> usize {
+        json::Value acc = json::Value::make_object();
+        acc.set("bufferView", json::Value::make_number(static_cast<f64>(bv_idx)));
+        acc.set("componentType", json::Value::make_number(static_cast<f64>(comp_type)));
+        acc.set("count", json::Value::make_number(static_cast<f64>(count)));
+        acc.set("type", json::Value::make_string(type_str));
+        const usize idx = accessors.size();
+        accessors.push_back(std::move(acc));
+        return idx;
+    };
+
+    auto align4 = [&]() {
+        while ((bin.size() % 4u) != 0u) {
+            bin.push_back(0u);
+        }
+    };
+
+    constexpr u32 kTargetArrayBuffer = 34962u;
+    constexpr u32 kTargetElementArrayBuffer = 34963u;
+
+    // 0: POSITION (3 x VEC3 FLOAT)
+    const usize pos_off = bin.size();
+    const f32 positions[9] = {
+        0.0f, 0.0f, 0.0f,
+        2.0f, 0.0f, 0.0f,
+        0.0f, 3.0f, 0.0f,
+    };
+    for (f32 f : positions) detail::append_f32_le(bin, f);
+    const usize pos_bv = add_bv(pos_off, bin.size() - pos_off, kTargetArrayBuffer);
+    const usize pos_acc = add_acc(pos_bv, kComponentFloat, 3u, "VEC3");
+
+    // 1: NORMAL (3 x VEC3 FLOAT)
+    const usize norm_off = bin.size();
+    const f32 normals[9] = {
+        0.0f, 0.0f, 1.0f,
+        0.0f, 0.0f, 1.0f,
+        0.0f, 0.0f, 1.0f,
+    };
+    for (f32 f : normals) detail::append_f32_le(bin, f);
+    const usize norm_bv = add_bv(norm_off, bin.size() - norm_off, kTargetArrayBuffer);
+    const usize norm_acc = add_acc(norm_bv, kComponentFloat, 3u, "VEC3");
+
+    // 2: TEXCOORD_0 (3 x VEC2 FLOAT)
+    const usize uv_off = bin.size();
+    const f32 uvs[6] = {
+        0.0f, 0.0f,
+        1.0f, 0.0f,
+        0.0f, 1.0f,
+    };
+    for (f32 f : uvs) detail::append_f32_le(bin, f);
+    const usize uv_bv = add_bv(uv_off, bin.size() - uv_off, kTargetArrayBuffer);
+    const usize uv_acc = add_acc(uv_bv, kComponentFloat, 3u, "VEC2");
+
+    // 3: JOINTS_0 (3 x VEC4 UNSIGNED_BYTE)
+    const usize j_off = bin.size();
+    const u8 joints[12] = {
+        0u, 1u, 0u, 0u,
+        0u, 1u, 0u, 0u,
+        1u, 0u, 0u, 0u,
+    };
+    bin.insert(bin.end(), joints, joints + 12);
+    const usize j_bv = add_bv(j_off, 12u, kTargetArrayBuffer);
+    const usize j_acc = add_acc(j_bv, kComponentUnsignedByte, 3u, "VEC4");
+
+    // 4: WEIGHTS_0 (3 x VEC4 FLOAT)
+    const usize w_off = bin.size();
+    const f32 weights[12] = {
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.5f, 0.5f, 0.0f, 0.0f,
+        0.75f, 0.25f, 0.0f, 0.0f,
+    };
+    for (f32 f : weights) detail::append_f32_le(bin, f);
+    const usize w_bv = add_bv(w_off, bin.size() - w_off, kTargetArrayBuffer);
+    const usize w_acc = add_acc(w_bv, kComponentFloat, 3u, "VEC4");
+
+    // 5: indices (3 x SCALAR UNSIGNED_SHORT)
+    align4();
+    const usize idx_off = bin.size();
+    detail::append_u16_le(bin, 0u);
+    detail::append_u16_le(bin, 1u);
+    detail::append_u16_le(bin, 2u);
+    const usize idx_bv = add_bv(idx_off, 6u, kTargetElementArrayBuffer);
+    const usize idx_acc = add_acc(idx_bv, kComponentUnsignedShort, 3u, "SCALAR");
+
+    // 6: inverseBindMatrices (2 x MAT4 FLOAT)
+    align4();
+    const usize ibm_off = bin.size();
+    const f32 ibm0[16] = {
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f,
+        0.0f, 0.0f, 0.0f, 1.0f,
+    };
+    const f32 ibm1[16] = {
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f,
+        0.0f, -1.0f, 0.0f, 1.0f,
+    };
+    for (f32 f : ibm0) detail::append_f32_le(bin, f);
+    for (f32 f : ibm1) detail::append_f32_le(bin, f);
+    const usize ibm_bv = add_bv(ibm_off, bin.size() - ibm_off, 0u);
+    const usize ibm_acc = add_acc(ibm_bv, kComponentFloat, 2u, "MAT4");
+
+    // 7: animation times (2 x SCALAR FLOAT)
+    const usize t_off = bin.size();
+    detail::append_f32_le(bin, 0.0f);
+    detail::append_f32_le(bin, 1.5f);
+    const usize t_bv = add_bv(t_off, bin.size() - t_off, 0u);
+    const usize t_acc = add_acc(t_bv, kComponentFloat, 2u, "SCALAR");
+
+    // 8: animation translation values (2 x VEC3 FLOAT)
+    const usize tv_off = bin.size();
+    const f32 trans_vals[6] = {
+        0.0f, 0.0f, 0.0f,
+        1.0f, 2.0f, 3.0f,
+    };
+    for (f32 f : trans_vals) detail::append_f32_le(bin, f);
+    const usize tv_bv = add_bv(tv_off, bin.size() - tv_off, 0u);
+    const usize tv_acc = add_acc(tv_bv, kComponentFloat, 2u, "VEC3");
+
+    // 9: embedded PNG image bufferView
+    align4();
+    const usize img_off = bin.size();
+    const u8 png_bytes[16] = {
+        0x89u, 0x50u, 0x4Eu, 0x47u, 0x0Du, 0x0Au, 0x1Au, 0x0Au,
+        0x00u, 0x00u, 0x00u, 0x0Du, 0x49u, 0x48u, 0x44u, 0x52u,
+    };
+    bin.insert(bin.end(), png_bytes, png_bytes + sizeof(png_bytes));
+    const usize img_bv = add_bv(img_off, sizeof(png_bytes), 0u);
+
+    align4();
+
+    // Build JSON document.
+    json::Value root = json::Value::make_object();
+    {
+        json::Value asset = json::Value::make_object();
+        asset.set("version", json::Value::make_string("2.0"));
+        asset.set("generator", json::Value::make_string("geai::gltf::build_test_pbr_skinned_glb"));
+        root.set("asset", std::move(asset));
+    }
+
+    // Images
+    {
+        json::Value images = json::Value::make_array();
+        json::Value img0 = json::Value::make_object();
+        img0.set("name", json::Value::make_string("albedo_png"));
+        img0.set("mimeType", json::Value::make_string("image/png"));
+        img0.set("bufferView", json::Value::make_number(static_cast<f64>(img_bv)));
+        images.push_back(std::move(img0));
+        root.set("images", std::move(images));
+    }
+
+    // Textures
+    {
+        json::Value textures = json::Value::make_array();
+        json::Value tex0 = json::Value::make_object();
+        tex0.set("source", json::Value::make_number(0.0));
+        textures.push_back(std::move(tex0));
+        root.set("textures", std::move(textures));
+    }
+
+    // Materials
+    {
+        json::Value materials = json::Value::make_array();
+        json::Value mat0 = json::Value::make_object();
+        mat0.set("name", json::Value::make_string("TestPbrMat"));
+
+        json::Value pbr = json::Value::make_object();
+        json::Value bc = json::Value::make_array();
+        bc.push_back(json::Value::make_number(0.8));
+        bc.push_back(json::Value::make_number(0.4));
+        bc.push_back(json::Value::make_number(0.2));
+        bc.push_back(json::Value::make_number(1.0));
+        pbr.set("baseColorFactor", std::move(bc));
+        pbr.set("metallicFactor", json::Value::make_number(0.75));
+        pbr.set("roughnessFactor", json::Value::make_number(0.25));
+
+        json::Value bc_tex = json::Value::make_object();
+        bc_tex.set("index", json::Value::make_number(0.0));
+        pbr.set("baseColorTexture", std::move(bc_tex));
+
+        json::Value orm_tex = json::Value::make_object();
+        orm_tex.set("index", json::Value::make_number(0.0));
+        pbr.set("metallicRoughnessTexture", std::move(orm_tex));
+
+        mat0.set("pbrMetallicRoughness", std::move(pbr));
+
+        json::Value em = json::Value::make_array();
+        em.push_back(json::Value::make_number(0.1));
+        em.push_back(json::Value::make_number(0.2));
+        em.push_back(json::Value::make_number(0.3));
+        mat0.set("emissiveFactor", std::move(em));
+
+        json::Value n_tex = json::Value::make_object();
+        n_tex.set("index", json::Value::make_number(0.0));
+        mat0.set("normalTexture", std::move(n_tex));
+
+        materials.push_back(std::move(mat0));
+        root.set("materials", std::move(materials));
+    }
+
+    // Meshes
+    {
+        json::Value attributes = json::Value::make_object();
+        attributes.set("POSITION", json::Value::make_number(static_cast<f64>(pos_acc)));
+        attributes.set("NORMAL", json::Value::make_number(static_cast<f64>(norm_acc)));
+        attributes.set("TEXCOORD_0", json::Value::make_number(static_cast<f64>(uv_acc)));
+        attributes.set("JOINTS_0", json::Value::make_number(static_cast<f64>(j_acc)));
+        attributes.set("WEIGHTS_0", json::Value::make_number(static_cast<f64>(w_acc)));
+
+        json::Value prim = json::Value::make_object();
+        prim.set("attributes", std::move(attributes));
+        prim.set("indices", json::Value::make_number(static_cast<f64>(idx_acc)));
+        prim.set("material", json::Value::make_number(0.0));
+        prim.set("mode", json::Value::make_number(static_cast<f64>(kModeTriangles)));
+
+        json::Value prims = json::Value::make_array();
+        prims.push_back(std::move(prim));
+        json::Value mesh0 = json::Value::make_object();
+        mesh0.set("primitives", std::move(prims));
+        json::Value meshes = json::Value::make_array();
+        meshes.push_back(std::move(mesh0));
+        root.set("meshes", std::move(meshes));
+    }
+
+    // Nodes (0 = mesh node, 1 = root joint, 2 = child joint)
+    {
+        json::Value nodes = json::Value::make_array();
+        json::Value n0 = json::Value::make_object();
+        n0.set("name", json::Value::make_string("SkinnedMesh"));
+        n0.set("mesh", json::Value::make_number(0.0));
+        n0.set("skin", json::Value::make_number(0.0));
+        nodes.push_back(std::move(n0));
+
+        json::Value n1 = json::Value::make_object();
+        n1.set("name", json::Value::make_string("RootJoint"));
+        json::Value children = json::Value::make_array();
+        children.push_back(json::Value::make_number(2.0));
+        n1.set("children", std::move(children));
+        nodes.push_back(std::move(n1));
+
+        json::Value n2 = json::Value::make_object();
+        n2.set("name", json::Value::make_string("TipJoint"));
+        nodes.push_back(std::move(n2));
+        root.set("nodes", std::move(nodes));
+    }
+
+    // Skins
+    {
+        json::Value skins = json::Value::make_array();
+        json::Value s0 = json::Value::make_object();
+        s0.set("name", json::Value::make_string("TestSkin"));
+        json::Value s_joints = json::Value::make_array();
+        s_joints.push_back(json::Value::make_number(1.0));
+        s_joints.push_back(json::Value::make_number(2.0));
+        s0.set("joints", std::move(s_joints));
+        s0.set("inverseBindMatrices", json::Value::make_number(static_cast<f64>(ibm_acc)));
+        skins.push_back(std::move(s0));
+        root.set("skins", std::move(skins));
+    }
+
+    // Animations
+    {
+        json::Value anims = json::Value::make_array();
+        json::Value a0 = json::Value::make_object();
+        a0.set("name", json::Value::make_string("TestMove"));
+
+        json::Value samplers = json::Value::make_array();
+        json::Value samp0 = json::Value::make_object();
+        samp0.set("input", json::Value::make_number(static_cast<f64>(t_acc)));
+        samp0.set("output", json::Value::make_number(static_cast<f64>(tv_acc)));
+        samp0.set("interpolation", json::Value::make_string("LINEAR"));
+        samplers.push_back(std::move(samp0));
+        a0.set("samplers", std::move(samplers));
+
+        json::Value channels = json::Value::make_array();
+        json::Value ch0 = json::Value::make_object();
+        ch0.set("sampler", json::Value::make_number(0.0));
+        json::Value target = json::Value::make_object();
+        target.set("node", json::Value::make_number(1.0));
+        target.set("path", json::Value::make_string("translation"));
+        ch0.set("target", std::move(target));
+        channels.push_back(std::move(ch0));
+        a0.set("channels", std::move(channels));
+
+        anims.push_back(std::move(a0));
+        root.set("animations", std::move(anims));
+    }
+
+    // Buffers, bufferViews, accessors
+    {
+        json::Value buffers = json::Value::make_array();
+        json::Value buf0 = json::Value::make_object();
+        buf0.set("byteLength", json::Value::make_number(static_cast<f64>(bin.size())));
+        buffers.push_back(std::move(buf0));
+        root.set("buffers", std::move(buffers));
+    }
+    root.set("bufferViews", std::move(buffer_views));
+    root.set("accessors", std::move(accessors));
+
+    std::string json_str = json::dump(root, -1);
+    while ((json_str.size() % 4u) != 0u) {
+        json_str.push_back(' ');
+    }
+
+    const u32 json_chunk_len = static_cast<u32>(json_str.size());
+    const u32 bin_chunk_len = static_cast<u32>(bin.size());
+    const u32 total_len = 12u + 8u + json_chunk_len + 8u + bin_chunk_len;
+
+    std::vector<u8> glb;
+    glb.reserve(static_cast<usize>(total_len));
+    detail::append_u32_le(glb, kGlbMagic);
+    detail::append_u32_le(glb, kGlbVersion);
+    detail::append_u32_le(glb, total_len);
+    detail::append_u32_le(glb, json_chunk_len);
+    detail::append_u32_le(glb, kChunkTypeJson);
+    glb.insert(glb.end(), json_str.begin(), json_str.end());
+    detail::append_u32_le(glb, bin_chunk_len);
+    detail::append_u32_le(glb, kChunkTypeBin);
+    glb.insert(glb.end(), bin.begin(), bin.end());
     return glb;
 }
 

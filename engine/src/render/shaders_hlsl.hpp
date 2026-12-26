@@ -247,7 +247,7 @@ cbuffer MeshCB : register(b0) {
     struct {
         float4 pos_radius;
         float4 color_int;
-    } point_lights[8];
+    } point_lights[64];
 };
 
 struct VSIn {
@@ -295,7 +295,7 @@ cbuffer MeshCB : register(b0) {
     struct {
         float4 pos_radius;
         float4 color_int;
-    } point_lights[8];
+    } point_lights[64];
 };
 
 struct VSIn {
@@ -395,7 +395,7 @@ cbuffer MeshCB : register(b0) {
     struct {
         float4 pos_radius;
         float4 color_int;
-    } point_lights[8];
+    } point_lights[64];
 };
 
 cbuffer BonePaletteCB : register(b1) {
@@ -457,7 +457,7 @@ cbuffer MeshCB : register(b0) {
     struct {
         float4 pos_radius;
         float4 color_int;
-    } point_lights[8];
+    } point_lights[64];
 };
 
 Texture2D g_mesh_tex   : register(t0);
@@ -574,20 +574,32 @@ float4 main(PSIn input) : SV_TARGET {
     float3 light_accum = lerp(ground_amb, sky_amb, sky_t) * contact_ao +
                          float3(ndl, ndl, ndl) * (0.92f * diffuse_scale * shadow);
 
-    // Cook-Torrance GGX key specular + Schlick Fresnel rim highlight
+    // Cook-Torrance GGX key specular + Procedural IBL Environment Reflection (Split-Sum Fresnel)
     float3 f0 = lerp(float3(0.04f, 0.04f, 0.04f), base.rgb, max(metallic, 0.25f));
     float spec_key = ggx_spec(n, view_dir, l, roughness, f0) * ndl * (0.45f + metallic * 0.45f) * shadow;
-    float fresnel = pow(1.0f - saturate(dot(n, view_dir)), 3.2f) * (0.24f + metallic * 0.20f);
-    float3 spec_accum = float3(spec_key, spec_key, spec_key) + (base.rgb + sky_amb) * fresnel;
+    float ndv = saturate(dot(n, view_dir));
+    float3 r_vec = reflect(-view_dir, n);
+    float r_sky = saturate(r_vec.y * 0.5f + 0.5f);
+    float3 env_sharp = lerp(ground_amb * 1.4f, sky_amb * 1.9f, pow(r_sky, 0.65f));
+    float r_sun = pow(max(dot(r_vec, l), 0.0f), lerp(64.0f, 4.0f, roughness)) * (1.0f - roughness * 0.7f);
+    float3 env_refl = lerp(env_sharp + float3(r_sun, r_sun * 0.95f, r_sun * 0.85f) * 0.65f,
+                           lerp(ground_amb, sky_amb, sky_t),
+                           roughness * roughness);
+    float3 f_ibl = f0 + (max(float3(1.0f - roughness, 1.0f - roughness, 1.0f - roughness), f0) - f0) * pow(1.0f - ndv, 5.0f);
+    float3 spec_accum = float3(spec_key, spec_key, spec_key) + env_refl * f_ibl * (0.55f + metallic * 0.65f);
 
     uint count = (uint)point_meta.x;
-    for (uint i = 0u; i < 8u; ++i) {
+    for (uint i = 0u; i < 64u; ++i) {
         if (i >= count) {
             break;
         }
         float3 to_light = point_lights[i].pos_radius.xyz - input.world_pos;
-        float dist = length(to_light);
         float radius = max(point_lights[i].pos_radius.w, 0.0001f);
+        float dist_sq = dot(to_light, to_light);
+        if (dist_sq >= radius * radius) {
+            continue;
+        }
+        float dist = sqrt(dist_sq);
         float att = 1.0f - smoothstep(0.0f, radius, dist);
         att = att * att;
         float3 pl_dir = (dist > 0.0001f) ? (to_light / dist) : float3(0.0f, 1.0f, 0.0f);
@@ -723,6 +735,89 @@ float4 main(PSIn input) : SV_TARGET {
     }
     float3 rgb = tex.rgb * input.color.rgb * (1.0f + input.emissive * 2.2f);
     return float4(max(rgb, 0.0f), alpha);
+}
+)HLSL";
+
+inline constexpr const char* kWaterVS = R"HLSL(
+cbuffer WaterCB : register(b0) {
+    row_major float4x4 view_proj;
+    float4 cam_pos_time;     // xyz = cam_pos, w = time_sec
+    float4 wave_params;      // x = amp, y = freq, z = alpha, w = pad
+    float4 shallow_col;      // rgb
+    float4 deep_col;         // rgb
+    float4 sun_dir_pad;      // xyz = sun_dir
+};
+
+struct VSIn {
+    float3 pos    : POSITION;
+    float3 normal : NORMAL;
+    float4 color  : COLOR0;
+    float2 uv     : TEXCOORD0;
+};
+
+struct PSIn {
+    float4 sv_pos    : SV_POSITION;
+    float3 world_pos : TEXCOORD0;
+    float3 normal    : NORMAL;
+    float  crest     : TEXCOORD1;
+};
+
+PSIn main(VSIn input) {
+    float t = cam_pos_time.w;
+    float amp = wave_params.x;
+    float freq = wave_params.y;
+    float p1 = input.pos.x * freq + t * 1.9f;
+    float p2 = (input.pos.x * 0.6f + input.pos.z * 0.8f) * (freq * 1.35f) - t * 2.3f;
+    float p3 = input.pos.z * (freq * 1.8f) + t * 1.4f;
+
+    float h = (sin(p1) * 0.5f + sin(p2) * 0.35f + cos(p3) * 0.15f) * amp;
+    float dhdx = (cos(p1) * 0.5f * freq + cos(p2) * 0.35f * freq * 1.35f * 0.6f) * amp;
+    float dhdz = (cos(p2) * 0.35f * freq * 1.35f * 0.8f - sin(p3) * 0.15f * freq * 1.8f) * amp;
+
+    float3 wpos = input.pos + float3(0.0f, h, 0.0f);
+    PSIn o;
+    o.sv_pos = mul(float4(wpos, 1.0f), view_proj);
+    o.world_pos = wpos;
+    o.normal = normalize(float3(-dhdx, 1.0f, -dhdz));
+    o.crest = saturate((h / max(amp, 0.001f)) * 0.5f + 0.5f);
+    return o;
+}
+)HLSL";
+
+inline constexpr const char* kWaterPS = R"HLSL(
+cbuffer WaterCB : register(b0) {
+    row_major float4x4 view_proj;
+    float4 cam_pos_time;
+    float4 wave_params;
+    float4 shallow_col;
+    float4 deep_col;
+    float4 sun_dir_pad;
+};
+
+struct PSIn {
+    float4 sv_pos    : SV_POSITION;
+    float3 world_pos : TEXCOORD0;
+    float3 normal    : NORMAL;
+    float  crest     : TEXCOORD1;
+};
+
+float4 main(PSIn input) : SV_TARGET {
+    float3 n = normalize(input.normal);
+    float3 v = normalize(cam_pos_time.xyz - input.world_pos);
+    float3 l = normalize(sun_dir_pad.xyz);
+    float ndv = saturate(dot(n, v));
+    float fresnel = pow(1.0f - ndv, 4.0f);
+
+    float3 base_col = lerp(deep_col.rgb, shallow_col.rgb, 0.35f + 0.65f * input.crest);
+    float3 sky_refl = float3(0.55f, 0.72f, 0.92f);
+    float3 h_vec = normalize(l + v);
+    float spec = pow(max(dot(n, h_vec), 0.0f), 96.0f) * 1.4f;
+    float foam = smoothstep(0.78f, 0.98f, input.crest) * 0.45f;
+
+    float3 col = lerp(base_col, sky_refl, saturate(fresnel * 0.75f)) +
+                 float3(1.0f, 0.96f, 0.88f) * spec +
+                 float3(0.92f, 0.96f, 1.0f) * foam;
+    return float4(max(col, 0.0f), saturate(wave_params.z + fresnel * 0.14f + foam * 0.2f));
 }
 )HLSL";
 

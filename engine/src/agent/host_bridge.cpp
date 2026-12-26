@@ -364,6 +364,16 @@ uint32_t cb_load_mesh_obj(void* user, const char* path_utf8, float r, float g, f
         ++buf->anomalies;
         return 0u;
     }
+    auto try_read_pak = [&](const char* vpath, std::vector<u8>& out_bytes) -> bool {
+        for (auto it = buf->mounted_paks.rbegin(); it != buf->mounted_paks.rend(); ++it) {
+            std::string perr;
+            if ((*it)->read_entry(vpath, out_bytes, perr)) {
+                return true;
+            }
+        }
+        return false;
+    };
+
     BuiltinMesh3D mesh{};
     std::string parse_err;
     const std::string_view psv(path_utf8);
@@ -371,13 +381,21 @@ uint32_t cb_load_mesh_obj(void* user, const char* path_utf8, float r, float g, f
                          (psv.substr(psv.size() - 4u) == ".glb" || psv.substr(psv.size() - 4u) == ".GLB"));
     if (is_glb) {
         if (!geai::gltf::load_glb_file(path_utf8, mesh.verts, mesh.indices, parse_err)) {
-            return 0u;
+            std::vector<u8> pak_bytes;
+            if (!try_read_pak(path_utf8, pak_bytes) ||
+                !geai::gltf::load_glb_memory(std::span<const u8>(pak_bytes.data(), pak_bytes.size()), mesh.verts, mesh.indices, parse_err)) {
+                return 0u;
+            }
         }
     } else {
         std::string obj_text;
         std::string io_err;
         if (!read_text_file(path_utf8, obj_text, io_err)) {
-            return 0u;
+            std::vector<u8> pak_bytes;
+            if (!try_read_pak(path_utf8, pak_bytes)) {
+                return 0u;
+            }
+            obj_text.assign(reinterpret_cast<const char*>(pak_bytes.data()), pak_bytes.size());
         }
         if (!geai::gpu::load_obj_mesh(obj_text, r, g, b, mesh.verts, mesh.indices, parse_err)) {
             return 0u;
@@ -593,7 +611,19 @@ uint32_t cb_load_wav_clip(void* user, const char* path_utf8) {
     geai::audio::wav::AudioClip clip{};
     std::string err;
     if (!geai::audio::wav::load_wav_file(path_utf8, clip, err)) {
-        return 0u;
+        bool loaded_from_pak = false;
+        for (auto it = buf->mounted_paks.rbegin(); it != buf->mounted_paks.rend(); ++it) {
+            std::vector<u8> pak_bytes;
+            std::string perr;
+            if ((*it)->read_entry(path_utf8, pak_bytes, perr) &&
+                geai::audio::wav::load_wav_memory(std::span<const u8>(pak_bytes.data(), pak_bytes.size()), clip, err)) {
+                loaded_from_pak = true;
+                break;
+            }
+        }
+        if (!loaded_from_pak) {
+            return 0u;
+        }
     }
     return buf->wav_mixer.add_clip(std::move(clip)) + 1u;  // 1-based handle
 }
@@ -609,7 +639,8 @@ void cb_play_wav_clip(void* user, uint32_t clip_id, float volume, float pan) {
 }
 
 void mix_wav_clips_into_pcm(FrameCaptureBuffer& capture, std::span<i16> stereo_pcm) noexcept {
-    if (stereo_pcm.empty() || capture.wav_mixer.active_voices() == 0u) {
+    const bool has_wav = (capture.wav_mixer.active_voices() > 0u);
+    if (stereo_pcm.empty() || (!has_wav && !capture.live_reverb_enabled)) {
         return;
     }
     i16 chunk[1024]{};
@@ -620,14 +651,267 @@ void mix_wav_clips_into_pcm(FrameCaptureBuffer& capture, std::span<i16> stereo_p
         if (aligned == 0u) {
             break;
         }
-        std::span<i16> chunk_span(chunk, aligned);
-        capture.wav_mixer.render(chunk_span);
-        for (usize i = 0u; i < aligned; ++i) {
-            const i32 mixed = static_cast<i32>(stereo_pcm[offset + i]) + static_cast<i32>(chunk[i]);
-            stereo_pcm[offset + i] = static_cast<i16>(std::clamp(mixed, -32768, 32767));
+        if (has_wav) {
+            std::span<i16> chunk_span(chunk, aligned);
+            capture.wav_mixer.render(chunk_span);
+            for (usize i = 0u; i < aligned; ++i) {
+                const i32 mixed = static_cast<i32>(stereo_pcm[offset + i]) + static_cast<i32>(chunk[i]);
+                stereo_pcm[offset + i] = static_cast<i16>(std::clamp(mixed, -32768, 32767));
+            }
+        }
+        if (capture.live_reverb_enabled) {
+            f32 fbuf[1024]{};
+            const usize frames = aligned / 2u;
+            for (usize i = 0u; i < aligned; ++i) {
+                fbuf[i] = static_cast<f32>(stereo_pcm[offset + i]) / 32768.0f;
+            }
+            capture.live_reverb.process_stereo(fbuf, frames);
+            for (usize i = 0u; i < aligned; ++i) {
+                stereo_pcm[offset + i] = static_cast<i16>(std::clamp(fbuf[i] * 32767.0f, -32768.0f, 32767.0f));
+            }
         }
         offset += aligned;
     }
+}
+
+void cb_set_post_process_v2(void* user, const GeaiPostProcessV2* pp) {
+    if (!user || !pp) {
+        return;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(pp->bloom_threshold) || !finite_f32(pp->bloom_intensity) ||
+        !finite_f32(pp->exposure) || !finite_f32(pp->vignette) ||
+        !finite_f32(pp->ssao_strength) || !finite_f32(pp->saturation) ||
+        !finite_f32(pp->contrast) || !finite_f32(pp->temperature) ||
+        !finite_f32(pp->chromatic_aberration) || !finite_f32(pp->film_grain)) {
+        ++buf->anomalies;
+        return;
+    }
+    buf->post_process_override.enable_bloom = (pp->enable_bloom != 0u);
+    buf->post_process_override.bloom_threshold = std::clamp(pp->bloom_threshold, 0.1f, 4.0f);
+    buf->post_process_override.bloom_intensity = std::clamp(pp->bloom_intensity, 0.0f, 2.5f);
+    buf->post_process_override.exposure = std::clamp(pp->exposure, 0.2f, 3.0f);
+    buf->post_process_override.vignette = std::clamp(pp->vignette, 0.0f, 1.0f);
+    buf->post_process_override.ssao_strength = std::clamp(pp->ssao_strength, 0.0f, 1.5f);
+    buf->post_process_override.saturation = std::clamp(pp->saturation, 0.0f, 2.5f);
+    buf->post_process_override.contrast = std::clamp(pp->contrast, 0.2f, 2.5f);
+    buf->post_process_override.temperature = std::clamp(pp->temperature, -1.0f, 1.0f);
+    buf->post_process_override.chromatic_aberration = std::clamp(pp->chromatic_aberration, 0.0f, 1.0f);
+    buf->post_process_override.film_grain = std::clamp(pp->film_grain, 0.0f, 1.0f);
+    buf->has_post_process_override = true;
+}
+
+void cb_set_shadow_config_3d(void* user, const GeaiShadowConfig3D* scfg) {
+    if (!user || !scfg) {
+        return;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(scfg->ortho_half_size) || !finite_f32(scfg->near_z) ||
+        !finite_f32(scfg->far_z) || !finite_f32(scfg->bias) || !finite_f32(scfg->strength)) {
+        ++buf->anomalies;
+        return;
+    }
+    buf->shadow_config_override.enabled = (scfg->enabled != 0u);
+    buf->shadow_config_override.ortho_half_size = std::clamp(scfg->ortho_half_size, 4.0f, 256.0f);
+    buf->shadow_config_override.near_z = std::clamp(scfg->near_z, 0.05f, 50.0f);
+    buf->shadow_config_override.far_z = std::max(buf->shadow_config_override.near_z + 1.0f, std::clamp(scfg->far_z, 10.0f, 1000.0f));
+    buf->shadow_config_override.bias = std::clamp(scfg->bias, 0.0001f, 0.05f);
+    buf->shadow_config_override.strength = std::clamp(scfg->strength, 0.0f, 1.0f);
+    buf->has_shadow_config_override = true;
+}
+
+uint32_t cb_create_skinned_mesh_3d(void* user,
+                                   const float* pos_xyz,
+                                   const float* norm_xyz,
+                                   const float* uv_xy,
+                                   const float* col_rgba,
+                                   const uint32_t* bone_idx4,
+                                   const float* bone_weight4,
+                                   uint32_t vert_count,
+                                   const uint32_t* indices,
+                                   uint32_t index_count) {
+    if (!user || !pos_xyz || !indices || vert_count == 0u || index_count < 3u ||
+        (index_count % 3u) != 0u || vert_count > 200000u || index_count > 1200000u) {
+        return 0u;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (buf->skinned_meshes.size() >= 64u) {
+        ++buf->anomalies;
+        return 0u;
+    }
+    for (uint32_t i = 0u; i < index_count; ++i) {
+        if (indices[i] >= vert_count) {
+            ++buf->anomalies;
+            return 0u;
+        }
+    }
+    CustomSkinnedMesh3D mesh{};
+    mesh.verts.resize(vert_count);
+    for (uint32_t i = 0u; i < vert_count; ++i) {
+        auto& v = mesh.verts[i];
+        v.px = pos_xyz[i * 3u + 0u]; v.py = pos_xyz[i * 3u + 1u]; v.pz = pos_xyz[i * 3u + 2u];
+        v.nx = norm_xyz ? norm_xyz[i * 3u + 0u] : 0.0f;
+        v.ny = norm_xyz ? norm_xyz[i * 3u + 1u] : 1.0f;
+        v.nz = norm_xyz ? norm_xyz[i * 3u + 2u] : 0.0f;
+        v.r = col_rgba ? col_rgba[i * 4u + 0u] : 1.0f;
+        v.g = col_rgba ? col_rgba[i * 4u + 1u] : 1.0f;
+        v.b = col_rgba ? col_rgba[i * 4u + 2u] : 1.0f;
+        v.a = col_rgba ? col_rgba[i * 4u + 3u] : 1.0f;
+        v.u = uv_xy ? uv_xy[i * 2u + 0u] : 0.0f;
+        v.v = uv_xy ? uv_xy[i * 2u + 1u] : 0.0f;
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            v.bone_idx[k] = bone_idx4 ? std::min(bone_idx4[i * 4u + k], geai::gpu::kMaxBones - 1u) : 0u;
+            v.bone_weight[k] = bone_weight4 ? bone_weight4[i * 4u + k] : (k == 0u ? 1.0f : 0.0f);
+        }
+        if (!finite_f32(v.px) || !finite_f32(v.py) || !finite_f32(v.pz) ||
+            !finite_f32(v.nx) || !finite_f32(v.ny) || !finite_f32(v.nz)) {
+            ++buf->anomalies;
+            return 0u;
+        }
+    }
+    mesh.indices.assign(indices, indices + index_count);
+    buf->skinned_meshes.push_back(std::move(mesh));
+    return static_cast<uint32_t>(buf->skinned_meshes.size());  // 1-based handle
+}
+
+void cb_emit_mesh_3d_skinned(void* user, const GeaiSkinnedMesh3DInstance* inst) {
+    if (!user || !inst || inst->skinned_mesh_id == 0u) {
+        return;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (inst->skinned_mesh_id > buf->skinned_meshes.size() || buf->skinned_meshes_3d.size() >= 256u) {
+        ++buf->anomalies;
+        return;
+    }
+    CapturedSkinnedDraw3D draw{};
+    draw.skinned_mesh_id = inst->skinned_mesh_id;
+    std::memcpy(draw.model.m, inst->model_mat4, sizeof(draw.model.m));
+    draw.material.roughness = std::clamp(inst->roughness, 0.05f, 1.0f);
+    draw.material.metallic = std::clamp(inst->metallic, 0.0f, 1.0f);
+    draw.material.emissive = std::max(inst->emissive, 0.0f);
+    draw.material.normal_scale = std::clamp(inst->normal_scale, 0.0f, 4.0f);
+    draw.material.albedo_tex_id = inst->albedo_tex_id;
+    draw.material.normal_tex_id = inst->normal_tex_id;
+    draw.material.orm_tex_id = inst->orm_tex_id;
+    const u32 bc = (inst->bone_matrices_16 != nullptr) ? std::min(inst->bone_count, geai::gpu::kMaxBones) : 0u;
+    draw.bones.resize(bc);
+    for (u32 b = 0u; b < bc; ++b) {
+        std::memcpy(draw.bones[b].m, inst->bone_matrices_16 + b * 16u, sizeof(geai::gpu::Mat4::m));
+    }
+    buf->skinned_meshes_3d.push_back(std::move(draw));
+}
+
+void cb_emit_debug_box_3d(void* user, float min_x, float min_y, float min_z, float max_x, float max_y, float max_z, float r, float g, float b) {
+    if (!user) return;
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(min_x) || !finite_f32(min_y) || !finite_f32(min_z) ||
+        !finite_f32(max_x) || !finite_f32(max_y) || !finite_f32(max_z) ||
+        !finite_f32(r) || !finite_f32(g) || !finite_f32(b)) {
+        ++buf->anomalies;
+        return;
+    }
+    if (buf->debug_boxes_3d.size() >= kMaxFrameDebugBoxes) return;
+    buf->debug_boxes_3d.push_back(DebugBox3DDraw{{min_x, min_y, min_z}, {max_x, max_y, max_z}, r, g, b});
+}
+
+void cb_destroy_texture(void* user, uint32_t texture_id) {
+    if (!user || texture_id == 0u) return;
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    const usize idx = static_cast<usize>(texture_id - 1u);
+    if (idx < buf->textures.size()) {
+        if (buf->textures[idx].gpu_id != 0u) {
+            buf->pending_destroy_gpu_textures.push_back(buf->textures[idx].gpu_id);
+        }
+        buf->textures[idx] = DeferredTexture{};
+        buf->textures[idx].attempted = true;
+    }
+}
+
+int cb_mount_pak(void* user, const char* pak_path_utf8) {
+    if (!user || !pak_path_utf8 || pak_path_utf8[0] == '\0') return -1;
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (buf->mounted_paks.size() >= 16u) return -1;
+    auto reader = std::make_unique<geai::pak::PakReader>();
+    std::string err;
+    if (!reader->open(pak_path_utf8, err)) {
+        return -1;
+    }
+    buf->mounted_paks.push_back(std::move(reader));
+    return 0;
+}
+
+void cb_set_audio_listener_3d(void* user, const GeaiAudioListener3D* l) {
+    if (!user || !l) return;
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    buf->audio_listener_3d.pos = {l->px, l->py, l->pz};
+    buf->audio_listener_3d.vel = {l->vx, l->vy, l->vz};
+    buf->audio_listener_3d.forward = {l->fx, l->fy, l->fz};
+    buf->audio_listener_3d.up = {l->ux, l->uy, l->uz};
+}
+
+void cb_play_wav_clip_ex(void* user, uint32_t clip_id, float volume, float pan, float pitch, uint32_t loop) {
+    if (!user || clip_id == 0u || !finite_f32(volume) || !finite_f32(pan) || !finite_f32(pitch)) return;
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (buf->wav_mixer.play(clip_id - 1u, std::clamp(volume, 0.0f, 2.0f), std::clamp(pan, -1.0f, 1.0f),
+                            std::clamp(pitch, 0.25f, 4.0f), loop != 0u)) {
+        ++buf->sfx_events;
+    }
+}
+
+void cb_play_wav_clip_3d(void* user, uint32_t clip_id, float x, float y, float z, float min_dist, float max_dist, float volume, uint32_t loop) {
+    if (!user || clip_id == 0u || !finite_f32(x) || !finite_f32(y) || !finite_f32(z) || !finite_f32(volume)) return;
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    geai::audio3d::Emitter3D em{};
+    em.pos = {x, y, z};
+    em.min_dist = std::max(min_dist, 0.1f);
+    em.max_dist = std::max(max_dist, em.min_dist + 0.5f);
+    em.base_gain = std::clamp(volume, 0.0f, 2.0f);
+    const auto mix = geai::audio3d::solve_spatial_3d(buf->audio_listener_3d, em);
+    if (mix.audible && buf->wav_mixer.play(clip_id - 1u, mix.gain, mix.pan, mix.pitch, loop != 0u)) {
+        ++buf->sfx_events;
+    }
+}
+
+void cb_set_audio_reverb(void* user, float room_size, float damping, float wet_mix) {
+    if (!user || !finite_f32(room_size) || !finite_f32(damping) || !finite_f32(wet_mix)) return;
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    const f32 w = std::clamp(wet_mix, 0.0f, 1.0f);
+    buf->live_reverb.set_room_size(std::clamp(room_size, 0.0f, 1.0f));
+    buf->live_reverb.set_damping(std::clamp(damping, 0.0f, 1.0f));
+    buf->live_reverb.set_wet(w);
+    buf->live_reverb_enabled = (w > 0.005f);
+}
+
+void cb_emit_decal_3d(void* user, const GeaiDecal3D* d) {
+    if (!user || !d) return;
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(d->x) || !finite_f32(d->y) || !finite_f32(d->z) ||
+        !finite_f32(d->width) || !finite_f32(d->depth) || !finite_f32(d->rotation_y) ||
+        !finite_f32(d->r) || !finite_f32(d->g) || !finite_f32(d->b) || !finite_f32(d->a)) {
+        ++buf->anomalies;
+        return;
+    }
+    if (buf->decals_3d.size() >= 256u) return;
+    buf->decals_3d.push_back(geai::gpu::Decal3D{{d->x, d->y, d->z}, d->width, d->depth, d->rotation_y, d->r, d->g, d->b, d->a, d->texture_id});
+}
+
+void cb_emit_water_3d(void* user, const GeaiWaterPlane3D* w) {
+    if (!user || !w) return;
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(w->cx) || !finite_f32(w->cy) || !finite_f32(w->cz) ||
+        !finite_f32(w->width) || !finite_f32(w->depth) || !finite_f32(w->wave_amp) || !finite_f32(w->wave_freq)) {
+        ++buf->anomalies;
+        return;
+    }
+    if (buf->waters_3d.size() >= 8u) return;
+    geai::gpu::WaterPlane3D wp{};
+    wp.center = {w->cx, w->cy, w->cz};
+    wp.width = w->width; wp.depth = w->depth;
+    wp.wave_amp = w->wave_amp; wp.wave_freq = w->wave_freq;
+    wp.shallow_r = w->shallow_r; wp.shallow_g = w->shallow_g; wp.shallow_b = w->shallow_b;
+    wp.deep_r = w->deep_r; wp.deep_g = w->deep_g; wp.deep_b = w->deep_b;
+    wp.alpha = w->alpha;
+    buf->waters_3d.push_back(wp);
 }
 
 void init_host_context(GeaiHostContext& ctx, FrameCaptureBuffer& capture) noexcept {
@@ -673,6 +957,19 @@ void init_host_context(GeaiHostContext& ctx, FrameCaptureBuffer& capture) noexce
     ctx.load_mesh_glb = &cb_load_mesh_glb;
     ctx.load_wav_clip = &cb_load_wav_clip;
     ctx.play_wav_clip = &cb_play_wav_clip;
+    ctx.set_post_process_v2 = &cb_set_post_process_v2;
+    ctx.set_shadow_config_3d = &cb_set_shadow_config_3d;
+    ctx.create_skinned_mesh_3d = &cb_create_skinned_mesh_3d;
+    ctx.emit_mesh_3d_skinned = &cb_emit_mesh_3d_skinned;
+    ctx.emit_debug_box_3d = &cb_emit_debug_box_3d;
+    ctx.destroy_texture = &cb_destroy_texture;
+    ctx.mount_pak = &cb_mount_pak;
+    ctx.set_audio_listener_3d = &cb_set_audio_listener_3d;
+    ctx.play_wav_clip_ex = &cb_play_wav_clip_ex;
+    ctx.play_wav_clip_3d = &cb_play_wav_clip_3d;
+    ctx.set_audio_reverb = &cb_set_audio_reverb;
+    ctx.emit_decal_3d = &cb_emit_decal_3d;
+    ctx.emit_water_3d = &cb_emit_water_3d;
 }
 
 void draw_captured_ui(geai::gpu::Dx11Renderer& renderer,
@@ -714,9 +1011,15 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
                            f32 sim_time_sec,
                            bool call_end_frame,
                            bool auto_3d_bloom) {
+    for (u32 dead_gpu_id : capture.pending_destroy_gpu_textures) {
+        renderer.destroy_texture(dead_gpu_id);
+    }
+    capture.pending_destroy_gpu_textures.clear();
+
     geai::gpu::PostProcessConfig pp =
         capture.has_post_process_override ? capture.post_process_override : renderer.post_process();
-    const bool has_any_3d = !capture.meshes_3d.empty() || !capture.meshes_3d_pbr.empty() || !capture.billboards_3d.empty();
+    const bool has_any_3d = !capture.meshes_3d.empty() || !capture.meshes_3d_pbr.empty() ||
+                            !capture.skinned_meshes_3d.empty() || !capture.billboards_3d.empty();
 
     pp.time_sec = sim_time_sec;
     if (auto_3d_bloom && has_any_3d && !capture.has_post_process_override) {
@@ -755,13 +1058,17 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
                                             : geai::gpu::Vec3{0.45f, 0.85f, -0.45f};
 
         // 1. Directional Shadow Map Pass
-        geai::gpu::ShadowConfig3D scfg{};
-        scfg.enabled = true;
+        geai::gpu::ShadowConfig3D scfg = capture.has_shadow_config_override
+                                             ? capture.shadow_config_override
+                                             : geai::gpu::ShadowConfig3D{};
+        if (!capture.has_shadow_config_override) {
+            scfg.enabled = true;
+            scfg.ortho_half_size = 36.0f;
+            scfg.near_z = 0.5f;
+            scfg.far_z = 140.0f;
+        }
         scfg.light_dir = sun_dir;
         scfg.focus_pos = cam3d.target;
-        scfg.ortho_half_size = 36.0f;
-        scfg.near_z = 0.5f;
-        scfg.far_z = 140.0f;
         renderer.begin_shadow_pass(scfg);
         auto resolve_mesh = [&](u32 mesh_id) -> const BuiltinMesh3D& {
             if (mesh_id >= 100u && (mesh_id - 100u) < capture.custom_meshes.size()) {
@@ -912,7 +1219,34 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
             pbr_i = pbr_end;
         }
 
-        // 5. 3D Billboard Particles
+        // 4b. v4.3 Hardware GPU-Skinned 3D Meshes
+        for (const auto& sk : capture.skinned_meshes_3d) {
+            if (sk.skinned_mesh_id == 0u || sk.skinned_mesh_id > capture.skinned_meshes.size()) continue;
+            const auto& base = capture.skinned_meshes[sk.skinned_mesh_id - 1u];
+            geai::gpu::Material3D mat = sk.material;
+            mat.albedo_tex_id = resolve_gpu_texture(renderer, capture, mat.albedo_tex_id);
+            mat.normal_tex_id = resolve_gpu_texture(renderer, capture, mat.normal_tex_id);
+            mat.orm_tex_id = resolve_gpu_texture(renderer, capture, mat.orm_tex_id);
+            renderer.draw_3d_mesh_skinned(
+                cam3d, base.verts.data(), static_cast<u32>(base.verts.size()),
+                base.indices.data(), static_cast<u32>(base.indices.size()),
+                sk.bones.empty() ? nullptr : sk.bones.data(), static_cast<u32>(sk.bones.size()),
+                mat, sun_dir, l3d, l3d_count, &sk.model);
+        }
+
+        // 5. 3D Decals, Animated Water, and Billboard Particles
+        if (!capture.decals_3d.empty()) {
+            for (auto& dc : capture.decals_3d) {
+                if (dc.texture_id != 0u) {
+                    dc.texture_id = resolve_gpu_texture(renderer, capture, dc.texture_id);
+                }
+            }
+            renderer.draw_3d_decals(cam3d, capture.decals_3d.data(), static_cast<u32>(capture.decals_3d.size()));
+        }
+        for (auto& wp : capture.waters_3d) {
+            wp.time_sec = sim_time_sec;
+            renderer.draw_3d_water(cam3d, wp, sun_dir);
+        }
         if (!capture.billboards_3d.empty()) {
             for (auto& bb : capture.billboards_3d) {
                 if (bb.texture_id != 0u) {
@@ -920,6 +1254,13 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
                 }
             }
             renderer.draw_3d_billboards(cam3d, capture.billboards_3d.data(), static_cast<u32>(capture.billboards_3d.size()));
+        }
+
+        // 5b. 3D Debug Wireframe Boxes (when --debug active)
+        if (debug && !capture.debug_boxes_3d.empty()) {
+            for (const auto& db : capture.debug_boxes_3d) {
+                renderer.draw_3d_debug_box(cam3d, db.min_p, db.max_p, db.r, db.g, db.b);
+            }
         }
     }
 

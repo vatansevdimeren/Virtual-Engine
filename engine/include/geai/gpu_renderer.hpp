@@ -14,7 +14,7 @@ namespace geai::gpu {
 // ============================================================================
 
 inline constexpr u32 kMaxPointLights = 64u;
-inline constexpr u32 kMaxPointLights3D = 8u;
+inline constexpr u32 kMaxPointLights3D = 64u;
 inline constexpr u32 kMaxOccluders2D = 32u;
 inline constexpr u32 kMaxBones = 64u;
 
@@ -219,6 +219,34 @@ struct Billboard3D {
     BlendMode blend = BlendMode::Alpha;
 };
 
+struct Decal3D {
+    Vec3 pos{};
+    f32 width = 2.0f;
+    f32 depth = 2.0f;
+    f32 rotation_y = 0.0f;
+    f32 r = 0.08f;
+    f32 g = 0.08f;
+    f32 b = 0.09f;
+    f32 a = 0.82f;
+    u32 texture_id = 0u;
+};
+
+struct WaterPlane3D {
+    Vec3 center{0.0f, 0.0f, 0.0f};
+    f32 width = 40.0f;
+    f32 depth = 40.0f;
+    f32 time_sec = 0.0f;
+    f32 wave_amp = 0.18f;
+    f32 wave_freq = 0.45f;
+    f32 shallow_r = 0.08f;
+    f32 shallow_g = 0.48f;
+    f32 shallow_b = 0.56f;
+    f32 deep_r = 0.02f;
+    f32 deep_g = 0.12f;
+    f32 deep_b = 0.24f;
+    f32 alpha = 0.86f;
+};
+
 struct Camera2D {
     f32 center_x = 0.0f;
     f32 center_y = 0.0f;
@@ -421,6 +449,14 @@ public:
     void draw_3d_billboards(const Camera3D& cam,
                             const Billboard3D* billboards,
                             u32 count);
+
+    void draw_3d_decals(const Camera3D& cam,
+                        const Decal3D* decals,
+                        u32 count);
+
+    void draw_3d_water(const Camera3D& cam,
+                       const WaterPlane3D& water,
+                       Vec3 light_dir = {0.4f, 0.8f, -0.4f});
 
     void draw_3d_debug_box(const Camera3D& cam,
                            Vec3 min_p,

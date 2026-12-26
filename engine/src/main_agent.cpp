@@ -43,6 +43,9 @@ int main(int argc, char** argv) {
     if (cmd == "asset-cook") {
         return cmd_asset_cook(argc, argv);
     }
+    if (cmd == "asset-cook-3d") {
+        return cmd_asset_cook_3d(argc, argv);
+    }
     if (cmd == "qa-gate") {
         return cmd_qa_gate(argc, argv);
     }
@@ -57,6 +60,9 @@ int main(int argc, char** argv) {
     }
     if (cmd == "test-scenario") {
         return cmd_test_scenario(argc, argv);
+    }
+    if (cmd == "playtest-bot") {
+        return cmd_playtest_bot(argc, argv);
     }
     if (cmd == "verify-conflicts") {
         return cmd_verify_conflicts(argc, argv);

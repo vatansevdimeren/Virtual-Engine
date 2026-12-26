@@ -2,6 +2,21 @@
 
 All notable changes to **GameEngineForAI** are documented in this file.
 
+## [6.0.0] - 2026-12-26
+
+### Added — Phases A, B & C Full AAA Engine Milestone
+- **Phase A — ABI v4.3 Runtime Wiring, `.gpak` VFS, Live 3D Audio/Reverb & Full glTF 2.0**:
+  - Append-only ABI v4.3 callbacks in `module_api.h` & `host_bridge.cpp`: `set_post_process_v2` (SSAO + Color Grading), `set_shadow_config_3d`, `create_skinned_mesh_3d` / `emit_mesh_3d_skinned` (GPU skinning), `emit_debug_box_3d`, `destroy_texture`, `mount_pak` (transparent `.gpak` VFS fallback for `.obj`/`.glb`/`.wav`), `set_audio_listener_3d`, `play_wav_clip_ex`, `play_wav_clip_3d`, `set_audio_reverb` (live WASAPI `SchroederReverb` DSP), `emit_decal_3d`, `emit_water_3d`.
+  - Full glTF 2.0 `.glb` importer (`gltf.hpp`: `load_glb_scene_memory/file`, PBR materials, embedded PNG/JPEG images, `JOINTS_0`/`WEIGHTS_0`, `skins` + `inverseBindMatrices`, keyframe `animations`) + `geai_agent asset-cook-3d`.
+- **Phase B — DX11 AAA Visuals**:
+  - **Procedural IBL + Split-Sum Fresnel Environment Reflection** in `kMesh3DPS`.
+  - **64 Dynamic 3D Point Lights** (`kMaxPointLights3D` expanded from 8 → 64 with squared-distance culling).
+  - **Projected 3D Decals** (`Decal3D` + `draw_3d_decals`) and **AAA Animated Gerstner Water Shader** (`WaterPlane3D` + `draw_3d_water` + `kWaterVS`/`kWaterPS` with Fresnel sky reflection, sun specular & crest foam).
+- **Phase C — AAA Character Animation, Active Ragdoll & Autonomous Playtest Bot**:
+  - **`geai/motion_matching.hpp`**: 2D Blend Spaces (`BlendSpace2D`), Root Motion Extraction, Motion Matching (`query_motion_matching`), Morph Targets / Facial Blendshapes + audio-viseme jaw driver, and `ActiveRagdollJoint` cone-twist/hinge limits + PD motor drive.
+  - **`geai_agent playtest-bot`**: Autonomous persona-driven QA bot (`explorer`, `combat`, `speedrunner`) detecting soft-locks, anomalies, draw counts, and per-tick CPU performance.
+- **Tests**: **100 / 100 CTests** (added `test_motion_matching`, `agent_playtest_bot_apex_horizon`, plus glTF PBR/skin/anim and DX11 IBL/64-light/decal/water tests).
+
 ## [5.0.0] - 2026-12-26
 
 ### Added — AAA Engine Architecture Milestone

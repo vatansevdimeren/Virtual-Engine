@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 
 project(GameEngineForAI
-    VERSION 5.0.0
+    VERSION 6.0.0
     DESCRIPTION "Bare-Metal C++20 AI-First Deterministic Game Engine"
     LANGUAGES C CXX
 )
@@ -367,6 +367,7 @@ if(GEAI_BUILD_TESTS)
     geai_add_test(test_render_graph "tests/test_render_graph.cpp")
     geai_add_test(test_reflection "tests/test_reflection.cpp")
     geai_add_test(test_destruction_acoustics "tests/test_destruction_acoustics.cpp")
+    geai_add_test(test_motion_matching "tests/test_motion_matching.cpp")
 
     if(TARGET geai_agent)
         add_test(NAME agent_capabilities
@@ -441,6 +442,8 @@ if(GEAI_BUILD_TESTS)
                 COMMAND geai_agent qa-gate $<TARGET_FILE:apex_horizon> --manifests "${CMAKE_CURRENT_SOURCE_DIR}/games/apex_horizon/manifests" --scenario "${CMAKE_CURRENT_SOURCE_DIR}/games/apex_horizon/smoke.scenario.json" --repo-root "${CMAKE_CURRENT_SOURCE_DIR}" --style tactical_clean --out agent_apex_qa_gate.png)
             add_test(NAME agent_package_apex_horizon
                 COMMAND geai_agent package $<TARGET_FILE:apex_horizon> --out agent_pkg_apex_horizon --assets "${CMAKE_CURRENT_SOURCE_DIR}/games/apex_horizon/manifests" --name apex_horizon)
+            add_test(NAME agent_playtest_bot_apex_horizon
+                COMMAND geai_agent playtest-bot $<TARGET_FILE:apex_horizon> --persona explorer --ticks 300)
         endif()
     endif()
 

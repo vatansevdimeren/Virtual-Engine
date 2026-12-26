@@ -326,6 +326,137 @@ void test_file_roundtrip() {
     CHECK(!err.empty());
 }
 
+void test_pbr_skinned_animated_scene() {
+    const std::vector<u8> glb = geai::gltf::build_test_pbr_skinned_glb();
+    CHECK(glb.size() > 64u);
+
+    geai::gltf::GltfScene scene;
+    std::string err;
+    CHECK(geai::gltf::load_glb_scene_memory(glb.data(), glb.size(), scene, err));
+    CHECK(err.empty());
+
+    // Mesh geometry & bounds
+    CHECK(scene.verts.size() == 3u);
+    CHECK(scene.indices.size() == 3u);
+    CHECK(approx(scene.bounds_min.x, 0.0f));
+    CHECK(approx(scene.bounds_min.y, 0.0f));
+    CHECK(approx(scene.bounds_min.z, 0.0f));
+    CHECK(approx(scene.bounds_max.x, 2.0f));
+    CHECK(approx(scene.bounds_max.y, 3.0f));
+    CHECK(approx(scene.bounds_max.z, 0.0f));
+
+    // Skin weights (JOINTS_0 / WEIGHTS_0)
+    CHECK(scene.skin_weights.size() == 3u);
+    if (scene.skin_weights.size() == 3u) {
+        CHECK(scene.skin_weights[0u].joints[0u] == 0u);
+        CHECK(scene.skin_weights[0u].joints[1u] == 1u);
+        CHECK(approx(scene.skin_weights[0u].weights[0u], 1.0f));
+        CHECK(approx(scene.skin_weights[1u].weights[0u], 0.5f));
+        CHECK(approx(scene.skin_weights[1u].weights[1u], 0.5f));
+        CHECK(scene.skin_weights[2u].joints[0u] == 1u);
+        CHECK(approx(scene.skin_weights[2u].weights[0u], 0.75f));
+        CHECK(approx(scene.skin_weights[2u].weights[1u], 0.25f));
+    }
+
+    // Embedded images
+    CHECK(scene.images.size() == 1u);
+    if (scene.images.size() == 1u) {
+        CHECK(scene.images[0u].name == "albedo_png");
+        CHECK(scene.images[0u].mime_type == "image/png");
+        CHECK(scene.images[0u].bytes.size() == 16u);
+        if (scene.images[0u].bytes.size() >= 4u) {
+            CHECK(scene.images[0u].bytes[0u] == 0x89u);
+            CHECK(scene.images[0u].bytes[1u] == 0x50u);
+            CHECK(scene.images[0u].bytes[2u] == 0x4Eu);
+            CHECK(scene.images[0u].bytes[3u] == 0x47u);
+        }
+    }
+
+    // PBR material
+    CHECK(scene.materials.size() == 1u);
+    if (scene.materials.size() == 1u) {
+        const geai::gltf::GltfMaterial& m = scene.materials[0u];
+        CHECK(m.name == "TestPbrMat");
+        CHECK(approx(m.base_color[0u], 0.8f));
+        CHECK(approx(m.base_color[1u], 0.4f));
+        CHECK(approx(m.base_color[2u], 0.2f));
+        CHECK(approx(m.base_color[3u], 1.0f));
+        CHECK(approx(m.metallic, 0.75f));
+        CHECK(approx(m.roughness, 0.25f));
+        CHECK(approx(m.emissive[0u], 0.1f));
+        CHECK(approx(m.emissive[1u], 0.2f));
+        CHECK(approx(m.emissive[2u], 0.3f));
+        CHECK(m.albedo_image_idx == 0);
+        CHECK(m.normal_image_idx == 0);
+        CHECK(m.orm_image_idx == 0);
+    }
+
+    // Skin & inverse bind matrices
+    CHECK(scene.skins.size() == 1u);
+    if (scene.skins.size() == 1u) {
+        const geai::gltf::GltfSkin& s = scene.skins[0u];
+        CHECK(s.name == "TestSkin");
+        CHECK(s.joint_nodes.size() == 2u);
+        if (s.joint_nodes.size() == 2u) {
+            CHECK(s.joint_nodes[0u] == 1u);
+            CHECK(s.joint_nodes[1u] == 2u);
+        }
+        CHECK(s.inverse_bind_matrices.size() == 2u);
+        if (s.inverse_bind_matrices.size() == 2u) {
+            CHECK(approx(s.inverse_bind_matrices[0u].m[0u], 1.0f));
+            CHECK(approx(s.inverse_bind_matrices[0u].m[15u], 1.0f));
+            CHECK(approx(s.inverse_bind_matrices[1u].m[13u], -1.0f));
+        }
+    }
+
+    // Animation clip
+    CHECK(scene.animations.size() == 1u);
+    if (scene.animations.size() == 1u) {
+        const geai::gltf::GltfAnimClip& clip = scene.animations[0u];
+        CHECK(clip.name == "TestMove");
+        CHECK(approx(clip.duration, 1.5f));
+        CHECK(clip.channels.size() == 1u);
+        if (clip.channels.size() == 1u) {
+            const geai::gltf::GltfAnimChannel& ch = clip.channels[0u];
+            CHECK(ch.target_node == 1u);
+            CHECK(ch.path == "translation");
+            CHECK(ch.times.size() == 2u);
+            CHECK(ch.values.size() == 6u);
+            if (ch.times.size() == 2u && ch.values.size() == 6u) {
+                CHECK(approx(ch.times[0u], 0.0f));
+                CHECK(approx(ch.times[1u], 1.5f));
+                CHECK(approx(ch.values[3u], 1.0f));
+                CHECK(approx(ch.values[4u], 2.0f));
+                CHECK(approx(ch.values[5u], 3.0f));
+            }
+        }
+    }
+
+    // File round-trip for load_glb_scene_file
+    const std::string temp_path = "test_gltf_scene_tmp.glb";
+    {
+        std::ofstream ofs(temp_path, std::ios::binary | std::ios::trunc);
+        CHECK(ofs.is_open());
+        ofs.write(reinterpret_cast<const char*>(glb.data()), static_cast<std::streamsize>(glb.size()));
+        CHECK(ofs.good());
+    }
+    geai::gltf::GltfScene file_scene;
+    CHECK(geai::gltf::load_glb_scene_file(temp_path, file_scene, err));
+    CHECK(err.empty());
+    CHECK(file_scene.verts.size() == 3u);
+    CHECK(file_scene.materials.size() == 1u);
+    CHECK(file_scene.images.size() == 1u);
+    CHECK(file_scene.skins.size() == 1u);
+    CHECK(file_scene.animations.size() == 1u);
+    std::remove(temp_path.c_str());
+
+    // Error handling: null buffer & missing file
+    CHECK(!geai::gltf::load_glb_scene_memory(nullptr, 0u, scene, err));
+    CHECK(!err.empty());
+    CHECK(!geai::gltf::load_glb_scene_file("nonexistent_scene_geai_gltf_test.glb", scene, err));
+    CHECK(!err.empty());
+}
+
 }  // namespace
 
 int main() {
@@ -335,5 +466,6 @@ int main() {
     test_u8_indices_and_u8_color();
     test_malformed_rejection();
     test_file_roundtrip();
+    test_pbr_skinned_animated_scene();
     return ::test::finish("test_gltf");
 }

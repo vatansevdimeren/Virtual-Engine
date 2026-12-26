@@ -4,6 +4,7 @@
 #include "geai/asset_cook.hpp"
 #include "geai/conflict_checker.hpp"
 #include "geai/game_templates.hpp"
+#include "geai/gltf.hpp"
 #include "geai/image.hpp"
 #include "geai/materials_assets.hpp"
 #include "geai/pak_archive.hpp"
@@ -331,12 +332,12 @@ int cmd_capabilities() {
         << "{"
         << "\"ok\":true,"
         << "\"engine\":\"Virtual Engine (GameEngineForAI)\","
-        << "\"version\":\"5.0.0\","
+        << "\"version\":\"6.0.0\","
         << "\"module_abi_version\":" << GEAI_MODULE_API_VERSION << ","
         << "\"zero_mcp\":true,"
         << "\"zero_third_party_deps\":true,"
         << "\"cli_commands\":["
-        << "\"capabilities\",\"daemon\",\"style-init\",\"asset-gen\",\"asset-cook\",\"asset-verify\",\"audit-visual\",\"new-game\",\"qa-gate\",\"package\","
+        << "\"capabilities\",\"daemon\",\"style-init\",\"asset-gen\",\"asset-cook\",\"asset-cook-3d\",\"asset-verify\",\"audit-visual\",\"new-game\",\"qa-gate\",\"playtest-bot\",\"package\","
         << "\"scene-validate\",\"scene-patch\",\"input-validate\",\"level-validate\",\"test-scenario\","
         << "\"verify-conflicts\",\"module-run\",\"context-dump\",\"render-3d-demo\","
         << "\"check-shader\",\"diff-png\",\"inspect-dll\",\"benchmark\",\"scaffold\""
@@ -853,6 +854,80 @@ int cmd_package(int argc, char** argv) {
               << "\",\"out_dir\":\"" << json_escape(out_dir.generic_string())
               << "\",\"dll\":\"" << json_escape(dll_path.filename().string())
               << "\",\"pak_entries\":" << packed_entries << "}\n";
+    return 0;
+}
+
+// ============================================================================
+// Command: asset-cook-3d (Inspect .glb, extract embedded images, write model.asset.json)
+// ============================================================================
+
+int cmd_asset_cook_3d(int argc, char** argv) {
+    if (argc < 5) {
+        print_json_error("Usage: geai_agent asset-cook-3d <in.glb> --out <dir>");
+        return 1;
+    }
+    const std::filesystem::path in_path = argv[2];
+    std::filesystem::path out_dir;
+    for (int i = 3; i < argc; ++i) {
+        const std::string_view a = argv[i];
+        if (a == "--out" && i + 1 < argc) {
+            out_dir = argv[++i];
+        } else {
+            print_json_error("Unknown or incomplete flag for asset-cook-3d: " + std::string(a));
+            return 1;
+        }
+    }
+    if (out_dir.empty() || !std::filesystem::exists(in_path)) {
+        print_json_error("Missing --out <dir> or input .glb does not exist.");
+        return 1;
+    }
+    geai::gltf::GltfScene scene{};
+    std::string err;
+    if (!geai::gltf::load_glb_scene_file(in_path.string(), scene, err)) {
+        print_json_error("Failed to parse .glb: " + err);
+        return 1;
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(out_dir, ec);
+    if (ec) {
+        print_json_error("Failed to create output dir: " + ec.message());
+        return 1;
+    }
+    u32 extracted_images = 0u;
+    for (usize i = 0u; i < scene.images.size(); ++i) {
+        const auto& img = scene.images[i];
+        if (img.bytes.empty()) continue;
+        const std::string ext = (img.mime_type.find("jpeg") != std::string::npos || img.mime_type.find("jpg") != std::string::npos) ? ".jpg" : ".png";
+        const std::filesystem::path img_out = out_dir / ("tex_" + std::to_string(i) + ext);
+        std::ofstream f(img_out, std::ios::binary | std::ios::trunc);
+        if (f) {
+            f.write(reinterpret_cast<const char*>(img.bytes.data()), static_cast<std::streamsize>(img.bytes.size()));
+            ++extracted_images;
+        }
+    }
+    const std::filesystem::path manifest_path = out_dir / "model.asset.json";
+    {
+        std::ofstream mf(manifest_path, std::ios::binary | std::ios::trunc);
+        mf << "{\n"
+           << "  \"source\": \"" << json_escape(in_path.filename().string()) << "\",\n"
+           << "  \"vertices\": " << scene.verts.size() << ",\n"
+           << "  \"triangles\": " << (scene.indices.size() / 3u) << ",\n"
+           << "  \"materials\": " << scene.materials.size() << ",\n"
+           << "  \"embedded_images\": " << extracted_images << ",\n"
+           << "  \"skins\": " << scene.skins.size() << ",\n"
+           << "  \"animations\": " << scene.animations.size() << ",\n"
+           << "  \"bounds_min\": [" << scene.bounds_min.x << ", " << scene.bounds_min.y << ", " << scene.bounds_min.z << "],\n"
+           << "  \"bounds_max\": [" << scene.bounds_max.x << ", " << scene.bounds_max.y << ", " << scene.bounds_max.z << "]\n"
+           << "}\n";
+    }
+    std::cout << "{\"ok\":true,\"command\":\"asset-cook-3d\""
+              << ",\"vertices\":" << scene.verts.size()
+              << ",\"triangles\":" << (scene.indices.size() / 3u)
+              << ",\"materials\":" << scene.materials.size()
+              << ",\"images\":" << extracted_images
+              << ",\"skins\":" << scene.skins.size()
+              << ",\"animations\":" << scene.animations.size()
+              << ",\"manifest\":\"" << json_escape(manifest_path.generic_string()) << "\"}\n";
     return 0;
 }
 

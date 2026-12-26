@@ -308,6 +308,15 @@ struct alignas(16) BonePaletteCB {
     Mat4 bones[kMaxBones]{};
 };
 
+struct alignas(16) WaterCB {
+    Mat4 view_proj{};
+    f32 cam_pos_x = 0.0f, cam_pos_y = 0.0f, cam_pos_z = 0.0f, time_sec = 0.0f;
+    f32 wave_amp = 0.18f, wave_freq = 0.45f, alpha = 0.86f, pad0 = 0.0f;
+    f32 shallow_r = 0.08f, shallow_g = 0.48f, shallow_b = 0.56f, pad1 = 0.0f;
+    f32 deep_r = 0.02f, deep_g = 0.12f, deep_b = 0.24f, pad2 = 0.0f;
+    f32 sun_dir_x = 0.4f, sun_dir_y = 0.8f, sun_dir_z = -0.4f, pad3 = 0.0f;
+};
+
 struct alignas(16) BlurCB {
     f32 dir_x = 1.0f;
     f32 dir_y = 0.0f;
@@ -528,6 +537,9 @@ struct Dx11Renderer::Impl {
     ComPtr<ID3D11Buffer> bb_cb;
     ComPtr<ID3D11Buffer> bb_vb;
     usize bb_vb_cap = 0;
+    ComPtr<ID3D11VertexShader> water_vs;
+    ComPtr<ID3D11PixelShader> water_ps;
+    ComPtr<ID3D11Buffer> water_cb;
     ComPtr<ID3D11DepthStencilState> depth_read_only_state;
 
     // Post-processing / bloom pipeline
@@ -997,6 +1009,9 @@ struct Dx11Renderer::Impl {
         shadow_map_valid = false;
 
         depth_read_only_state.Reset();
+        water_cb.Reset();
+        water_ps.Reset();
+        water_vs.Reset();
         bb_vb.Reset();
         bb_cb.Reset();
         bb_layout.Reset();
@@ -1374,6 +1389,8 @@ bool Dx11Renderer::init(const GpuConfig& config, std::string& out_error) {
     ComPtr<ID3DBlob> sky_ps_blob;
     ComPtr<ID3DBlob> bb_vs_blob;
     ComPtr<ID3DBlob> bb_ps_blob;
+    ComPtr<ID3DBlob> water_vs_blob;
+    ComPtr<ID3DBlob> water_ps_blob;
     if (!compile_hlsl_blob(shaders::kMesh3DVS, "main", "vs_4_0", m_vs_blob, out_error) ||
         !compile_hlsl_blob(shaders::kMesh3DInstancedVS, "main", "vs_4_0", m_inst_vs_blob, out_error) ||
         !compile_hlsl_blob(shaders::kMesh3DSkinnedVS, "main", "vs_4_0", m_skin_vs_blob, out_error) ||
@@ -1382,7 +1399,9 @@ bool Dx11Renderer::init(const GpuConfig& config, std::string& out_error) {
         !compile_hlsl_blob(shaders::kMesh3DPS, "main", "ps_4_0", m_ps_blob, out_error) ||
         !compile_hlsl_blob(shaders::kSkyboxPS, "main", "ps_5_0", sky_ps_blob, out_error) ||
         !compile_hlsl_blob(shaders::kBillboard3DVS, "main", "vs_4_0", bb_vs_blob, out_error) ||
-        !compile_hlsl_blob(shaders::kBillboard3DPS, "main", "ps_4_0", bb_ps_blob, out_error)) {
+        !compile_hlsl_blob(shaders::kBillboard3DPS, "main", "ps_4_0", bb_ps_blob, out_error) ||
+        !compile_hlsl_blob(shaders::kWaterVS, "main", "vs_4_0", water_vs_blob, out_error) ||
+        !compile_hlsl_blob(shaders::kWaterPS, "main", "ps_4_0", water_ps_blob, out_error)) {
         impl_->reset();
         return false;
     }
@@ -1421,7 +1440,15 @@ bool Dx11Renderer::init(const GpuConfig& config, std::string& out_error) {
         FAILED(impl_->device->CreatePixelShader(bb_ps_blob->GetBufferPointer(),
                                                 bb_ps_blob->GetBufferSize(),
                                                 nullptr,
-                                                impl_->bb_ps.GetAddressOf()))) {
+                                                impl_->bb_ps.GetAddressOf())) ||
+        FAILED(impl_->device->CreateVertexShader(water_vs_blob->GetBufferPointer(),
+                                                 water_vs_blob->GetBufferSize(),
+                                                 nullptr,
+                                                 impl_->water_vs.GetAddressOf())) ||
+        FAILED(impl_->device->CreatePixelShader(water_ps_blob->GetBufferPointer(),
+                                                water_ps_blob->GetBufferSize(),
+                                                nullptr,
+                                                impl_->water_ps.GetAddressOf()))) {
         out_error = "Failed to create 3D mesh/shadow/skybox/billboard shaders.";
         impl_->reset();
         return false;
@@ -1683,6 +1710,12 @@ bool Dx11Renderer::init(const GpuConfig& config, std::string& out_error) {
     cb_desc.ByteWidth = static_cast<UINT>((sizeof(BillboardCB) + 15u) & ~usize{15u});
     if (FAILED(impl_->device->CreateBuffer(&cb_desc, nullptr, impl_->bb_cb.GetAddressOf()))) {
         out_error = "Failed to create billboard constant buffer.";
+        impl_->reset();
+        return false;
+    }
+    cb_desc.ByteWidth = static_cast<UINT>((sizeof(WaterCB) + 15u) & ~usize{15u});
+    if (FAILED(impl_->device->CreateBuffer(&cb_desc, nullptr, impl_->water_cb.GetAddressOf()))) {
+        out_error = "Failed to create water constant buffer.";
         impl_->reset();
         return false;
     }
@@ -2887,6 +2920,134 @@ void Dx11Renderer::draw_3d_billboards(const Camera3D& cam,
     impl_->frame_finalized = false;
 }
 
+void Dx11Renderer::draw_3d_decals(const Camera3D& cam,
+                                  const Decal3D* decals,
+                                  u32 count) {
+    if (!is_initialized() || decals == nullptr || count == 0u) {
+        return;
+    }
+    std::vector<MeshVertex3D> quad_v;
+    std::vector<u32> quad_i;
+    build_plane_mesh(1.0f, 1.0f, 1.0f, 1.0f, 1.0f, quad_v, quad_i);
+
+    std::vector<MeshInstance3D> insts(count);
+    for (u32 i = 0u; i < count; ++i) {
+        const auto& d = decals[i];
+        const Mat4 s = Mat4::scale(std::max(d.width, 0.05f), 1.0f, std::max(d.depth, 0.05f));
+        const Mat4 r = Mat4::rotation_y(d.rotation_y);
+        const Mat4 t = Mat4::translation(d.pos.x, d.pos.y + 0.025f, d.pos.z);
+        insts[i].model = Mat4::multiply(Mat4::multiply(s, r), t);
+        insts[i].r = d.r;
+        insts[i].g = d.g;
+        insts[i].b = d.b;
+        insts[i].a = d.a;
+    }
+    Material3D mat{};
+    mat.roughness = 0.85f;
+    mat.metallic = 0.0f;
+    mat.albedo_tex_id = decals[0].texture_id;
+    draw_3d_mesh_instanced(cam, quad_v.data(), static_cast<u32>(quad_v.size()),
+                           quad_i.data(), static_cast<u32>(quad_i.size()),
+                           insts.data(), count, mat);
+}
+
+void Dx11Renderer::draw_3d_water(const Camera3D& cam,
+                                 const WaterPlane3D& water,
+                                 Vec3 light_dir) {
+    if (!is_initialized() || !impl_->water_vs || !impl_->water_ps) {
+        return;
+    }
+    constexpr u32 kGrid = 24u;
+    std::vector<MeshVertex3D> verts;
+    std::vector<u32> indices;
+    verts.reserve((kGrid + 1u) * (kGrid + 1u));
+    indices.reserve(kGrid * kGrid * 6u);
+    const f32 half_w = std::max(water.width, 1.0f) * 0.5f;
+    const f32 half_d = std::max(water.depth, 1.0f) * 0.5f;
+    for (u32 z = 0u; z <= kGrid; ++z) {
+        const f32 tz = static_cast<f32>(z) / static_cast<f32>(kGrid);
+        for (u32 x = 0u; x <= kGrid; ++x) {
+            const f32 tx = static_cast<f32>(x) / static_cast<f32>(kGrid);
+            MeshVertex3D v{};
+            v.px = water.center.x + (tx * 2.0f - 1.0f) * half_w;
+            v.py = water.center.y;
+            v.pz = water.center.z + (tz * 2.0f - 1.0f) * half_d;
+            v.ny = 1.0f;
+            v.u = tx;
+            v.v = tz;
+            verts.push_back(v);
+        }
+    }
+    for (u32 z = 0u; z < kGrid; ++z) {
+        for (u32 x = 0u; x < kGrid; ++x) {
+            const u32 i0 = z * (kGrid + 1u) + x;
+            const u32 i1 = i0 + 1u;
+            const u32 i2 = i0 + (kGrid + 1u);
+            const u32 i3 = i2 + 1u;
+            indices.push_back(i0); indices.push_back(i2); indices.push_back(i1);
+            indices.push_back(i1); indices.push_back(i2); indices.push_back(i3);
+        }
+    }
+
+    const usize vb_bytes = verts.size() * sizeof(MeshVertex3D);
+    const usize ib_bytes = indices.size() * sizeof(u32);
+    if (!ensure_dynamic_buffer(impl_->device.Get(), impl_->mesh_vb, impl_->mesh_vb_cap, vb_bytes, D3D11_BIND_VERTEX_BUFFER) ||
+        !ensure_dynamic_buffer(impl_->device.Get(), impl_->mesh_ib, impl_->mesh_ib_cap, ib_bytes, D3D11_BIND_INDEX_BUFFER)) {
+        return;
+    }
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(impl_->context->Map(impl_->mesh_vb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) return;
+    std::memcpy(mapped.pData, verts.data(), vb_bytes);
+    impl_->context->Unmap(impl_->mesh_vb.Get(), 0u);
+
+    if (FAILED(impl_->context->Map(impl_->mesh_ib.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) return;
+    std::memcpy(mapped.pData, indices.data(), ib_bytes);
+    impl_->context->Unmap(impl_->mesh_ib.Get(), 0u);
+
+    const f32 aspect = static_cast<f32>(impl_->width) / static_cast<f32>(std::max(impl_->height, 1u));
+    const Mat4 view = mat4_look_at_lh(cam.pos, cam.target, cam.up);
+    const Mat4 proj = mat4_perspective_fov_lh(cam.fov_deg, aspect, cam.near_z, cam.far_z);
+    const Vec3 norm_light = vec3_normalize(light_dir);
+
+    WaterCB wcb{};
+    wcb.view_proj = Mat4::multiply(view, proj);
+    wcb.cam_pos_x = cam.pos.x; wcb.cam_pos_y = cam.pos.y; wcb.cam_pos_z = cam.pos.z;
+    wcb.time_sec = water.time_sec;
+    wcb.wave_amp = water.wave_amp; wcb.wave_freq = water.wave_freq; wcb.alpha = water.alpha;
+    wcb.shallow_r = water.shallow_r; wcb.shallow_g = water.shallow_g; wcb.shallow_b = water.shallow_b;
+    wcb.deep_r = water.deep_r; wcb.deep_g = water.deep_g; wcb.deep_b = water.deep_b;
+    wcb.sun_dir_x = norm_light.x; wcb.sun_dir_y = norm_light.y; wcb.sun_dir_z = norm_light.z;
+    if (FAILED(impl_->context->Map(impl_->water_cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) return;
+    std::memcpy(mapped.pData, &wcb, sizeof(wcb));
+    impl_->context->Unmap(impl_->water_cb.Get(), 0u);
+
+    ID3D11RenderTargetView* hdr_rtv = impl_->hdr_rtv.Get();
+    impl_->context->OMSetRenderTargets(1u, &hdr_rtv, impl_->dsv.Get());
+    const f32 blend_factor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    impl_->context->OMSetBlendState(impl_->alpha_blend_state.Get(), blend_factor, 0xFFFFFFFFu);
+    impl_->context->OMSetDepthStencilState(impl_->depth_read_only_state.Get(), 0u);
+    impl_->context->RSSetState(impl_->rast_no_cull.Get());
+
+    const UINT stride = sizeof(MeshVertex3D);
+    const UINT offset = 0u;
+    ID3D11Buffer* vbs[1] = {impl_->mesh_vb.Get()};
+    ID3D11Buffer* cbs[1] = {impl_->water_cb.Get()};
+    impl_->context->IASetInputLayout(impl_->mesh_layout.Get());
+    impl_->context->IASetVertexBuffers(0u, 1u, vbs, &stride, &offset);
+    impl_->context->IASetIndexBuffer(impl_->mesh_ib.Get(), DXGI_FORMAT_R32_UINT, 0u);
+    impl_->context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    impl_->context->VSSetConstantBuffers(0u, 1u, cbs);
+    impl_->context->PSSetConstantBuffers(0u, 1u, cbs);
+    impl_->context->VSSetShader(impl_->water_vs.Get(), nullptr, 0u);
+    impl_->context->PSSetShader(impl_->water_ps.Get(), nullptr, 0u);
+    impl_->context->DrawIndexed(static_cast<UINT>(indices.size()), 0u, 0);
+
+    impl_->context->OMSetDepthStencilState(impl_->depth_enabled_state.Get(), 0u);
+    impl_->context->RSSetState(impl_->rast_cull_back.Get());
+    impl_->stats.triangles_3d += static_cast<u32>(indices.size() / 3u);
+    impl_->frame_finalized = false;
+}
+
 void Dx11Renderer::draw_3d_debug_box(const Camera3D& cam,
                                      Vec3 min_p,
                                      Vec3 max_p,
@@ -3312,6 +3473,8 @@ void Dx11Renderer::draw_3d_mesh_pbr(const Camera3D& /*cam*/, const MeshVertex3D*
 void Dx11Renderer::draw_3d_mesh_instanced(const Camera3D& /*cam*/, const MeshVertex3D* /*verts*/, u32 /*vert_count*/, const u32* /*indices*/, u32 /*index_count*/, const MeshInstance3D* /*instances*/, u32 /*instance_count*/, const Material3D& /*material*/, Vec3 /*light_dir*/, const PointLight3D* /*lights*/, u32 /*light_count*/) {}
 void Dx11Renderer::draw_3d_mesh_skinned(const Camera3D& /*cam*/, const SkinnedVertex3D* /*verts*/, u32 /*vert_count*/, const u32* /*indices*/, u32 /*index_count*/, const Mat4* /*bone_matrices*/, u32 /*bone_count*/, const Material3D& /*material*/, Vec3 /*light_dir*/, const PointLight3D* /*lights*/, u32 /*light_count*/, const Mat4* /*model_matrix*/) {}
 void Dx11Renderer::draw_3d_billboards(const Camera3D& /*cam*/, const Billboard3D* /*billboards*/, u32 /*count*/) {}
+void Dx11Renderer::draw_3d_decals(const Camera3D& /*cam*/, const Decal3D* /*decals*/, u32 /*count*/) {}
+void Dx11Renderer::draw_3d_water(const Camera3D& /*cam*/, const WaterPlane3D& /*water*/, Vec3 /*light_dir*/) {}
 
 void Dx11Renderer::draw_ui_rect_screen(f32 /*x_px*/,
                                        f32 /*y_px*/,

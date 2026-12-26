@@ -1,12 +1,16 @@
 #pragma once
 
 #include "geai/audio.hpp"
+#include "geai/audio_3d.hpp"
+#include "geai/audio_dsp.hpp"
 #include "geai/gpu_renderer.hpp"
 #include "geai/module_api.h"
+#include "geai/pak_archive.hpp"
 #include "geai/types.hpp"
 #include "geai/wav_loader.hpp"
 
 #include <cmath>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -19,6 +23,24 @@ namespace geai::agent {
 struct BuiltinMesh3D {
     std::vector<geai::gpu::MeshVertex3D> verts;
     std::vector<u32> indices;
+};
+
+struct CustomSkinnedMesh3D {
+    std::vector<geai::gpu::SkinnedVertex3D> verts;
+    std::vector<u32> indices;
+};
+
+struct CapturedSkinnedDraw3D {
+    u32 skinned_mesh_id = 0u;
+    geai::gpu::Mat4 model = geai::gpu::Mat4::identity();
+    std::vector<geai::gpu::Mat4> bones;
+    geai::gpu::Material3D material{};
+};
+
+struct DebugBox3DDraw {
+    geai::gpu::Vec3 min_p{};
+    geai::gpu::Vec3 max_p{};
+    f32 r = 0.0f, g = 1.0f, b = 0.0f;
 };
 
 struct BuiltinMeshCache {
@@ -63,11 +85,21 @@ struct FrameCaptureBuffer {
     std::vector<UiRectDraw> ui_rects;
     std::vector<GeaiMesh3DInstance> meshes_3d;
     std::vector<GeaiMesh3DPbrInstance> meshes_3d_pbr;
+    std::vector<CapturedSkinnedDraw3D> skinned_meshes_3d;
+    std::vector<DebugBox3DDraw> debug_boxes_3d;
     std::vector<geai::gpu::Billboard3D> billboards_3d;
+    std::vector<geai::gpu::Decal3D> decals_3d;
+    std::vector<geai::gpu::WaterPlane3D> waters_3d;
     std::vector<geai::gpu::PointLight3D> lights_3d;
-    std::vector<DeferredTexture> textures;        // 1-based handles returned to DLLs
-    std::vector<BuiltinMesh3D> custom_meshes;     // 100-based handles returned to DLLs
+    std::vector<DeferredTexture> textures;             // 1-based handles returned to DLLs
+    std::vector<u32> pending_destroy_gpu_textures;
+    std::vector<BuiltinMesh3D> custom_meshes;          // 100-based handles returned to DLLs
+    std::vector<CustomSkinnedMesh3D> skinned_meshes;   // 1-based handles returned to DLLs
+    std::vector<std::unique_ptr<geai::pak::PakReader>> mounted_paks;
     geai::audio::wav::SampleMixer wav_mixer;
+    geai::audio3d::Listener3D audio_listener_3d{};
+    geai::audio::dsp::SchroederReverb live_reverb{};
+    bool live_reverb_enabled = false;
     geai::gpu::Camera2D camera{};
     geai::gpu::Camera3D camera_3d{};
     f32 target_aspect = 16.0f / 9.0f;
@@ -78,6 +110,8 @@ struct FrameCaptureBuffer {
     f32 clear_b = 0.07f;
     bool has_post_process_override = false;
     geai::gpu::PostProcessConfig post_process_override{};
+    bool has_shadow_config_override = false;
+    geai::gpu::ShadowConfig3D shadow_config_override{};
     bool has_fog_3d_override = false;
     geai::gpu::Fog3D fog_3d_override{};
     bool has_skybox_3d_override = false;
@@ -99,7 +133,11 @@ struct FrameCaptureBuffer {
         ui_rects.clear();
         meshes_3d.clear();
         meshes_3d_pbr.clear();
+        skinned_meshes_3d.clear();
+        debug_boxes_3d.clear();
         billboards_3d.clear();
+        decals_3d.clear();
+        waters_3d.clear();
         lights_3d.clear();
         has_camera_3d = false;
     }
@@ -143,6 +181,28 @@ uint32_t cb_create_mesh_3d(void* user,
 uint32_t cb_load_mesh_glb(void* user, const char* path_utf8);
 uint32_t cb_load_wav_clip(void* user, const char* path_utf8);
 void cb_play_wav_clip(void* user, uint32_t clip_id, float volume, float pan);
+void cb_set_post_process_v2(void* user, const GeaiPostProcessV2* pp);
+void cb_set_shadow_config_3d(void* user, const GeaiShadowConfig3D* scfg);
+uint32_t cb_create_skinned_mesh_3d(void* user,
+                                   const float* pos_xyz,
+                                   const float* norm_xyz,
+                                   const float* uv_xy,
+                                   const float* col_rgba,
+                                   const uint32_t* bone_idx4,
+                                   const float* bone_weight4,
+                                   uint32_t vert_count,
+                                   const uint32_t* indices,
+                                   uint32_t index_count);
+void cb_emit_mesh_3d_skinned(void* user, const GeaiSkinnedMesh3DInstance* inst);
+void cb_emit_debug_box_3d(void* user, float min_x, float min_y, float min_z, float max_x, float max_y, float max_z, float r, float g, float b);
+void cb_destroy_texture(void* user, uint32_t texture_id);
+int cb_mount_pak(void* user, const char* pak_path_utf8);
+void cb_set_audio_listener_3d(void* user, const GeaiAudioListener3D* listener);
+void cb_play_wav_clip_ex(void* user, uint32_t clip_id, float volume, float pan, float pitch, uint32_t loop);
+void cb_play_wav_clip_3d(void* user, uint32_t clip_id, float x, float y, float z, float min_dist, float max_dist, float volume, uint32_t loop);
+void cb_set_audio_reverb(void* user, float room_size, float damping, float wet_mix);
+void cb_emit_decal_3d(void* user, const GeaiDecal3D* decal);
+void cb_emit_water_3d(void* user, const GeaiWaterPlane3D* water);
 
 void mix_wav_clips_into_pcm(FrameCaptureBuffer& capture, std::span<i16> stereo_pcm) noexcept;
 

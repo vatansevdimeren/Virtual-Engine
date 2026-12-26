@@ -282,6 +282,73 @@ typedef struct GeaiBillboard3D {
     uint32_t blend_mode; /* 0 = alpha, 1 = additive */
 } GeaiBillboard3D;
 
+/* Extended AAA Post-Processing config (ABI v4.3, append-only) */
+typedef struct GeaiPostProcessV2 {
+    uint32_t enable_bloom;
+    float bloom_threshold;
+    float bloom_intensity;
+    float exposure;
+    float vignette;
+    float ssao_strength;
+    float saturation;
+    float contrast;
+    float temperature;
+    float chromatic_aberration;
+    float film_grain;
+} GeaiPostProcessV2;
+
+/* 3D Directional Shadow Map config (ABI v4.3) */
+typedef struct GeaiShadowConfig3D {
+    uint32_t enabled;
+    float ortho_half_size;
+    float near_z;
+    float far_z;
+    float bias;
+    float strength;
+} GeaiShadowConfig3D;
+
+/* Hardware GPU-Skinned 3D Mesh Instance (ABI v4.3) */
+typedef struct GeaiSkinnedMesh3DInstance {
+    uint32_t skinned_mesh_id;
+    float model_mat4[16];
+    const float* bone_matrices_16; /* bone_count * 16 floats (row-major Mat4), max 64 bones */
+    uint32_t bone_count;
+    float roughness;
+    float metallic;
+    float emissive;
+    float normal_scale;
+    uint32_t albedo_tex_id;
+    uint32_t normal_tex_id;
+    uint32_t orm_tex_id;
+} GeaiSkinnedMesh3DInstance;
+
+/* 3D Audio Listener (ABI v4.3) */
+typedef struct GeaiAudioListener3D {
+    float px, py, pz;
+    float vx, vy, vz;
+    float fx, fy, fz;
+    float ux, uy, uz;
+} GeaiAudioListener3D;
+
+/* 3D Projected Decal (ABI v4.3) */
+typedef struct GeaiDecal3D {
+    float x, y, z;
+    float width, depth;
+    float rotation_y;
+    float r, g, b, a;
+    uint32_t texture_id;
+} GeaiDecal3D;
+
+/* 3D Animated Gerstner Water Plane (ABI v4.3) */
+typedef struct GeaiWaterPlane3D {
+    float cx, cy, cz;
+    float width, depth;
+    float wave_amp, wave_freq;
+    float shallow_r, shallow_g, shallow_b;
+    float deep_r, deep_g, deep_b;
+    float alpha;
+} GeaiWaterPlane3D;
+
 /* User-configured art direction & game-feel profile (from style.json / --style) */
 typedef struct GeaiArtStyle {
     uint32_t pixel_art;
@@ -363,6 +430,29 @@ typedef struct GeaiHostContext {
     uint32_t (*load_mesh_glb)(void* user, const char* path_utf8);
     uint32_t (*load_wav_clip)(void* user, const char* path_utf8);
     void (*play_wav_clip)(void* user, uint32_t clip_id, float volume, float pan);
+    /* v4.3 AAA Runtime Wiring: GPU Skinning, SSAO/Grading, Shadows, 3D Debug, VFS .gpak, 3D Audio/Reverb (append-only, all nullable). */
+    void (*set_post_process_v2)(void* user, const GeaiPostProcessV2* pp);
+    void (*set_shadow_config_3d)(void* user, const GeaiShadowConfig3D* scfg);
+    uint32_t (*create_skinned_mesh_3d)(void* user,
+                                       const float* pos_xyz,
+                                       const float* norm_xyz,
+                                       const float* uv_xy,
+                                       const float* col_rgba,
+                                       const uint32_t* bone_idx4,
+                                       const float* bone_weight4,
+                                       uint32_t vert_count,
+                                       const uint32_t* indices,
+                                       uint32_t index_count);
+    void (*emit_mesh_3d_skinned)(void* user, const GeaiSkinnedMesh3DInstance* inst);
+    void (*emit_debug_box_3d)(void* user, float min_x, float min_y, float min_z, float max_x, float max_y, float max_z, float r, float g, float b);
+    void (*destroy_texture)(void* user, uint32_t texture_id);
+    int (*mount_pak)(void* user, const char* pak_path_utf8);
+    void (*set_audio_listener_3d)(void* user, const GeaiAudioListener3D* listener);
+    void (*play_wav_clip_ex)(void* user, uint32_t clip_id, float volume, float pan, float pitch, uint32_t loop);
+    void (*play_wav_clip_3d)(void* user, uint32_t clip_id, float x, float y, float z, float min_dist, float max_dist, float volume, uint32_t loop);
+    void (*set_audio_reverb)(void* user, float room_size, float damping, float wet_mix);
+    void (*emit_decal_3d)(void* user, const GeaiDecal3D* decal);
+    void (*emit_water_3d)(void* user, const GeaiWaterPlane3D* water);
 } GeaiHostContext;
 
 /* ============================================================================

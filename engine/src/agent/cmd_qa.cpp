@@ -838,5 +838,137 @@ int cmd_test_scenario(int argc, char** argv) {
     return pass ? 0 : 1;
 }
 
+// ============================================================================
+// Command: playtest-bot (Autonomous Persona-Driven Gameplay QA Bot)
+// ============================================================================
+
+int cmd_playtest_bot(int argc, char** argv) {
+    if (argc < 3) {
+        print_json_error("Usage: geai_agent playtest-bot <dll_path> [--persona explorer|combat|speedrunner] [--ticks N] [--seed S]");
+        return 1;
+    }
+    const std::string dll_path = argv[2];
+    std::string persona = "explorer";
+    u32 ticks = 600u;
+    u64 seed = 0xB07C0DEULL;
+
+    for (int i = 3; i < argc; ++i) {
+        const std::string_view a = argv[i];
+        if (a == "--persona" && i + 1 < argc) {
+            persona = argv[++i];
+        } else if (a == "--ticks" && i + 1 < argc) {
+            if (!parse_u32_arg(argv[++i], ticks) || ticks == 0u || ticks > kMaxTicks) {
+                print_json_error("Invalid --ticks for playtest-bot");
+                return 1;
+            }
+        } else if (a == "--seed" && i + 1 < argc) {
+            if (!parse_u64_arg(argv[++i], seed)) {
+                print_json_error("Invalid --seed for playtest-bot");
+                return 1;
+            }
+        } else {
+            print_json_error("Unknown flag for playtest-bot: " + std::string(a));
+            return 1;
+        }
+    }
+
+    geai::module::MultiModuleOrchestrator orch;
+    std::string err;
+    if (!orch.load_module(dll_path, kModulePersistentBytes, err) || !orch.finalize_schedule(err)) {
+        orch.unload_all(nullptr);
+        print_json_error("playtest-bot load failed: " + err);
+        return 1;
+    }
+
+    FrameCaptureBuffer capture;
+    GeaiHostContext ctx{};
+    init_host_context(ctx, capture);
+    if (orch.init_all(ctx) != 0) {
+        orch.unload_all(&ctx);
+        print_json_error("playtest-bot init_all failed");
+        return 1;
+    }
+
+    geai::PCG32 rng(seed);
+    u64 prev_hash = orch.combined_state_hash(ctx);
+    u32 unique_transitions = 0u;
+    u32 max_static_streak = 0u;
+    u32 cur_static_streak = 0u;
+    u32 max_draws = 0u;
+    f64 total_us = 0.0;
+
+    for (u32 t = 0u; t < ticks; ++t) {
+        ctx.prev_buttons = ctx.buttons;
+        u32 btns = 0u;
+        if (persona == "speedrunner") {
+            btns |= GEAI_BTN_UP | GEAI_BTN_RIGHT;
+            if ((t % 18u) < 4u) btns |= GEAI_BTN_DASH;
+            if ((t % 30u) == 0u) btns |= GEAI_BTN_JUMP;
+        } else if (persona == "combat") {
+            const u32 dir = (t / 25u) % 4u;
+            btns |= (1u << dir) | GEAI_BTN_ACTION;
+            if ((t % 12u) < 3u) btns |= GEAI_BTN_DASH;
+            ctx.mouse_buttons = GEAI_MOUSE_LMB;
+            ctx.mouse_world_x = static_cast<f32>(rng.next_f32() * 16.0f - 8.0f);
+            ctx.mouse_world_y = static_cast<f32>(rng.next_f32() * 10.0f - 5.0f);
+        } else {
+            // explorer: sweeps all directions, jumps, interacts, actions
+            const u32 phase = (t / 40u) % 6u;
+            if (phase == 0u) btns = GEAI_BTN_RIGHT;
+            else if (phase == 1u) btns = GEAI_BTN_UP;
+            else if (phase == 2u) btns = GEAI_BTN_LEFT;
+            else if (phase == 3u) btns = GEAI_BTN_DOWN;
+            else if (phase == 4u) btns = GEAI_BTN_RIGHT | GEAI_BTN_UP | GEAI_BTN_DASH;
+            else btns = GEAI_BTN_LEFT | GEAI_BTN_ACTION;
+            if ((t % 20u) == 0u) btns |= GEAI_BTN_INTERACT;
+        }
+        ctx.buttons = btns;
+        ctx.tick = t;
+        ctx.dt = 1.0f / 60.0f;
+        capture.clear_frame();
+
+        const auto t0 = std::chrono::steady_clock::now();
+        if (orch.tick_all(ctx) != 0) {
+            orch.unload_all(&ctx);
+            print_json_error("playtest-bot tick_all crashed at tick " + std::to_string(t));
+            return 1;
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        total_us += std::chrono::duration<f64, std::micro>(t1 - t0).count();
+
+        const u32 draws = static_cast<u32>(capture.quads.size() + capture.meshes_3d.size() +
+                                           capture.meshes_3d_pbr.size() + capture.billboards_3d.size());
+        max_draws = std::max(max_draws, draws);
+
+        const u64 cur_hash = orch.combined_state_hash(ctx);
+        if (cur_hash != prev_hash) {
+            ++unique_transitions;
+            cur_static_streak = 0u;
+            prev_hash = cur_hash;
+        } else {
+            ++cur_static_streak;
+            max_static_streak = std::max(max_static_streak, cur_static_streak);
+        }
+    }
+
+    const bool soft_lock = (ticks >= 120u && (unique_transitions < 4u || max_static_streak > ticks / 2u));
+    const bool pass = !soft_lock && capture.anomalies == 0u && max_draws > 0u;
+    const f64 avg_us = total_us / static_cast<f64>(ticks);
+    orch.unload_all(&ctx);
+
+    std::cout << "{\"ok\":" << (pass ? "true" : "false")
+              << ",\"command\":\"playtest-bot\""
+              << ",\"persona\":\"" << json_escape(persona) << "\""
+              << ",\"ticks\":" << ticks
+              << ",\"unique_state_transitions\":" << unique_transitions
+              << ",\"max_static_streak\":" << max_static_streak
+              << ",\"soft_lock_detected\":" << (soft_lock ? "true" : "false")
+              << ",\"max_draws\":" << max_draws
+              << ",\"sfx_events\":" << capture.sfx_events
+              << ",\"anomalies\":" << capture.anomalies
+              << ",\"avg_tick_us\":" << avg_us
+              << ",\"final_hash\":\"" << format_hex_u64(prev_hash) << "\"}\n";
+    return pass ? 0 : 1;
+}
 
 }  // namespace geai::agent
