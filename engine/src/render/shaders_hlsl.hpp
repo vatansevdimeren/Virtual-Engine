@@ -244,6 +244,7 @@ cbuffer MeshCB : register(b0) {
     float4 fog_range_pbr;    // x = fog_start, y = fog_end, z = roughness, w = metallic
     float4 pbr_extra;        // x = emissive, y = normal_scale, z = has_normal_map, w = has_orm_map
     float4 shadow_params;    // x = shadow_enabled, y = bias, z = strength, w = inv_shadow_res
+    float4 pbr_extra2;       // x = has_emissive_map, yzw = pad
     struct {
         float4 pos_radius;
         float4 color_int;
@@ -292,6 +293,7 @@ cbuffer MeshCB : register(b0) {
     float4 fog_range_pbr;
     float4 pbr_extra;
     float4 shadow_params;
+    float4 pbr_extra2;
     struct {
         float4 pos_radius;
         float4 color_int;
@@ -381,6 +383,38 @@ float4 main(VSIn input) : SV_POSITION {
 }
 )HLSL";
 
+inline constexpr const char* kShadowSkinnedVS = R"HLSL(
+cbuffer MeshCB : register(b0) {
+    row_major float4x4 model;
+    row_major float4x4 view_proj;
+    row_major float4x4 light_view_proj;
+};
+
+cbuffer BonePaletteCB : register(b1) {
+    row_major float4x4 bones[64];
+};
+
+struct VSIn {
+    float3 pos       : POSITION;
+    float3 normal    : NORMAL;
+    float4 color     : COLOR0;
+    float2 uv        : TEXCOORD0;
+    uint4  bone_idx  : BLENDINDICES0;
+    float4 bone_w    : BLENDWEIGHT0;
+};
+
+float4 main(VSIn input) : SV_POSITION {
+    uint4 bi = min(input.bone_idx, uint4(63u, 63u, 63u, 63u));
+    float4x4 skin = bones[bi.x] * input.bone_w.x +
+                    bones[bi.y] * input.bone_w.y +
+                    bones[bi.z] * input.bone_w.z +
+                    bones[bi.w] * input.bone_w.w;
+    float4 skinned_pos = mul(float4(input.pos, 1.0f), skin);
+    float4 world = mul(skinned_pos, model);
+    return mul(world, light_view_proj);
+}
+)HLSL";
+
 inline constexpr const char* kMesh3DSkinnedVS = R"HLSL(
 cbuffer MeshCB : register(b0) {
     row_major float4x4 model;
@@ -392,6 +426,7 @@ cbuffer MeshCB : register(b0) {
     float4 fog_range_pbr;
     float4 pbr_extra;
     float4 shadow_params;
+    float4 pbr_extra2;
     struct {
         float4 pos_radius;
         float4 color_int;
@@ -454,18 +489,21 @@ cbuffer MeshCB : register(b0) {
     float4 fog_range_pbr;    // x = fog_start, y = fog_end, z = roughness, w = metallic
     float4 pbr_extra;        // x = emissive, y = normal_scale, z = has_normal_map, w = has_orm_map
     float4 shadow_params;    // x = shadow_enabled, y = bias, z = strength, w = inv_shadow_res
+    float4 pbr_extra2;       // x = has_emissive_map, yzw = pad
     struct {
         float4 pos_radius;
         float4 color_int;
     } point_lights[64];
 };
 
-Texture2D g_mesh_tex   : register(t0);
-Texture2D g_normal_tex : register(t1);
-Texture2D g_orm_tex    : register(t2);
-Texture2D g_shadow_tex : register(t3);
+Texture2D g_mesh_tex     : register(t0);
+Texture2D g_normal_tex   : register(t1);
+Texture2D g_orm_tex      : register(t2);
+Texture2D g_shadow_tex   : register(t3);
+Texture2D g_emissive_tex : register(t4);
 SamplerState g_mesh_samp : register(s0);
 SamplerComparisonState g_shadow_samp : register(s1);
+SamplerState g_pbr_samp  : register(s2);
 
 struct PSIn {
     float4 sv_pos     : SV_POSITION;
@@ -477,7 +515,7 @@ struct PSIn {
 };
 
 float3 perturb_normal(float3 n, float3 world_pos, float2 uv, float normal_scale) {
-    float3 map_n = g_normal_tex.Sample(g_mesh_samp, uv).xyz * 2.0f - 1.0f;
+    float3 map_n = g_normal_tex.Sample(g_pbr_samp, uv).xyz * 2.0f - 1.0f;
     map_n.xy *= normal_scale;
     float3 dp1 = ddx(world_pos);
     float3 dp2 = ddy(world_pos);
@@ -549,7 +587,7 @@ float4 main(PSIn input) : SV_TARGET {
     float metallic  = clamp(fog_range_pbr.w, 0.0f, 1.0f);
     float tex_ao    = 1.0f;
     if (pbr_extra.w > 0.5f) {
-        float3 orm = g_orm_tex.Sample(g_mesh_samp, input.uv).rgb;
+        float3 orm = g_orm_tex.Sample(g_pbr_samp, input.uv).rgb;
         tex_ao    = orm.r;
         roughness = clamp(orm.g * roughness, 0.08f, 0.98f);
         metallic  = clamp(orm.b * metallic,  0.0f, 1.0f);
@@ -610,7 +648,11 @@ float4 main(PSIn input) : SV_TARGET {
         spec_accum += point_lights[i].color_int.rgb * (point_lights[i].color_int.w * att) * pl_spec;
     }
 
-    float3 lit = base.rgb * light_accum + spec_accum + base.rgb * (pbr_extra.x * 2.2f);
+    float em_factor = max(pbr_extra.x, 0.0f) * 2.2f;
+    float3 emissive_rgb = (pbr_extra2.x > 0.5f)
+        ? (g_emissive_tex.Sample(g_pbr_samp, input.uv).rgb * em_factor)
+        : (base.rgb * em_factor);
+    float3 lit = base.rgb * light_accum + spec_accum + emissive_rgb;
 
     if (fog_color_enable.w > 0.5f) {
         float cam_dist = length(input.world_pos - point_meta.yzw);
@@ -716,6 +758,12 @@ PSIn main(VSIn input) {
 )HLSL";
 
 inline constexpr const char* kBillboard3DPS = R"HLSL(
+cbuffer BillboardCB : register(b0) {
+    row_major float4x4 view_proj;
+    float4 cam_right; // xyz = right, w = has_texture
+    float4 cam_up;
+};
+
 Texture2D g_bb_tex : register(t0);
 SamplerState g_bb_samp : register(s0);
 
@@ -728,9 +776,12 @@ struct PSIn {
 
 float4 main(PSIn input) : SV_TARGET {
     float4 tex = g_bb_tex.Sample(g_bb_samp, input.uv);
-    float2 centered = input.uv * 2.0f - 1.0f;
-    float radial = saturate(1.0f - dot(centered, centered));
-    float alpha = tex.a * input.color.a * radial;
+    float mask = 1.0f;
+    if (cam_right.w < 0.5f) {
+        float2 centered = input.uv * 2.0f - 1.0f;
+        mask = saturate(1.0f - dot(centered, centered));
+    }
+    float alpha = tex.a * input.color.a * mask;
     if (alpha < 0.01f) {
         discard;
     }

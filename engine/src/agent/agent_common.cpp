@@ -311,7 +311,7 @@ std::string normalize_slashes(std::string path) {
 
 void print_usage() {
     std::cout
-        << "geai_agent - GameEngineForAI v4.0 (ABI v4.2) CLI-First Agent Processor & Live DX11 Host\n"
+        << "geai_agent - GameEngineForAI v6.1 (ABI v4.3) CLI-First Agent Processor & Live DX11 Host\n"
         << "\n"
         << "Usage:\n"
         << "  geai_agent capabilities\n"
@@ -325,7 +325,9 @@ void print_usage() {
         << "  geai_agent scene-patch <scene.json> <patch.json> [--out <out.json>]\n"
         << "  geai_agent asset-verify <assets.manifest.json> [--repo-root <dir>]\n"
         << "  geai_agent asset-cook <in.png> <out.png> [--tolerance N] [--no-remove-bg] [--no-crop] [--width W] [--height H] [--pixel-art]\n"
+        << "  geai_agent asset-cook-3d <in.obj|in.glb> <out.glb> [--scale S] [--center] [--recompute-normals]\n"
         << "  geai_agent qa-gate <dll_path> --manifests <dir> --scenario <file.json> [--style <preset|file>] [--out strip.png]\n"
+        << "  geai_agent playtest-bot <dll_path> [--ticks N] [--seed S] [--out heatmap.json]\n"
         << "  geai_agent package <dll_path> --out <dir> [--assets <dir>] [--name <game_name>]\n"
         << "  geai_agent input-validate <input_map.json>\n"
         << "  geai_agent level-validate <level.json>\n"
@@ -334,6 +336,7 @@ void print_usage() {
         << "  geai_agent module-run <dll_path> [dll_path2 ...] [--ticks N] [--frames K]\n"
         << "                                   [--debug] [--out strip.png] [--width W] [--height H]\n"
         << "                                   [--shader file.hlsl] [--style <file.json|preset>]\n"
+        << "                                   [--pak archive.gpak ...] [--trace trace.json]\n"
         << "                                   [--verify-determinism] [--verify-snapshot]\n"
         << "                                   [--fuzz-ticks N] [--seed S]\n"
         << "                                   [--record-inputs file.bin] [--replay-inputs file.bin]\n"

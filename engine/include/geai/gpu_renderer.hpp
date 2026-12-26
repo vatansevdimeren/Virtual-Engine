@@ -185,7 +185,8 @@ struct Material3D {
     f32 normal_scale = 1.0f;
     u32 albedo_tex_id = 0u;
     u32 normal_tex_id = 0u;
-    u32 orm_tex_id = 0u;  // R = AO, G = Roughness, B = Metallic
+    u32 orm_tex_id = 0u;       // R = AO, G = Roughness, B = Metallic
+    u32 emissive_tex_id = 0u;  // RGB emissive map
 };
 
 struct ShadowConfig3D {
@@ -369,6 +370,13 @@ public:
                                       u32 index_count,
                                       const MeshInstance3D* instances,
                                       u32 instance_count);
+    void draw_shadow_caster_skinned(const SkinnedVertex3D* verts,
+                                    u32 vert_count,
+                                    const u32* indices,
+                                    u32 index_count,
+                                    const Mat4* bone_matrices,
+                                    u32 bone_count,
+                                    const Mat4* model_matrix = nullptr);
     void end_shadow_pass();
 
     bool compile_custom_2d_shader(const std::string& hlsl_source, std::string& out_compiler_error);
@@ -453,7 +461,10 @@ public:
 
     void draw_3d_decals(const Camera3D& cam,
                         const Decal3D* decals,
-                        u32 count);
+                        u32 count,
+                        const Vec3& light_dir = {0.4f, 0.8f, -0.4f},
+                        const PointLight3D* point_lights = nullptr,
+                        u32 point_light_count = 0u);
 
     void draw_3d_water(const Camera3D& cam,
                        const WaterPlane3D& water,

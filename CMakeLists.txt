@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 
 project(GameEngineForAI
-    VERSION 6.0.0
+    VERSION 6.1.0
     DESCRIPTION "Bare-Metal C++20 AI-First Deterministic Game Engine"
     LANGUAGES C CXX
 )
@@ -378,6 +378,19 @@ if(GEAI_BUILD_TESTS)
             COMMAND geai_agent asset-gen agent_test_brick.png --kind brick --size 64 --style pixel_art --seed 42)
         add_test(NAME agent_asset_gen_hd_hero
             COMMAND geai_agent asset-gen agent_test_hd_hero.png --kind hd_hero --size 256 --style tactical_clean)
+        if(WIN32)
+            add_test(NAME agent_new_game_fps3d
+                COMMAND powershell -NoProfile -Command "Remove-Item -Recurse -Force -ErrorAction SilentlyContinue '${CMAKE_CURRENT_BINARY_DIR}/test_scaffold_fps3d'; & '$<TARGET_FILE:geai_agent>' new-game '${CMAKE_CURRENT_BINARY_DIR}/test_scaffold_fps3d' --name test_fps --template fps3d --style tactical_clean; exit $LASTEXITCODE")
+            add_test(NAME agent_daemon_ping
+                COMMAND powershell -NoProfile -Command "(@{cmd='ping'}|ConvertTo-Json -Compress),(@{cmd='quit'}|ConvertTo-Json -Compress) | & '$<TARGET_FILE:geai_agent>' daemon")
+        else()
+            add_test(NAME agent_new_game_fps3d
+                COMMAND sh -c "rm -rf \"${CMAKE_CURRENT_BINARY_DIR}/test_scaffold_fps3d\" && \"$<TARGET_FILE:geai_agent>\" new-game \"${CMAKE_CURRENT_BINARY_DIR}/test_scaffold_fps3d\" --name test_fps --template fps3d --style tactical_clean")
+            add_test(NAME agent_daemon_ping
+                COMMAND sh -c "printf '{\"cmd\":\"ping\"}\\n{\"cmd\":\"quit\"}\\n' | \"$<TARGET_FILE:geai_agent>\" daemon")
+        endif()
+        set_tests_properties(agent_daemon_ping PROPERTIES
+            PASS_REGULAR_EXPRESSION "\"pong\":true")
         add_test(NAME agent_verify_neon_crypt_conflicts
             COMMAND geai_agent verify-conflicts "${CMAKE_CURRENT_SOURCE_DIR}/games/neon_crypt/manifests" --check-files --repo-root "${CMAKE_CURRENT_SOURCE_DIR}")
         add_test(NAME agent_verify_neon_crypt_mermaid
@@ -432,6 +445,8 @@ if(GEAI_BUILD_TESTS)
                 COMMAND geai_agent benchmark $<TARGET_FILE:cyber_arena> --ticks 600)
             add_test(NAME agent_fuzz_cyber_arena
                 COMMAND geai_agent module-run $<TARGET_FILE:cyber_arena> --fuzz-ticks 300 --seed 7 --out agent_cyber_arena_fuzz.png)
+            add_test(NAME agent_qa_gate_cyber_arena
+                COMMAND geai_agent qa-gate $<TARGET_FILE:cyber_arena> --manifests "${CMAKE_CURRENT_SOURCE_DIR}/games/cyber_arena/manifests" --scenario "${CMAKE_CURRENT_SOURCE_DIR}/games/cyber_arena/smoke.scenario.json" --repo-root "${CMAKE_CURRENT_SOURCE_DIR}" --style tactical_clean --out agent_cyber_qa_gate.png)
         endif()
         if(TARGET apex_horizon)
             add_test(NAME agent_verify_apex_horizon_conflicts

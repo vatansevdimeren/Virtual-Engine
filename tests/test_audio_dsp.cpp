@@ -256,6 +256,40 @@ void test_fm_synth_voice() {
     CHECK(empty_pcm.empty());
     synth.render_mono(custom_patch, std::numeric_limits<f32>::quiet_NaN(), empty_pcm);
     CHECK(empty_pcm.empty());
+
+    // Regression: duration_s exceeding 60s clamp must still trigger release within clamped buffer.
+    const FmPatch long_patch{
+        220.0f,
+        1.0f,
+        1.5f,
+        AdsrParams{0.01f, 0.05f, 0.8f, 1.0f},
+    };
+    std::vector<f32> clamped_pcm;
+    constexpr f32 kLowSr = 8000.0f;
+    synth.render_mono(long_patch, 120.0f, clamped_pcm, kLowSr);
+    CHECK(clamped_pcm.size() == static_cast<usize>(60u * 8000u));
+    CHECK(all_finite(clamped_pcm));
+    const f32 sustain_rms = compute_rms(clamped_pcm, 200000u, 208000u);
+    const f32 tail_rms = compute_rms(clamped_pcm, clamped_pcm.size() - 800u, clamped_pcm.size());
+    CHECK(sustain_rms > 0.15f);
+    CHECK(tail_rms < sustain_rms * 0.15f);
+}
+
+void test_ping_pong_delay_clamping() {
+    PingPongDelay small_delay(100.0f, 0.5f, 0.5f, 44100.0f, 256u);
+    CHECK(small_delay.delay_samples() == 255u);
+
+    small_delay.set_delay_ms(60000.0f);
+    CHECK(small_delay.delay_samples() == 255u);
+
+    small_delay.set_delay_ms(std::numeric_limits<f32>::infinity());
+    CHECK(small_delay.delay_samples() >= 1u && small_delay.delay_samples() <= 255u);
+
+    small_delay.set_delay_ms(std::numeric_limits<f32>::quiet_NaN());
+    CHECK(small_delay.delay_samples() >= 1u && small_delay.delay_samples() <= 255u);
+
+    small_delay.set_delay_ms(-50.0f);
+    CHECK(small_delay.delay_samples() >= 1u && small_delay.delay_samples() <= 255u);
 }
 
 }  // namespace
@@ -264,6 +298,7 @@ int main() {
     test_biquad_filter();
     test_schroeder_reverb();
     test_ping_pong_delay();
+    test_ping_pong_delay_clamping();
     test_soft_limiter();
     test_fm_synth_voice();
     return ::test::finish("test_audio_dsp");

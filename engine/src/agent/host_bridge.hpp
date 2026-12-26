@@ -127,6 +127,7 @@ struct FrameCaptureBuffer {
     f32 music_intensity = 0.0f;
     u64 sfx_events = 0u;
     u64 anomalies = 0u;
+    u32 culled_3d_count = 0u;
     geai::audio::Mixer* mixer = nullptr;  // Non-null in --window or --export-wav mode
 
     void clear_frame() noexcept {
@@ -145,6 +146,7 @@ struct FrameCaptureBuffer {
         waters_3d.clear();
         lights_3d.clear();
         has_camera_3d = false;
+        culled_3d_count = 0u;
     }
 };
 

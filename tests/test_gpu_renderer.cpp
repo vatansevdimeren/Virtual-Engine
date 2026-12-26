@@ -1240,6 +1240,187 @@ void test_regressions_topdown_multidecal_resize_and_png_memory() {
     renderer.shutdown();
 }
 
+void test_v6_skinned_shadows_emissive_decals_and_billboards() {
+    constexpr geai::u32 kW = 160u;
+    constexpr geai::u32 kH = 90u;
+
+    geai::gpu::Dx11Renderer renderer;
+    geai::gpu::GpuConfig cfg{};
+    cfg.width = kW;
+    cfg.height = kH;
+    cfg.headless = true;
+    std::string err;
+    CHECK(renderer.init(cfg, err));
+    if (!renderer.is_initialized()) {
+        return;
+    }
+
+    geai::gpu::PostProcessConfig pp{};
+    pp.enable_bloom = false;
+    pp.vignette = 0.0f;
+    pp.ssao_strength = 0.0f;
+    renderer.set_post_process(pp);
+
+    std::vector<geai::gpu::MeshVertex3D> floor_v, cube_v;
+    std::vector<geai::u32> floor_i, cube_i;
+    geai::gpu::build_plane_mesh(20.0f, 20.0f, 0.9f, 0.9f, 0.9f, floor_v, floor_i);
+    geai::gpu::build_cube_mesh(2.5f, 0.2f, 0.2f, 0.2f, cube_v, cube_i);
+
+    std::vector<geai::gpu::SkinnedVertex3D> sk_cube(cube_v.size());
+    for (geai::usize i = 0u; i < cube_v.size(); ++i) {
+        sk_cube[i].px = cube_v[i].px;
+        sk_cube[i].py = cube_v[i].py;
+        sk_cube[i].pz = cube_v[i].pz;
+        sk_cube[i].nx = cube_v[i].nx;
+        sk_cube[i].ny = cube_v[i].ny;
+        sk_cube[i].nz = cube_v[i].nz;
+        sk_cube[i].r = 0.2f;
+        sk_cube[i].g = 0.2f;
+        sk_cube[i].b = 0.2f;
+        sk_cube[i].a = 1.0f;
+        sk_cube[i].u = cube_v[i].u;
+        sk_cube[i].v = cube_v[i].v;
+        sk_cube[i].bone_idx[0] = 0u;
+        sk_cube[i].bone_weight[0] = 1.0f;
+    }
+
+    geai::gpu::Camera3D cam{};
+    cam.pos = {0.0f, 9.0f, -0.01f};
+    cam.target = {0.0f, 0.0f, 0.0f};
+    cam.up = {0.0f, 1.0f, 0.0f};
+    cam.fov_deg = 55.0f;
+
+    geai::gpu::Material3D floor_mat{};
+    floor_mat.roughness = 0.9f;
+    floor_mat.metallic = 0.0f;
+
+    // 1. Skinned mesh shadow casting (bone 0 translates caster over origin at y=4)
+    const geai::gpu::Mat4 shadow_bones[1] = {geai::gpu::Mat4::translation(0.0f, 4.0f, 0.0f)};
+    geai::gpu::ShadowConfig3D scfg{};
+    scfg.enabled = true;
+    scfg.light_dir = {0.0f, 1.0f, 0.0f};
+    scfg.focus_pos = {0.0f, 0.0f, 0.0f};
+    scfg.ortho_half_size = 12.0f;
+    scfg.strength = 0.85f;
+
+    renderer.begin_frame(0.0f, 0.0f, 0.0f);
+    renderer.begin_shadow_pass(scfg);
+    renderer.draw_shadow_caster_skinned(
+        sk_cube.data(),
+        static_cast<geai::u32>(sk_cube.size()),
+        cube_i.data(),
+        static_cast<geai::u32>(cube_i.size()),
+        shadow_bones,
+        1u);
+    renderer.end_shadow_pass();
+    renderer.draw_3d_mesh_pbr(
+        cam,
+        floor_v.data(),
+        static_cast<geai::u32>(floor_v.size()),
+        floor_i.data(),
+        static_cast<geai::u32>(floor_i.size()),
+        floor_mat,
+        scfg.light_dir);
+    std::vector<geai::u8> rgb_shadow;
+    CHECK(renderer.readback_rgb24(rgb_shadow));
+    const geai::usize center_px = (static_cast<geai::usize>(kH / 2u) * kW + kW / 2u) * 3u;
+    const geai::usize lit_px = (static_cast<geai::usize>(kH / 2u) * kW + 15u) * 3u;
+    const int center_luma = rgb_shadow[center_px + 0u] + rgb_shadow[center_px + 1u] + rgb_shadow[center_px + 2u];
+    const int lit_luma = rgb_shadow[lit_px + 0u] + rgb_shadow[lit_px + 1u] + rgb_shadow[lit_px + 2u];
+    CHECK(lit_luma > center_luma + 100);
+
+    // 2. PBR emissive_tex_id glows bright green on dark albedo mesh
+    const geai::u8 green_em_px[16] = {
+        0u, 255u, 0u, 255u,  0u, 255u, 0u, 255u,
+        0u, 255u, 0u, 255u,  0u, 255u, 0u, 255u,
+    };
+    const geai::u32 em_tex = renderer.create_texture_rgba8(2u, 2u, green_em_px, false);
+    CHECK(em_tex != 0u);
+
+    geai::gpu::Material3D em_mat{};
+    em_mat.roughness = 0.8f;
+    em_mat.metallic = 0.0f;
+    em_mat.emissive = 1.5f;
+    em_mat.emissive_tex_id = em_tex;
+
+    geai::gpu::Camera3D front_cam{};
+    front_cam.pos = {0.0f, 0.0f, -5.0f};
+    front_cam.target = {0.0f, 0.0f, 0.0f};
+    front_cam.up = {0.0f, 1.0f, 0.0f};
+
+    renderer.begin_frame(0.0f, 0.0f, 0.0f);
+    renderer.draw_3d_mesh_pbr(
+        front_cam,
+        cube_v.data(),
+        static_cast<geai::u32>(cube_v.size()),
+        cube_i.data(),
+        static_cast<geai::u32>(cube_i.size()),
+        em_mat,
+        {0.0f, 1.0f, 0.0f});
+    std::vector<geai::u8> rgb_em;
+    CHECK(renderer.readback_rgb24(rgb_em));
+    CHECK(rgb_em[center_px + 1u] > 180u);
+    CHECK(rgb_em[center_px + 1u] > rgb_em[center_px + 0u] + 100);
+    CHECK(rgb_em[center_px + 1u] > rgb_em[center_px + 2u] + 100);
+
+    // 3. draw_3d_decals with point lights forwarded
+    geai::gpu::Decal3D decal{};
+    decal.pos = {0.0f, 0.0f, 0.0f};
+    decal.width = 6.0f;
+    decal.depth = 6.0f;
+    decal.r = 0.9f;
+    decal.g = 0.9f;
+    decal.b = 0.9f;
+    decal.a = 1.0f;
+
+    const geai::gpu::PointLight3D red_light = {{0.0f, 1.5f, 0.0f}, 10.0f, 1.0f, 0.0f, 0.0f, 3.0f};
+    renderer.begin_frame(0.0f, 0.0f, 0.0f);
+    renderer.draw_3d_decals(cam, &decal, 1u, {0.0f, -1.0f, 0.0f}, nullptr, 0u);
+    std::vector<geai::u8> rgb_decal_unlit;
+    CHECK(renderer.readback_rgb24(rgb_decal_unlit));
+
+    renderer.begin_frame(0.0f, 0.0f, 0.0f);
+    renderer.draw_3d_decals(cam, &decal, 1u, {0.0f, -1.0f, 0.0f}, &red_light, 1u);
+    std::vector<geai::u8> rgb_decal;
+    CHECK(renderer.readback_rgb24(rgb_decal));
+    CHECK(rgb_decal[center_px + 0u] > rgb_decal[center_px + 2u] + 50);
+    CHECK(rgb_decal[center_px + 0u] > rgb_decal_unlit[center_px + 0u] + 40);
+
+    // 4. Alpha billboard depth sorting (near red submitted before far blue -> near red must win)
+    //    and textured billboard preserves corners without radial mask clipping
+    const geai::u8 white_px[16] = {
+        255u, 255u, 255u, 255u,  255u, 255u, 255u, 255u,
+        255u, 255u, 255u, 255u,  255u, 255u, 255u, 255u,
+    };
+    const geai::u32 white_tex = renderer.create_texture_rgba8(2u, 2u, white_px, true);
+    CHECK(white_tex != 0u);
+
+    geai::gpu::Billboard3D bbs[2]{};
+    // Near red billboard (z = -1, dist = 4) submitted FIRST
+    bbs[0].pos = {0.0f, 0.0f, -1.0f};
+    bbs[0].size = 3.0f;
+    bbs[0].r = 1.0f; bbs[0].g = 0.0f; bbs[0].b = 0.0f; bbs[0].a = 1.0f;
+    bbs[0].texture_id = white_tex;
+    bbs[0].blend = geai::gpu::BlendMode::Alpha;
+    // Far blue billboard (z = +1, dist = 6) submitted SECOND
+    bbs[1].pos = {0.0f, 0.0f, 1.0f};
+    bbs[1].size = 4.0f;
+    bbs[1].r = 0.0f; bbs[1].g = 0.0f; bbs[1].b = 1.0f; bbs[1].a = 1.0f;
+    bbs[1].texture_id = white_tex;
+    bbs[1].blend = geai::gpu::BlendMode::Alpha;
+
+    renderer.begin_frame(0.0f, 0.0f, 0.0f);
+    renderer.draw_3d_billboards(front_cam, bbs, 2u);
+    std::vector<geai::u8> rgb_bb;
+    CHECK(renderer.readback_rgb24(rgb_bb));
+    // Center must be red (near billboard drawn last over far blue billboard)
+    CHECK(rgb_bb[center_px + 0u] > 180u && rgb_bb[center_px + 2u] < 40u);
+
+    renderer.destroy_texture(white_tex);
+    renderer.destroy_texture(em_tex);
+    renderer.shutdown();
+}
+
 }  // namespace
 
 int main() {
@@ -1259,6 +1440,7 @@ int main() {
     test_mat4_and_3d_pipeline_extensions();
     test_3d_v3_shadows_skybox_pbr_instancing_billboards();
     test_regressions_topdown_multidecal_resize_and_png_memory();
+    test_v6_skinned_shadows_emissive_decals_and_billboards();
 #else
     geai::gpu::Dx11Renderer renderer;
     geai::gpu::GpuConfig cfg{};

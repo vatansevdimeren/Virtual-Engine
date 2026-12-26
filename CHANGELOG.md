@@ -2,6 +2,22 @@
 
 All notable changes to **GameEngineForAI** are documented in this file.
 
+## [6.1.0] - 2026-12-26
+
+### Added & Fixed — DX11 Render Polish, SDK v6.1 Parity & 103 CTests
+- **DirectX 11 Renderer Polish (v6.0.1 + v6.1.0)**:
+  - **Camera Frustum Culling** for 3D static/instanced/skinned meshes.
+  - **Skinned Mesh Directional Shadow Casting** in the 1024×1024 `D32_FLOAT` PCF shadow pass.
+  - **Emissive Texture Map Sampling** in the Cook-Torrance GGX PBR pixel shader.
+- **CLI & Packaging (`geai_agent`)**:
+  - Added `--pak <archive.gpak>` VFS mount flag for `module-run` and standalone distribution workflows.
+  - Expanded CLI CTest coverage with `agent_qa_gate_cyber_arena`, `agent_new_game_fps3d`, and `agent_daemon_ping` (**103 / 103 CTests**).
+- **Polyglot SDK P0 Fixes & v6.1 Parity**:
+  - **C# (`examples/csharp/GeaiNative.cs`)**: Fixed P0 P/Invoke ABI mismatches on `geai_world_step_batch` and `geai_game_step_batch` to match `engine_api.h`, and added `StepWorldBatch` / `StepGameBatch` managed helpers.
+  - **TypeScript (`examples/typescript/geai.ts`, `README.md`)**: Fixed P0 `GeaiDaemonClient.ping()` payload (`cmd: "ping"`), added `GeaiDaemonClient.exec()` / `quit()`, added `GeaiClient.playtestBot()` / `assetCook3d()`, and added `geai_api_version`, `geai_world_step_batch`, and `geai_game_step_batch` to `GEAI_FFI_SYMBOLS`.
+  - **Python (`examples/python/geai.py`)**: Added zero-dependency `AgentClient` (`capabilities`, `module_run`, `qa_gate`, `playtest_bot`, `asset_cook_3d`) and persistent JSON-RPC `DaemonClient` (`ping`, `exec`, `quit`).
+- **Documentation Sync**: Updated `README.md` (fixed `golden_hills.json` path, added `apex_horizon.dll` Quick Start, 64 point lights, 26 CLI commands, 103 CTests), `AI_CONTEXT.md` (ABI v4.3, v3.0–v6.1 header lookup table, `apex_horizon`), and `CMakeLists.txt` (`VERSION 6.1.0`).
+
 ## [6.0.0] - 2026-12-26
 
 ### Added — Phases A, B & C Full AAA Engine Milestone

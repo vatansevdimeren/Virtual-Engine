@@ -333,7 +333,7 @@ int cmd_capabilities() {
         << "{"
         << "\"ok\":true,"
         << "\"engine\":\"Virtual Engine (GameEngineForAI)\","
-        << "\"version\":\"6.0.0\","
+        << "\"version\":\"6.1.0\","
         << "\"module_abi_version\":" << GEAI_MODULE_API_VERSION << ","
         << "\"zero_mcp\":true,"
         << "\"zero_third_party_deps\":true,"
@@ -358,7 +358,7 @@ int cmd_capabilities() {
         << "\"emit_sfx\",\"emit_sfx_spatial\",\"set_music_state\","
         << "\"publish_event\",\"poll_events\",\"art_style\""
         << "],"
-        << "\"render_features\":[\"dx11_2d\",\"dx11_3d\",\"fxaa\",\"hd_truetype_font\",\"cook_torrance_ggx_pbr\",\"directional_3d_shadow_map_pcf\",\"procedural_3d_skybox\",\"pbr_normal_orm_maps\",\"gpu_instancing_3d\",\"billboards_3d\",\"dynamic_2d_shadows\",\"hdr_bloom\",\"custom_hlsl\",\"hd_vector_sdf_4x_ssaa\",\"sprite_atlas\",\"obj_meshes\",\"gltf_2_0_glb\",\"skeletal_animation_lbs\",\"fog_3d\",\"headless_png_strip\",\"live_context_window\"],"
+        << "\"render_features\":[\"dx11_2d\",\"dx11_3d\",\"fxaa\",\"hd_truetype_font\",\"cook_torrance_ggx_pbr\",\"directional_3d_shadow_map_pcf\",\"procedural_3d_skybox\",\"pbr_normal_orm_maps\",\"gpu_instancing_3d\",\"billboards_3d\",\"dynamic_2d_shadows\",\"hdr_bloom\",\"custom_hlsl\",\"hd_vector_sdf_4x_ssaa\",\"sprite_atlas\",\"obj_meshes\",\"gltf_2_0_glb\",\"skeletal_animation_lbs\",\"fog_3d\",\"headless_png_strip\",\"live_context_window\",\"ssao\",\"color_grading\",\"decals_3d\",\"water_3d\",\"gpu_skinning_3d\",\"skinned_shadows_3d\",\"frustum_culling_3d\",\"emissive_map\"],"
         << "\"engine_pillars\":[\"behavior_tree_utility_ai\",\"boids_steering\",\"skeletal_skinning\",\"ik_two_bone_fabrik\",\"gltf_2_0_glb\",\"audio_dsp_reverb_fm\",\"wav_sample_loader\",\"rpg_dialogue_quest_loot\",\"cinemachine_camera_rig\",\"i18n_localization\",\"chrome_trace_profiler\",\"heightmap_terrain_biomes\",\"splines_3d_triggers\",\"quadtree_2d_bvh_3d\",\"character_controller_3d_verlet_joints\",\"vehicle_4wheel_physics\",\"time_of_day_weather\",\"inventory_crafting_skilltree\",\"combat_frame_data_parry\",\"playtest_telemetry_heatmap\",\"udp_winsock2_transport\",\"rollback_netcode_interpolator\",\"obb_mesh_ccd_physics\",\"hd_ui_flex_grid_layout\",\"gpak_asset_packer\",\"cross_platform_hal\",\"asset_cook_pipeline\",\"zero_slop_genre_templates\"],"
         << "\"anti_slop_gates\":[\"BLACK_SCREEN\",\"LOW_COLOR_VARIETY\",\"MONOCHROME_SLOP\",\"LOW_CONTRAST\",\"LOW_DETAIL_PRIMITIVES\",\"FROZEN_FRAMES\"]"
         << "}\n";

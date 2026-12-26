@@ -427,6 +427,7 @@ int cmd_module_run(int argc, char** argv) {
     std::string replay_inputs_path;
     std::string export_wav_path;
     std::string trace_path;
+    std::vector<std::string> pak_paths;
 
     for (int i = 2; i < argc; ++i) {
         const std::string_view arg = argv[i];
@@ -478,6 +479,8 @@ int cmd_module_run(int argc, char** argv) {
             export_wav_path = argv[++i];
         } else if (arg == "--trace" && i + 1 < argc) {
             trace_path = argv[++i];
+        } else if (arg == "--pak" && i + 1 < argc) {
+            pak_paths.emplace_back(argv[++i]);
         } else if (arg == "--debug") {
             debug = true;
         } else if (arg == "--window") {
@@ -577,6 +580,22 @@ int cmd_module_run(int argc, char** argv) {
 
     GeaiHostContext ctx{};
     init_host_context(ctx, capture);
+
+    if (!pak_paths.empty()) {
+        for (const auto& pak_path : pak_paths) {
+            if (cb_mount_pak(&capture, pak_path.c_str()) != 0) {
+                orchestrator.unload_all(&ctx);
+                print_json_error("Failed to mount .gpak archive: " + pak_path);
+                return 1;
+            }
+        }
+    } else if (!dll_paths.empty()) {
+        const fs::path auto_pak = fs::path(dll_paths.front()).parent_path() / "assets.gpak";
+        std::error_code pak_ec;
+        if (fs::exists(auto_pak, pak_ec) && !pak_ec) {
+            (void)cb_mount_pak(&capture, auto_pak.string().c_str());
+        }
+    }
 
     const int init_rc = orchestrator.init_all(ctx);
     if (init_rc != 0) {

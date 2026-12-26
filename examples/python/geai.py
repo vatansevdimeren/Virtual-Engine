@@ -17,6 +17,7 @@ import ctypes
 import json
 import math
 import os
+import subprocess
 from ctypes import POINTER, byref, c_char_p, c_float, c_int16, c_int32, c_size_t, c_uint8, c_uint32, c_uint64, c_void_p
 from pathlib import Path
 
@@ -573,4 +574,223 @@ def step_game_batch(games, buttons=None, ticks=1):
             raise ValueError(f"buttons length ({len(buttons)}) must match games length ({n})")
         b_arr = (c_uint32 * n)(*buttons)
     _check(load().geai_game_step_batch(g_arr, b_arr, n, ticks))
+
+
+# ============================================================================
+# CLI Agent & Persistent JSON-RPC Daemon Clients (v6.1, stdlib only)
+# ============================================================================
+
+def _find_agent_exe():
+    if os.environ.get("GEAI_AGENT"):
+        return Path(os.environ["GEAI_AGENT"]).resolve()
+    name = "geai_agent.exe" if os.name == "nt" else "geai_agent"
+    here = Path(__file__).resolve().parent
+    if (here / name).exists():
+        return here / name
+    found = list((here.parents[1] / "build").glob(f"**/{name}"))
+    if not found:
+        raise FileNotFoundError(f"{name} not found. Build the engine first, or set GEAI_AGENT to the executable.")
+    return max(found, key=lambda path: path.stat().st_mtime)
+
+
+def _try_parse_json(text):
+    stripped = text.strip()
+    if not stripped or stripped[0] not in "{[":
+        return None
+    try:
+        return json.loads(stripped)
+    except ValueError:
+        return None
+
+
+class AgentClient:
+    """Zero-dependency subprocess wrapper for `geai_agent` CLI commands (v6.1)."""
+
+    def __init__(self, agent_path=None, cwd=None, timeout=60.0):
+        self.agent_path = str(agent_path) if agent_path is not None else str(_find_agent_exe())
+        self.cwd = str(cwd) if cwd is not None else None
+        self.timeout = timeout
+
+    def run(self, args, timeout=None):
+        """Runs `geai_agent` with the given argument list and returns a result dict."""
+        cmd = [self.agent_path, *(str(a) for a in args)]
+        proc = subprocess.run(
+            cmd,
+            cwd=self.cwd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=self.timeout if timeout is None else timeout,
+            check=False,
+        )
+        return {
+            "exit_code": proc.returncode,
+            "stdout": proc.stdout,
+            "stderr": proc.stderr,
+            "json": _try_parse_json(proc.stdout),
+        }
+
+    def capabilities(self):
+        return self.run(["capabilities"])
+
+    def module_run(
+        self,
+        dlls,
+        *,
+        ticks=None,
+        frames=None,
+        width=None,
+        height=None,
+        debug=False,
+        shader=None,
+        style=None,
+        verify_determinism=False,
+        verify_snapshot=False,
+        fuzz_ticks=None,
+        seed=None,
+        pak=None,
+        profile=False,
+        trace=False,
+        out=None,
+    ):
+        dll_list = [dlls] if isinstance(dlls, (str, os.PathLike)) else list(dlls)
+        if not dll_list:
+            raise ValueError("At least one DLL path is required")
+        args = ["module-run", *(str(d) for d in dll_list)]
+        if ticks is not None:
+            args += ["--ticks", str(ticks)]
+        if frames is not None:
+            args += ["--frames", str(frames)]
+        if width is not None:
+            args += ["--width", str(width)]
+        if height is not None:
+            args += ["--height", str(height)]
+        if debug:
+            args.append("--debug")
+        if shader is not None:
+            args += ["--shader", str(shader)]
+        if style is not None:
+            args += ["--style", str(style)]
+        if verify_determinism:
+            args.append("--verify-determinism")
+        if verify_snapshot:
+            args.append("--verify-snapshot")
+        if fuzz_ticks is not None:
+            args += ["--fuzz-ticks", str(fuzz_ticks)]
+        if seed is not None:
+            args += ["--seed", str(seed)]
+        if pak is not None:
+            args += ["--pak", str(pak)]
+        if profile:
+            args.append("--profile")
+        if trace:
+            args.append("--trace")
+        if out is not None:
+            args += ["--out", str(out)]
+        return self.run(args)
+
+    def qa_gate(self, dll_path, manifests, scenario, *, style=None, out=None, repo_root=None):
+        args = [
+            "qa-gate",
+            str(dll_path),
+            "--manifests",
+            str(manifests),
+            "--scenario",
+            str(scenario),
+        ]
+        if style is not None:
+            args += ["--style", str(style)]
+        if out is not None:
+            args += ["--out", str(out)]
+        if repo_root is not None:
+            args += ["--repo-root", str(repo_root)]
+        return self.run(args)
+
+    def playtest_bot(self, dll_path, *, persona="explorer", ticks=None, seed=None):
+        args = ["playtest-bot", str(dll_path), "--persona", str(persona)]
+        if ticks is not None:
+            args += ["--ticks", str(ticks)]
+        if seed is not None:
+            args += ["--seed", str(seed)]
+        return self.run(args)
+
+    def asset_cook_3d(self, in_glb, out_dir):
+        return self.run(["asset-cook-3d", str(in_glb), "--out", str(out_dir)])
+
+
+class DaemonClient:
+    """Persistent newline-delimited JSON-RPC client for `geai_agent daemon` (stdlib only)."""
+
+    def __init__(self, agent_path=None, cwd=None):
+        self.agent_path = str(agent_path) if agent_path is not None else str(_find_agent_exe())
+        self.cwd = str(cwd) if cwd is not None else None
+        self._proc = None
+
+    def start(self):
+        if self._proc is not None and self._proc.poll() is None:
+            return self
+        self._proc = subprocess.Popen(
+            [self.agent_path, "daemon"],
+            cwd=self.cwd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
+        return self
+
+    def send(self, request):
+        if self._proc is None or self._proc.poll() is not None:
+            self.start()
+        assert self._proc is not None and self._proc.stdin is not None and self._proc.stdout is not None
+        line = json.dumps(request, separators=(",", ":"))
+        self._proc.stdin.write(line + "\n")
+        self._proc.stdin.flush()
+        raw = self._proc.stdout.readline()
+        if not raw:
+            raise RuntimeError("geai_agent daemon closed stdout unexpectedly")
+        return json.loads(raw)
+
+    def ping(self):
+        return self.send({"cmd": "ping"})
+
+    def exec(self, subcommand, args=None):
+        payload_args = [str(subcommand)]
+        if args:
+            payload_args.extend(str(a) for a in args)
+        return self.send({"cmd": "exec", "args": payload_args})
+
+    def quit(self):
+        try:
+            return self.send({"cmd": "quit"})
+        finally:
+            self.close()
+
+    def close(self):
+        if self._proc is None:
+            return
+        proc, self._proc = self._proc, None
+        try:
+            if proc.stdin is not None and not proc.stdin.closed:
+                proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=2.0)
+
+    def __enter__(self):
+        return self.start()
+
+    def __exit__(self, *_):
+        self.close()
+
+    def __del__(self):
+        self.close()
 

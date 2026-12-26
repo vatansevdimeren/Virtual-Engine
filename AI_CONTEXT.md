@@ -5,7 +5,7 @@
 ---
 
 ## 1. What This Repo Is
-**Virtual Engine (`GameEngineForAI` v6.0.0)** — Zero-dependency, bare-metal **C++20** AI-First Deterministic Game Engine (2D / 2.5D / 3D) built for **15–40 parallel AI coding agents** with **zero MCP servers** and **zero extra API keys** required.
+**Virtual Engine (`GameEngineForAI` v6.1.0 / ABI v4.3)** — Zero-dependency, bare-metal **C++20** AI-First Deterministic Game Engine (2D / 2.5D / 3D) built for **15–40 parallel AI coding agents** with **zero MCP servers** and **zero extra API keys** required.
 
 - **Build Standard:** C++20 & C11, MSVC `/W4 /WX /permissive- /fp:precise` (**0 warnings**, **0 memory leaks**, **0 third-party deps**).
 - **Determinism:** Fixed 60 Hz, `/fp:precise` (`-fno-fast-math -ffp-contract=off`), `PCG32`, FNV-1a 64-bit hashes, `LinearArena` `memcpy` snapshots.
@@ -16,7 +16,7 @@
 ## 2. Build, Test & Agent Gate Commands (Windows / VS 2022)
 
 ```powershell
-# Build & run all 89 CTests (presets: debug, release, release-avx2)
+# Build & run all 103 CTests (presets: debug, release, release-avx2)
 cmd /c '"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" >nul && cmake --build --preset release && ctest --preset release --output-on-failure'
 
 # Multi-agent conflict & ownership gate (must exit 0 before merge)
@@ -24,6 +24,9 @@ cmd /c '"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Bu
 
 # Discover every engine capability, callback, preset & anti-slop gate in one compact JSON
 .\build\release\geai_agent.exe capabilities
+
+# Persistent zero-cold-start JSON-RPC daemon (ping / capabilities / exec / quit)
+.\build\release\geai_agent.exe daemon
 
 # Create user-configurable art direction & anti-slop quality contract (presets: tactical_clean, pixel_art, noir, cozy_pastel, retro_crt, cyberpunk, custom)
 .\build\release\geai_agent.exe style-init games\my_game\style.json --preset pixel_art
@@ -34,8 +37,12 @@ cmd /c '"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Bu
 # Scaffold a complete non-slop multi-agent starter game (templates: topdown, platformer, fps3d, racing3d)
 .\build\release\geai_agent.exe new-game games\my_game --name my_game --template topdown --style pixel_art
 
-# Cook an external PNG sprite (auto background removal, tight alpha crop, resize)
+# Cook an external PNG sprite (auto background removal, tight alpha crop, resize) or 3D .glb asset (PBR/skin/anim)
 .\build\release\geai_agent.exe asset-cook raw_sprite.png cooked_sprite.png --width 128 --height 128
+.\build\release\geai_agent.exe asset-cook-3d model.glb --out dist\cooked_model
+
+# Autonomous persona-driven QA bot (explorer | combat | speedrunner)
+.\build\release\geai_agent.exe playtest-bot build\release\apex_horizon.dll --persona explorer --ticks 300
 
 # All-in-one Master QA Gate (conflicts + determinism + scenario assertions + anti-slop visual audit)
 .\build\release\geai_agent.exe qa-gate build\release\apex_horizon.dll --manifests games\apex_horizon\manifests --scenario games\apex_horizon\smoke.scenario.json --repo-root . --style tactical_clean --out qa_strip.png
@@ -43,8 +50,8 @@ cmd /c '"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Bu
 # Package a gameplay DLL + assets (.gpak) + runner into a standalone playable folder
 .\build\release\geai_agent.exe package build\release\apex_horizon.dll --out dist\apex_horizon --assets games\apex_horizon\manifests --name apex_horizon
 
-# Headless DLL run + determinism + snapshot + DX11 HDR PNG strip + anti-slop visual audit
-.\build\release\geai_agent.exe module-run build\release\neon_crypt.dll --ticks 180 --frames 4 --style noir --debug --verify-determinism --verify-snapshot --out strip.png
+# Headless DLL run (+ optional --pak assets.gpak VFS mount) + determinism + snapshot + DX11 HDR PNG strip + anti-slop visual audit
+.\build\release\geai_agent.exe module-run build\release\neon_crypt.dll --ticks 180 --frames 4 --style noir --pak dist\assets.gpak --debug --verify-determinism --verify-snapshot --out strip.png
 .\build\release\geai_agent.exe audit-visual strip.png --frames 4 --style noir
 
 # Scaffold a new conflict-free agent system + manifest
@@ -81,7 +88,7 @@ Open **only** the row matching your task:
 | **Rollback Netcode** | `net.hpp` | header-only | `test_save_net.cpp` |
 | **Spatial Audio & WAV** | `audio.hpp`, `audio_output.hpp` | `audio/*.cpp`, `platform/audio_output.cpp` | `test_audio.cpp` |
 | **DX11 2D/3D GPU** | `gpu_renderer.hpp`, `sprite_atlas.hpp` | `render/dx11_renderer.cpp` | `test_gpu_renderer.cpp` |
-| **ABI v4.1 Hot-Reload** | `module_api.h`, `module_host.hpp` | `module/module_host.cpp` | `test_module_v2.cpp` |
+| **ABI v4.3 Hot-Reload** | `module_api.h`, `module_host.hpp` | `module/module_host.cpp` | `test_module_v2.cpp` |
 | **Style & Anti-Slop QA** | `style.hpp`, `anti_slop.hpp`, `vector_art.hpp` | header-only | `test_style_audit.cpp` |
 | **Scene/Assets/Input/Level/QA** | `scene.hpp`, `materials_assets.hpp`, `input_map.hpp`, `level_kit.hpp`, `sequencer_qa.hpp` | header-only | `test_agent_suite.cpp` |
 | **glTF 2.0 / GLB 3D Loader** | `gltf.hpp` | header-only | `test_gltf.cpp` |
@@ -104,6 +111,21 @@ Open **only** the row matching your task:
 | **3D Inverse Kinematics (2-Bone/FABRIK)** | `ik_solver.hpp` | header-only | `test_ik_solver.cpp` |
 | **WinSock2 Non-Blocking UDP + CRC32** | `udp_transport.hpp` | header-only | `test_udp_transport.cpp` |
 | **Zero-Slop Genre Game Templates** | `game_templates.hpp` | header-only | `test_game_templates.cpp` |
+| **Advanced 3D Physics (OBB/CCD/Heightmap)** | `physics_advanced.hpp` | header-only | `test_physics_advanced.cpp` |
+| **HD Flex/Grid UI Layout Widgets** | `ui_layout.hpp` | header-only | `test_ui_layout.cpp` |
+| **Rollback & State-Sync Netcode** | `netcode.hpp` | header-only | `test_netcode.cpp` |
+| **`.gpak` Binary Asset Archive** | `pak_archive.hpp` | header-only | `test_pak_archive.cpp` |
+| **Cross-Platform HAL** | `platform_hal.hpp` | header-only | `test_platform_hal.cpp` |
+| **LRU Generational Resource Cache** | `resource_cache.hpp` | header-only | `test_resource_cache.cpp` |
+| **Declarative JSON Prefab Registry** | `prefab.hpp` | header-only | `test_prefab.cpp` |
+| **3D Spatial Audio & Doppler Solver** | `audio_3d.hpp` | header-only | `test_audio_3d.cpp` |
+| **3D NavMesh, Funnel & RVO Crowd** | `navmesh_3d.hpp` | header-only | `test_navmesh_3d.cpp` |
+| **GOAP, EQS & AI Perception** | `ai_tactical.hpp` | header-only | `test_ai_tactical.cpp` |
+| **Frustum Culling, LOD & World Streaming** | `world_streaming.hpp` | header-only | `test_world_streaming.cpp` |
+| **Declarative Frame/Render Graph** | `render_graph.hpp` | header-only | `test_render_graph.cpp` |
+| **Zero-UB Runtime Type Reflection** | `reflection.hpp` | header-only | `test_reflection.cpp` |
+| **Voronoi Fracture & Acoustic Zones** | `destruction_acoustics.hpp` | header-only | `test_destruction_acoustics.cpp` |
+| **Motion Matching, BlendSpaces & Ragdoll** | `motion_matching.hpp` | header-only | `test_motion_matching.cpp` |
 | **Conflict Checker** | `conflict_checker.hpp` | `module/conflict_checker.cpp` | `test_module_v2.cpp` |
 | **Agent CLI (`geai_agent`)** | — | `main_agent.cpp` | `agent_*` CTests |
 | **Observer & PNG** | `observer.hpp`, `image.hpp` | `observer/*.cpp` | `test_observer.cpp` |
@@ -115,6 +137,7 @@ Open **only** the row matching your task:
 ## 4. Showcase Games & Polyglot Examples
 - **2.5D Action-Roguelike DLL:** `games/neon_crypt/` (7 modular `systems/*.cpp` + `shaders/neon_crypt.hlsl` + `manifests/*.manifest.json`).
 - **3D Action Arena DLL:** `games/cyber_arena/` (3 modular `systems/*.cpp` + `manifests/*.manifest.json`).
+- **3D Open-Canyon Rover DLL:** `games/apex_horizon/` (procedural terrain + directional shadows + skybox + PBR + GPU instancing + water + decals + `manifests/*.manifest.json`).
 - **7 Declarative JSON Games:** `games/*.json` (playable via `geai_studio.exe play <file.json>`).
 - **Polyglot Wrappers:** `examples/python/` (`geai.py`, `benchmark_rl.py`), `examples/typescript/` (`geai.ts`), `examples/csharp/` (`GeaiNative.cs`).
 

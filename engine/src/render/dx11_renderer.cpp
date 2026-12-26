@@ -267,8 +267,13 @@ struct alignas(16) MeshCB {
     f32 shadow_bias = 0.0025f;
     f32 shadow_strength = 0.72f;
     f32 inv_shadow_res = 1.0f / static_cast<f32>(kShadowMapSize);
+    f32 has_emissive_map = 0.0f;
+    f32 pbr_pad0 = 0.0f;
+    f32 pbr_pad1 = 0.0f;
+    f32 pbr_pad2 = 0.0f;
     GpuPointLight3D point_lights[kMaxPointLights3D]{};
 };
+static_assert(sizeof(MeshCB) % 16 == 0, "MeshCB must be 16-byte aligned");
 
 struct alignas(16) SkyCB {
     f32 cam_fwd_x = 0.0f, cam_fwd_y = 0.0f, cam_fwd_z = 1.0f, tan_half_fov = 0.577f;
@@ -283,7 +288,7 @@ struct alignas(16) SkyCB {
 
 struct alignas(16) BillboardCB {
     Mat4 view_proj{};
-    f32 cam_right_x = 1.0f, cam_right_y = 0.0f, cam_right_z = 0.0f, pad0 = 0.0f;
+    f32 cam_right_x = 1.0f, cam_right_y = 0.0f, cam_right_z = 0.0f, has_texture = 0.0f;
     f32 cam_up_x = 0.0f, cam_up_y = 1.0f, cam_up_z = 0.0f, pad1 = 0.0f;
 };
 
@@ -567,6 +572,8 @@ struct Dx11Renderer::Impl {
     ComPtr<ID3D11ShaderResourceView> font_srv;
     ComPtr<ID3D11SamplerState> sampler_point_clamp;
     ComPtr<ID3D11SamplerState> sampler_linear_clamp;
+    ComPtr<ID3D11SamplerState> sampler_point_wrap;
+    ComPtr<ID3D11SamplerState> sampler_linear_wrap;
     std::vector<TextureEntry> textures;
 
     // 2D instanced quad pipeline
@@ -598,10 +605,12 @@ struct Dx11Renderer::Impl {
     ComPtr<ID3D11VertexShader> mesh_skinned_vs;
     ComPtr<ID3D11VertexShader> shadow_vs;
     ComPtr<ID3D11VertexShader> shadow_inst_vs;
+    ComPtr<ID3D11VertexShader> shadow_skinned_vs;
     ComPtr<ID3D11PixelShader> mesh_ps;
     ComPtr<ID3D11InputLayout> mesh_layout;
     ComPtr<ID3D11InputLayout> mesh_inst_layout;
     ComPtr<ID3D11InputLayout> mesh_skinned_layout;
+    ComPtr<ID3D11InputLayout> shadow_skinned_layout;
     ComPtr<ID3D11Buffer> mesh_cb;
     ComPtr<ID3D11Buffer> bone_cb;
     ComPtr<ID3D11Buffer> mesh_vb;
@@ -844,6 +853,14 @@ struct Dx11Renderer::Impl {
         return sampler_linear_clamp.Get();
     }
 
+    ID3D11SamplerState* resolve_texture_sampler_wrap(u32 tex_id) const noexcept {
+        if (is_texture_valid(tex_id)) {
+            const usize idx = static_cast<usize>(tex_id - 1u);
+            return textures[idx].pixel_art ? sampler_point_wrap.Get() : sampler_linear_wrap.Get();
+        }
+        return sampler_linear_wrap.Get();
+    }
+
     void bind_quad_texture(u32 texture_id) {
         ID3D11ShaderResourceView* srv = white_srv.Get();
         ID3D11SamplerState* samp = sampler_point_clamp.Get();
@@ -859,8 +876,8 @@ struct Dx11Renderer::Impl {
     }
 
     void unbind_ps_srvs() {
-        ID3D11ShaderResourceView* nulls[4] = {nullptr, nullptr, nullptr, nullptr};
-        context->PSSetShaderResources(0u, 4u, nulls);
+        ID3D11ShaderResourceView* nulls[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
+        context->PSSetShaderResources(0u, 5u, nulls);
     }
 
     void draw_pending_ui_rects() {
@@ -1128,6 +1145,7 @@ struct Dx11Renderer::Impl {
         cb.shadow_bias = shadow_cfg.bias;
         cb.shadow_strength = shadow_cfg.strength;
         cb.inv_shadow_res = 1.0f / static_cast<f32>(kShadowMapSize);
+        cb.has_emissive_map = is_texture_valid(material.emissive_tex_id) ? 1.0f : 0.0f;
         for (u32 i = 0; i < active_pl; ++i) {
             cb.point_lights[i].pos_x = lights[i].pos.x;
             cb.point_lights[i].pos_y = lights[i].pos.y;
@@ -1156,15 +1174,17 @@ struct Dx11Renderer::Impl {
         const UINT offsets[2] = {0u, 0u};
         ID3D11Buffer* vbs[2] = {mesh_vb.Get(), mesh_inst_vb.Get()};
         ID3D11Buffer* cbs[1] = {mesh_cb.Get()};
-        ID3D11ShaderResourceView* srvs[4] = {
+        ID3D11ShaderResourceView* srvs[5] = {
             resolve_srv(material.albedo_tex_id),
             resolve_srv(material.normal_tex_id),
             resolve_srv(material.orm_tex_id),
             shadow_srv.Get(),
+            resolve_srv(material.emissive_tex_id),
         };
-        ID3D11SamplerState* samps[2] = {
-            resolve_texture_sampler(material.albedo_tex_id),
+        ID3D11SamplerState* samps[3] = {
+            resolve_texture_sampler_wrap(material.albedo_tex_id),
             sampler_shadow_pcf.Get(),
+            sampler_linear_wrap.Get(),
         };
 
         context->IASetInputLayout(mesh_inst_layout.Get());
@@ -1175,8 +1195,8 @@ struct Dx11Renderer::Impl {
         context->PSSetConstantBuffers(0u, 1u, cbs);
         context->VSSetShader(mesh_inst_vs.Get(), nullptr, 0u);
         context->PSSetShader(mesh_ps.Get(), nullptr, 0u);
-        context->PSSetShaderResources(0u, 4u, srvs);
-        context->PSSetSamplers(0u, 2u, samps);
+        context->PSSetShaderResources(0u, 5u, srvs);
+        context->PSSetSamplers(0u, 3u, samps);
         context->DrawIndexedInstanced(index_count, instance_count, 0u, 0, 0u);
 
         stats.triangles_3d += (index_count / 3u) * instance_count;
@@ -1227,10 +1247,12 @@ struct Dx11Renderer::Impl {
         mesh_inst_vb.Reset();
         bone_cb.Reset();
         mesh_cb.Reset();
+        shadow_skinned_layout.Reset();
         mesh_skinned_layout.Reset();
         mesh_inst_layout.Reset();
         mesh_layout.Reset();
         mesh_ps.Reset();
+        shadow_skinned_vs.Reset();
         shadow_inst_vs.Reset();
         shadow_vs.Reset();
         mesh_skinned_vs.Reset();
@@ -1281,6 +1303,8 @@ struct Dx11Renderer::Impl {
         quad_vb_cap = 0;
 
         textures.clear();
+        sampler_linear_wrap.Reset();
+        sampler_point_wrap.Reset();
         sampler_linear_clamp.Reset();
         sampler_point_clamp.Reset();
         font_srv.Reset();
@@ -1543,6 +1567,20 @@ bool Dx11Renderer::init(const GpuConfig& config, std::string& out_error) {
             impl_->reset();
             return false;
         }
+        sd.AddressU = D3D11_TEXTURE_ADDRESS_WRAP;
+        sd.AddressV = D3D11_TEXTURE_ADDRESS_WRAP;
+        sd.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
+        if (FAILED(impl_->device->CreateSamplerState(&sd, impl_->sampler_linear_wrap.GetAddressOf()))) {
+            out_error = "Failed to create linear wrap sampler.";
+            impl_->reset();
+            return false;
+        }
+        sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+        if (FAILED(impl_->device->CreateSamplerState(&sd, impl_->sampler_point_wrap.GetAddressOf()))) {
+            out_error = "Failed to create point wrap sampler.";
+            impl_->reset();
+            return false;
+        }
     }
 
     // Compile 2D instanced quad shaders
@@ -1624,6 +1662,7 @@ bool Dx11Renderer::init(const GpuConfig& config, std::string& out_error) {
     ComPtr<ID3DBlob> m_skin_vs_blob;
     ComPtr<ID3DBlob> sh_vs_blob;
     ComPtr<ID3DBlob> sh_inst_vs_blob;
+    ComPtr<ID3DBlob> sh_skin_vs_blob;
     ComPtr<ID3DBlob> m_ps_blob;
     ComPtr<ID3DBlob> sky_ps_blob;
     ComPtr<ID3DBlob> bb_vs_blob;
@@ -1635,6 +1674,7 @@ bool Dx11Renderer::init(const GpuConfig& config, std::string& out_error) {
         !compile_hlsl_blob(shaders::kMesh3DSkinnedVS, "main", "vs_4_0", m_skin_vs_blob, out_error) ||
         !compile_hlsl_blob(shaders::kShadowVS, "main", "vs_4_0", sh_vs_blob, out_error) ||
         !compile_hlsl_blob(shaders::kShadowInstancedVS, "main", "vs_4_0", sh_inst_vs_blob, out_error) ||
+        !compile_hlsl_blob(shaders::kShadowSkinnedVS, "main", "vs_4_0", sh_skin_vs_blob, out_error) ||
         !compile_hlsl_blob(shaders::kMesh3DPS, "main", "ps_4_0", m_ps_blob, out_error) ||
         !compile_hlsl_blob(shaders::kSkyboxPS, "main", "ps_4_0", sky_ps_blob, out_error) ||
         !compile_hlsl_blob(shaders::kBillboard3DVS, "main", "vs_4_0", bb_vs_blob, out_error) ||
@@ -1664,6 +1704,10 @@ bool Dx11Renderer::init(const GpuConfig& config, std::string& out_error) {
                                                  sh_inst_vs_blob->GetBufferSize(),
                                                  nullptr,
                                                  impl_->shadow_inst_vs.GetAddressOf())) ||
+        FAILED(impl_->device->CreateVertexShader(sh_skin_vs_blob->GetBufferPointer(),
+                                                 sh_skin_vs_blob->GetBufferSize(),
+                                                 nullptr,
+                                                 impl_->shadow_skinned_vs.GetAddressOf())) ||
         FAILED(impl_->device->CreatePixelShader(m_ps_blob->GetBufferPointer(),
                                                 m_ps_blob->GetBufferSize(),
                                                 nullptr,
@@ -1741,6 +1785,15 @@ bool Dx11Renderer::init(const GpuConfig& config, std::string& out_error) {
                                                 m_skin_vs_blob->GetBufferSize(),
                                                 impl_->mesh_skinned_layout.GetAddressOf()))) {
         out_error = "Failed to create 3D skinned mesh input layout.";
+        impl_->reset();
+        return false;
+    }
+    if (FAILED(impl_->device->CreateInputLayout(mesh_skin_elems,
+                                                static_cast<UINT>(sizeof(mesh_skin_elems) / sizeof(mesh_skin_elems[0])),
+                                                sh_skin_vs_blob->GetBufferPointer(),
+                                                sh_skin_vs_blob->GetBufferSize(),
+                                                impl_->shadow_skinned_layout.GetAddressOf()))) {
+        out_error = "Failed to create 3D skinned shadow input layout.";
         impl_->reset();
         return false;
     }
@@ -2690,6 +2743,64 @@ void Dx11Renderer::draw_shadow_caster_instanced(const MeshVertex3D* verts,
     impl_->context->DrawIndexedInstanced(index_count, instance_count, 0u, 0, 0u);
 }
 
+void Dx11Renderer::draw_shadow_caster_skinned(const SkinnedVertex3D* verts,
+                                              u32 vert_count,
+                                              const u32* indices,
+                                              u32 index_count,
+                                              const Mat4* bone_matrices,
+                                              u32 bone_count,
+                                              const Mat4* model_matrix) {
+    if (!is_initialized() || !impl_->shadow_map_valid || verts == nullptr || vert_count == 0u ||
+        indices == nullptr || index_count < 3u) {
+        return;
+    }
+
+    const usize vb_bytes = static_cast<usize>(vert_count) * sizeof(SkinnedVertex3D);
+    const usize ib_bytes = static_cast<usize>(index_count) * sizeof(u32);
+    if (!ensure_dynamic_buffer(impl_->device.Get(), impl_->mesh_skinned_vb, impl_->mesh_skinned_vb_cap, vb_bytes, D3D11_BIND_VERTEX_BUFFER) ||
+        !ensure_dynamic_buffer(impl_->device.Get(), impl_->mesh_ib, impl_->mesh_ib_cap, ib_bytes, D3D11_BIND_INDEX_BUFFER)) {
+        return;
+    }
+
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(impl_->context->Map(impl_->mesh_skinned_vb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) return;
+    std::memcpy(mapped.pData, verts, vb_bytes);
+    impl_->context->Unmap(impl_->mesh_skinned_vb.Get(), 0u);
+
+    if (FAILED(impl_->context->Map(impl_->mesh_ib.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) return;
+    std::memcpy(mapped.pData, indices, ib_bytes);
+    impl_->context->Unmap(impl_->mesh_ib.Get(), 0u);
+
+    BonePaletteCB bcb{};
+    const u32 active_bones = (bone_matrices != nullptr) ? std::min(bone_count, kMaxBones) : 0u;
+    for (u32 i = 0u; i < kMaxBones; ++i) {
+        bcb.bones[i] = (i < active_bones) ? bone_matrices[i] : Mat4::identity();
+    }
+    if (FAILED(impl_->context->Map(impl_->bone_cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) return;
+    std::memcpy(mapped.pData, &bcb, sizeof(bcb));
+    impl_->context->Unmap(impl_->bone_cb.Get(), 0u);
+
+    MeshCB cb{};
+    cb.model = (model_matrix != nullptr) ? *model_matrix : Mat4::identity();
+    cb.light_view_proj = impl_->light_view_proj;
+    if (FAILED(impl_->context->Map(impl_->mesh_cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) return;
+    std::memcpy(mapped.pData, &cb, sizeof(cb));
+    impl_->context->Unmap(impl_->mesh_cb.Get(), 0u);
+
+    const UINT stride = sizeof(SkinnedVertex3D);
+    const UINT offset = 0u;
+    ID3D11Buffer* vbs[1] = {impl_->mesh_skinned_vb.Get()};
+    ID3D11Buffer* vs_cbs[2] = {impl_->mesh_cb.Get(), impl_->bone_cb.Get()};
+    impl_->context->IASetInputLayout(impl_->shadow_skinned_layout.Get());
+    impl_->context->IASetVertexBuffers(0u, 1u, vbs, &stride, &offset);
+    impl_->context->IASetIndexBuffer(impl_->mesh_ib.Get(), DXGI_FORMAT_R32_UINT, 0u);
+    impl_->context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    impl_->context->VSSetConstantBuffers(0u, 2u, vs_cbs);
+    impl_->context->VSSetShader(impl_->shadow_skinned_vs.Get(), nullptr, 0u);
+    impl_->context->PSSetShader(nullptr, nullptr, 0u);
+    impl_->context->DrawIndexed(index_count, 0u, 0);
+}
+
 void Dx11Renderer::end_shadow_pass() {
     if (!is_initialized()) {
         return;
@@ -2794,6 +2905,7 @@ void Dx11Renderer::draw_3d_mesh_pbr(const Camera3D& cam,
     cb.shadow_bias = impl_->shadow_cfg.bias;
     cb.shadow_strength = impl_->shadow_cfg.strength;
     cb.inv_shadow_res = 1.0f / static_cast<f32>(kShadowMapSize);
+    cb.has_emissive_map = impl_->is_texture_valid(material.emissive_tex_id) ? 1.0f : 0.0f;
     for (u32 i = 0; i < active_pl; ++i) {
         cb.point_lights[i].pos_x = lights[i].pos.x;
         cb.point_lights[i].pos_y = lights[i].pos.y;
@@ -2821,15 +2933,17 @@ void Dx11Renderer::draw_3d_mesh_pbr(const Camera3D& cam,
     const UINT offset = 0u;
     ID3D11Buffer* vbs[1] = {impl_->mesh_vb.Get()};
     ID3D11Buffer* cbs[1] = {impl_->mesh_cb.Get()};
-    ID3D11ShaderResourceView* srvs[4] = {
+    ID3D11ShaderResourceView* srvs[5] = {
         resolve_srv(material.albedo_tex_id),
         resolve_srv(material.normal_tex_id),
         resolve_srv(material.orm_tex_id),
         impl_->shadow_srv.Get(),
+        resolve_srv(material.emissive_tex_id),
     };
-    ID3D11SamplerState* samps[2] = {
-        impl_->resolve_texture_sampler(material.albedo_tex_id),
+    ID3D11SamplerState* samps[3] = {
+        impl_->resolve_texture_sampler_wrap(material.albedo_tex_id),
         impl_->sampler_shadow_pcf.Get(),
+        impl_->sampler_linear_wrap.Get(),
     };
 
     impl_->context->IASetInputLayout(impl_->mesh_layout.Get());
@@ -2840,8 +2954,8 @@ void Dx11Renderer::draw_3d_mesh_pbr(const Camera3D& cam,
     impl_->context->PSSetConstantBuffers(0u, 1u, cbs);
     impl_->context->VSSetShader(impl_->mesh_vs.Get(), nullptr, 0u);
     impl_->context->PSSetShader(impl_->mesh_ps.Get(), nullptr, 0u);
-    impl_->context->PSSetShaderResources(0u, 4u, srvs);
-    impl_->context->PSSetSamplers(0u, 2u, samps);
+    impl_->context->PSSetShaderResources(0u, 5u, srvs);
+    impl_->context->PSSetSamplers(0u, 3u, samps);
     impl_->context->DrawIndexed(index_count, 0u, 0);
 
     impl_->stats.triangles_3d += index_count / 3u;
@@ -2952,6 +3066,7 @@ void Dx11Renderer::draw_3d_mesh_skinned(const Camera3D& cam,
     cb.shadow_bias = impl_->shadow_cfg.bias;
     cb.shadow_strength = impl_->shadow_cfg.strength;
     cb.inv_shadow_res = 1.0f / static_cast<f32>(kShadowMapSize);
+    cb.has_emissive_map = impl_->is_texture_valid(material.emissive_tex_id) ? 1.0f : 0.0f;
     for (u32 i = 0; i < active_pl; ++i) {
         cb.point_lights[i].pos_x = lights[i].pos.x; cb.point_lights[i].pos_y = lights[i].pos.y; cb.point_lights[i].pos_z = lights[i].pos.z;
         cb.point_lights[i].radius = lights[i].radius;
@@ -2976,15 +3091,17 @@ void Dx11Renderer::draw_3d_mesh_skinned(const Camera3D& cam,
     ID3D11Buffer* vbs[1] = {impl_->mesh_skinned_vb.Get()};
     ID3D11Buffer* vs_cbs[2] = {impl_->mesh_cb.Get(), impl_->bone_cb.Get()};
     ID3D11Buffer* ps_cbs[1] = {impl_->mesh_cb.Get()};
-    ID3D11ShaderResourceView* srvs[4] = {
+    ID3D11ShaderResourceView* srvs[5] = {
         resolve_srv(material.albedo_tex_id),
         resolve_srv(material.normal_tex_id),
         resolve_srv(material.orm_tex_id),
         impl_->shadow_srv.Get(),
+        resolve_srv(material.emissive_tex_id),
     };
-    ID3D11SamplerState* samps[2] = {
-        impl_->resolve_texture_sampler(material.albedo_tex_id),
+    ID3D11SamplerState* samps[3] = {
+        impl_->resolve_texture_sampler_wrap(material.albedo_tex_id),
         impl_->sampler_shadow_pcf.Get(),
+        impl_->sampler_linear_wrap.Get(),
     };
 
     impl_->context->IASetInputLayout(impl_->mesh_skinned_layout.Get());
@@ -2995,8 +3112,8 @@ void Dx11Renderer::draw_3d_mesh_skinned(const Camera3D& cam,
     impl_->context->PSSetConstantBuffers(0u, 1u, ps_cbs);
     impl_->context->VSSetShader(impl_->mesh_skinned_vs.Get(), nullptr, 0u);
     impl_->context->PSSetShader(impl_->mesh_ps.Get(), nullptr, 0u);
-    impl_->context->PSSetShaderResources(0u, 4u, srvs);
-    impl_->context->PSSetSamplers(0u, 2u, samps);
+    impl_->context->PSSetShaderResources(0u, 5u, srvs);
+    impl_->context->PSSetSamplers(0u, 3u, samps);
     impl_->context->DrawIndexed(index_count, 0u, 0);
 
     impl_->stats.triangles_3d += index_count / 3u;
@@ -3011,12 +3128,28 @@ void Dx11Renderer::draw_3d_billboards(const Camera3D& cam,
         return;
     }
 
+    std::vector<u32> order(count);
+    for (u32 i = 0u; i < count; ++i) {
+        order[i] = i;
+    }
+    auto dist_sq_from_cam = [&](u32 idx) -> f32 {
+        const Vec3 d = vec3_sub(billboards[idx].pos, cam.pos);
+        return vec3_dot(d, d);
+    };
+    const auto alpha_end = std::stable_partition(order.begin(), order.end(), [&](u32 idx) {
+        return billboards[idx].blend == BlendMode::Alpha;
+    });
+    std::stable_sort(order.begin(), alpha_end, [&](u32 a, u32 b) {
+        return dist_sq_from_cam(a) > dist_sq_from_cam(b);
+    });
+
     std::vector<GpuBillboard3D> gpu_bbs(count);
     for (u32 i = 0u; i < count; ++i) {
+        const Billboard3D& bb = billboards[order[i]];
         gpu_bbs[i] = GpuBillboard3D{
-            billboards[i].pos.x, billboards[i].pos.y, billboards[i].pos.z, billboards[i].size,
-            billboards[i].r, billboards[i].g, billboards[i].b, billboards[i].a,
-            billboards[i].emissive,
+            bb.pos.x, bb.pos.y, bb.pos.z, bb.size,
+            bb.r, bb.g, bb.b, bb.a,
+            bb.emissive,
         };
     }
 
@@ -3041,6 +3174,7 @@ void Dx11Renderer::draw_3d_billboards(const Camera3D& cam,
     bcb.view_proj = Mat4::multiply(view, proj);
     bcb.cam_right_x = right.x; bcb.cam_right_y = right.y; bcb.cam_right_z = right.z;
     bcb.cam_up_x = up.x; bcb.cam_up_y = up.y; bcb.cam_up_z = up.z;
+    bcb.has_texture = impl_->is_texture_valid(billboards[order[0]].texture_id) ? 1.0f : 0.0f;
     if (FAILED(impl_->context->Map(impl_->bb_cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) return;
     std::memcpy(mapped.pData, &bcb, sizeof(bcb));
     impl_->context->Unmap(impl_->bb_cb.Get(), 0u);
@@ -3058,17 +3192,28 @@ void Dx11Renderer::draw_3d_billboards(const Camera3D& cam,
     impl_->context->IASetVertexBuffers(0u, 1u, vbs, &stride, &offset);
     impl_->context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
     impl_->context->VSSetConstantBuffers(0u, 1u, cbs);
+    impl_->context->PSSetConstantBuffers(0u, 1u, cbs);
     impl_->context->VSSetShader(impl_->bb_vs.Get(), nullptr, 0u);
     impl_->context->PSSetShader(impl_->bb_ps.Get(), nullptr, 0u);
 
     const f32 blend_factor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     u32 run_start = 0u;
     while (run_start < count) {
-        const u32 tex_id = billboards[run_start].texture_id;
-        const BlendMode mode = billboards[run_start].blend;
+        const u32 tex_id = billboards[order[run_start]].texture_id;
+        const BlendMode mode = billboards[order[run_start]].blend;
         u32 run_end = run_start + 1u;
-        while (run_end < count && billboards[run_end].texture_id == tex_id && billboards[run_end].blend == mode) {
+        while (run_end < count &&
+               billboards[order[run_end]].texture_id == tex_id &&
+               billboards[order[run_end]].blend == mode) {
             ++run_end;
+        }
+        const f32 run_has_tex = impl_->is_texture_valid(tex_id) ? 1.0f : 0.0f;
+        if (run_has_tex != bcb.has_texture) {
+            bcb.has_texture = run_has_tex;
+            if (SUCCEEDED(impl_->context->Map(impl_->bb_cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
+                std::memcpy(mapped.pData, &bcb, sizeof(bcb));
+                impl_->context->Unmap(impl_->bb_cb.Get(), 0u);
+            }
         }
         ID3D11BlendState* bs = (mode == BlendMode::Additive) ? impl_->additive_blend_state.Get() : impl_->alpha_blend_state.Get();
         impl_->context->OMSetBlendState(bs, blend_factor, 0xFFFFFFFFu);
@@ -3085,7 +3230,10 @@ void Dx11Renderer::draw_3d_billboards(const Camera3D& cam,
 
 void Dx11Renderer::draw_3d_decals(const Camera3D& cam,
                                   const Decal3D* decals,
-                                  u32 count) {
+                                  u32 count,
+                                  const Vec3& light_dir,
+                                  const PointLight3D* point_lights,
+                                  u32 point_light_count) {
     if (!is_initialized() || decals == nullptr || count == 0u) {
         return;
     }
@@ -3124,9 +3272,9 @@ void Dx11Renderer::draw_3d_decals(const Camera3D& cam,
                                                insts.data() + run_start,
                                                run_end - run_start,
                                                mat,
-                                               {0.4f, 0.8f, -0.4f},
-                                               nullptr,
-                                               0u,
+                                               light_dir,
+                                               point_lights,
+                                               point_light_count,
                                                false);
         run_start = run_end;
     }
@@ -3659,12 +3807,13 @@ void Dx11Renderer::draw_skybox_3d(const Camera3D& /*cam*/) {}
 void Dx11Renderer::begin_shadow_pass(const ShadowConfig3D& /*cfg*/) {}
 void Dx11Renderer::draw_shadow_caster(const MeshVertex3D* /*verts*/, u32 /*vert_count*/, const u32* /*indices*/, u32 /*index_count*/, const Mat4* /*model_matrix*/) {}
 void Dx11Renderer::draw_shadow_caster_instanced(const MeshVertex3D* /*verts*/, u32 /*vert_count*/, const u32* /*indices*/, u32 /*index_count*/, const MeshInstance3D* /*instances*/, u32 /*instance_count*/) {}
+void Dx11Renderer::draw_shadow_caster_skinned(const SkinnedVertex3D* /*verts*/, u32 /*vert_count*/, const u32* /*indices*/, u32 /*index_count*/, const Mat4* /*bone_matrices*/, u32 /*bone_count*/, const Mat4* /*model_matrix*/) {}
 void Dx11Renderer::end_shadow_pass() {}
 void Dx11Renderer::draw_3d_mesh_pbr(const Camera3D& /*cam*/, const MeshVertex3D* /*verts*/, u32 /*vert_count*/, const u32* /*indices*/, u32 /*index_count*/, const Material3D& /*material*/, Vec3 /*light_dir*/, const PointLight3D* /*lights*/, u32 /*light_count*/, const Mat4* /*model_matrix*/) {}
 void Dx11Renderer::draw_3d_mesh_instanced(const Camera3D& /*cam*/, const MeshVertex3D* /*verts*/, u32 /*vert_count*/, const u32* /*indices*/, u32 /*index_count*/, const MeshInstance3D* /*instances*/, u32 /*instance_count*/, const Material3D& /*material*/, Vec3 /*light_dir*/, const PointLight3D* /*lights*/, u32 /*light_count*/) {}
 void Dx11Renderer::draw_3d_mesh_skinned(const Camera3D& /*cam*/, const SkinnedVertex3D* /*verts*/, u32 /*vert_count*/, const u32* /*indices*/, u32 /*index_count*/, const Mat4* /*bone_matrices*/, u32 /*bone_count*/, const Material3D& /*material*/, Vec3 /*light_dir*/, const PointLight3D* /*lights*/, u32 /*light_count*/, const Mat4* /*model_matrix*/) {}
 void Dx11Renderer::draw_3d_billboards(const Camera3D& /*cam*/, const Billboard3D* /*billboards*/, u32 /*count*/) {}
-void Dx11Renderer::draw_3d_decals(const Camera3D& /*cam*/, const Decal3D* /*decals*/, u32 /*count*/) {}
+void Dx11Renderer::draw_3d_decals(const Camera3D& /*cam*/, const Decal3D* /*decals*/, u32 /*count*/, const Vec3& /*light_dir*/, const PointLight3D* /*point_lights*/, u32 /*point_light_count*/) {}
 void Dx11Renderer::draw_3d_water(const Camera3D& /*cam*/, const WaterPlane3D& /*water*/, Vec3 /*light_dir*/) {}
 
 void Dx11Renderer::draw_ui_rect_screen(f32 /*x_px*/,

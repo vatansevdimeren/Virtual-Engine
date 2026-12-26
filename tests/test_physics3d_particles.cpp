@@ -7,6 +7,7 @@
 #include "geai/types.hpp"
 
 #include <cmath>
+#include <limits>
 #include <type_traits>
 
 namespace {
@@ -495,6 +496,86 @@ void test_particle_pool() {
     CHECK(ph1 == ph2);
 }
 
+// 8. Regression tests: ray_vs_capsule inside cylinder, move_and_slide non-finite/huge vel, thin slab capsule AABB
+void test_physics3d_regressions() {
+    memory::LinearArena arena;
+    CHECK(arena.init(1024ULL * 1024ULL, 64ULL * 1024ULL, memory::MEM_PHYSICS));
+
+    PhysicsWorld3D world;
+    CHECK(world.init(32u, arena));
+
+    // (a) ray_vs_capsule when origin starts inside cylinder body
+    BodyDesc3D cap{};
+    cap.pos = {0.0f, 0.0f, 0.0f};
+    cap.radius = 0.5f;
+    cap.height = 2.0f;  // half_segment = 0.5 -> cylinder y in [-0.5, 0.5]
+    cap.shape = ShapeType::Capsule;
+    const u32 cap_id = world.add_body(cap);
+
+    // Off-axis inside cylinder body
+    const RaycastHit3D inside_off = world.raycast({0.2f, 0.1f, 0.0f}, {1.0f, 0.0f, 0.0f}, 10.0f);
+    CHECK(inside_off.hit);
+    CHECK(inside_off.body == cap_id);
+    CHECK(approx(inside_off.distance, 0.0f, 1e-5f));
+    CHECK(approx_vec3(inside_off.normal, {1.0f, 0.0f, 0.0f}, 1e-4f));
+
+    // On central axis inside cylinder body -> falls back to -dir
+    const RaycastHit3D inside_axis = world.raycast({0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 1.0f}, 10.0f);
+    CHECK(inside_axis.hit);
+    CHECK(inside_axis.body == cap_id);
+    CHECK(approx(inside_axis.distance, 0.0f, 1e-5f));
+    CHECK(approx_vec3(inside_axis.normal, {0.0f, 0.0f, -1.0f}, 1e-4f));
+
+    // (b) move_and_slide non-finite dt and extreme velocity clamping
+    const Vec3 before_pos = world.position(cap_id);
+    const MoveSlideResult nan_dt = world.move_and_slide(cap_id, {5.0f, 0.0f, 0.0f},
+                                                        std::numeric_limits<f32>::quiet_NaN());
+    CHECK(approx_vec3(nan_dt.pos, before_pos, 1e-5f));
+    const MoveSlideResult inf_dt = world.move_and_slide(cap_id, {5.0f, 0.0f, 0.0f},
+                                                        std::numeric_limits<f32>::infinity());
+    CHECK(approx_vec3(inf_dt.pos, before_pos, 1e-5f));
+    const MoveSlideResult huge_vel = world.move_and_slide(cap_id, {1e12f, 0.0f, 0.0f}, 1.0f / 60.0f);
+    CHECK(std::isfinite(huge_vel.pos.x));
+    CHECK(std::isfinite(huge_vel.pos.y));
+    CHECK(std::isfinite(huge_vel.pos.z));
+
+    // (c) collide_capsule_aabb thin AABB slab pushes upper capsule UP, lower capsule DOWN
+    PhysicsWorld3D slab_world;
+    CHECK(slab_world.init(16u, arena));
+
+    BodyDesc3D thin_floor{};
+    thin_floor.pos = {0.0f, 0.0f, 0.0f};
+    thin_floor.half_extents = {10.0f, 0.05f, 10.0f};  // y in [-0.05, 0.05]
+    thin_floor.shape = ShapeType::AABB;
+    thin_floor.is_static = 1u;
+    (void)slab_world.add_body(thin_floor);
+
+    BodyDesc3D upper_cap{};
+    upper_cap.pos = {0.0f, 0.25f, 0.0f};  // seg_lo = -0.25 <= -0.05, seg_hi = 0.75 >= 0.05
+    upper_cap.radius = 0.4f;
+    upper_cap.height = 1.8f;
+    upper_cap.shape = ShapeType::Capsule;
+    upper_cap.inv_mass = 1.0f;
+    const u32 upper_id = slab_world.add_body(upper_cap);
+
+    const MoveSlideResult up_res = slab_world.move_and_slide(upper_id, {0.0f, -0.1f, 0.0f}, 1.0f / 60.0f);
+    CHECK(up_res.pos.y > 0.25f);
+    CHECK(up_res.grounded);
+
+    BodyDesc3D lower_cap{};
+    lower_cap.pos = {3.0f, -0.25f, 0.0f};  // center below box_cy, spanning slab
+    lower_cap.radius = 0.4f;
+    lower_cap.height = 1.8f;
+    lower_cap.shape = ShapeType::Capsule;
+    lower_cap.inv_mass = 1.0f;
+    const u32 lower_id = slab_world.add_body(lower_cap);
+
+    const MoveSlideResult down_res = slab_world.move_and_slide(lower_id, {0.0f, 0.1f, 0.0f}, 1.0f / 60.0f);
+    CHECK(down_res.pos.y < -0.25f);
+
+    arena.shutdown();
+}
+
 }  // namespace
 
 int main() {
@@ -505,5 +586,6 @@ int main() {
     test_move_and_slide();
     test_physics3d_determinism();
     test_particle_pool();
+    test_physics3d_regressions();
     return test::finish("test_physics3d_particles");
 }

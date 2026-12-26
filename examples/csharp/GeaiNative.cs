@@ -274,7 +274,11 @@ namespace GameEngineForAI
         public static extern GeaiResult geai_step(IntPtr world, uint numSteps, float dt);
 
         [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
-        public static extern GeaiResult geai_world_step_batch(IntPtr world, uint numSteps, float dt);
+        public static extern GeaiResult geai_world_step_batch(
+            [In] IntPtr[] worlds,
+            uint count,
+            float dt,
+            uint substeps);
 
         [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
         public static extern GeaiResult geai_list_collisions(
@@ -385,10 +389,10 @@ namespace GameEngineForAI
 
         [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
         public static extern GeaiResult geai_game_step_batch(
-            IntPtr game,
-            [In] uint[] buttonsPerTick,
-            uint tickCount,
-            out GeaiGameInfo outInfo);
+            [In] IntPtr[] games,
+            [In] uint[]? buttonsPerGame,
+            uint count,
+            uint ticks);
 
         [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
         public static extern GeaiResult geai_game_info(IntPtr game, out GeaiGameInfo outInfo);
@@ -497,6 +501,48 @@ namespace GameEngineForAI
 
         public static string GetBlueprintExample() =>
             ReadUtf8((byte[]? buf, nuint size, out nuint written) => geai_blueprint_example(buf, size, out written));
+
+        public static void StepWorldBatch(GeaiWorldHandle[] worlds, float dt = 1f / 60f, uint substeps = 1)
+        {
+            if (worlds == null || worlds.Length == 0)
+            {
+                return;
+            }
+            IntPtr[] ptrs = new IntPtr[worlds.Length];
+            for (int i = 0; i < worlds.Length; i++)
+            {
+                ptrs[i] = worlds[i].DangerousHandle;
+            }
+            GeaiResult res = geai_world_step_batch(ptrs, (uint)ptrs.Length, dt, substeps);
+            if (res != GeaiResult.Ok)
+            {
+                throw new InvalidOperationException($"geai_world_step_batch failed ({res}): {GetLastError()}");
+            }
+        }
+
+        public static void StepGameBatch(GeaiGameHandle[] games, uint[]? buttonsPerGame = null, uint ticks = 1)
+        {
+            if (games == null || games.Length == 0)
+            {
+                return;
+            }
+            if (buttonsPerGame != null && buttonsPerGame.Length != games.Length)
+            {
+                throw new ArgumentException(
+                    $"buttonsPerGame length ({buttonsPerGame.Length}) must match games length ({games.Length})",
+                    nameof(buttonsPerGame));
+            }
+            IntPtr[] ptrs = new IntPtr[games.Length];
+            for (int i = 0; i < games.Length; i++)
+            {
+                ptrs[i] = games[i].DangerousHandle;
+            }
+            GeaiResult res = geai_game_step_batch(ptrs, buttonsPerGame, (uint)ptrs.Length, ticks);
+            if (res != GeaiResult.Ok)
+            {
+                throw new InvalidOperationException($"geai_game_step_batch failed ({res}): {GetLastError()}");
+            }
+        }
     }
 
     /// <summary>Safe IDisposable wrapper around a native GeaiWorld* handle.</summary>

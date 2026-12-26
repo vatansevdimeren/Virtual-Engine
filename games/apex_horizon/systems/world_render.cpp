@@ -183,7 +183,21 @@ int ah_tick_world_render(GeaiHostContext* ctx) {
         ctx->set_fog_3d(ctx->render_user, &fog);
     }
 
-    if (ctx->set_post_process) {
+    if (ctx->set_post_process_v2) {
+        GeaiPostProcessV2 pp{};
+        pp.enable_bloom = 1u;
+        pp.bloom_threshold = 0.85f;
+        pp.bloom_intensity = 0.42f;
+        pp.exposure = 1.12f;
+        pp.vignette = 0.22f;
+        pp.ssao_strength = 0.45f;
+        pp.saturation = 1.12f;
+        pp.contrast = 1.08f;
+        pp.temperature = 0.14f;
+        pp.chromatic_aberration = (s->nitro_active > 0.5f) ? 0.0038f : 0.0012f;
+        pp.film_grain = 0.015f;
+        ctx->set_post_process_v2(ctx->render_user, &pp);
+    } else if (ctx->set_post_process) {
         GeaiPostProcess pp{};
         pp.enable_bloom = 1u;
         pp.bloom_threshold = 0.85f;
@@ -193,8 +207,19 @@ int ah_tick_world_render(GeaiHostContext* ctx) {
         ctx->set_post_process(ctx->render_user, &pp);
     }
 
+    if (ctx->set_shadow_config_3d) {
+        GeaiShadowConfig3D scfg{};
+        scfg.enabled = 1u;
+        scfg.ortho_half_size = 36.0f;
+        scfg.near_z = 1.0f;
+        scfg.far_z = 120.0f;
+        scfg.bias = 0.0015f;
+        scfg.strength = 0.72f;
+        ctx->set_shadow_config_3d(ctx->render_user, &scfg);
+    }
+
     // ------------------------------------------------------------------------
-    // 3. 3D Perspective Chase Camera
+    // 3. 3D Perspective Chase Camera & 3D Spatial Audio Listener / Canyon Reverb
     // ------------------------------------------------------------------------
     if (ctx->set_camera_3d) {
         GeaiCamera3D cam{};
@@ -211,6 +236,41 @@ int ah_tick_world_render(GeaiHostContext* ctx) {
         cam.near_z = 0.25f;
         cam.far_z = 160.0f;
         ctx->set_camera_3d(ctx->render_user, &cam);
+    }
+
+    if (ctx->set_audio_listener_3d) {
+        float lx = s->cam_tx - s->cam_x;
+        float ly = s->cam_ty - s->cam_y;
+        float lz = s->cam_tz - s->cam_z;
+        const float llen = std::sqrt(lx * lx + ly * ly + lz * lz);
+        if (llen > 1e-5f) {
+            const float inv = 1.0f / llen;
+            lx *= inv;
+            ly *= inv;
+            lz *= inv;
+        } else {
+            lx = 0.0f;
+            ly = 0.0f;
+            lz = 1.0f;
+        }
+        GeaiAudioListener3D listener{};
+        listener.px = s->cam_x;
+        listener.py = s->cam_y;
+        listener.pz = s->cam_z;
+        listener.vx = s->rover_vx;
+        listener.vy = 0.0f;
+        listener.vz = s->rover_vz;
+        listener.fx = lx;
+        listener.fy = ly;
+        listener.fz = lz;
+        listener.ux = 0.0f;
+        listener.uy = 1.0f;
+        listener.uz = 0.0f;
+        ctx->set_audio_listener_3d(ctx->render_user, &listener);
+    }
+
+    if (ctx->set_audio_reverb) {
+        ctx->set_audio_reverb(ctx->render_user, 0.42f, 0.55f, 0.18f);
     }
 
     // ------------------------------------------------------------------------
@@ -257,6 +317,77 @@ int ah_tick_world_render(GeaiHostContext* ctx) {
                  mat4_srt(80.0f, 1.0f, 80.0f, 0.0f, 0.0f, 0.0f, 0.0f, -0.2f, 0.0f),
                  0.78f, 0.62f, 0.40f,
                  0.88f, 0.04f, 0.0f, 0u);
+    }
+
+    // ------------------------------------------------------------------------
+    // 5b. Desert Gerstner Water Oasis & Projected 3D Decals (ABI v4.3)
+    // ------------------------------------------------------------------------
+    if (ctx->emit_water_3d) {
+        GeaiWaterPlane3D oasis{};
+        oasis.cx = 0.0f;
+        oasis.cz = -1.5f;
+        oasis.cy = terrain_height(oasis.cx, oasis.cz) + 0.16f;
+        oasis.width = 11.5f;
+        oasis.depth = 10.5f;
+        oasis.wave_amp = 0.08f;
+        oasis.wave_freq = 1.65f;
+        oasis.shallow_r = 0.14f;
+        oasis.shallow_g = 0.76f;
+        oasis.shallow_b = 0.78f;
+        oasis.deep_r = 0.04f;
+        oasis.deep_g = 0.24f;
+        oasis.deep_b = 0.44f;
+        oasis.alpha = 0.84f;
+        ctx->emit_water_3d(ctx->render_user, &oasis);
+    }
+
+    if (ctx->emit_decal_3d) {
+        const float right_x = std::cos(s->rover_yaw);
+        const float right_z = -std::sin(s->rover_yaw);
+
+        // Tire tracks trailing behind the rover's left and right wheels
+        for (uint32_t t_idx = 0u; t_idx < 4u; ++t_idx) {
+            const float trail_dist = 1.6f + static_cast<float>(t_idx) * 1.45f;
+            const float fade = 0.42f * (1.0f - static_cast<float>(t_idx) * 0.20f);
+            for (int side = -1; side <= 1; side += 2) {
+                const float lateral = static_cast<float>(side) * 0.90f;
+                const float dx = s->rover_x - fwd_x * trail_dist + right_x * lateral;
+                const float dz = s->rover_z - fwd_z * trail_dist + right_z * lateral;
+                GeaiDecal3D track{};
+                track.x = dx;
+                track.y = terrain_height(dx, dz) + 0.04f;
+                track.z = dz;
+                track.width = 0.42f;
+                track.depth = 1.25f;
+                track.rotation_y = s->rover_yaw;
+                track.r = 0.22f;
+                track.g = 0.15f;
+                track.b = 0.10f;
+                track.a = fade;
+                track.texture_id = 0u;
+                ctx->emit_decal_3d(ctx->render_user, &track);
+            }
+        }
+
+        // Road beacon checkpoint pad markers
+        for (uint32_t i = 0u; i < kBeaconCount; ++i) {
+            const Beacon3D& b = s->beacons[i];
+            if (b.collected) continue;
+            const bool is_target = (i == s->target_beacon_idx);
+            GeaiDecal3D marker{};
+            marker.x = b.x;
+            marker.y = terrain_height(b.x, b.z) + 0.05f;
+            marker.z = b.z;
+            marker.width = is_target ? 2.4f : 1.6f;
+            marker.depth = is_target ? 2.4f : 1.6f;
+            marker.rotation_y = s->elapsed_sec * 0.8f + b.phase;
+            marker.r = is_target ? 1.0f : 0.85f;
+            marker.g = is_target ? 0.78f : 0.58f;
+            marker.b = 0.18f;
+            marker.a = is_target ? 0.55f : 0.30f;
+            marker.texture_id = 0u;
+            ctx->emit_decal_3d(ctx->render_user, &marker);
+        }
     }
 
     // ------------------------------------------------------------------------

@@ -477,11 +477,22 @@ export interface GeaiDiffPngOptions {
   threshold?: number;
 }
 
+export type GeaiPlaytestPersona = "explorer" | "combat" | "speedrunner";
+
+export interface GeaiPlaytestBotOptions {
+  persona?: GeaiPlaytestPersona;
+  ticks?: number;
+  seed?: bigint | number;
+}
+
+export interface GeaiAssetCook3dOptions {
+  outPath: string;
+}
+
 export interface GeaiDaemonRequest {
   id?: string | number;
-  method?: string;
-  cmd?: string;
-  params?: Record<string, unknown>;
+  cmd: string;
+  args?: readonly (string | number | boolean)[];
   [key: string]: unknown;
 }
 
@@ -542,12 +553,14 @@ function normalizeDllList(dlls: string | readonly string[]): string[] {
 const SINGLE_PATH_COMMANDS = new Set([
   "style-init",
   "asset-gen",
+  "asset-cook-3d",
   "asset-verify",
   "audit-visual",
   "new-game",
   "scene-validate",
   "input-validate",
   "level-validate",
+  "playtest-bot",
   "qa-gate",
   "package",
   "verify-conflicts",
@@ -1163,6 +1176,34 @@ export class GeaiClient {
     }
     return this.runAgent(args);
   }
+
+  playtestBot(
+    dllPath: string,
+    options: GeaiPlaytestBotOptions = {},
+  ): Promise<GeaiAgentResult> {
+    assertSafePositionalPath(dllPath, "dllPath");
+    const args = ["playtest-bot", dllPath];
+    if (options.persona !== undefined) {
+      args.push("--persona", options.persona);
+    }
+    if (options.ticks !== undefined) {
+      args.push("--ticks", String(options.ticks));
+    }
+    if (options.seed !== undefined) {
+      args.push("--seed", String(options.seed));
+    }
+    return this.runAgent(args);
+  }
+
+  assetCook3d(
+    inGlbPath: string,
+    options: string | GeaiAssetCook3dOptions,
+  ): Promise<GeaiAgentResult> {
+    const outPath = typeof options === "string" ? options : options.outPath;
+    assertSafePositionalPath(inGlbPath, "inGlbPath");
+    assertSafePositionalPath(outPath, "outPath");
+    return this.runAgent(["asset-cook-3d", inGlbPath, "--out", outPath]);
+  }
 }
 
 // ============================================================================
@@ -1272,7 +1313,22 @@ export class GeaiDaemonClient {
 
   /** Sends a `ping` health check to the daemon. */
   ping(): Promise<GeaiDaemonResponse> {
-    return this.send<GeaiDaemonResponse>({ method: "ping" });
+    return this.send<GeaiDaemonResponse>({ cmd: "ping" });
+  }
+
+  /** Executes any `geai_agent` subcommand through the persistent daemon. */
+  exec<T = GeaiDaemonResponse>(
+    subcommand: string,
+    args: readonly string[] = [],
+  ): Promise<T> {
+    return this.send<T>({ cmd: "exec", args: [subcommand, ...args] });
+  }
+
+  /** Sends `{"cmd":"quit"}` and gracefully closes the daemon subprocess. */
+  async quit(): Promise<GeaiDaemonResponse> {
+    const res = await this.send<GeaiDaemonResponse>({ cmd: "quit" });
+    await this.close();
+    return res;
   }
 
   /** Closes stdin and terminates the daemon subprocess cleanly. */
@@ -1334,7 +1390,8 @@ export interface GeaiFfiSignature {
  * Pass directly to `dlopen("geai.dll", GEAI_FFI_SYMBOLS)` in Bun (`bun:ffi`).
  */
 export const GEAI_FFI_SYMBOLS = {
-  // Error reporting
+  // Error reporting & ABI versioning
+  geai_api_version: { args: [], returns: "u32" },
   geai_last_error: { args: [], returns: "cstring" },
 
   // World lifecycle & entities
@@ -1352,6 +1409,7 @@ export const GEAI_FFI_SYMBOLS = {
   geai_raycast: { args: ["ptr", "f32", "f32", "f32", "f32", "f32", "u32", "u64", "ptr"], returns: "i32" },
   geai_query_box: { args: ["ptr", "f32", "f32", "f32", "f32", "u32", "u64", "ptr", "u32", "ptr"], returns: "i32" },
   geai_step: { args: ["ptr", "u32", "f32"], returns: "i32" },
+  geai_world_step_batch: { args: ["ptr", "u32", "f32", "u32"], returns: "i32" },
   geai_list_collisions: { args: ["ptr", "u32", "ptr", "u32", "ptr"], returns: "i32" },
   geai_snapshot_save: { args: ["ptr", "u32"], returns: "i32" },
   geai_snapshot_restore: { args: ["ptr", "u32"], returns: "i32" },
@@ -1373,6 +1431,7 @@ export const GEAI_FFI_SYMBOLS = {
   geai_game_restart: { args: ["ptr"], returns: "i32" },
   geai_game_load_level: { args: ["ptr", "u32"], returns: "i32" },
   geai_game_step: { args: ["ptr", "u32", "u32", "f32", "f32", "ptr"], returns: "i32" },
+  geai_game_step_batch: { args: ["ptr", "ptr", "u32", "u32"], returns: "i32" },
   geai_game_info: { args: ["ptr", "ptr"], returns: "i32" },
   geai_game_variable: { args: ["ptr", "cstring", "ptr"], returns: "i32" },
   geai_game_set_variable: { args: ["ptr", "cstring", "i32"], returns: "i32" },

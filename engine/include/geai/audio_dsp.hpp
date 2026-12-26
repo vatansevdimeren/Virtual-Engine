@@ -341,11 +341,13 @@ public:
         const f32 clamped_ms = detail::clamp_finite(delay_ms, 0.1f, 60000.0f);
         const f64 raw = std::round(static_cast<f64>(clamped_ms) * 0.001 *
                                    static_cast<f64>(sample_rate_));
-        if (raw < 1.0) {
+        if (!std::isfinite(raw) || raw < 1.0) {
             return 1u;
         }
-        const usize samples = static_cast<usize>(raw);
-        return (samples > max_delay) ? max_delay : samples;
+        if (raw >= static_cast<f64>(max_delay)) {
+            return max_delay;
+        }
+        return static_cast<usize>(raw);
     }
 
     void reset() noexcept {
@@ -623,7 +625,8 @@ public:
         const f32 mod_fb = detail::clamp_finite(patch.mod_feedback, 0.0f, 1.0f);
 
         const f32 rel = detail::clamp_finite(patch.adsr.release_s, 0.0f, 30.0f);
-        const f32 note_off_s = (duration_s > rel) ? (duration_s - rel) : (duration_s * 0.5f);
+        const f32 dur_f = static_cast<f32>(clamped_dur);
+        const f32 note_off_s = (dur_f > rel) ? (dur_f - rel) : (dur_f * 0.5f);
 
         const bool has_sweep = (end_carrier != base_carrier);
         const f64 log_ratio = has_sweep

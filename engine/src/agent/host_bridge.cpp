@@ -3,6 +3,7 @@
 
 #include "geai/gltf.hpp"
 #include "geai/picture.hpp"
+#include "geai/world_streaming.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -1231,7 +1232,95 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
             }
             sh_i = sh_end;
         }
+        for (const auto& sk : capture.skinned_meshes_3d) {
+            if (sk.skinned_mesh_id == 0u || sk.skinned_mesh_id > capture.skinned_meshes.size()) continue;
+            const auto& base = capture.skinned_meshes[sk.skinned_mesh_id - 1u];
+            renderer.draw_shadow_caster_skinned(
+                base.verts.data(), static_cast<u32>(base.verts.size()),
+                base.indices.data(), static_cast<u32>(base.indices.size()),
+                sk.bones.empty() ? nullptr : sk.bones.data(), static_cast<u32>(sk.bones.size()),
+                &sk.model);
+        }
         renderer.end_shadow_pass();
+
+        // Build conservative 3D view frustum (DX LH row-vector convention) for culling
+        auto build_cam_frustum_lh = [&](const geai::gpu::Camera3D& c) -> geai::world_stream::Frustum3D {
+            const f32 aspect = (renderer.height() > 0u)
+                                   ? (static_cast<f32>(renderer.width()) / static_cast<f32>(renderer.height()))
+                                   : capture.target_aspect;
+            const f32 fx = c.target.x - c.pos.x;
+            const f32 fy = c.target.y - c.pos.y;
+            const f32 fz = c.target.z - c.pos.z;
+            const f32 fl = std::sqrt(fx * fx + fy * fy + fz * fz);
+            const f32 zx = (fl > 1e-6f) ? (fx / fl) : 0.0f;
+            const f32 zy = (fl > 1e-6f) ? (fy / fl) : 0.0f;
+            const f32 zz = (fl > 1e-6f) ? (fz / fl) : 1.0f;
+            f32 ux = c.up.x, uy = c.up.y, uz = c.up.z;
+            f32 rx = uy * zz - uz * zy;
+            f32 ry = uz * zx - ux * zz;
+            f32 rz = ux * zy - uy * zx;
+            f32 rl = std::sqrt(rx * rx + ry * ry + rz * rz);
+            if (rl <= 1e-5f) {
+                ux = 0.0f; uy = (std::fabs(zy) > 0.98f) ? 0.0f : 1.0f; uz = (std::fabs(zy) > 0.98f) ? 1.0f : 0.0f;
+                rx = uy * zz - uz * zy;
+                ry = uz * zx - ux * zz;
+                rz = ux * zy - uy * zx;
+                rl = std::sqrt(rx * rx + ry * ry + rz * rz);
+            }
+            const f32 inv_rl = (rl > 1e-6f) ? (1.0f / rl) : 1.0f;
+            rx *= inv_rl; ry *= inv_rl; rz *= inv_rl;
+            const f32 yx = zy * rz - zz * ry;
+            const f32 yy = zz * rx - zx * rz;
+            const f32 yz = zx * ry - zy * rx;
+
+            const f32 tx = -(rx * c.pos.x + ry * c.pos.y + rz * c.pos.z);
+            const f32 ty = -(yx * c.pos.x + yy * c.pos.y + yz * c.pos.z);
+            const f32 tz = -(zx * c.pos.x + zy * c.pos.y + zz * c.pos.z);
+
+            const f32 view[16] = {
+                rx, yx, zx, 0.0f,
+                ry, yy, zy, 0.0f,
+                rz, yz, zz, 0.0f,
+                tx, ty, tz, 1.0f,
+            };
+            const f32 fov_rad = std::clamp(c.fov_deg, 10.0f, 150.0f) * 3.1415926535f / 180.0f;
+            const f32 ys = 1.0f / std::tan(fov_rad * 0.5f);
+            const f32 xs = ys / std::max(aspect, 0.1f);
+            const f32 zn = std::max(c.near_z, 0.01f);
+            const f32 zf = std::max(c.far_z, zn + 1.0f);
+            const f32 q = zf / (zf - zn);
+            const f32 proj[16] = {
+                xs,   0.0f, 0.0f,    0.0f,
+                0.0f, ys,   0.0f,    0.0f,
+                0.0f, 0.0f, q,       1.0f,
+                0.0f, 0.0f, -zn * q, 0.0f,
+            };
+            f32 vp[16]{};
+            for (u32 r = 0u; r < 4u; ++r) {
+                for (u32 col = 0u; col < 4u; ++col) {
+                    vp[r * 4u + col] =
+                        view[r * 4u + 0u] * proj[0u * 4u + col] +
+                        view[r * 4u + 1u] * proj[1u * 4u + col] +
+                        view[r * 4u + 2u] * proj[2u * 4u + col] +
+                        view[r * 4u + 3u] * proj[3u * 4u + col];
+                }
+            }
+            return geai::world_stream::extract_frustum_lh(vp);
+        };
+
+        const geai::world_stream::Frustum3D frustum = build_cam_frustum_lh(cam3d);
+        auto is_model_visible = [&](const f32 m[16], u32 mesh_id) -> bool {
+            // Custom meshes (e.g. large terrain chunks) get a generous radius so they are never falsely culled.
+            const f32 base_r = (mesh_id >= 100u) ? 96.0f : 2.5f;
+            const f32 sx = std::sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]);
+            const f32 sy = std::sqrt(m[4] * m[4] + m[5] * m[5] + m[6] * m[6]);
+            const f32 sz = std::sqrt(m[8] * m[8] + m[9] * m[9] + m[10] * m[10]);
+            const f32 max_scale = std::max({sx, sy, sz, 1.0f});
+            const f32 radius = base_r * max_scale;
+            if (!std::isfinite(radius)) return true;
+            return geai::world_stream::test_sphere(frustum, m[12], m[13], m[14], radius);
+        };
+        capture.culled_3d_count = 0u;
 
         // 2. Procedural 3D Skybox Pass
         if (capture.has_skybox_3d_override && capture.skybox_3d_override.enabled) {
@@ -1245,6 +1334,10 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
 
         // 3. Legacy v4 3D meshes
         for (const auto& inst : capture.meshes_3d) {
+            if (!is_model_visible(inst.model_mat4, inst.mesh_id)) {
+                ++capture.culled_3d_count;
+                continue;
+            }
             const auto& base = resolve_mesh(inst.mesh_id);
             geai::gpu::Mat4 model{};
             std::memcpy(model.m, inst.model_mat4, sizeof(model.m));
@@ -1269,14 +1362,23 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
                 sun_dir, l3d, l3d_count, &model, gpu_tex);
         }
 
-        // 4. v4.2 PBR 3D meshes (auto-batched into GPU Instancing when consecutive meshes share mesh_id + material!)
+        // 4. v4.2 PBR 3D meshes (frustum-culled, then auto-batched into GPU Instancing!)
+        std::vector<const GeaiMesh3DPbrInstance*> visible_pbr;
+        visible_pbr.reserve(capture.meshes_3d_pbr.size());
+        for (const auto& inst : capture.meshes_3d_pbr) {
+            if (is_model_visible(inst.model_mat4, inst.mesh_id)) {
+                visible_pbr.push_back(&inst);
+            } else {
+                ++capture.culled_3d_count;
+            }
+        }
         usize pbr_i = 0u;
         std::vector<geai::gpu::MeshInstance3D> inst_batch;
-        while (pbr_i < capture.meshes_3d_pbr.size()) {
-            const auto& first = capture.meshes_3d_pbr[pbr_i];
+        while (pbr_i < visible_pbr.size()) {
+            const auto& first = *visible_pbr[pbr_i];
             usize pbr_end = pbr_i + 1u;
-            while (pbr_end < capture.meshes_3d_pbr.size()) {
-                const auto& cur = capture.meshes_3d_pbr[pbr_end];
+            while (pbr_end < visible_pbr.size()) {
+                const auto& cur = *visible_pbr[pbr_end];
                 if (cur.mesh_id != first.mesh_id ||
                     cur.albedo_tex_id != first.albedo_tex_id ||
                     cur.normal_tex_id != first.normal_tex_id ||
@@ -1302,7 +1404,7 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
             if (batch_count >= 2u) {
                 inst_batch.resize(batch_count);
                 for (usize k = 0u; k < batch_count; ++k) {
-                    const auto& src = capture.meshes_3d_pbr[pbr_i + k];
+                    const auto& src = *visible_pbr[pbr_i + k];
                     std::memcpy(inst_batch[k].model.m, src.model_mat4, sizeof(inst_batch[k].model.m));
                     inst_batch[k].r = src.r;
                     inst_batch[k].g = src.g;
@@ -1337,6 +1439,10 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
         // 4b. v4.3 Hardware GPU-Skinned 3D Meshes
         for (const auto& sk : capture.skinned_meshes_3d) {
             if (sk.skinned_mesh_id == 0u || sk.skinned_mesh_id > capture.skinned_meshes.size()) continue;
+            if (!is_model_visible(sk.model.m, 100u)) {
+                ++capture.culled_3d_count;
+                continue;
+            }
             const auto& base = capture.skinned_meshes[sk.skinned_mesh_id - 1u];
             geai::gpu::Material3D mat = sk.material;
             mat.albedo_tex_id = resolve_gpu_texture(renderer, capture, mat.albedo_tex_id);
@@ -1351,26 +1457,47 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
 
         // 5. 3D Decals, Animated Water, and Billboard Particles
         if (!capture.decals_3d.empty()) {
-            std::vector<geai::gpu::Decal3D> resolved_decals = capture.decals_3d;
-            for (auto& dc : resolved_decals) {
+            std::vector<geai::gpu::Decal3D> resolved_decals;
+            resolved_decals.reserve(capture.decals_3d.size());
+            for (const auto& dc_in : capture.decals_3d) {
+                const f32 dc_r = std::max(dc_in.width, dc_in.depth) * 0.75f + 1.0f;
+                if (!geai::world_stream::test_sphere(frustum, dc_in.pos.x, dc_in.pos.y, dc_in.pos.z, dc_r)) {
+                    ++capture.culled_3d_count;
+                    continue;
+                }
+                geai::gpu::Decal3D dc = dc_in;
                 if (dc.texture_id != 0u) {
                     dc.texture_id = resolve_gpu_texture(renderer, capture, dc.texture_id);
                 }
+                resolved_decals.push_back(dc);
             }
-            renderer.draw_3d_decals(cam3d, resolved_decals.data(), static_cast<u32>(resolved_decals.size()));
+            if (!resolved_decals.empty()) {
+                renderer.draw_3d_decals(cam3d, resolved_decals.data(), static_cast<u32>(resolved_decals.size()),
+                                        sun_dir, l3d, l3d_count);
+            }
         }
         for (auto& wp : capture.waters_3d) {
             wp.time_sec = sim_time_sec;
             renderer.draw_3d_water(cam3d, wp, sun_dir);
         }
         if (!capture.billboards_3d.empty()) {
-            std::vector<geai::gpu::Billboard3D> resolved_billboards = capture.billboards_3d;
-            for (auto& bb : resolved_billboards) {
+            std::vector<geai::gpu::Billboard3D> resolved_billboards;
+            resolved_billboards.reserve(capture.billboards_3d.size());
+            for (const auto& bb_in : capture.billboards_3d) {
+                const f32 bb_r = bb_in.size * 0.75f + 1.0f;
+                if (!geai::world_stream::test_sphere(frustum, bb_in.pos.x, bb_in.pos.y, bb_in.pos.z, bb_r)) {
+                    ++capture.culled_3d_count;
+                    continue;
+                }
+                geai::gpu::Billboard3D bb = bb_in;
                 if (bb.texture_id != 0u) {
                     bb.texture_id = resolve_gpu_texture(renderer, capture, bb.texture_id);
                 }
+                resolved_billboards.push_back(bb);
             }
-            renderer.draw_3d_billboards(cam3d, resolved_billboards.data(), static_cast<u32>(resolved_billboards.size()));
+            if (!resolved_billboards.empty()) {
+                renderer.draw_3d_billboards(cam3d, resolved_billboards.data(), static_cast<u32>(resolved_billboards.size()));
+            }
         }
 
         // 5b. 3D Debug Wireframe Boxes (when --debug active)

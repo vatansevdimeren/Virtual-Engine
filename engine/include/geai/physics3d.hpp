@@ -678,7 +678,7 @@ public:
         }
         Vec3 pos{pos_x_[body_id], pos_y_[body_id], pos_z_[body_id]};
         Vec3 vel = wish_vel;
-        if (dt <= 0.0f) {
+        if (!std::isfinite(dt) || dt <= 0.0f) {
             res.pos = pos;
             res.vel = vel;
             return res;
@@ -690,10 +690,14 @@ public:
         const Vec3 total_disp = vel * dt;
         const f32 disp_len = total_disp.length();
         const f32 min_extent = min_body_extent(body_id);
-        const u32 substeps = (disp_len > min_extent * 0.5f && min_extent > 1e-4f)
-                                 ? static_cast<u32>(std::ceil(disp_len / (min_extent * 0.5f)))
-                                 : 1u;
-        const u32 clamped_substeps = substeps > 8u ? 8u : substeps;
+        u32 clamped_substeps = 1u;
+        if (disp_len > min_extent * 0.5f && min_extent > 1e-4f) {
+            const f32 raw_steps = std::ceil(disp_len / (min_extent * 0.5f));
+            clamped_substeps =
+                (!std::isfinite(raw_steps) || raw_steps >= 8.0f)
+                    ? 8u
+                    : (raw_steps < 1.0f ? 1u : static_cast<u32>(raw_steps));
+        }
         const f32 sub_dt = dt / static_cast<f32>(clamped_substeps);
 
         bool grounded = false;
@@ -1197,6 +1201,9 @@ private:
             y_closest = seg_hi;
         } else if (seg_lo > box.max.y) {
             y_closest = seg_lo;
+        } else if (seg_lo <= box.min.y && seg_hi >= box.max.y) {
+            const f32 box_cy = (box.min.y + box.max.y) * 0.5f;
+            y_closest = (cap.center.y >= box_cy) ? box.max.y : box.min.y;
         } else {
             const f32 ov_lo = seg_lo > box.min.y ? seg_lo : box.min.y;
             const f32 ov_hi = seg_hi < box.max.y ? seg_hi : box.max.y;
@@ -1397,6 +1404,12 @@ private:
         const f32 a = dir.x * dir.x + dir.z * dir.z;
         const f32 b = ox * dir.x + oz * dir.z;
         const f32 c = ox * ox + oz * oz - cap.radius * cap.radius;
+        if (c <= 0.0f && origin.y >= y_lo && origin.y <= y_hi) {
+            out_t = 0.0f;
+            const Vec3 radial = Vec3{ox, 0.0f, oz}.normalized();
+            out_normal = radial.length_sq() > 0.0f ? radial : -dir;
+            return true;
+        }
         if (a > 1e-12f) {
             const f32 disc = b * b - a * c;
             if (disc >= 0.0f) {
