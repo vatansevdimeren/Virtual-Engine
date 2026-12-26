@@ -676,10 +676,12 @@ private:
                     nodes_[id].current_repeats = 0;
                     return BtStatus::Failure;
                 }
-                ++nodes_[id].current_repeats;
-                if (nodes_[id].repeat_count > 0 && nodes_[id].current_repeats >= nodes_[id].repeat_count) {
-                    nodes_[id].current_repeats = 0;
-                    return BtStatus::Success;
+                if (nodes_[id].repeat_count > 0) {
+                    ++nodes_[id].current_repeats;
+                    if (nodes_[id].current_repeats >= nodes_[id].repeat_count) {
+                        nodes_[id].current_repeats = 0;
+                        return BtStatus::Success;
+                    }
                 }
                 return BtStatus::Running;
             }
@@ -847,7 +849,7 @@ public:
     usize action_count() const noexcept { return actions_.size(); }
 
     static f32 score_action(const UtilityAction& action, const Blackboard& bb) noexcept {
-        if (action.base_weight <= 0.0f) {
+        if (!std::isfinite(action.base_weight) || action.base_weight <= 0.0f) {
             return 0.0f;
         }
         if (action.considerations.empty()) {

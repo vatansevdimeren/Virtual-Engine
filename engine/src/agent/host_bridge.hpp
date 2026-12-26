@@ -3,6 +3,7 @@
 #include "geai/audio.hpp"
 #include "geai/audio_3d.hpp"
 #include "geai/audio_dsp.hpp"
+#include "geai/gltf.hpp"
 #include "geai/gpu_renderer.hpp"
 #include "geai/module_api.h"
 #include "geai/pak_archive.hpp"
@@ -72,6 +73,7 @@ struct DeferredTexture {
     u32 w = 0u;
     u32 h = 0u;
     std::vector<u8> rgba;
+    std::vector<u8> encoded_image_bytes;
     std::string png_path;
     bool pixel_art = true;
     u32 gpu_id = 0u;
@@ -98,6 +100,7 @@ struct FrameCaptureBuffer {
     std::vector<u32> pending_destroy_gpu_textures;
     std::vector<BuiltinMesh3D> custom_meshes;          // 100-based handles returned to DLLs
     std::vector<CustomSkinnedMesh3D> skinned_meshes;   // 1-based handles returned to DLLs
+    std::vector<geai::gltf::GltfScene> glb_scenes;     // 1-based handles returned by load_glb_scene
     std::vector<std::unique_ptr<geai::pak::PakReader>> mounted_paks;
     mutable std::mutex audio_mutex;
     std::atomic<f32> master_volume{1.0f};
@@ -210,6 +213,14 @@ void cb_play_wav_clip_3d(void* user, uint32_t clip_id, float x, float y, float z
 void cb_set_audio_reverb(void* user, float room_size, float damping, float wet_mix);
 void cb_emit_decal_3d(void* user, const GeaiDecal3D* decal);
 void cb_emit_water_3d(void* user, const GeaiWaterPlane3D* water);
+uint32_t cb_load_glb_scene(void* user, const char* path_utf8, GeaiGlbSceneInfo* out_info);
+uint32_t cb_sample_glb_animation(void* user,
+                                 uint32_t scene_id,
+                                 uint32_t anim_index,
+                                 float time_sec,
+                                 uint32_t loop,
+                                 float* out_bone_matrices_16,
+                                 uint32_t max_bones);
 
 void mix_wav_clips_into_pcm(FrameCaptureBuffer& capture, std::span<i16> stereo_pcm) noexcept;
 

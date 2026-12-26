@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 
 project(GameEngineForAI
-    VERSION 6.1.0
+    VERSION 6.2.0
     DESCRIPTION "Bare-Metal C++20 AI-First Deterministic Game Engine"
     LANGUAGES C CXX
 )
@@ -322,6 +322,17 @@ if(GEAI_BUILD_TESTS)
     endif()
     geai_add_test(test_gpu_renderer "tests/test_gpu_renderer.cpp")
     target_link_libraries(test_gpu_renderer PRIVATE geai_gpu)
+
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_v62_glb_vfs.cpp")
+        add_executable(test_v62_glb_vfs
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_v62_glb_vfs.cpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/host_bridge.cpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/agent_common.cpp")
+        target_include_directories(test_v62_glb_vfs PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/engine/src")
+        target_link_libraries(test_v62_glb_vfs PRIVATE geai_core geai_gpu geai_platform geai_module geai_build_options)
+        add_test(NAME test_v62_glb_vfs COMMAND test_v62_glb_vfs)
+        set_tests_properties(test_v62_glb_vfs PROPERTIES FAIL_REGULAR_EXPRESSION "Detected memory leaks")
+    endif()
 
     geai_add_test(test_physics3d_particles "tests/test_physics3d_particles.cpp")
     geai_add_test(test_nav_procgen "tests/test_nav_procgen.cpp")

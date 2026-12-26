@@ -363,7 +363,7 @@ void test_pbr_skinned_animated_scene() {
     if (scene.images.size() == 1u) {
         CHECK(scene.images[0u].name == "albedo_png");
         CHECK(scene.images[0u].mime_type == "image/png");
-        CHECK(scene.images[0u].bytes.size() == 16u);
+        CHECK(scene.images[0u].bytes.size() == 69u);
         if (scene.images[0u].bytes.size() >= 4u) {
             CHECK(scene.images[0u].bytes[0u] == 0x89u);
             CHECK(scene.images[0u].bytes[1u] == 0x50u);

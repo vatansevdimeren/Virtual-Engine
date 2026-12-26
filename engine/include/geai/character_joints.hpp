@@ -180,6 +180,7 @@ public:
         } else {
             state.jump_buffer_timer = std::max(0.0f, state.jump_buffer_timer - dt);
         }
+        bool wants_jump = in.jump_pressed || (state.jump_buffer_timer > 0.0f);
 
         // 4. Horizontal acceleration / air control
         f32 speed_mult = 1.0f;
@@ -219,16 +220,17 @@ public:
             }
         }
 
-        // 5. Execute jump if buffered and grounded or within coyote window
+        // 5. Execute jump if buffered (or pressed this frame) and grounded or within coyote window
         const auto trigger_jump = [&]() noexcept {
             state.vel.y = config.jump_speed;
             state.grounded = false;
             state.coyote_timer = 0.0f;
             state.jump_buffer_timer = 0.0f;
+            wants_jump = false;
             state.ground_normal = {0.0f, 1.0f, 0.0f};
         };
 
-        if (state.jump_buffer_timer > 0.0f && (state.grounded || state.coyote_timer > 0.0f)) {
+        if (wants_jump && (state.grounded || state.coyote_timer > 0.0f)) {
             trigger_jump();
         }
 
@@ -336,7 +338,7 @@ public:
                             state.coyote_timer = config.coyote_time;
 
                             // Immediate buffered jump on landing
-                            if (state.jump_buffer_timer > 0.0f) {
+                            if (wants_jump) {
                                 trigger_jump();
                             }
                         } else {

@@ -2,6 +2,19 @@
 
 All notable changes to **GameEngineForAI** are documented in this file.
 
+## [6.2.0] - 2026-12-26
+
+### Added & Fixed — ABI v4.4 Full glTF 2.0 Scene/Anim Runtime, Core Bugfixes & 104 CTests
+- **ABI v4.4 Full glTF 2.0 Runtime Scene Loader (`module_api.h`, `host_bridge.hpp/cpp`)**:
+  - `load_glb_scene(user, path_utf8, &GeaiGlbSceneInfo)`: Loads full PBR `.glb` scenes from disk or mounted `.gpak` VFS, auto-uploads embedded PNG/JPEG textures (`albedo_tex_id`, `normal_tex_id`, `orm_tex_id`), registers static & GPU-skinned meshes, and reports bounds/bone/anim counts.
+  - `sample_glb_animation(user, scene_id, anim_index, time_sec, loop, out_bone_matrices_16, max_bones)`: Evaluates TRS keyframe channels with shortest-path quaternion slerp and `inverseBindMatrices` multiplication directly into GPU skinning matrices.
+- **Forensic Core Header Bugfixes**:
+  - `camera_i18n.hpp`: Fixed integer modulo-by-zero in `BasicFrameProfiler::at()` when `count_ == 0`.
+  - `character_joints.hpp`: Fixed jump failure when `jump_buffer_time <= 0.0f`.
+  - `behavior_ai.hpp`: Fixed signed `i32` overflow on indefinite `Repeater` nodes and `NaN`/`Inf` propagation in `UtilityScorer::score_action()`.
+  - `gltf.hpp`: Upgraded `build_test_pbr_skinned_glb()` to embed a real decodable 69-byte 1×1 PNG.
+- **End-to-End Integration Testing**: Added `test_v62_glb_vfs` CTest exercising `.gpak` VFS PNG + glTF 2.0 scene loading, keyframe animation sampling, and DX11 skinned shadow + PBR rendering (**104 / 104 Debug & Release CTests = 208 / 208**).
+
 ## [6.1.0] - 2026-12-26
 
 ### Added & Fixed — DX11 Render Polish, SDK v6.1 Parity & 103 CTests

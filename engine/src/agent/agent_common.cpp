@@ -311,7 +311,7 @@ std::string normalize_slashes(std::string path) {
 
 void print_usage() {
     std::cout
-        << "geai_agent - GameEngineForAI v6.1 (ABI v4.3) CLI-First Agent Processor & Live DX11 Host\n"
+        << "geai_agent - GameEngineForAI v6.2 (ABI v4.4) CLI-First Agent Processor & Live DX11 Host\n"
         << "\n"
         << "Usage:\n"
         << "  geai_agent capabilities\n"

@@ -763,6 +763,7 @@ public:
         write_index_ = 0u;
         count_ = 0u;
         total_recorded_ = 0u;
+        events_[0] = TraceEvent{};
     }
 
     usize count() const noexcept { return count_; }
@@ -771,6 +772,9 @@ public:
 
     // Chronological access: index 0 is the oldest retained event in the ring.
     const TraceEvent& at(usize logical_index) const noexcept {
+        if (count_ == 0u) {
+            return events_[0];
+        }
         const usize start = (count_ == Capacity) ? write_index_ : 0u;
         const usize idx = (start + (logical_index % count_)) % Capacity;
         return events_[idx];

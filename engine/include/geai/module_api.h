@@ -349,6 +349,22 @@ typedef struct GeaiWaterPlane3D {
     float alpha;
 } GeaiWaterPlane3D;
 
+/* Full glTF 2.0 Scene Info (ABI v4.4, returned by load_glb_scene) */
+typedef struct GeaiGlbSceneInfo {
+    uint32_t mesh_id;          /* Static 3D mesh handle (100-based) for emit_mesh_3d / emit_mesh_3d_pbr */
+    uint32_t skinned_mesh_id;  /* Skinned 3D mesh handle (1-based) for emit_mesh_3d_skinned, or 0 if unskinned */
+    uint32_t albedo_tex_id;    /* Auto-uploaded embedded albedo texture handle (or 0) */
+    uint32_t normal_tex_id;    /* Auto-uploaded embedded normal texture handle (or 0) */
+    uint32_t orm_tex_id;       /* Auto-uploaded embedded ORM texture handle (or 0) */
+    float roughness;
+    float metallic;
+    float emissive;
+    uint32_t bone_count;       /* Joint count of skin 0 (capped at 64) */
+    uint32_t anim_count;       /* Number of animation clips */
+    float bounds_min[3];
+    float bounds_max[3];
+} GeaiGlbSceneInfo;
+
 /* User-configured art direction & game-feel profile (from style.json / --style) */
 typedef struct GeaiArtStyle {
     uint32_t pixel_art;
@@ -453,6 +469,15 @@ typedef struct GeaiHostContext {
     void (*set_audio_reverb)(void* user, float room_size, float damping, float wet_mix);
     void (*emit_decal_3d)(void* user, const GeaiDecal3D* decal);
     void (*emit_water_3d)(void* user, const GeaiWaterPlane3D* water);
+    /* v4.4 Full glTF 2.0 Scene Loader & Runtime Keyframe Animation Sampler (append-only, all nullable). */
+    uint32_t (*load_glb_scene)(void* user, const char* path_utf8, GeaiGlbSceneInfo* out_info);
+    uint32_t (*sample_glb_animation)(void* user,
+                                     uint32_t scene_id,
+                                     uint32_t anim_index,
+                                     float time_sec,
+                                     uint32_t loop,
+                                     float* out_bone_matrices_16,
+                                     uint32_t max_bones);
 } GeaiHostContext;
 
 /* ============================================================================
