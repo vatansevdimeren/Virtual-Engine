@@ -325,7 +325,7 @@ uint32_t cb_create_texture_rgba8(void* user, uint32_t w, uint32_t h, const uint8
         return 0u;
     }
     auto* buf = static_cast<FrameCaptureBuffer*>(user);
-    if (buf->textures.size() >= 256u) {
+    if (buf->free_texture_slots.empty() && buf->textures.size() >= 256u) {
         ++buf->anomalies;
         return 0u;
     }
@@ -335,6 +335,12 @@ uint32_t cb_create_texture_rgba8(void* user, uint32_t w, uint32_t h, const uint8
     tex.h = h;
     tex.rgba.assign(rgba, rgba + bytes);
     tex.pixel_art = (pixel_art != 0u);
+    if (!buf->free_texture_slots.empty()) {
+        const u32 idx = buf->free_texture_slots.back();
+        buf->free_texture_slots.pop_back();
+        buf->textures[idx] = std::move(tex);
+        return idx + 1u;  // 1-based handle
+    }
     buf->textures.push_back(std::move(tex));
     return static_cast<uint32_t>(buf->textures.size());  // 1-based handle
 }
@@ -344,18 +350,40 @@ uint32_t cb_load_texture_png(void* user, const char* path_utf8, uint32_t pixel_a
         return 0u;
     }
     auto* buf = static_cast<FrameCaptureBuffer*>(user);
-    if (buf->textures.size() >= 256u) {
+    if (buf->free_texture_slots.empty() && buf->textures.size() >= 256u) {
         ++buf->anomalies;
         return 0u;
     }
     DeferredTexture tex{};
     tex.png_path = path_utf8;
     tex.pixel_art = (pixel_art != 0u);
+    if (!buf->free_texture_slots.empty()) {
+        const u32 idx = buf->free_texture_slots.back();
+        buf->free_texture_slots.pop_back();
+        buf->textures[idx] = std::move(tex);
+        return idx + 1u;  // 1-based handle
+    }
     buf->textures.push_back(std::move(tex));
     return static_cast<uint32_t>(buf->textures.size());  // 1-based handle
 }
 
-uint32_t cb_load_mesh_obj(void* user, const char* path_utf8, float r, float g, float b) {
+namespace {
+
+bool has_glb_extension(std::string_view psv) noexcept {
+    if (psv.size() < 4u) {
+        return false;
+    }
+    const std::string_view ext = psv.substr(psv.size() - 4u);
+    auto lower_ascii = [](char c) noexcept -> char {
+        return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+    };
+    return ext[0] == '.' &&
+           lower_ascii(ext[1]) == 'g' &&
+           lower_ascii(ext[2]) == 'l' &&
+           lower_ascii(ext[3]) == 'b';
+}
+
+uint32_t load_mesh_internal(void* user, const char* path_utf8, float r, float g, float b, bool force_glb) {
     if (!user || !path_utf8 || path_utf8[0] == '\0') {
         return 0u;
     }
@@ -376,9 +404,7 @@ uint32_t cb_load_mesh_obj(void* user, const char* path_utf8, float r, float g, f
 
     BuiltinMesh3D mesh{};
     std::string parse_err;
-    const std::string_view psv(path_utf8);
-    const bool is_glb = (psv.size() >= 4u &&
-                         (psv.substr(psv.size() - 4u) == ".glb" || psv.substr(psv.size() - 4u) == ".GLB"));
+    const bool is_glb = force_glb || has_glb_extension(std::string_view(path_utf8));
     if (is_glb) {
         if (!geai::gltf::load_glb_file(path_utf8, mesh.verts, mesh.indices, parse_err)) {
             std::vector<u8> pak_bytes;
@@ -403,6 +429,12 @@ uint32_t cb_load_mesh_obj(void* user, const char* path_utf8, float r, float g, f
     }
     buf->custom_meshes.push_back(std::move(mesh));
     return 100u + static_cast<uint32_t>(buf->custom_meshes.size() - 1u);
+}
+
+}  // namespace
+
+uint32_t cb_load_mesh_obj(void* user, const char* path_utf8, float r, float g, float b) {
+    return load_mesh_internal(user, path_utf8, r, g, b, false);
 }
 
 void cb_emit_occluder_2d(void* user, float min_x, float min_y, float max_x, float max_y) {
@@ -597,7 +629,7 @@ uint32_t cb_create_mesh_3d(void* user,
 }
 
 uint32_t cb_load_mesh_glb(void* user, const char* path_utf8) {
-    return cb_load_mesh_obj(user, path_utf8, 1.0f, 1.0f, 1.0f);
+    return load_mesh_internal(user, path_utf8, 1.0f, 1.0f, 1.0f, true);
 }
 
 uint32_t cb_load_wav_clip(void* user, const char* path_utf8) {
@@ -605,8 +637,11 @@ uint32_t cb_load_wav_clip(void* user, const char* path_utf8) {
         return 0u;
     }
     auto* buf = static_cast<FrameCaptureBuffer*>(user);
-    if (buf->wav_mixer.clip_count() >= 128u) {
-        return 0u;
+    {
+        std::scoped_lock lock(buf->audio_mutex);
+        if (buf->wav_mixer.clip_count() >= 128u) {
+            return 0u;
+        }
     }
     geai::audio::wav::AudioClip clip{};
     std::string err;
@@ -625,6 +660,10 @@ uint32_t cb_load_wav_clip(void* user, const char* path_utf8) {
             return 0u;
         }
     }
+    std::scoped_lock lock(buf->audio_mutex);
+    if (buf->wav_mixer.clip_count() >= 128u) {
+        return 0u;
+    }
     return buf->wav_mixer.add_clip(std::move(clip)) + 1u;  // 1-based handle
 }
 
@@ -633,16 +672,22 @@ void cb_play_wav_clip(void* user, uint32_t clip_id, float volume, float pan) {
         return;
     }
     auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    std::scoped_lock lock(buf->audio_mutex);
     if (buf->wav_mixer.play(clip_id - 1u, std::clamp(volume, 0.0f, 2.0f), std::clamp(pan, -1.0f, 1.0f), 1.0f, false)) {
         ++buf->sfx_events;
     }
 }
 
 void mix_wav_clips_into_pcm(FrameCaptureBuffer& capture, std::span<i16> stereo_pcm) noexcept {
-    const bool has_wav = (capture.wav_mixer.active_voices() > 0u);
-    if (stereo_pcm.empty() || (!has_wav && !capture.live_reverb_enabled)) {
+    if (stereo_pcm.empty()) {
         return;
     }
+    std::scoped_lock lock(capture.audio_mutex);
+    const bool has_wav = (capture.wav_mixer.active_voices() > 0u);
+    if (!has_wav && !capture.live_reverb_enabled) {
+        return;
+    }
+    const f32 vol = std::clamp(capture.master_volume.load(std::memory_order_relaxed), 0.0f, 1.0f);
     i16 chunk[1024]{};
     usize offset = 0u;
     while (offset < stereo_pcm.size()) {
@@ -654,9 +699,12 @@ void mix_wav_clips_into_pcm(FrameCaptureBuffer& capture, std::span<i16> stereo_p
         if (has_wav) {
             std::span<i16> chunk_span(chunk, aligned);
             capture.wav_mixer.render(chunk_span);
-            for (usize i = 0u; i < aligned; ++i) {
-                const i32 mixed = static_cast<i32>(stereo_pcm[offset + i]) + static_cast<i32>(chunk[i]);
-                stereo_pcm[offset + i] = static_cast<i16>(std::clamp(mixed, -32768, 32767));
+            if (vol > 0.0f) {
+                for (usize i = 0u; i < aligned; ++i) {
+                    const i32 scaled = static_cast<i32>(std::lround(static_cast<f32>(chunk[i]) * vol));
+                    const i32 mixed = static_cast<i32>(stereo_pcm[offset + i]) + scaled;
+                    stereo_pcm[offset + i] = static_cast<i16>(std::clamp(mixed, -32768, 32767));
+                }
             }
         }
         if (capture.live_reverb_enabled) {
@@ -764,7 +812,11 @@ uint32_t cb_create_skinned_mesh_3d(void* user,
             v.bone_weight[k] = bone_weight4 ? bone_weight4[i * 4u + k] : (k == 0u ? 1.0f : 0.0f);
         }
         if (!finite_f32(v.px) || !finite_f32(v.py) || !finite_f32(v.pz) ||
-            !finite_f32(v.nx) || !finite_f32(v.ny) || !finite_f32(v.nz)) {
+            !finite_f32(v.nx) || !finite_f32(v.ny) || !finite_f32(v.nz) ||
+            !finite_f32(v.r) || !finite_f32(v.g) || !finite_f32(v.b) || !finite_f32(v.a) ||
+            !finite_f32(v.u) || !finite_f32(v.v) ||
+            !finite_f32(v.bone_weight[0]) || !finite_f32(v.bone_weight[1]) ||
+            !finite_f32(v.bone_weight[2]) || !finite_f32(v.bone_weight[3])) {
             ++buf->anomalies;
             return 0u;
         }
@@ -783,6 +835,26 @@ void cb_emit_mesh_3d_skinned(void* user, const GeaiSkinnedMesh3DInstance* inst) 
         ++buf->anomalies;
         return;
     }
+    bool ok = finite_f32(inst->roughness) && finite_f32(inst->metallic) &&
+              finite_f32(inst->emissive) && finite_f32(inst->normal_scale);
+    for (int i = 0; i < 16 && ok; ++i) {
+        if (!finite_f32(inst->model_mat4[i])) {
+            ok = false;
+        }
+    }
+    const u32 bc = (inst->bone_matrices_16 != nullptr) ? std::min(inst->bone_count, geai::gpu::kMaxBones) : 0u;
+    for (u32 b = 0u; b < bc && ok; ++b) {
+        for (u32 k = 0u; k < 16u; ++k) {
+            if (!finite_f32(inst->bone_matrices_16[b * 16u + k])) {
+                ok = false;
+                break;
+            }
+        }
+    }
+    if (!ok) {
+        ++buf->anomalies;
+        return;
+    }
     CapturedSkinnedDraw3D draw{};
     draw.skinned_mesh_id = inst->skinned_mesh_id;
     std::memcpy(draw.model.m, inst->model_mat4, sizeof(draw.model.m));
@@ -793,7 +865,6 @@ void cb_emit_mesh_3d_skinned(void* user, const GeaiSkinnedMesh3DInstance* inst) 
     draw.material.albedo_tex_id = inst->albedo_tex_id;
     draw.material.normal_tex_id = inst->normal_tex_id;
     draw.material.orm_tex_id = inst->orm_tex_id;
-    const u32 bc = (inst->bone_matrices_16 != nullptr) ? std::min(inst->bone_count, geai::gpu::kMaxBones) : 0u;
     draw.bones.resize(bc);
     for (u32 b = 0u; b < bc; ++b) {
         std::memcpy(draw.bones[b].m, inst->bone_matrices_16 + b * 16u, sizeof(geai::gpu::Mat4::m));
@@ -819,11 +890,19 @@ void cb_destroy_texture(void* user, uint32_t texture_id) {
     auto* buf = static_cast<FrameCaptureBuffer*>(user);
     const usize idx = static_cast<usize>(texture_id - 1u);
     if (idx < buf->textures.size()) {
-        if (buf->textures[idx].gpu_id != 0u) {
-            buf->pending_destroy_gpu_textures.push_back(buf->textures[idx].gpu_id);
+        auto& slot = buf->textures[idx];
+        const bool already_freed = slot.attempted && slot.gpu_id == 0u &&
+                                   slot.png_path.empty() && slot.rgba.empty() &&
+                                   slot.w == 0u && slot.h == 0u;
+        if (already_freed) {
+            return;
         }
-        buf->textures[idx] = DeferredTexture{};
-        buf->textures[idx].attempted = true;
+        if (slot.gpu_id != 0u) {
+            buf->pending_destroy_gpu_textures.push_back(slot.gpu_id);
+        }
+        slot = DeferredTexture{};
+        slot.attempted = true;
+        buf->free_texture_slots.push_back(static_cast<u32>(idx));
     }
 }
 
@@ -843,6 +922,13 @@ int cb_mount_pak(void* user, const char* pak_path_utf8) {
 void cb_set_audio_listener_3d(void* user, const GeaiAudioListener3D* l) {
     if (!user || !l) return;
     auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(l->px) || !finite_f32(l->py) || !finite_f32(l->pz) ||
+        !finite_f32(l->vx) || !finite_f32(l->vy) || !finite_f32(l->vz) ||
+        !finite_f32(l->fx) || !finite_f32(l->fy) || !finite_f32(l->fz) ||
+        !finite_f32(l->ux) || !finite_f32(l->uy) || !finite_f32(l->uz)) {
+        ++buf->anomalies;
+        return;
+    }
     buf->audio_listener_3d.pos = {l->px, l->py, l->pz};
     buf->audio_listener_3d.vel = {l->vx, l->vy, l->vz};
     buf->audio_listener_3d.forward = {l->fx, l->fy, l->fz};
@@ -852,6 +938,7 @@ void cb_set_audio_listener_3d(void* user, const GeaiAudioListener3D* l) {
 void cb_play_wav_clip_ex(void* user, uint32_t clip_id, float volume, float pan, float pitch, uint32_t loop) {
     if (!user || clip_id == 0u || !finite_f32(volume) || !finite_f32(pan) || !finite_f32(pitch)) return;
     auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    std::scoped_lock lock(buf->audio_mutex);
     if (buf->wav_mixer.play(clip_id - 1u, std::clamp(volume, 0.0f, 2.0f), std::clamp(pan, -1.0f, 1.0f),
                             std::clamp(pitch, 0.25f, 4.0f), loop != 0u)) {
         ++buf->sfx_events;
@@ -859,16 +946,24 @@ void cb_play_wav_clip_ex(void* user, uint32_t clip_id, float volume, float pan, 
 }
 
 void cb_play_wav_clip_3d(void* user, uint32_t clip_id, float x, float y, float z, float min_dist, float max_dist, float volume, uint32_t loop) {
-    if (!user || clip_id == 0u || !finite_f32(x) || !finite_f32(y) || !finite_f32(z) || !finite_f32(volume)) return;
+    if (!user || clip_id == 0u) return;
     auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(x) || !finite_f32(y) || !finite_f32(z) ||
+        !finite_f32(min_dist) || !finite_f32(max_dist) || !finite_f32(volume)) {
+        ++buf->anomalies;
+        return;
+    }
     geai::audio3d::Emitter3D em{};
     em.pos = {x, y, z};
     em.min_dist = std::max(min_dist, 0.1f);
     em.max_dist = std::max(max_dist, em.min_dist + 0.5f);
     em.base_gain = std::clamp(volume, 0.0f, 2.0f);
     const auto mix = geai::audio3d::solve_spatial_3d(buf->audio_listener_3d, em);
-    if (mix.audible && buf->wav_mixer.play(clip_id - 1u, mix.gain, mix.pan, mix.pitch, loop != 0u)) {
-        ++buf->sfx_events;
+    if (mix.audible) {
+        std::scoped_lock lock(buf->audio_mutex);
+        if (buf->wav_mixer.play(clip_id - 1u, mix.gain, mix.pan, mix.pitch, loop != 0u)) {
+            ++buf->sfx_events;
+        }
     }
 }
 
@@ -876,6 +971,7 @@ void cb_set_audio_reverb(void* user, float room_size, float damping, float wet_m
     if (!user || !finite_f32(room_size) || !finite_f32(damping) || !finite_f32(wet_mix)) return;
     auto* buf = static_cast<FrameCaptureBuffer*>(user);
     const f32 w = std::clamp(wet_mix, 0.0f, 1.0f);
+    std::scoped_lock lock(buf->audio_mutex);
     buf->live_reverb.set_room_size(std::clamp(room_size, 0.0f, 1.0f));
     buf->live_reverb.set_damping(std::clamp(damping, 0.0f, 1.0f));
     buf->live_reverb.set_wet(w);
@@ -899,7 +995,10 @@ void cb_emit_water_3d(void* user, const GeaiWaterPlane3D* w) {
     if (!user || !w) return;
     auto* buf = static_cast<FrameCaptureBuffer*>(user);
     if (!finite_f32(w->cx) || !finite_f32(w->cy) || !finite_f32(w->cz) ||
-        !finite_f32(w->width) || !finite_f32(w->depth) || !finite_f32(w->wave_amp) || !finite_f32(w->wave_freq)) {
+        !finite_f32(w->width) || !finite_f32(w->depth) || !finite_f32(w->wave_amp) || !finite_f32(w->wave_freq) ||
+        !finite_f32(w->shallow_r) || !finite_f32(w->shallow_g) || !finite_f32(w->shallow_b) ||
+        !finite_f32(w->deep_r) || !finite_f32(w->deep_g) || !finite_f32(w->deep_b) ||
+        !finite_f32(w->alpha) || w->width <= 0.0f || w->depth <= 0.0f) {
         ++buf->anomalies;
         return;
     }
@@ -997,6 +1096,19 @@ u32 resolve_gpu_texture(geai::gpu::Dx11Renderer& renderer,
         dt.attempted = true;
         if (!dt.png_path.empty()) {
             dt.gpu_id = renderer.create_texture_from_png_file(dt.png_path, dt.pixel_art);
+            if (dt.gpu_id == 0u) {
+                for (auto it = capture.mounted_paks.rbegin(); it != capture.mounted_paks.rend(); ++it) {
+                    std::vector<u8> pak_bytes;
+                    std::string perr;
+                    if ((*it)->read_entry(dt.png_path, pak_bytes, perr) && !pak_bytes.empty()) {
+                        dt.gpu_id = renderer.create_texture_from_png_memory(
+                            pak_bytes.data(), pak_bytes.size(), dt.pixel_art);
+                        if (dt.gpu_id != 0u) {
+                            break;
+                        }
+                    }
+                }
+            }
         } else if (!dt.rgba.empty() && dt.w > 0u && dt.h > 0u) {
             dt.gpu_id = renderer.create_texture_rgba8(dt.w, dt.h, dt.rgba.data(), dt.pixel_art);
         }
@@ -1019,7 +1131,10 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
     geai::gpu::PostProcessConfig pp =
         capture.has_post_process_override ? capture.post_process_override : renderer.post_process();
     const bool has_any_3d = !capture.meshes_3d.empty() || !capture.meshes_3d_pbr.empty() ||
-                            !capture.skinned_meshes_3d.empty() || !capture.billboards_3d.empty();
+                            !capture.skinned_meshes_3d.empty() || !capture.billboards_3d.empty() ||
+                            !capture.decals_3d.empty() || !capture.waters_3d.empty() ||
+                            !capture.debug_boxes_3d.empty() ||
+                            (capture.has_skybox_3d_override && capture.skybox_3d_override.enabled);
 
     pp.time_sec = sim_time_sec;
     if (auto_3d_bloom && has_any_3d && !capture.has_post_process_override) {
@@ -1236,24 +1351,26 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
 
         // 5. 3D Decals, Animated Water, and Billboard Particles
         if (!capture.decals_3d.empty()) {
-            for (auto& dc : capture.decals_3d) {
+            std::vector<geai::gpu::Decal3D> resolved_decals = capture.decals_3d;
+            for (auto& dc : resolved_decals) {
                 if (dc.texture_id != 0u) {
                     dc.texture_id = resolve_gpu_texture(renderer, capture, dc.texture_id);
                 }
             }
-            renderer.draw_3d_decals(cam3d, capture.decals_3d.data(), static_cast<u32>(capture.decals_3d.size()));
+            renderer.draw_3d_decals(cam3d, resolved_decals.data(), static_cast<u32>(resolved_decals.size()));
         }
         for (auto& wp : capture.waters_3d) {
             wp.time_sec = sim_time_sec;
             renderer.draw_3d_water(cam3d, wp, sun_dir);
         }
         if (!capture.billboards_3d.empty()) {
-            for (auto& bb : capture.billboards_3d) {
+            std::vector<geai::gpu::Billboard3D> resolved_billboards = capture.billboards_3d;
+            for (auto& bb : resolved_billboards) {
                 if (bb.texture_id != 0u) {
                     bb.texture_id = resolve_gpu_texture(renderer, capture, bb.texture_id);
                 }
             }
-            renderer.draw_3d_billboards(cam3d, capture.billboards_3d.data(), static_cast<u32>(capture.billboards_3d.size()));
+            renderer.draw_3d_billboards(cam3d, resolved_billboards.data(), static_cast<u32>(resolved_billboards.size()));
         }
 
         // 5b. 3D Debug Wireframe Boxes (when --debug active)
@@ -1265,15 +1382,16 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
     }
 
     if (!capture.quads.empty() || !has_any_3d) {
-        for (auto& q : capture.quads) {
+        std::vector<geai::gpu::Quad2D> resolved_quads = capture.quads;
+        for (auto& q : resolved_quads) {
             if (q.texture_id != 0u) {
                 q.texture_id = resolve_gpu_texture(renderer, capture, q.texture_id);
             }
         }
         renderer.draw_2d_scene(
             capture.camera,
-            capture.quads.empty() ? nullptr : capture.quads.data(),
-            static_cast<u32>(capture.quads.size()),
+            resolved_quads.empty() ? nullptr : resolved_quads.data(),
+            static_cast<u32>(resolved_quads.size()),
             capture.lights.empty() ? nullptr : capture.lights.data(),
             static_cast<u32>(capture.lights.size()),
             capture.ambient_intensity,

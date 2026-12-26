@@ -1103,6 +1103,10 @@ inline bool load_glb_scene_memory(const u8* data,
                     out_error = "inverseBindMatrices accessor must be MAT4 FLOAT";
                     return false;
                 }
+                if (ibm_view.count < skin.joint_nodes.size()) {
+                    out_error = "inverseBindMatrices accessor count is smaller than skin joints count";
+                    return false;
+                }
                 skin.inverse_bind_matrices.resize(ibm_view.count);
                 for (usize m = 0; m < ibm_view.count; ++m) {
                     const u8* p = ibm_view.data + m * ibm_view.stride;
@@ -1209,6 +1213,20 @@ inline bool load_glb_scene_memory(const u8* data,
                 const u32 expected_comps = (ch.path == "rotation") ? 4u : 3u;
                 if (out_view.num_components != expected_comps) {
                     out_error = "animation sampler output component count does not match path";
+                    return false;
+                }
+
+                const std::string_view interp = samp_obj.string_at("interpolation");
+                if (interp == "CUBICSPLINE") {
+                    out_error = "animation sampler interpolation 'CUBICSPLINE' is not supported";
+                    return false;
+                }
+                if (!interp.empty() && interp != "LINEAR" && interp != "STEP") {
+                    out_error = "animation sampler has unsupported interpolation mode";
+                    return false;
+                }
+                if (out_view.count != in_view.count) {
+                    out_error = "animation sampler output keyframe count does not match input count";
                     return false;
                 }
 

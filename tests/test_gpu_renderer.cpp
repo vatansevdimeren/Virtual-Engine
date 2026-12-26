@@ -1094,12 +1094,149 @@ void test_3d_v3_shadows_skybox_pbr_instancing_billboards() {
     renderer.draw_3d_mesh_pbr(cam, plane_v.data(), static_cast<geai::u32>(plane_v.size()),
                               plane_i.data(), static_cast<geai::u32>(plane_i.size()),
                               mat, sky.sun_dir, many_lights, 32u);
+    CHECK(renderer.stats().lights_active == 32u);
     renderer.draw_3d_decals(cam, &decal, 1u);
     renderer.draw_3d_water(cam, water, sky.sun_dir);
     std::vector<geai::u8> rgb_water;
     CHECK(renderer.readback_rgb24(rgb_water));
     CHECK(renderer.stats().triangles_3d > 1000u);
 
+    renderer.shutdown();
+}
+
+void test_regressions_topdown_multidecal_resize_and_png_memory() {
+    constexpr geai::u32 kW = 160u;
+    constexpr geai::u32 kH = 90u;
+
+    geai::gpu::Dx11Renderer renderer;
+    geai::gpu::GpuConfig cfg{};
+    cfg.width = kW;
+    cfg.height = kH;
+    cfg.headless = true;
+
+    std::string err;
+    CHECK(renderer.init(cfg, err));
+    if (!renderer.is_initialized()) {
+        return;
+    }
+
+    geai::gpu::PostProcessConfig pp{};
+    pp.enable_bloom = false;
+    pp.vignette = 0.0f;
+    pp.ssao_strength = 0.0f;
+    renderer.set_post_process(pp);
+
+    // 1. Multi-texture decals viewed from a strict top-down look-at camera (view dir = (0, -1, 0), up = (0, 1, 0))
+    const geai::u8 red_px[4] = {255u, 20u, 20u, 255u};
+    const geai::u8 blue_px[4] = {20u, 20u, 255u, 255u};
+    const geai::u32 red_tex = renderer.create_texture_rgba8(1u, 1u, red_px, true);
+    const geai::u32 blue_tex = renderer.create_texture_rgba8(1u, 1u, blue_px, true);
+    CHECK(red_tex != 0u);
+    CHECK(blue_tex != 0u);
+
+    geai::gpu::Camera3D top_cam{};
+    top_cam.pos = {0.0f, 8.0f, 0.0f};
+    top_cam.target = {0.0f, 0.0f, 0.0f};
+    top_cam.up = {0.0f, 1.0f, 0.0f};
+    top_cam.fov_deg = 60.0f;
+
+    std::vector<geai::gpu::MeshVertex3D> floor_v;
+    std::vector<geai::u32> floor_i;
+    geai::gpu::build_plane_mesh(20.0f, 20.0f, 0.25f, 0.25f, 0.25f, floor_v, floor_i);
+    geai::gpu::Material3D floor_mat{};
+    floor_mat.roughness = 0.9f;
+
+    geai::gpu::Decal3D decals[2]{};
+    decals[0].pos = {-2.2f, 0.0f, 0.0f};
+    decals[0].width = 3.0f;
+    decals[0].depth = 3.0f;
+    decals[0].r = 1.0f; decals[0].g = 1.0f; decals[0].b = 1.0f; decals[0].a = 1.0f;
+    decals[0].texture_id = red_tex;
+    decals[1].pos = {2.2f, 0.0f, 0.0f};
+    decals[1].width = 3.0f;
+    decals[1].depth = 3.0f;
+    decals[1].r = 1.0f; decals[1].g = 1.0f; decals[1].b = 1.0f; decals[1].a = 1.0f;
+    decals[1].texture_id = blue_tex;
+
+    geai::gpu::Billboard3D bb{};
+    bb.pos = {0.0f, 0.5f, 0.0f};
+    bb.size = 0.4f;
+    bb.r = 0.2f; bb.g = 1.0f; bb.b = 0.2f; bb.a = 1.0f;
+
+    geai::gpu::Skybox3D sky{};
+    sky.enabled = true;
+    renderer.set_skybox_3d(sky);
+
+    renderer.begin_frame(0.02f, 0.02f, 0.03f);
+    renderer.draw_skybox_3d(top_cam);
+    renderer.draw_3d_mesh_pbr(top_cam,
+                              floor_v.data(), static_cast<geai::u32>(floor_v.size()),
+                              floor_i.data(), static_cast<geai::u32>(floor_i.size()),
+                              floor_mat, {0.0f, 1.0f, 0.0f});
+    renderer.draw_3d_decals(top_cam, decals, 2u);
+    renderer.draw_3d_billboards(top_cam, &bb, 1u);
+
+    std::vector<geai::u8> rgb;
+    CHECK(renderer.readback_rgb24(rgb));
+    CHECK(rgb.size() == static_cast<geai::usize>(kW) * static_cast<geai::usize>(kH) * 3u);
+
+    // Left half should have red-dominant decal pixels; right half should have blue-dominant decal pixels
+    geai::u32 red_hits = 0u;
+    geai::u32 blue_hits = 0u;
+    for (geai::u32 y = 20u; y < kH - 20u; ++y) {
+        for (geai::u32 x = 10u; x < kW / 2u - 10u; ++x) {
+            const geai::usize idx = (static_cast<geai::usize>(y) * kW + x) * 3u;
+            if (rgb[idx + 0u] > rgb[idx + 2u] + 60) {
+                ++red_hits;
+            }
+        }
+        for (geai::u32 x = kW / 2u + 10u; x < kW - 10u; ++x) {
+            const geai::usize idx = (static_cast<geai::usize>(y) * kW + x) * 3u;
+            if (rgb[idx + 2u] > rgb[idx + 0u] + 60) {
+                ++blue_hits;
+            }
+        }
+    }
+    CHECK(red_hits > 50u);
+    CHECK(blue_hits > 50u);
+
+    // 2. create_texture_from_png_memory: invalid inputs return 0, valid PNG bytes succeed
+    CHECK(renderer.create_texture_from_png_memory(nullptr, 0u) == 0u);
+    const geai::u8 junk[8] = {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u};
+    CHECK(renderer.create_texture_from_png_memory(junk, sizeof(junk)) == 0u);
+
+    const char* tmp_png = "test_gpu_mem_png.png";
+    CHECK(renderer.save_png(tmp_png));
+    FILE* f = nullptr;
+#if defined(_MSC_VER)
+    CHECK(fopen_s(&f, tmp_png, "rb") == 0 && f != nullptr);
+#else
+    f = std::fopen(tmp_png, "rb");
+    CHECK(f != nullptr);
+#endif
+    if (f != nullptr) {
+        std::fseek(f, 0, SEEK_END);
+        const long fsz = std::ftell(f);
+        std::fseek(f, 0, SEEK_SET);
+        CHECK(fsz > 0);
+        std::vector<geai::u8> png_bytes(static_cast<geai::usize>(fsz));
+        CHECK(std::fread(png_bytes.data(), 1u, png_bytes.size(), f) == png_bytes.size());
+        std::fclose(f);
+        const geai::u32 mem_tex = renderer.create_texture_from_png_memory(png_bytes.data(), png_bytes.size(), false);
+        CHECK(mem_tex != 0u);
+        renderer.destroy_texture(mem_tex);
+    }
+    std::remove(tmp_png);
+
+    // 3. resize() followed immediately by readback_rgb24() without begin_frame()
+    CHECK(renderer.resize(200u, 100u, err));
+    CHECK(err.empty());
+    std::vector<geai::u8> resized_rgb;
+    CHECK(renderer.readback_rgb24(resized_rgb));
+    CHECK(resized_rgb.size() == 200u * 100u * 3u);
+
+    renderer.destroy_texture(red_tex);
+    renderer.destroy_texture(blue_tex);
     renderer.shutdown();
 }
 
@@ -1121,6 +1258,7 @@ int main() {
     test_2d_shadow_occlusion_and_ui_rect();
     test_mat4_and_3d_pipeline_extensions();
     test_3d_v3_shadows_skybox_pbr_instancing_billboards();
+    test_regressions_topdown_multidecal_resize_and_png_memory();
 #else
     geai::gpu::Dx11Renderer renderer;
     geai::gpu::GpuConfig cfg{};

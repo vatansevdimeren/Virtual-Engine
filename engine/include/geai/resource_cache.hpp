@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <functional>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -99,7 +100,7 @@ public:
         key_to_slot_[entry.key] = slot_idx;
         ++entry_count_;
         ++live_refs_;
-        bytes_used_ += bytes;
+        add_bytes_saturated(bytes);
 
         return ResourceHandle{slot_idx + 1u, entry.generation};
     }
@@ -148,8 +149,9 @@ public:
         if (it == key_to_slot_.end()) {
             return false;
         }
-        Entry& entry = slots_[it->second];
-        if (!entry.occupied || new_mtime_ns <= entry.mtime_ns) {
+        const u32 slot_idx = it->second;
+        const u32 expected_gen = slots_[slot_idx].generation;
+        if (!slots_[slot_idx].occupied || new_mtime_ns <= slots_[slot_idx].mtime_ns) {
             return false;
         }
         if (!loader) {
@@ -165,13 +167,23 @@ public:
             return false;
         }
 
+        if (slot_idx >= slots_.size()) {
+            last_error_ = "resource slot invalidated during reload";
+            return false;
+        }
+        Entry& entry = slots_[slot_idx];
+        if (!entry.occupied || entry.generation != expected_gen) {
+            last_error_ = "resource slot invalidated during reload";
+            return false;
+        }
+
         last_error_.clear();
         if (bytes_used_ >= entry.bytes) {
             bytes_used_ -= entry.bytes;
         } else {
             bytes_used_ = 0u;
         }
-        bytes_used_ += new_bytes;
+        add_bytes_saturated(new_bytes);
 
         entry.value = std::move(new_value);
         entry.bytes = new_bytes;
@@ -329,8 +341,19 @@ private:
         return true;
     }
 
+    void add_bytes_saturated(usize delta) noexcept {
+        constexpr usize kMax = std::numeric_limits<usize>::max();
+        if (delta > kMax - bytes_used_) {
+            bytes_used_ = kMax;
+        } else {
+            bytes_used_ += delta;
+        }
+    }
+
     void evict_for_budget(usize incoming_bytes) {
-        while ((entry_count_ >= max_entries_) || (bytes_used_ + incoming_bytes > max_bytes_)) {
+        while ((entry_count_ >= max_entries_) ||
+               (incoming_bytes > max_bytes_) ||
+               (bytes_used_ > max_bytes_ - incoming_bytes)) {
             if (!evict_one_lru_unused()) {
                 break;
             }

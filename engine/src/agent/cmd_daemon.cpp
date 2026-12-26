@@ -79,9 +79,14 @@ int cmd_daemon(int /*argc*/, char** argv) {
             continue;
         }
 
-        const std::string_view cmd = req.string_at("cmd");
+        const geai::json::Value* cmd_val = req.find("cmd");
+        if (cmd_val == nullptr || !cmd_val->is_string() || cmd_val->as_string().empty()) {
+            std::cout << "{\"ok\":false,\"error\":\"Missing or invalid 'cmd' string\"}\n" << std::flush;
+            continue;
+        }
+        const std::string_view cmd = cmd_val->as_string();
         if (cmd == "ping") {
-            std::cout << "{\"ok\":true,\"pong\":true,\"version\":\"4.0.0\"}\n" << std::flush;
+            std::cout << "{\"ok\":true,\"pong\":true,\"version\":\"6.0.0\"}\n" << std::flush;
             continue;
         }
         if (cmd == "quit" || cmd == "exit") {
@@ -100,21 +105,41 @@ int cmd_daemon(int /*argc*/, char** argv) {
         if (cmd != "exec") {
             storage.emplace_back(cmd);
         }
-        if (const geai::json::Value* args = req.find("args"); args != nullptr && args->is_array()) {
+        bool args_ok = true;
+        if (const geai::json::Value* args = req.find("args"); args != nullptr) {
+            if (!args->is_array()) {
+                std::cout << "{\"ok\":false,\"error\":\"Field 'args' must be an array\"}\n" << std::flush;
+                continue;
+            }
             for (usize i = 0u; i < args->size(); ++i) {
                 const auto& item = (*args)[i];
                 if (item.is_string()) {
                     storage.emplace_back(item.as_string());
+                } else if (item.is_number()) {
+                    std::string num_str;
+                    geai::json::append_number(num_str, item.as_number());
+                    storage.emplace_back(std::move(num_str));
+                } else if (item.is_bool()) {
+                    storage.emplace_back(item.as_bool() ? "true" : "false");
+                } else {
+                    std::cout << "{\"ok\":false,\"error\":\"Invalid argument type in 'args' at index "
+                              << i << " (must be string, number, or bool)\"}\n" << std::flush;
+                    args_ok = false;
+                    break;
                 }
             }
         }
+        if (!args_ok) {
+            continue;
+        }
 
         std::vector<char*> c_argv;
-        c_argv.reserve(storage.size());
+        c_argv.reserve(storage.size() + 1u);
         for (auto& s : storage) {
             c_argv.push_back(s.data());
         }
-        (void)dispatch_daemon_subcommand(static_cast<int>(c_argv.size()), c_argv.data());
+        c_argv.push_back(nullptr);
+        (void)dispatch_daemon_subcommand(static_cast<int>(c_argv.size() - 1u), c_argv.data());
         std::cout << std::flush;
     }
 

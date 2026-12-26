@@ -161,6 +161,25 @@ void test_step_debris_bounce_and_expiration() {
         step_debris(shards, 0.02f, -18.0f, 0.0f, 0.5f);
     }
     CHECK(shards.empty());
+
+    // Non-finite horizontal velocities (vel.x, vel.z) are sanitized before integrating pos.
+    const geai::f32 qnan = std::numeric_limits<geai::f32>::quiet_NaN();
+    const geai::f32 inf = std::numeric_limits<geai::f32>::infinity();
+    FractureShard bad_vel{};
+    bad_vel.id = 9u;
+    bad_vel.pos = {1.5f, 3.0f, -2.5f};
+    bad_vel.vel = {qnan, 0.0f, inf};
+    bad_vel.half_extents = {0.2f, 0.2f, 0.2f};
+    bad_vel.life = 1.0f;
+    shards.push_back(bad_vel);
+
+    step_debris(shards, 0.05f, -18.0f, 0.0f, 0.35f);
+    CHECK(shards.size() == 1u);
+    CHECK(is_finite_shard(shards[0]));
+    CHECK(shards[0].vel.x == 0.0f);
+    CHECK(shards[0].vel.z == 0.0f);
+    CHECK(shards[0].pos.x == 1.5f);
+    CHECK(shards[0].pos.z == -2.5f);
 }
 
 void test_surface_material_profiles() {

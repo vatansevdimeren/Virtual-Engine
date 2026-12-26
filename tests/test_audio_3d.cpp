@@ -3,6 +3,7 @@
 #include "geai/audio_3d.hpp"
 
 #include <cmath>
+#include <limits>
 
 using namespace geai;
 using namespace geai::audio3d;
@@ -273,6 +274,45 @@ void test_zero_distance_and_degenerate_safety() {
     CHECK(!silent_p.audible);
 }
 
+void test_nan_and_huge_distance_overflow() {
+    const f32 qnan = std::numeric_limits<f32>::quiet_NaN();
+
+    Listener3D listener{};
+    Emitter3D emitter{};
+    emitter.model = RolloffModel::Linear;
+    emitter.min_dist = 1.0f;
+    emitter.max_dist = 20.0f;
+    emitter.rolloff = 1.0f;
+    emitter.base_gain = 1.0f;
+
+    // NaN emitter position returns silent default.
+    emitter.pos = {qnan, 0.0f, 5.0f};
+    const auto nan_p = solve_spatial_3d(listener, emitter);
+    CHECK(is_finite_params(nan_p));
+    CHECK(approx_eq(nan_p.gain, 0.0f));
+    CHECK(!nan_p.audible);
+    CHECK(approx_eq(nan_p.left_gain, 0.0f));
+    CHECK(approx_eq(nan_p.right_gain, 0.0f));
+
+    // Huge finite distance overflowing dist_sq must clamp to max_dist (silent for Linear),
+    // never min_dist (full volume).
+    emitter.pos = {1e30f, 0.0f, 0.0f};
+    const auto overflow_linear = solve_spatial_3d(listener, emitter);
+    CHECK(is_finite_params(overflow_linear));
+    CHECK(approx_eq(overflow_linear.gain, 0.0f));
+    CHECK(!overflow_linear.audible);
+    CHECK(approx_eq(overflow_linear.pan, 0.0f));
+    CHECK(approx_eq(overflow_linear.pitch, 1.0f));
+
+    // InverseDistance at overflowing dist_sq clamps to max_dist (1 / 20 = 0.05), not 1.0.
+    emitter.model = RolloffModel::InverseDistance;
+    const auto overflow_inv = solve_spatial_3d(listener, emitter);
+    CHECK(is_finite_params(overflow_inv));
+    CHECK(approx_eq(overflow_inv.gain, 0.05f));
+    CHECK(approx_eq(overflow_inv.pan, 0.0f));
+    CHECK(approx_eq(overflow_inv.pitch, 1.0f));
+}
+
 }  // namespace
 
 int main() {
@@ -283,5 +323,6 @@ int main() {
     test_doppler_pitch_shift();
     test_occlusion_lpf_and_gain();
     test_zero_distance_and_degenerate_safety();
+    test_nan_and_huge_distance_overflow();
     return ::test::finish("test_audio_3d");
 }

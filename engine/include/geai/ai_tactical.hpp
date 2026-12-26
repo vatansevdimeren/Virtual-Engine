@@ -268,11 +268,16 @@ struct EqCandidate {
 
 inline std::vector<EqCandidate> generate_grid_candidates(Vec3 center, f32 half_extent, f32 step) {
     std::vector<EqCandidate> out;
-    if (half_extent < 0.0f || step <= 0.0f || std::isnan(half_extent) || std::isnan(step)) {
+    if (!std::isfinite(half_extent) || !std::isfinite(step) || half_extent < 0.0f || step <= 0.0f) {
         return out;
     }
 
-    const i32 radius_steps = static_cast<i32>(std::floor(half_extent / step + 1e-5f));
+    constexpr f64 kMaxRadiusSteps = 4096.0;
+    const f64 raw_steps = std::floor(static_cast<f64>(half_extent) / static_cast<f64>(step) + 1e-5);
+    if (!std::isfinite(raw_steps) || raw_steps > kMaxRadiusSteps) {
+        return out;
+    }
+    const i32 radius_steps = static_cast<i32>(raw_steps);
     const usize side = static_cast<usize>(radius_steps * 2 + 1);
     out.reserve(side * side);
 
@@ -462,7 +467,7 @@ public:
             f32 heard_awareness = 0.0f;
             if (s.loudness > 0.0f && hearing_range > 0.0f) {
                 const f32 effective_range = hearing_range * s.loudness;
-                if (dist <= effective_range) {
+                if (effective_range > 1e-6f && dist <= effective_range) {
                     heard = true;
                     heard_awareness = std::clamp(1.0f - (dist / effective_range) * 0.5f, 0.25f, 1.0f);
                 }

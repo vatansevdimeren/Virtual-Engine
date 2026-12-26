@@ -3,6 +3,7 @@
 #include "geai/ai_tactical.hpp"
 
 #include <cmath>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -248,6 +249,27 @@ void test_perception_sight_hearing_memory() {
     CHECK(perception.highest_threat() == nullptr);
 }
 
+void test_eqs_and_perception_edge_cases() {
+    const geai::f32 inf = std::numeric_limits<geai::f32>::infinity();
+    const geai::f32 qnan = std::numeric_limits<geai::f32>::quiet_NaN();
+
+    // Non-finite or excessive grid extent/step ratio returns empty safely without UB/OOM.
+    CHECK(generate_grid_candidates({0.0f, 0.0f, 0.0f}, inf, 1.0f).empty());
+    CHECK(generate_grid_candidates({0.0f, 0.0f, 0.0f}, 4.0f, inf).empty());
+    CHECK(generate_grid_candidates({0.0f, 0.0f, 0.0f}, qnan, 1.0f).empty());
+    CHECK(generate_grid_candidates({0.0f, 0.0f, 0.0f}, 1e10f, 1.0f).empty());
+
+    // Zero effective hearing range at dist == 0 must not trigger 0/0 = NaN.
+    PerceptionSystem perception;
+    const Vec3 eye{0.0f, 1.7f, 0.0f};
+    const Vec3 fwd{0.0f, 0.0f, 1.0f};
+    const std::vector<Stimulus> tiny_audio{
+        {7u, eye, 1e-20f, false},
+    };
+    perception.update(eye, fwd, 90.0f, 20.0f, 1e-20f, tiny_audio, 0.1f, 4.0f);
+    CHECK(perception.targets().empty());
+}
+
 }  // namespace
 
 int main() {
@@ -255,5 +277,6 @@ int main() {
     test_goap_multistep_and_cheaper_alt();
     test_eqs_grid_and_ring();
     test_perception_sight_hearing_memory();
+    test_eqs_and_perception_edge_cases();
     return ::test::finish("ai_tactical");
 }

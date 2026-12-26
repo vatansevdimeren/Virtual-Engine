@@ -100,7 +100,8 @@ public:
             }
         }
 
-        // Record all writers for each resource.
+        // Record all writers for each resource to distinguish single-writer (SSA)
+        // resources from multi-writer mutable resources.
         std::vector<std::vector<u32>> resource_writers(num_resources);
         for (u32 p = 0u; p < num_passes; ++p) {
             for (const ResourceId id : passes_[p].writes) {
@@ -111,7 +112,7 @@ public:
             }
         }
 
-        // Build dependency DAG (writer -> reader edges). Self-edges on in-place R/W are ignored.
+        // Build dependency DAG. Self-edges on in-place R/W are ignored.
         std::vector<std::vector<u32>> adj(num_passes);
         std::vector<std::vector<u32>> rev_adj(num_passes);
         std::vector<u32> in_degree(num_passes, 0u);
@@ -128,12 +129,50 @@ public:
             }
         };
 
+        // Single-writer resources use writer -> reader edges regardless of submission order.
         for (u32 reader = 0u; reader < num_passes; ++reader) {
             for (const ResourceId id : passes_[reader].reads) {
                 const u32 r_idx = id.index - 1u;
-                for (const u32 writer : resource_writers[r_idx]) {
-                    add_edge(writer, reader);
+                if (resource_writers[r_idx].size() == 1u) {
+                    add_edge(resource_writers[r_idx][0], reader);
                 }
+            }
+        }
+
+        // Multi-writer resources use declaration-order per-resource hazard tracking (RAW, WAW, WAR).
+        constexpr u32 kNoWriter = std::numeric_limits<u32>::max();
+        std::vector<u32> last_writer(num_resources, kNoWriter);
+        std::vector<std::vector<u32>> readers_since_last_writer(num_resources);
+
+        for (u32 p = 0u; p < num_passes; ++p) {
+            for (const ResourceId id : passes_[p].reads) {
+                const u32 r_idx = id.index - 1u;
+                if (resource_writers[r_idx].size() <= 1u) {
+                    continue;
+                }
+                if (last_writer[r_idx] != kNoWriter && last_writer[r_idx] != p) {
+                    add_edge(last_writer[r_idx], p);
+                }
+                auto& readers = readers_since_last_writer[r_idx];
+                if (std::find(readers.begin(), readers.end(), p) == readers.end()) {
+                    readers.push_back(p);
+                }
+            }
+            for (const ResourceId id : passes_[p].writes) {
+                const u32 r_idx = id.index - 1u;
+                if (resource_writers[r_idx].size() <= 1u) {
+                    continue;
+                }
+                if (last_writer[r_idx] != kNoWriter && last_writer[r_idx] != p) {
+                    add_edge(last_writer[r_idx], p);
+                }
+                for (const u32 reader : readers_since_last_writer[r_idx]) {
+                    if (reader != p) {
+                        add_edge(reader, p);
+                    }
+                }
+                last_writer[r_idx] = p;
+                readers_since_last_writer[r_idx].clear();
             }
         }
 

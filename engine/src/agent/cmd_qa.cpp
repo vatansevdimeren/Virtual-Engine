@@ -465,6 +465,22 @@ int cmd_qa_gate(int argc, char** argv) {
     capture.art_style = geai::style::to_c_art_style(style_prof);
     capture.has_art_style = true;
     capture.ambient_intensity = style_prof.ambient;
+    capture.clear_r = style_prof.bg.r;
+    capture.clear_g = style_prof.bg.g;
+    capture.clear_b = style_prof.bg.b;
+    capture.has_post_process_override = true;
+    capture.post_process_override.enable_bloom = style_prof.enable_bloom;
+    capture.post_process_override.bloom_threshold = style_prof.bloom_threshold;
+    capture.post_process_override.bloom_intensity = style_prof.bloom_intensity;
+    capture.post_process_override.exposure = style_prof.exposure;
+    capture.post_process_override.vignette = style_prof.vignette;
+    capture.has_fog_3d_override = style_prof.fog_enabled;
+    capture.fog_3d_override.enabled = style_prof.fog_enabled;
+    capture.fog_3d_override.start = style_prof.fog_start;
+    capture.fog_3d_override.end = style_prof.fog_end;
+    capture.fog_3d_override.r = style_prof.bg.r;
+    capture.fog_3d_override.g = style_prof.bg.g;
+    capture.fog_3d_override.b = style_prof.bg.b;
     GeaiHostContext ctx{};
     init_host_context(ctx, capture);
     if (orch.init_all(ctx) != 0) {
@@ -521,7 +537,7 @@ int cmd_qa_gate(int argc, char** argv) {
             return 1;
         }
         max_quads = std::max<u32>(max_quads, static_cast<u32>(capture.quads.size() + capture.billboards_3d.size()));
-        max_meshes = std::max<u32>(max_meshes, static_cast<u32>(capture.meshes_3d.size() + capture.meshes_3d_pbr.size()));
+        max_meshes = std::max<u32>(max_meshes, static_cast<u32>(capture.meshes_3d.size() + capture.meshes_3d_pbr.size() + capture.skinned_meshes_3d.size()));
         max_lights = std::max<u32>(max_lights, static_cast<u32>(capture.lights.size() + capture.lights_3d.size()));
         if (strip.frame_count() < 4u && (t == 0u || ((t + 1u) % stride == 0u))) {
             render_captured_frame(renderer, capture, mesh_cache, false, static_cast<f32>(t) / 60.0f);
@@ -532,7 +548,12 @@ int cmd_qa_gate(int argc, char** argv) {
     }
 
     const u64 final_hash = orch.combined_state_hash(ctx);
-    strip.save_png(out_path);
+    if (!strip.save_png(out_path)) {
+        renderer.shutdown();
+        orch.unload_all(&ctx);
+        print_json_error("Failed to save qa-gate strip PNG to: " + out_path);
+        return 1;
+    }
     renderer.shutdown();
     orch.unload_all(&ctx);
 
@@ -791,7 +812,7 @@ int cmd_test_scenario(int argc, char** argv) {
             return 1;
         }
         max_quads = std::max<u32>(max_quads, static_cast<u32>(capture.quads.size() + capture.billboards_3d.size()));
-        max_meshes = std::max<u32>(max_meshes, static_cast<u32>(capture.meshes_3d.size() + capture.meshes_3d_pbr.size()));
+        max_meshes = std::max<u32>(max_meshes, static_cast<u32>(capture.meshes_3d.size() + capture.meshes_3d_pbr.size() + capture.skinned_meshes_3d.size()));
         max_lights = std::max<u32>(max_lights, static_cast<u32>(capture.lights.size() + capture.lights_3d.size()));
     }
 
@@ -843,16 +864,12 @@ int cmd_test_scenario(int argc, char** argv) {
 // ============================================================================
 
 int cmd_playtest_bot(int argc, char** argv) {
-    if (argc < 3) {
-        print_json_error("Usage: geai_agent playtest-bot <dll_path> [--persona explorer|combat|speedrunner] [--ticks N] [--seed S]");
-        return 1;
-    }
-    const std::string dll_path = argv[2];
+    std::string dll_path;
     std::string persona = "explorer";
     u32 ticks = 600u;
     u64 seed = 0xB07C0DEULL;
 
-    for (int i = 3; i < argc; ++i) {
+    for (int i = 2; i < argc; ++i) {
         const std::string_view a = argv[i];
         if (a == "--persona" && i + 1 < argc) {
             persona = argv[++i];
@@ -866,10 +883,24 @@ int cmd_playtest_bot(int argc, char** argv) {
                 print_json_error("Invalid --seed for playtest-bot");
                 return 1;
             }
+        } else if (a.size() >= 2u && a[0] == '-' && a[1] == '-') {
+            print_json_error("Unknown or incomplete flag for playtest-bot: " + std::string(a));
+            return 1;
+        } else if (dll_path.empty()) {
+            dll_path = std::string(a);
         } else {
-            print_json_error("Unknown flag for playtest-bot: " + std::string(a));
+            print_json_error("Unexpected positional argument for playtest-bot: " + std::string(a));
             return 1;
         }
+    }
+
+    if (dll_path.empty()) {
+        print_json_error("Usage: geai_agent playtest-bot <dll_path> [--persona explorer|combat|speedrunner] [--ticks N] [--seed S]");
+        return 1;
+    }
+    if (persona != "explorer" && persona != "combat" && persona != "speedrunner") {
+        print_json_error("Invalid --persona for playtest-bot: " + persona + " (valid: explorer, combat, speedrunner)");
+        return 1;
     }
 
     geai::module::MultiModuleOrchestrator orch;
@@ -937,7 +968,9 @@ int cmd_playtest_bot(int argc, char** argv) {
         total_us += std::chrono::duration<f64, std::micro>(t1 - t0).count();
 
         const u32 draws = static_cast<u32>(capture.quads.size() + capture.meshes_3d.size() +
-                                           capture.meshes_3d_pbr.size() + capture.billboards_3d.size());
+                                           capture.meshes_3d_pbr.size() + capture.skinned_meshes_3d.size() +
+                                           capture.billboards_3d.size() + capture.decals_3d.size() +
+                                           capture.waters_3d.size());
         max_draws = std::max(max_draws, draws);
 
         const u64 cur_hash = orch.combined_state_hash(ctx);

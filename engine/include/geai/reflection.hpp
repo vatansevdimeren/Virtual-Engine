@@ -200,6 +200,14 @@ inline FieldOps make_field_ops(M T::* member, std::string field_name, bool has_r
                 }
                 target = static_cast<u32>(n);
             } else if constexpr (std::is_same_v<M, f32>) {
+                constexpr f64 kMin = -static_cast<f64>(std::numeric_limits<f32>::max());
+                constexpr f64 kMax = static_cast<f64>(std::numeric_limits<f32>::max());
+                if (clamp_range) {
+                    n = std::clamp(n, kMin, kMax);
+                } else if (n < kMin || n > kMax) {
+                    out_error = "field '" + field_name + "' overflows f32";
+                    return false;
+                }
                 target = static_cast<f32>(n);
             } else if constexpr (std::is_same_v<M, f64>) {
                 target = n;

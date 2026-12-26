@@ -384,6 +384,7 @@ public:
 
     u32 create_texture_rgba8(u32 width, u32 height, const u8* rgba_pixels, bool pixel_art = true);
     u32 create_texture_from_png_file(const std::string& path_utf8, bool pixel_art = true);
+    u32 create_texture_from_png_memory(const u8* data, usize size, bool pixel_art = false);
     void destroy_texture(u32 texture_id);
 
     void begin_frame(f32 clear_r = 0.03f, f32 clear_g = 0.04f, f32 clear_b = 0.07f);

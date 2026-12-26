@@ -457,6 +457,109 @@ void test_pbr_skinned_animated_scene() {
     CHECK(!err.empty());
 }
 
+void test_scene_skin_and_animation_validation() {
+    // Minimal binary buffer:
+    //   0..35:   3 x VEC3 positions (36 bytes)
+    //   36..99:  1 x MAT4 inverseBindMatrix (64 bytes)
+    //   100..107: 2 x SCALAR float times (8 bytes)
+    //   108..119: 1 x VEC3 float output value (12 bytes)
+    //   120..191: 6 x VEC3 float output values (72 bytes)
+    std::vector<u8> bin;
+    const f32 pos[9] = {0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
+    for (f32 f : pos) {
+        geai::gltf::detail::append_f32_le(bin, f);
+    }
+    for (int i = 0; i < 16; ++i) {
+        geai::gltf::detail::append_f32_le(bin, (i % 5 == 0) ? 1.0f : 0.0f);
+    }
+    geai::gltf::detail::append_f32_le(bin, 0.0f);
+    geai::gltf::detail::append_f32_le(bin, 1.0f);
+    for (int i = 0; i < 3; ++i) {
+        geai::gltf::detail::append_f32_le(bin, 0.0f);
+    }
+    for (int i = 0; i < 18; ++i) {
+        geai::gltf::detail::append_f32_le(bin, 0.0f);
+    }
+
+    geai::gltf::GltfScene scene;
+    std::string err;
+
+    // 1. Skin inverseBindMatrices count (1) < joint_nodes size (2) must be rejected.
+    {
+        const std::string json = R"({
+            "asset": {"version": "2.0"},
+            "buffers": [{"byteLength": 192}],
+            "bufferViews": [
+                {"buffer": 0, "byteOffset": 0, "byteLength": 36},
+                {"buffer": 0, "byteOffset": 36, "byteLength": 64}
+            ],
+            "accessors": [
+                {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"},
+                {"bufferView": 1, "componentType": 5126, "count": 1, "type": "MAT4"}
+            ],
+            "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+            "skins": [{"name": "ShortIbm", "joints": [0, 1], "inverseBindMatrices": 1}]
+        })";
+        const std::vector<u8> glb = pack_raw_glb(json, bin);
+        CHECK(!geai::gltf::load_glb_scene_memory(glb.data(), glb.size(), scene, err));
+        CHECK(!err.empty());
+    }
+
+    // 2. Animation sampler output count (1) != input count (2) for LINEAR must be rejected.
+    {
+        const std::string json = R"({
+            "asset": {"version": "2.0"},
+            "buffers": [{"byteLength": 192}],
+            "bufferViews": [
+                {"buffer": 0, "byteOffset": 0, "byteLength": 36},
+                {"buffer": 0, "byteOffset": 100, "byteLength": 8},
+                {"buffer": 0, "byteOffset": 108, "byteLength": 12}
+            ],
+            "accessors": [
+                {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"},
+                {"bufferView": 1, "componentType": 5126, "count": 2, "type": "SCALAR"},
+                {"bufferView": 2, "componentType": 5126, "count": 1, "type": "VEC3"}
+            ],
+            "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+            "animations": [{
+                "name": "BadCounts",
+                "samplers": [{"input": 1, "output": 2, "interpolation": "LINEAR"}],
+                "channels": [{"sampler": 0, "target": {"node": 0, "path": "translation"}}]
+            }]
+        })";
+        const std::vector<u8> glb = pack_raw_glb(json, bin);
+        CHECK(!geai::gltf::load_glb_scene_memory(glb.data(), glb.size(), scene, err));
+        CHECK(!err.empty());
+    }
+
+    // 3. Animation sampler CUBICSPLINE interpolation must be rejected with clear error.
+    {
+        const std::string json = R"({
+            "asset": {"version": "2.0"},
+            "buffers": [{"byteLength": 192}],
+            "bufferViews": [
+                {"buffer": 0, "byteOffset": 0, "byteLength": 36},
+                {"buffer": 0, "byteOffset": 100, "byteLength": 8},
+                {"buffer": 0, "byteOffset": 120, "byteLength": 72}
+            ],
+            "accessors": [
+                {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"},
+                {"bufferView": 1, "componentType": 5126, "count": 2, "type": "SCALAR"},
+                {"bufferView": 2, "componentType": 5126, "count": 6, "type": "VEC3"}
+            ],
+            "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+            "animations": [{
+                "name": "CubicSplineAnim",
+                "samplers": [{"input": 1, "output": 2, "interpolation": "CUBICSPLINE"}],
+                "channels": [{"sampler": 0, "target": {"node": 0, "path": "translation"}}]
+            }]
+        })";
+        const std::vector<u8> glb = pack_raw_glb(json, bin);
+        CHECK(!geai::gltf::load_glb_scene_memory(glb.data(), glb.size(), scene, err));
+        CHECK(err.find("CUBICSPLINE") != std::string::npos);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -467,5 +570,6 @@ int main() {
     test_malformed_rejection();
     test_file_roundtrip();
     test_pbr_skinned_animated_scene();
+    test_scene_skin_and_animation_validation();
     return ::test::finish("test_gltf");
 }

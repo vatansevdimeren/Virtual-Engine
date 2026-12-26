@@ -13,6 +13,7 @@
 #include "geai/vector_art.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <fstream>
 #include <iostream>
 #include <string>
@@ -351,6 +352,9 @@ int cmd_capabilities() {
         << "\"emit_light_3d\",\"set_skybox_3d\",\"set_post_process\",\"set_fog_3d\","
         << "\"create_texture_rgba8\",\"load_texture_png\",\"load_mesh_obj\",\"load_mesh_glb\","
         << "\"create_mesh_3d\",\"load_wav_clip\",\"play_wav_clip\","
+        << "\"set_post_process_v2\",\"set_shadow_config_3d\",\"create_skinned_mesh_3d\",\"emit_mesh_3d_skinned\","
+        << "\"emit_debug_box_3d\",\"destroy_texture\",\"mount_pak\",\"set_audio_listener_3d\","
+        << "\"play_wav_clip_ex\",\"play_wav_clip_3d\",\"set_audio_reverb\",\"emit_decal_3d\",\"emit_water_3d\","
         << "\"emit_sfx\",\"emit_sfx_spatial\",\"set_music_state\","
         << "\"publish_event\",\"poll_events\",\"art_style\""
         << "],"
@@ -828,8 +832,13 @@ int cmd_package(int argc, char** argv) {
     std::string runner_name = "geai_agent.exe";
     if (std::filesystem::exists(exe_path)) {
         runner_name = exe_path.filename().string();
+        ec.clear();
         std::filesystem::copy_file(exe_path, out_dir / exe_path.filename(),
                                    std::filesystem::copy_options::overwrite_existing, ec);
+        if (ec) {
+            print_json_error("Failed to copy host runner: " + ec.message());
+            return 1;
+        }
     }
     // Pack assets into assets.gpak if --assets provided
     size_t packed_entries = 0u;
@@ -845,10 +854,15 @@ int cmd_package(int argc, char** argv) {
     }
     // Write one-click play.bat launcher
     {
-        std::ofstream bat(out_dir / "play.bat", std::ios::binary);
+        std::ofstream bat(out_dir / "play.bat", std::ios::binary | std::ios::trunc);
         bat << "@echo off\r\n"
             << "cd /d \"%~dp0\"\r\n"
             << "\"" << runner_name << "\" module-run \"" << dll_path.filename().string() << "\" --window\r\n";
+        bat.flush();
+        if (!bat.good()) {
+            print_json_error("Failed to write play.bat");
+            return 1;
+        }
     }
     std::cout << "{\"ok\":true,\"game\":\"" << json_escape(game_name)
               << "\",\"out_dir\":\"" << json_escape(out_dir.generic_string())
@@ -900,11 +914,19 @@ int cmd_asset_cook_3d(int argc, char** argv) {
         const std::string ext = (img.mime_type.find("jpeg") != std::string::npos || img.mime_type.find("jpg") != std::string::npos) ? ".jpg" : ".png";
         const std::filesystem::path img_out = out_dir / ("tex_" + std::to_string(i) + ext);
         std::ofstream f(img_out, std::ios::binary | std::ios::trunc);
-        if (f) {
-            f.write(reinterpret_cast<const char*>(img.bytes.data()), static_cast<std::streamsize>(img.bytes.size()));
-            ++extracted_images;
+        if (!f) {
+            print_json_error("Failed to open extracted image for writing: " + img_out.string());
+            return 1;
         }
+        f.write(reinterpret_cast<const char*>(img.bytes.data()), static_cast<std::streamsize>(img.bytes.size()));
+        f.flush();
+        if (!f.good()) {
+            print_json_error("Failed to write extracted image: " + img_out.string());
+            return 1;
+        }
+        ++extracted_images;
     }
+    auto safe_f32 = [](f32 v) noexcept -> f32 { return std::isfinite(v) ? v : 0.0f; };
     const std::filesystem::path manifest_path = out_dir / "model.asset.json";
     {
         std::ofstream mf(manifest_path, std::ios::binary | std::ios::trunc);
@@ -916,9 +938,16 @@ int cmd_asset_cook_3d(int argc, char** argv) {
            << "  \"embedded_images\": " << extracted_images << ",\n"
            << "  \"skins\": " << scene.skins.size() << ",\n"
            << "  \"animations\": " << scene.animations.size() << ",\n"
-           << "  \"bounds_min\": [" << scene.bounds_min.x << ", " << scene.bounds_min.y << ", " << scene.bounds_min.z << "],\n"
-           << "  \"bounds_max\": [" << scene.bounds_max.x << ", " << scene.bounds_max.y << ", " << scene.bounds_max.z << "]\n"
+           << "  \"bounds_min\": [" << safe_f32(scene.bounds_min.x) << ", "
+           << safe_f32(scene.bounds_min.y) << ", " << safe_f32(scene.bounds_min.z) << "],\n"
+           << "  \"bounds_max\": [" << safe_f32(scene.bounds_max.x) << ", "
+           << safe_f32(scene.bounds_max.y) << ", " << safe_f32(scene.bounds_max.z) << "]\n"
            << "}\n";
+        mf.flush();
+        if (!mf.good()) {
+            print_json_error("Failed to write model.asset.json: " + manifest_path.string());
+            return 1;
+        }
     }
     std::cout << "{\"ok\":true,\"command\":\"asset-cook-3d\""
               << ",\"vertices\":" << scene.verts.size()

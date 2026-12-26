@@ -4,10 +4,19 @@
 #include "geai/blueprint.hpp"
 #include "geai/game.hpp"
 #include "geai/game_view.hpp"
-#include "geai/jobs.hpp"
 #include "geai/json.hpp"
 #include "geai/observer.hpp"
 #include "geai/playtest.hpp"
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -124,23 +133,21 @@ GeaiResult fail_invalid_blueprint(const game::Diagnostics& diagnostics) {
     return fail(GEAI_ERR_INVALID_BLUEPRINT, "the blueprint has errors", detail);
 }
 
-jobs::JobSystem& game_batch_job_system() {
-    static jobs::JobSystem sys;
-    static const bool initialized = sys.init(0u);
-    (void)initialized;
-    return sys;
-}
-
 struct GameBatchContext {
     GeaiGame* const* games = nullptr;
     const uint32_t* buttons_per_game = nullptr;
+    uint32_t count = 0u;
     uint32_t ticks = 0u;
+    std::atomic<uint32_t> next_index{0u};
     std::atomic<bool> any_exception{false};
 };
 
-void game_batch_job(void* user_data, u32 start_index, u32 end_index) noexcept {
-    auto* ctx = static_cast<GameBatchContext*>(user_data);
-    for (u32 i = start_index; i < end_index; ++i) {
+void game_batch_worker(GameBatchContext* ctx) noexcept {
+    for (;;) {
+        const uint32_t i = ctx->next_index.fetch_add(1u, std::memory_order_relaxed);
+        if (i >= ctx->count) {
+            break;
+        }
         try {
             GeaiGame* game = ctx->games[i];
             const uint32_t buttons = (ctx->buttons_per_game != nullptr) ? ctx->buttons_per_game[i] : 0u;
@@ -157,6 +164,12 @@ void game_batch_job(void* user_data, u32 start_index, u32 end_index) noexcept {
         }
     }
 }
+
+#if defined(_WIN32)
+VOID CALLBACK game_batch_tp_callback(PTP_CALLBACK_INSTANCE, PVOID context, PTP_WORK) noexcept {
+    game_batch_worker(static_cast<GameBatchContext*>(context));
+}
+#endif
 
 void fill_info(const game::GameRuntime& game, GeaiGameInfo& out) noexcept {
     out = GeaiGameInfo{};
@@ -646,23 +659,32 @@ GeaiResult geai_game_step_batch(GeaiGame* const* games,
         GameBatchContext ctx{};
         ctx.games = games;
         ctx.buttons_per_game = buttons_per_game;
+        ctx.count = count;
         ctx.ticks = ticks;
 
+#if defined(_WIN32)
         if (count >= 4u) {
-            jobs::JobSystem& js = game_batch_job_system();
-            if (js.is_initialized()) {
-                jobs::JobCounter counter{};
-                if (js.parallel_for(count, 1u, &game_batch_job, &ctx, &counter)) {
-                    js.wait(counter);
-                } else {
-                    game_batch_job(&ctx, 0u, count);
+            PTP_WORK work = CreateThreadpoolWork(&game_batch_tp_callback, &ctx, nullptr);
+            if (work != nullptr) {
+                SYSTEM_INFO si{};
+                GetSystemInfo(&si);
+                const uint32_t hw = si.dwNumberOfProcessors > 1u ? static_cast<uint32_t>(si.dwNumberOfProcessors) : 1u;
+                const uint32_t workers = std::min(count, hw);
+                for (uint32_t w = 1u; w < workers; ++w) {
+                    SubmitThreadpoolWork(work);
                 }
+                game_batch_worker(&ctx);
+                WaitForThreadpoolWorkCallbacks(work, FALSE);
+                CloseThreadpoolWork(work);
             } else {
-                game_batch_job(&ctx, 0u, count);
+                game_batch_worker(&ctx);
             }
         } else {
-            game_batch_job(&ctx, 0u, count);
+            game_batch_worker(&ctx);
         }
+#else
+        game_batch_worker(&ctx);
+#endif
 
         if (ctx.any_exception.load(std::memory_order_relaxed)) {
             return fail(GEAI_ERR_OUT_OF_MEMORY, "batch step failed with exception", {});

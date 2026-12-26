@@ -239,6 +239,25 @@ void test_active_ragdoll_joint() {
     const geai::f32 prev_vel = limit_joint.ang_vel;
     step_active_ragdoll_joint(limit_joint, -1.0f, 1.0f, 0.0f);
     CHECK(limit_joint.angle == prev_angle && limit_joint.ang_vel == prev_vel);
+
+    // Non-finite target_angle and joint state are sanitized and never produce NaNs.
+    const geai::f32 qnan = std::numeric_limits<geai::f32>::quiet_NaN();
+    ActiveRagdollJoint nan_joint{};
+    nan_joint.angle = 0.25f;
+    nan_joint.ang_vel = 0.5f;
+    nan_joint.min_angle = -1.2f;
+    nan_joint.max_angle = 1.2f;
+    step_active_ragdoll_joint(nan_joint, qnan, 1.0f, 1.0f / 60.0f);
+    CHECK(std::isfinite(nan_joint.angle));
+    CHECK(std::isfinite(nan_joint.ang_vel));
+    CHECK(nan_joint.angle >= nan_joint.min_angle && nan_joint.angle <= nan_joint.max_angle);
+
+    nan_joint.angle = qnan;
+    nan_joint.ang_vel = qnan;
+    step_active_ragdoll_joint(nan_joint, 0.5f, 1.0f, 1.0f / 60.0f);
+    CHECK(std::isfinite(nan_joint.angle));
+    CHECK(std::isfinite(nan_joint.ang_vel));
+    CHECK(nan_joint.angle >= nan_joint.min_angle && nan_joint.angle <= nan_joint.max_angle);
 }
 
 }  // namespace

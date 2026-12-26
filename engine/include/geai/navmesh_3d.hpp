@@ -598,7 +598,7 @@ inline void step_rvo_crowd(std::vector<CrowdAgent>& agents,
                            f32 dt,
                            f32 neighbor_dist = 4.0f,
                            f32 time_horizon = 1.5f) {
-    if (agents.empty() || dt <= 0.0f) {
+    if (agents.empty() || !std::isfinite(dt) || dt <= 0.0f) {
         return;
     }
 
@@ -653,7 +653,7 @@ inline void step_rvo_crowd(std::vector<CrowdAgent>& agents,
 
                 // Reciprocal velocity obstacle apex: blend of self and neighbor velocity.
                 const Vec3 rvo_apex = (self.vel + other.vel) * 0.5f;
-                const Vec3 rel_vel = cand - rvo_apex;
+                const Vec3 rel_vel = (cand - rvo_apex) * 2.0f;
 
                 if (d2 < combined_r * combined_r) {
                     const f32 d = std::sqrt(std::max(d2, 1e-8f));

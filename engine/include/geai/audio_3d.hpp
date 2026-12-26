@@ -3,6 +3,7 @@
 #include "geai/types.hpp"
 
 #include <cmath>
+#include <limits>
 #include <type_traits>
 
 namespace geai::audio3d {
@@ -189,9 +190,19 @@ inline constexpr f32 kEpsilonSq = 1e-12f;
     const Vec3 right = detail::normalize_or(detail::cross(up, forward), {1.0f, 0.0f, 0.0f});
 
     const Vec3 delta = detail::sub(emitter.pos, listener.pos);
+    if (!std::isfinite(delta.x) || !std::isfinite(delta.y) || !std::isfinite(delta.z)) {
+        return out;
+    }
     const f32 dist_sq = detail::length_sq(delta);
-    const f32 dist = (std::isfinite(dist_sq) && dist_sq > 0.0f) ? std::sqrt(dist_sq) : 0.0f;
-    const bool has_dir = dist > detail::kEpsilon;
+    f32 dist = 0.0f;
+    bool has_dir = false;
+    if (!std::isfinite(dist_sq)) {
+        dist = std::numeric_limits<f32>::infinity();
+        has_dir = false;
+    } else if (dist_sq > 0.0f) {
+        dist = std::sqrt(dist_sq);
+        has_dir = dist > detail::kEpsilon;
+    }
     const Vec3 dir = has_dir ? Vec3{delta.x / dist, delta.y / dist, delta.z / dist}
                              : Vec3{0.0f, 0.0f, 0.0f};
 

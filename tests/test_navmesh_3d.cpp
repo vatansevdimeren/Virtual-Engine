@@ -279,6 +279,26 @@ void test_rvo_eight_agent_circle_swap() {
     }
 }
 
+void test_rvo_nan_dt_leaves_agents_intact() {
+    std::vector<CrowdAgent> agents = {
+        CrowdAgent{0u, Vec3{-2.0f, 0.0f, 1.0f}, Vec3{1.0f, 0.0f, 0.0f}, Vec3{2.0f, 0.0f, 0.0f}, 0.5f, 4.0f},
+        CrowdAgent{1u, Vec3{2.0f, 0.0f, -1.0f}, Vec3{-1.0f, 0.0f, 0.0f}, Vec3{-2.0f, 0.0f, 0.0f}, 0.5f, 4.0f},
+    };
+    const std::vector<CrowdAgent> snapshot = agents;
+
+    geai::nav3d::step_rvo_crowd(agents, std::numeric_limits<f32>::quiet_NaN());
+    geai::nav3d::step_rvo_crowd(agents, std::numeric_limits<f32>::infinity());
+    geai::nav3d::step_rvo_crowd(agents, -std::numeric_limits<f32>::infinity());
+
+    CHECK(agents.size() == snapshot.size());
+    for (usize i = 0; i < agents.size(); ++i) {
+        CHECK(agents[i].pos == snapshot[i].pos);
+        CHECK(agents[i].vel == snapshot[i].vel);
+        CHECK(std::isfinite(agents[i].pos.x) && std::isfinite(agents[i].pos.z));
+        CHECK(std::isfinite(agents[i].vel.x) && std::isfinite(agents[i].vel.z));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -289,5 +309,6 @@ int main() {
     test_area_mask_filtering();
     test_rvo_two_agent_swap();
     test_rvo_eight_agent_circle_swap();
+    test_rvo_nan_dt_leaves_agents_intact();
     return ::test::finish("navmesh_3d");
 }

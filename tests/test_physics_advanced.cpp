@@ -124,6 +124,16 @@ void test_triangle_queries() {
     CHECK(!raycast_triangle({0.5f, 1.0f, 0.5f}, {1.0f, 0.0f, 0.0f}, tri, 10.0f, hit_t));
     // Miss outside triangle
     CHECK(!raycast_triangle({1.5f, 5.0f, 1.5f}, {0.0f, -1.0f, 0.0f}, tri, 10.0f, hit_t));
+
+    // Degenerate triangles (zero-length edges) must return finite closest points without NaN/Inf.
+    const Triangle3D deg_ab{{1.0f, 2.0f, 3.0f}, {1.0f, 2.0f, 3.0f}, {4.0f, 2.0f, 3.0f}};
+    const Triangle3D deg_ac{{1.0f, 2.0f, 3.0f}, {4.0f, 2.0f, 3.0f}, {1.0f, 2.0f, 3.0f}};
+    const Triangle3D deg_bc{{1.0f, 2.0f, 3.0f}, {4.0f, 2.0f, 3.0f}, {4.0f, 2.0f, 3.0f}};
+    const Triangle3D deg_pt{{1.0f, 2.0f, 3.0f}, {1.0f, 2.0f, 3.0f}, {1.0f, 2.0f, 3.0f}};
+    for (const Triangle3D& dt : {deg_ab, deg_ac, deg_bc, deg_pt}) {
+        const Vec3f cp = closest_point_on_triangle({2.5f, 5.0f, 3.0f}, dt);
+        CHECK(std::isfinite(cp.x) && std::isfinite(cp.y) && std::isfinite(cp.z));
+    }
 }
 
 void test_heightmap_collider() {
@@ -198,6 +208,10 @@ void test_ccd_sweeps() {
     CHECK(!sweep_sphere_triangle({0.0f, 50.0f, 0.0f}, {1000.0f, 0.0f, 0.0f}, 0.5f, wall_tri).hit);
     // Bullet parallel to the triangle plane outside radius slab
     CHECK(!sweep_sphere_triangle({0.0f, 0.0f, 0.0f}, {0.0f, 100.0f, 0.0f}, 0.5f, wall_tri).hit);
+
+    // Extreme delta magnitude must clamp sample count in f32 before casting to u32 (no UB/overflow).
+    const SweepResult huge = sweep_sphere_triangle({0.0f, 0.0f, 0.0f}, {1e20f, 0.0f, 0.0f}, 0.5f, wall_tri);
+    CHECK(std::isfinite(huge.toi));
 }
 
 }  // namespace

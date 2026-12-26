@@ -1,10 +1,19 @@
 #include "c_api_error.hpp"
 
 #include "geai/ecs.hpp"
-#include "geai/jobs.hpp"
 #include "geai/memory.hpp"
 #include "geai/observer.hpp"
 #include "geai/physics.hpp"
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -177,13 +186,6 @@ bool is_list_valid(const T* out, uint32_t capacity, const uint32_t* out_total) n
 
 constexpr std::string_view kInvalidList = "out_total is NULL, or the list is NULL and capacity is not 0";
 
-geai::jobs::JobSystem& batch_job_system() {
-    static geai::jobs::JobSystem sys;
-    static const bool initialized = sys.init(0u);
-    (void)initialized;
-    return sys;
-}
-
 bool step_single_world(GeaiWorld* world, uint32_t substeps, float dt) {
     bool complete = true;
     for (uint32_t i = 0; i < substeps; ++i) {
@@ -201,15 +203,20 @@ bool step_single_world(GeaiWorld* world, uint32_t substeps, float dt) {
 
 struct WorldBatchContext {
     GeaiWorld* const* worlds = nullptr;
+    uint32_t count = 0u;
     float dt = 0.0f;
     uint32_t substeps = 0u;
+    std::atomic<uint32_t> next_index{0u};
     std::atomic<bool> all_complete{true};
     std::atomic<bool> any_exception{false};
 };
 
-void world_batch_job(void* user_data, geai::u32 start_index, geai::u32 end_index) noexcept {
-    auto* ctx = static_cast<WorldBatchContext*>(user_data);
-    for (geai::u32 i = start_index; i < end_index; ++i) {
+void world_batch_worker(WorldBatchContext* ctx) noexcept {
+    for (;;) {
+        const uint32_t i = ctx->next_index.fetch_add(1u, std::memory_order_relaxed);
+        if (i >= ctx->count) {
+            break;
+        }
         try {
             if (!step_single_world(ctx->worlds[i], ctx->substeps, ctx->dt)) {
                 ctx->all_complete.store(false, std::memory_order_relaxed);
@@ -219,6 +226,12 @@ void world_batch_job(void* user_data, geai::u32 start_index, geai::u32 end_index
         }
     }
 }
+
+#if defined(_WIN32)
+VOID CALLBACK world_batch_tp_callback(PTP_CALLBACK_INSTANCE, PVOID context, PTP_WORK) noexcept {
+    world_batch_worker(static_cast<WorldBatchContext*>(context));
+}
+#endif
 
 }  // namespace
 
@@ -562,24 +575,33 @@ GeaiResult geai_world_step_batch(GeaiWorld* const* worlds,
     return guarded([&]() -> GeaiResult {
         WorldBatchContext ctx{};
         ctx.worlds = worlds;
+        ctx.count = count;
         ctx.dt = dt;
         ctx.substeps = substeps;
 
+#if defined(_WIN32)
         if (count >= 4u) {
-            geai::jobs::JobSystem& jobs = batch_job_system();
-            if (jobs.is_initialized()) {
-                geai::jobs::JobCounter counter{};
-                if (jobs.parallel_for(count, 1u, &world_batch_job, &ctx, &counter)) {
-                    jobs.wait(counter);
-                } else {
-                    world_batch_job(&ctx, 0u, count);
+            PTP_WORK work = CreateThreadpoolWork(&world_batch_tp_callback, &ctx, nullptr);
+            if (work != nullptr) {
+                SYSTEM_INFO si{};
+                GetSystemInfo(&si);
+                const uint32_t hw = si.dwNumberOfProcessors > 1u ? static_cast<uint32_t>(si.dwNumberOfProcessors) : 1u;
+                const uint32_t workers = std::min(count, hw);
+                for (uint32_t w = 1u; w < workers; ++w) {
+                    SubmitThreadpoolWork(work);
                 }
+                world_batch_worker(&ctx);
+                WaitForThreadpoolWorkCallbacks(work, FALSE);
+                CloseThreadpoolWork(work);
             } else {
-                world_batch_job(&ctx, 0u, count);
+                world_batch_worker(&ctx);
             }
         } else {
-            world_batch_job(&ctx, 0u, count);
+            world_batch_worker(&ctx);
         }
+#else
+        world_batch_worker(&ctx);
+#endif
 
         if (ctx.any_exception.load(std::memory_order_relaxed)) {
             return fail(GEAI_ERR_OUT_OF_MEMORY, "batch step failed with exception", {});

@@ -2,6 +2,7 @@
 
 #include "geai/resource_cache.hpp"
 
+#include <limits>
 #include <string>
 #include <string_view>
 
@@ -242,6 +243,79 @@ void test_stats_json() {
                   "\"hits\":1,\"misses\":2,\"evictions\":1,\"reloads\":1}");
 }
 
+void test_reentrant_reload_and_budget_overflow() {
+    // 1. Reentrant reload that forces slots_ vector reallocation must not dangle.
+    {
+        MockCache cache(1024u * 1024u, 256u);
+        const ResourceHandle h = cache.load("shader/main.hlsl", make_loader(1, 100u), 10u);
+        CHECK(static_cast<bool>(h));
+
+        auto reentrant_loader = [&cache](std::string_view key,
+                                         MockAsset& out_value,
+                                         geai::usize& out_bytes,
+                                         std::string& /*out_error*/) -> bool {
+            // Load many sibling resources to trigger slots_ reallocation.
+            for (int i = 0; i < 64; ++i) {
+                const std::string dep = "dep/" + std::to_string(i);
+                (void)cache.load(dep, make_loader(1, 16u), 1u);
+            }
+            out_value = MockAsset{std::string(key), 99};
+            out_bytes = 250u;
+            return true;
+        };
+
+        CHECK(cache.reload_if_modified("shader/main.hlsl", 20u, reentrant_loader));
+        const MockAsset* ptr = cache.get(h);
+        CHECK(ptr != nullptr);
+        if (ptr != nullptr) {
+            CHECK(ptr->version == 99);
+        }
+        CHECK(cache.reloads() == 1u);
+    }
+
+    // 2. Reentrant reload where the target slot is evicted during loader must fail cleanly.
+    {
+        MockCache cache(1024u * 1024u, 64u);
+        const ResourceHandle h = cache.load("shader/ephemeral.hlsl", make_loader(1, 100u), 10u);
+        CHECK(static_cast<bool>(h));
+        cache.release(h);
+
+        auto evicting_loader = [&cache](std::string_view key,
+                                        MockAsset& out_value,
+                                        geai::usize& out_bytes,
+                                        std::string& /*out_error*/) -> bool {
+            (void)cache.evict_unused();
+            out_value = MockAsset{std::string(key), 2};
+            out_bytes = 128u;
+            return true;
+        };
+
+        CHECK(!cache.reload_if_modified("shader/ephemeral.hlsl", 20u, evicting_loader));
+        CHECK(cache.reloads() == 0u);
+    }
+
+    // 3. Huge incoming_bytes must not overflow bytes_used_ + incoming_bytes in evict_for_budget
+    //    and bytes_used_ addition must saturate cleanly at numeric_limits<usize>::max().
+    {
+        constexpr geai::usize kMaxUsize = std::numeric_limits<geai::usize>::max();
+        MockCache cache(1000u, 16u);
+        const ResourceHandle h_unused = cache.load("unused", make_loader(1, 200u), 1u);
+        cache.release(h_unused);
+
+        const ResourceHandle h_huge = cache.load("huge", make_loader(1, kMaxUsize - 50u), 2u);
+        CHECK(static_cast<bool>(h_huge));
+        // Unused entry must have been evicted because incoming_bytes > max_bytes_.
+        CHECK(cache.get(h_unused) == nullptr);
+        CHECK(cache.evictions() == 1u);
+        CHECK(cache.bytes_used() == kMaxUsize - 50u);
+
+        // Another load saturates bytes_used_ instead of wrapping around to a small number.
+        const ResourceHandle h_extra = cache.load("extra", make_loader(1, 1000u), 3u);
+        CHECK(static_cast<bool>(h_extra));
+        CHECK(cache.bytes_used() == kMaxUsize);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -251,5 +325,6 @@ int main() {
     test_lru_entry_cap_eviction();
     test_hot_reload_keeps_handles_valid();
     test_stats_json();
+    test_reentrant_reload_and_budget_overflow();
     return ::test::finish("test_resource_cache");
 }

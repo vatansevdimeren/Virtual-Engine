@@ -697,6 +697,8 @@ bool MultiModuleOrchestrator::finalize_schedule(std::string& out_error) {
         u64 reads_mask = 0;
         u64 writes_mask = 0;
         std::vector<std::string> after;
+        std::vector<std::string> events_published;
+        std::vector<std::string> events_subscribed;
         GeaiSystemTickFn tick_fn = nullptr;
     };
 
@@ -726,7 +728,8 @@ bool MultiModuleOrchestrator::finalize_schedule(std::string& out_error) {
 
             if (origins.find(spec.name) == origins.end()) {
                 origins.emplace(spec.name, SystemOrigin{
-                    m_idx, s_idx, m.phase, m.reads_mask, m.writes_mask, spec.after, m.tick_fn
+                    m_idx, s_idx, m.phase, m.reads_mask, m.writes_mask, spec.after,
+                    spec.events_published, spec.events_subscribed, m.tick_fn
                 });
             }
             all_specs.push_back(std::move(spec));
@@ -761,6 +764,8 @@ bool MultiModuleOrchestrator::finalize_schedule(std::string& out_error) {
         entry.reads_mask = it->second.reads_mask;
         entry.writes_mask = it->second.writes_mask;
         entry.after = it->second.after;
+        entry.events_published = it->second.events_published;
+        entry.events_subscribed = it->second.events_subscribed;
         entry.tick_fn = it->second.tick_fn;
         schedule_.push_back(std::move(entry));
 
@@ -1208,6 +1213,21 @@ std::vector<ParallelBatch> MultiModuleOrchestrator::compute_parallel_batches() c
         return batches;
     }
 
+    auto shares_event = [](const std::vector<std::string>& pubs,
+                           const std::vector<std::string>& subs) -> bool {
+        for (const auto& p : pubs) {
+            if (p.empty()) {
+                continue;
+            }
+            for (const auto& s : subs) {
+                if (p == s) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
     for (usize idx = 0; idx < schedule_.size(); ++idx) {
         const ScheduledSystem& cur = schedule_[idx];
         bool can_join = false;
@@ -1233,6 +1253,14 @@ std::vector<ParallelBatch> MultiModuleOrchestrator::compute_parallel_batches() c
                 const bool wr = (cur.writes_mask & prev.reads_mask) != 0ULL;
                 const bool rw = (cur.reads_mask & prev.writes_mask) != 0ULL;
                 if (ww || wr || rw) {
+                    can_join = false;
+                    break;
+                }
+
+                // Any publisher->subscriber or subscriber->publisher event overlap forbids
+                // parallel execution so tick_all_parallel() preserves bit-exact parity with tick_all().
+                if (shares_event(prev.events_published, cur.events_subscribed) ||
+                    shares_event(cur.events_published, prev.events_subscribed)) {
                     can_join = false;
                     break;
                 }

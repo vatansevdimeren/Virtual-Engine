@@ -3,6 +3,7 @@
 #include "geai/reflection.hpp"
 
 #include <cmath>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -22,6 +23,7 @@ struct Player {
 
 struct Enemy {
     i32 hp = 50;
+    f32 speed = 1.0f;
 };
 
 bool approx_eq(f64 a, f64 b, f64 eps = 1e-6) noexcept {
@@ -38,7 +40,8 @@ TypeRegistry make_registry() {
         .field("precise_time", &Player::precise_time)
         .field("name", &Player::name);
     reg.register_type<Enemy>("Enemy")
-        .field("hp", &Enemy::hp, 0.0, 500.0);
+        .field("hp", &Enemy::hp, 0.0, 500.0)
+        .field("speed", &Enemy::speed);
     return reg;
 }
 
@@ -111,6 +114,29 @@ int main() {
     Player strict;
     CHECK(!reg.deserialize_json("Player", &strict, out_of_range, err, false));
     CHECK(!err.empty());
+
+    // 3b. f32 overflow rejection and finite clamping for out-of-f32-range doubles (e.g. +-1e100)
+    {
+        json::Value huge_pos = json::Value::make_object();
+        huge_pos.set("speed", json::Value::make_number(1e100));
+        json::Value huge_neg = json::Value::make_object();
+        huge_neg.set("speed", json::Value::make_number(-1e100));
+
+        Enemy e_strict;
+        CHECK(!reg.deserialize_json("Enemy", &e_strict, huge_pos, err, false));
+        CHECK(!err.empty());
+        CHECK(!reg.deserialize_json("Enemy", &e_strict, huge_neg, err, false));
+        CHECK(!err.empty());
+
+        Enemy e_clamped;
+        CHECK(reg.deserialize_json("Enemy", &e_clamped, huge_pos, err, true));
+        CHECK(std::isfinite(e_clamped.speed));
+        CHECK(e_clamped.speed == std::numeric_limits<f32>::max());
+
+        CHECK(reg.deserialize_json("Enemy", &e_clamped, huge_neg, err, true));
+        CHECK(std::isfinite(e_clamped.speed));
+        CHECK(e_clamped.speed == -std::numeric_limits<f32>::max());
+    }
 
     // 4. Invalid JSON types & unknown type
     json::Value bad_type = json::Value::make_object();

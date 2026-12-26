@@ -525,8 +525,14 @@ void test_two_dll_integration_snapshot_and_hot_reload() {
     CHECK(orch.schedule().size() == 2u);
     CHECK(orch.schedule()[0].name == "mod_a_sim");
     CHECK(orch.schedule()[0].phase == GEAI_PHASE_SIMULATION);
+    CHECK(orch.schedule()[0].events_published.size() == 1u);
+    CHECK(orch.schedule()[0].events_published[0] == "hit");
+    CHECK(orch.schedule()[0].events_subscribed.empty());
     CHECK(orch.schedule()[1].name == "mod_b_post");
     CHECK(orch.schedule()[1].phase == GEAI_PHASE_POST_PHYSICS);
+    CHECK(orch.schedule()[1].events_published.empty());
+    CHECK(orch.schedule()[1].events_subscribed.size() == 1u);
+    CHECK(orch.schedule()[1].events_subscribed[0] == "hit");
 
     // Verify event edges summary.
     CHECK(orch.schedule_report().event_edges.size() == 1u);

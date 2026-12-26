@@ -177,7 +177,7 @@ public:
           save_state_(std::move(save_state)),
           load_state_(std::move(load_state)),
           advance_frame_(std::move(advance_frame)),
-          ring_size_(std::max<u32>(config_.max_rollback_frames + 8u, 32u)),
+          ring_size_(std::max<u32>(config_.max_rollback_frames + config_.input_delay + 8u, 32u)),
           snapshots_(ring_size_),
           input_ring_(ring_size_),
           scratch_inputs_(config_.player_count) {
@@ -316,6 +316,11 @@ private:
         }
         if (cfg.max_rollback_frames == 0) {
             cfg.max_rollback_frames = 1;
+        } else if (cfg.max_rollback_frames > 65536u) {
+            cfg.max_rollback_frames = 65536u;
+        }
+        if (cfg.input_delay > 1024u) {
+            cfg.input_delay = 1024u;
         }
         return cfg;
     }
@@ -376,7 +381,7 @@ private:
             if (age > config_.max_rollback_frames) {
                 return false;
             }
-        } else if ((target_frame - current_frame_) >= ring_size_) {
+        } else if ((target_frame - current_frame_) >= (ring_size_ - config_.max_rollback_frames)) {
             // Reject far-future inputs that would alias modulo ring_size_ and
             // overwrite active rollback window slots.
             return false;
@@ -495,6 +500,9 @@ public:
     }
 
     void push_snapshot(f64 server_time, std::vector<EntityPose> poses) {
+        if (!std::isfinite(server_time)) {
+            return;
+        }
         std::sort(poses.begin(), poses.end(), [](const EntityPose& a, const EntityPose& b) {
             return a.entity_id < b.entity_id;
         });
@@ -520,7 +528,7 @@ public:
 
     bool sample(f64 render_time, std::vector<EntityPose>& out_poses) const {
         out_poses.clear();
-        if (snapshots_.empty()) {
+        if (!std::isfinite(render_time) || snapshots_.empty()) {
             return false;
         }
         if (snapshots_.size() == 1 || render_time <= snapshots_.front().server_time) {

@@ -88,6 +88,8 @@ struct ScheduledSystem {
     u64 reads_mask = 0;
     u64 writes_mask = 0;
     std::vector<std::string> after;
+    std::vector<std::string> events_published;
+    std::vector<std::string> events_subscribed;
     GeaiSystemTickFn tick_fn = nullptr;
 };
 

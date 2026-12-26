@@ -260,6 +260,96 @@ void test_empty_and_invalid_resource() {
     CHECK(!bc.error.empty());
 }
 
+void test_multi_writer_rw_and_raw_war_waw() {
+    // Case 1: P1 and P2 both R/W the same resource R -> acyclic order P1 -> P2.
+    {
+        RenderGraph graph;
+        const ResourceId res_r = graph.create_resource({.name = "R", .bytes = 1024u});
+        const ResourceId bb = graph.create_resource({
+            .name = "Backbuffer",
+            .kind = ResourceKind::Backbuffer,
+            .external = true,
+        });
+
+        std::vector<std::string> trace;
+        const geai::u32 p1 = graph.add_pass({
+            .name = "P1",
+            .reads = {res_r},
+            .writes = {res_r},
+            .execute = [&]() { trace.push_back("P1"); },
+        });
+        const geai::u32 p2 = graph.add_pass({
+            .name = "P2",
+            .reads = {res_r},
+            .writes = {res_r, bb},
+            .execute = [&]() { trace.push_back("P2"); },
+        });
+
+        const CompiledGraph compiled = graph.compile();
+        CHECK(compiled.ok);
+        CHECK(compiled.error.empty());
+        CHECK(compiled.execution_order.size() == 2u);
+        if (compiled.execution_order.size() == 2u) {
+            CHECK(compiled.execution_order[0] == p1);
+            CHECK(compiled.execution_order[1] == p2);
+        }
+        graph.execute(compiled);
+        CHECK(trace.size() == 2u);
+        if (trace.size() == 2u) {
+            CHECK(trace[0] == "P1");
+            CHECK(trace[1] == "P2");
+        }
+    }
+
+    // Case 2: P0 writes R, P1 reads R, P2 writes R -> acyclic order P0 -> P1 -> P2.
+    {
+        RenderGraph graph;
+        const ResourceId res_r = graph.create_resource({.name = "R", .bytes = 1024u});
+        const ResourceId bb = graph.create_resource({
+            .name = "Backbuffer",
+            .kind = ResourceKind::Backbuffer,
+            .external = true,
+        });
+
+        std::vector<std::string> trace;
+        const geai::u32 p0 = graph.add_pass({
+            .name = "P0",
+            .reads = {},
+            .writes = {res_r},
+            .execute = [&]() { trace.push_back("P0"); },
+        });
+        const geai::u32 p1 = graph.add_pass({
+            .name = "P1",
+            .reads = {res_r},
+            .writes = {},
+            .execute = [&]() { trace.push_back("P1"); },
+        });
+        const geai::u32 p2 = graph.add_pass({
+            .name = "P2",
+            .reads = {},
+            .writes = {res_r, bb},
+            .execute = [&]() { trace.push_back("P2"); },
+        });
+
+        const CompiledGraph compiled = graph.compile();
+        CHECK(compiled.ok);
+        CHECK(compiled.error.empty());
+        CHECK(compiled.execution_order.size() == 3u);
+        if (compiled.execution_order.size() == 3u) {
+            CHECK(compiled.execution_order[0] == p0);
+            CHECK(compiled.execution_order[1] == p1);
+            CHECK(compiled.execution_order[2] == p2);
+        }
+        graph.execute(compiled);
+        CHECK(trace.size() == 3u);
+        if (trace.size() == 3u) {
+            CHECK(trace[0] == "P0");
+            CHECK(trace[1] == "P1");
+            CHECK(trace[2] == "P2");
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -268,5 +358,6 @@ int main() {
     test_cycle_detection();
     test_transient_resource_aliasing();
     test_empty_and_invalid_resource();
+    test_multi_writer_rw_and_raw_war_waw();
     return ::test::finish("test_render_graph");
 }

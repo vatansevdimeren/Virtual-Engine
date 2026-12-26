@@ -351,7 +351,9 @@ inline void step_debris(
             continue;
         }
 
+        s.vel.x = detail::sanitize_f32(s.vel.x, 0.0f);
         s.vel.y = detail::sanitize_f32(s.vel.y, 0.0f) + g * dt;
+        s.vel.z = detail::sanitize_f32(s.vel.z, 0.0f);
         s.pos.x = detail::sanitize_f32(s.pos.x, 0.0f) + s.vel.x * dt;
         s.pos.y = detail::sanitize_f32(s.pos.y, 0.0f) + s.vel.y * dt;
         s.pos.z = detail::sanitize_f32(s.pos.z, 0.0f) + s.vel.z * dt;

@@ -511,8 +511,10 @@ float sample_shadow_pcf(float4 shadow_pos, float bias, float strength, float inv
     return lerp(1.0f - strength, 1.0f, vis);
 }
 
-float ggx_spec(float3 n, float3 v, float3 l, float roughness, float3 f0) {
-    float3 h = normalize(l + v);
+float3 ggx_spec(float3 n, float3 v, float3 l, float roughness, float3 f0) {
+    float3 hv = l + v;
+    float hv_len = length(hv);
+    float3 h = (hv_len > 1e-5f) ? (hv / hv_len) : n;
     float ndh = max(dot(n, h), 0.0f);
     float ndv = max(dot(n, v), 0.001f);
     float ndl = max(dot(n, l), 0.001f);
@@ -531,8 +533,7 @@ float ggx_spec(float3 n, float3 v, float3 l, float roughness, float3 f0) {
 
     float fres = pow(1.0f - vdh, 5.0f);
     float3 f = f0 + (1.0f - f0) * fres;
-    float3 spec = (d * g * f) / max(4.0f * ndv * ndl, 0.001f);
-    return max(max(spec.r, spec.g), spec.b);
+    return (d * g * f) / max(4.0f * ndv * ndl, 0.001f);
 }
 
 float4 main(PSIn input) : SV_TARGET {
@@ -576,7 +577,7 @@ float4 main(PSIn input) : SV_TARGET {
 
     // Cook-Torrance GGX key specular + Procedural IBL Environment Reflection (Split-Sum Fresnel)
     float3 f0 = lerp(float3(0.04f, 0.04f, 0.04f), base.rgb, max(metallic, 0.25f));
-    float spec_key = ggx_spec(n, view_dir, l, roughness, f0) * ndl * (0.45f + metallic * 0.45f) * shadow;
+    float3 spec_key = ggx_spec(n, view_dir, l, roughness, f0) * (ndl * (0.45f + metallic * 0.45f) * shadow);
     float ndv = saturate(dot(n, view_dir));
     float3 r_vec = reflect(-view_dir, n);
     float r_sky = saturate(r_vec.y * 0.5f + 0.5f);
@@ -586,7 +587,7 @@ float4 main(PSIn input) : SV_TARGET {
                            lerp(ground_amb, sky_amb, sky_t),
                            roughness * roughness);
     float3 f_ibl = f0 + (max(float3(1.0f - roughness, 1.0f - roughness, 1.0f - roughness), f0) - f0) * pow(1.0f - ndv, 5.0f);
-    float3 spec_accum = float3(spec_key, spec_key, spec_key) + env_refl * f_ibl * (0.55f + metallic * 0.65f);
+    float3 spec_accum = spec_key + env_refl * f_ibl * (0.55f + metallic * 0.65f);
 
     uint count = (uint)point_meta.x;
     for (uint i = 0u; i < 64u; ++i) {
@@ -604,9 +605,9 @@ float4 main(PSIn input) : SV_TARGET {
         att = att * att;
         float3 pl_dir = (dist > 0.0001f) ? (to_light / dist) : float3(0.0f, 1.0f, 0.0f);
         float pl_ndl = max(dot(n, pl_dir), 0.0f);
-        float pl_spec = ggx_spec(n, view_dir, pl_dir, roughness, f0) * 0.45f;
+        float3 pl_spec = ggx_spec(n, view_dir, pl_dir, roughness, f0) * 0.45f;
         light_accum += point_lights[i].color_int.rgb * (point_lights[i].color_int.w * att * (0.22f + 0.78f * pl_ndl) * diffuse_scale);
-        spec_accum += point_lights[i].color_int.rgb * (point_lights[i].color_int.w * att * pl_spec);
+        spec_accum += point_lights[i].color_int.rgb * (point_lights[i].color_int.w * att) * pl_spec;
     }
 
     float3 lit = base.rgb * light_accum + spec_accum + base.rgb * (pbr_extra.x * 2.2f);
@@ -930,7 +931,7 @@ float compute_depth_ssao(float2 uv, float2 inv_res, float strength) {
     if (strength <= 0.001f) {
         return 1.0f;
     }
-    float d0 = g_depth_tex.Sample(g_linear_clamp, uv).r;
+    float d0 = g_depth_tex.SampleLevel(g_linear_clamp, uv, 0.0f).r;
     if (d0 >= 0.9995f) {
         return 1.0f; // Sky or 2D pass (depth cleared to 1.0)
     }
@@ -942,7 +943,7 @@ float compute_depth_ssao(float2 uv, float2 inv_res, float strength) {
     float occ = 0.0f;
     [unroll]
     for (int i = 0; i < 12; ++i) {
-        float ds = g_depth_tex.Sample(g_linear_clamp, uv + kKernel[i] * inv_res * 3.0f).r;
+        float ds = g_depth_tex.SampleLevel(g_linear_clamp, uv + kKernel[i] * inv_res * 3.0f, 0.0f).r;
         float diff = d0 - ds;
         if (diff > 0.00025f && diff < 0.018f) {
             occ += saturate(diff * 140.0f);
@@ -953,11 +954,11 @@ float compute_depth_ssao(float2 uv, float2 inv_res, float strength) {
 }
 
 float3 sample_scene_fxaa(float2 uv, float2 inv_res) {
-    float3 rgb_m  = g_scene_tex.Sample(g_linear_clamp, uv).rgb;
-    float3 rgb_nw = g_scene_tex.Sample(g_linear_clamp, uv + float2(-inv_res.x, -inv_res.y)).rgb;
-    float3 rgb_ne = g_scene_tex.Sample(g_linear_clamp, uv + float2( inv_res.x, -inv_res.y)).rgb;
-    float3 rgb_sw = g_scene_tex.Sample(g_linear_clamp, uv + float2(-inv_res.x,  inv_res.y)).rgb;
-    float3 rgb_se = g_scene_tex.Sample(g_linear_clamp, uv + float2( inv_res.x,  inv_res.y)).rgb;
+    float3 rgb_m  = g_scene_tex.SampleLevel(g_linear_clamp, uv, 0.0f).rgb;
+    float3 rgb_nw = g_scene_tex.SampleLevel(g_linear_clamp, uv + float2(-inv_res.x, -inv_res.y), 0.0f).rgb;
+    float3 rgb_ne = g_scene_tex.SampleLevel(g_linear_clamp, uv + float2( inv_res.x, -inv_res.y), 0.0f).rgb;
+    float3 rgb_sw = g_scene_tex.SampleLevel(g_linear_clamp, uv + float2(-inv_res.x,  inv_res.y), 0.0f).rgb;
+    float3 rgb_se = g_scene_tex.SampleLevel(g_linear_clamp, uv + float2( inv_res.x,  inv_res.y), 0.0f).rgb;
 
     const float3 luma_w = float3(0.299f, 0.587f, 0.114f);
     float luma_m  = dot(rgb_m,  luma_w);
@@ -980,11 +981,11 @@ float3 sample_scene_fxaa(float2 uv, float2 inv_res) {
     dir = clamp(dir * rcp_dir_min, float2(-4.0f, -4.0f), float2(4.0f, 4.0f)) * inv_res;
 
     float3 rgb_a = 0.5f * (
-        g_scene_tex.Sample(g_linear_clamp, uv + dir * (1.0f / 3.0f - 0.5f)).rgb +
-        g_scene_tex.Sample(g_linear_clamp, uv + dir * (2.0f / 3.0f - 0.5f)).rgb);
+        g_scene_tex.SampleLevel(g_linear_clamp, uv + dir * (1.0f / 3.0f - 0.5f), 0.0f).rgb +
+        g_scene_tex.SampleLevel(g_linear_clamp, uv + dir * (2.0f / 3.0f - 0.5f), 0.0f).rgb);
     float3 rgb_b = rgb_a * 0.5f + 0.25f * (
-        g_scene_tex.Sample(g_linear_clamp, uv + dir * -0.5f).rgb +
-        g_scene_tex.Sample(g_linear_clamp, uv + dir *  0.5f).rgb);
+        g_scene_tex.SampleLevel(g_linear_clamp, uv + dir * -0.5f, 0.0f).rgb +
+        g_scene_tex.SampleLevel(g_linear_clamp, uv + dir *  0.5f, 0.0f).rgb);
 
     float luma_b = dot(rgb_b, luma_w);
     return (luma_b < luma_min || luma_b > luma_max) ? rgb_a : rgb_b;

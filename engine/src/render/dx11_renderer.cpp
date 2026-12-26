@@ -22,11 +22,15 @@
     #include <d3d11.h>
     #include <d3dcompiler.h>
     #include <dxgi.h>
+    #include <objbase.h>
+    #include <wincodec.h>
     #include <wrl/client.h>
 
     #pragma comment(lib, "d3d11.lib")
     #pragma comment(lib, "dxgi.lib")
     #pragma comment(lib, "d3dcompiler.lib")
+    #pragma comment(lib, "ole32.lib")
+    #pragma comment(lib, "windowscodecs.lib")
 #endif
 
 namespace geai::gpu {
@@ -83,9 +87,20 @@ Vec3 vec3_normalize(Vec3 v) noexcept {
     return {v.x * inv_len, v.y * inv_len, v.z * inv_len};
 }
 
+Vec3 safe_right_axis(Vec3 up, Vec3 z_axis) noexcept {
+    Vec3 raw_x = vec3_cross(up, z_axis);
+    if (vec3_dot(raw_x, raw_x) <= 1e-10f) {
+        const Vec3 alt_up = (std::fabs(z_axis.y) > 0.98f)
+                                ? Vec3{0.0f, 0.0f, 1.0f}
+                                : Vec3{0.0f, 1.0f, 0.0f};
+        raw_x = vec3_cross(alt_up, z_axis);
+    }
+    return vec3_normalize(raw_x);
+}
+
 Mat4 mat4_look_at_lh(Vec3 eye, Vec3 target, Vec3 up) noexcept {
     const Vec3 z_axis = vec3_normalize(vec3_sub(target, eye));
-    const Vec3 x_axis = vec3_normalize(vec3_cross(up, z_axis));
+    const Vec3 x_axis = safe_right_axis(up, z_axis);
     const Vec3 y_axis = vec3_cross(z_axis, x_axis);
 
     Mat4 out{};
@@ -421,6 +436,82 @@ bool ensure_dynamic_buffer(ID3D11Device* device,
     return true;
 }
 
+class ComInitGuard {
+public:
+    ComInitGuard() : hr_(CoInitializeEx(nullptr, COINIT_MULTITHREADED)) {}
+    ~ComInitGuard() {
+        if (SUCCEEDED(hr_)) {
+            CoUninitialize();
+        }
+    }
+    ComInitGuard(const ComInitGuard&) = delete;
+    ComInitGuard& operator=(const ComInitGuard&) = delete;
+    bool ok() const noexcept { return SUCCEEDED(hr_) || hr_ == RPC_E_CHANGED_MODE; }
+
+private:
+    HRESULT hr_;
+};
+
+bool decode_image_memory_wic_rgba8(const u8* data,
+                                   usize size,
+                                   u32& out_width,
+                                   u32& out_height,
+                                   std::vector<u8>& out_rgba) {
+    out_width = 0u;
+    out_height = 0u;
+    out_rgba.clear();
+    if (data == nullptr || size == 0u || size > static_cast<usize>(kMaxTextureBytes)) {
+        return false;
+    }
+
+    const ComInitGuard com;
+    if (!com.ok()) {
+        return false;
+    }
+
+    ComPtr<IWICImagingFactory> factory;
+    ComPtr<IWICStream> stream;
+    ComPtr<IWICBitmapDecoder> decoder;
+    ComPtr<IWICBitmapFrameDecode> frame;
+    ComPtr<IWICFormatConverter> converter;
+    UINT w = 0u;
+    UINT h = 0u;
+
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(factory.GetAddressOf()))) ||
+        FAILED(factory->CreateStream(stream.GetAddressOf())) ||
+        FAILED(stream->InitializeFromMemory(const_cast<BYTE*>(data), static_cast<DWORD>(size))) ||
+        FAILED(factory->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnDemand, decoder.GetAddressOf())) ||
+        FAILED(decoder->GetFrame(0u, frame.GetAddressOf())) ||
+        FAILED(frame->GetSize(&w, &h)) ||
+        w == 0u || h == 0u || w > kMaxRenderTargetDim || h > kMaxRenderTargetDim) {
+        return false;
+    }
+
+    const u64 total_bytes = static_cast<u64>(w) * static_cast<u64>(h) * 4ULL;
+    if (total_bytes > kMaxTextureBytes || total_bytes > static_cast<u64>(std::numeric_limits<UINT>::max())) {
+        return false;
+    }
+
+    if (FAILED(factory->CreateFormatConverter(converter.GetAddressOf())) ||
+        FAILED(converter->Initialize(frame.Get(),
+                                     GUID_WICPixelFormat32bppRGBA,
+                                     WICBitmapDitherTypeNone,
+                                     nullptr,
+                                     0.0,
+                                     WICBitmapPaletteTypeCustom))) {
+        return false;
+    }
+
+    out_rgba.resize(static_cast<usize>(total_bytes));
+    if (FAILED(converter->CopyPixels(nullptr, w * 4u, static_cast<UINT>(total_bytes), out_rgba.data()))) {
+        out_rgba.clear();
+        return false;
+    }
+    out_width = static_cast<u32>(w);
+    out_height = static_cast<u32>(h);
+    return true;
+}
+
 #endif  // GEAI_PLATFORM_WINDOWS
 
 }  // namespace
@@ -569,11 +660,15 @@ struct Dx11Renderer::Impl {
     ComPtr<ID3D11RasterizerState> rast_no_cull;
     ComPtr<ID3D11RasterizerState> rast_cull_back;
 
-    // GPU frame timer queries
-    ComPtr<ID3D11Query> query_disjoint;
-    ComPtr<ID3D11Query> query_ts_begin;
-    ComPtr<ID3D11Query> query_ts_end;
+    // GPU frame timer queries (3-frame ring buffer)
+    static constexpr u32 kGpuTimerRingSize = 3u;
+    ComPtr<ID3D11Query> query_disjoint[kGpuTimerRingSize];
+    ComPtr<ID3D11Query> query_ts_begin[kGpuTimerRingSize];
+    ComPtr<ID3D11Query> query_ts_end[kGpuTimerRingSize];
+    bool gpu_timer_supported = false;
     bool gpu_timer_active = false;
+    u32 gpu_timer_active_slot = 0u;
+    u64 query_frame_count = 0u;
 
     void release_size_dependent_targets() {
         staging_tex.Reset();
@@ -950,11 +1045,155 @@ struct Dx11Renderer::Impl {
         context->Draw(static_cast<UINT>(hud_verts.size()), 0u);
     }
 
+    void draw_3d_mesh_instanced_internal(const Camera3D& cam,
+                                         const MeshVertex3D* verts,
+                                         u32 vert_count,
+                                         const u32* indices,
+                                         u32 index_count,
+                                         const MeshInstance3D* instances,
+                                         u32 instance_count,
+                                         const Material3D& material,
+                                         Vec3 light_dir,
+                                         const PointLight3D* lights,
+                                         u32 light_count,
+                                         bool depth_write) {
+        if (!initialized || verts == nullptr || vert_count == 0u || indices == nullptr || index_count < 3u ||
+            instances == nullptr || instance_count == 0u) {
+            return;
+        }
+
+        const usize vb_bytes = static_cast<usize>(vert_count) * sizeof(MeshVertex3D);
+        const usize ib_bytes = static_cast<usize>(index_count) * sizeof(u32);
+        const usize inst_bytes = static_cast<usize>(instance_count) * sizeof(MeshInstance3D);
+        if (!ensure_dynamic_buffer(device.Get(), mesh_vb, mesh_vb_cap, vb_bytes, D3D11_BIND_VERTEX_BUFFER) ||
+            !ensure_dynamic_buffer(device.Get(), mesh_ib, mesh_ib_cap, ib_bytes, D3D11_BIND_INDEX_BUFFER) ||
+            !ensure_dynamic_buffer(device.Get(), mesh_inst_vb, mesh_inst_vb_cap, inst_bytes, D3D11_BIND_VERTEX_BUFFER)) {
+            return;
+        }
+
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(context->Map(mesh_vb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) return;
+        std::memcpy(mapped.pData, verts, vb_bytes);
+        context->Unmap(mesh_vb.Get(), 0u);
+
+        if (FAILED(context->Map(mesh_ib.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) return;
+        std::memcpy(mapped.pData, indices, ib_bytes);
+        context->Unmap(mesh_ib.Get(), 0u);
+
+        if (FAILED(context->Map(mesh_inst_vb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) return;
+        std::memcpy(mapped.pData, instances, inst_bytes);
+        context->Unmap(mesh_inst_vb.Get(), 0u);
+
+        const f32 aspect = static_cast<f32>(width) / static_cast<f32>(std::max(height, 1u));
+        const Mat4 view = mat4_look_at_lh(cam.pos, cam.target, cam.up);
+        const Mat4 proj = mat4_perspective_fov_lh(cam.fov_deg, aspect, cam.near_z, cam.far_z);
+        const Vec3 norm_light = vec3_normalize(light_dir);
+        const u32 active_pl = (lights != nullptr) ? std::min(light_count, kMaxPointLights3D) : 0u;
+
+        auto resolve_srv = [&](u32 tex_id) -> ID3D11ShaderResourceView* {
+            if (tex_id != 0u) {
+                const usize idx = static_cast<usize>(tex_id - 1u);
+                if (idx < textures.size() && textures[idx].alive && textures[idx].srv) {
+                    return textures[idx].srv.Get();
+                }
+            }
+            return white_srv.Get();
+        };
+
+        MeshCB cb{};
+        cb.model = Mat4::identity();
+        cb.view_proj = Mat4::multiply(view, proj);
+        cb.light_view_proj = light_view_proj;
+        cb.light_dir_x = norm_light.x;
+        cb.light_dir_y = norm_light.y;
+        cb.light_dir_z = norm_light.z;
+        cb.ambient = 0.22f;
+        cb.point_light_count = static_cast<f32>(active_pl);
+        cb.cam_pos_x = cam.pos.x;
+        cb.cam_pos_y = cam.pos.y;
+        cb.cam_pos_z = cam.pos.z;
+        cb.fog_r = fog_3d.r;
+        cb.fog_g = fog_3d.g;
+        cb.fog_b = fog_3d.b;
+        cb.fog_enabled = fog_3d.enabled ? 1.0f : 0.0f;
+        cb.fog_start = fog_3d.start;
+        cb.fog_end = fog_3d.end;
+        cb.pbr_roughness = material.roughness;
+        cb.pbr_metallic = material.metallic;
+        cb.pbr_emissive = material.emissive;
+        cb.pbr_normal_scale = material.normal_scale;
+        cb.has_normal_map = is_texture_valid(material.normal_tex_id) ? 1.0f : 0.0f;
+        cb.has_orm_map = is_texture_valid(material.orm_tex_id) ? 1.0f : 0.0f;
+        cb.shadow_enabled = shadow_map_valid ? 1.0f : 0.0f;
+        cb.shadow_bias = shadow_cfg.bias;
+        cb.shadow_strength = shadow_cfg.strength;
+        cb.inv_shadow_res = 1.0f / static_cast<f32>(kShadowMapSize);
+        for (u32 i = 0; i < active_pl; ++i) {
+            cb.point_lights[i].pos_x = lights[i].pos.x;
+            cb.point_lights[i].pos_y = lights[i].pos.y;
+            cb.point_lights[i].pos_z = lights[i].pos.z;
+            cb.point_lights[i].radius = lights[i].radius;
+            cb.point_lights[i].r = lights[i].r;
+            cb.point_lights[i].g = lights[i].g;
+            cb.point_lights[i].b = lights[i].b;
+            cb.point_lights[i].intensity = lights[i].intensity;
+        }
+
+        if (FAILED(context->Map(mesh_cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) return;
+        std::memcpy(mapped.pData, &cb, sizeof(cb));
+        context->Unmap(mesh_cb.Get(), 0u);
+
+        ID3D11RenderTargetView* target_rtv = hdr_rtv.Get();
+        context->OMSetRenderTargets(1u, &target_rtv, dsv.Get());
+
+        const f32 blend_factor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        context->OMSetBlendState(alpha_blend_state.Get(), blend_factor, 0xFFFFFFFFu);
+        context->OMSetDepthStencilState(
+            depth_write ? depth_enabled_state.Get() : depth_read_only_state.Get(), 0u);
+        context->RSSetState(rast_cull_back.Get());
+
+        const UINT strides[2] = {sizeof(MeshVertex3D), sizeof(MeshInstance3D)};
+        const UINT offsets[2] = {0u, 0u};
+        ID3D11Buffer* vbs[2] = {mesh_vb.Get(), mesh_inst_vb.Get()};
+        ID3D11Buffer* cbs[1] = {mesh_cb.Get()};
+        ID3D11ShaderResourceView* srvs[4] = {
+            resolve_srv(material.albedo_tex_id),
+            resolve_srv(material.normal_tex_id),
+            resolve_srv(material.orm_tex_id),
+            shadow_srv.Get(),
+        };
+        ID3D11SamplerState* samps[2] = {
+            resolve_texture_sampler(material.albedo_tex_id),
+            sampler_shadow_pcf.Get(),
+        };
+
+        context->IASetInputLayout(mesh_inst_layout.Get());
+        context->IASetVertexBuffers(0u, 2u, vbs, strides, offsets);
+        context->IASetIndexBuffer(mesh_ib.Get(), DXGI_FORMAT_R32_UINT, 0u);
+        context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        context->VSSetConstantBuffers(0u, 1u, cbs);
+        context->PSSetConstantBuffers(0u, 1u, cbs);
+        context->VSSetShader(mesh_inst_vs.Get(), nullptr, 0u);
+        context->PSSetShader(mesh_ps.Get(), nullptr, 0u);
+        context->PSSetShaderResources(0u, 4u, srvs);
+        context->PSSetSamplers(0u, 2u, samps);
+        context->DrawIndexedInstanced(index_count, instance_count, 0u, 0, 0u);
+
+        stats.triangles_3d += (index_count / 3u) * instance_count;
+        stats.lights_active = std::max(stats.lights_active, active_pl);
+        frame_finalized = false;
+    }
+
     void reset() {
-        query_ts_end.Reset();
-        query_ts_begin.Reset();
-        query_disjoint.Reset();
+        for (u32 i = 0u; i < kGpuTimerRingSize; ++i) {
+            query_ts_end[i].Reset();
+            query_ts_begin[i].Reset();
+            query_disjoint[i].Reset();
+        }
+        gpu_timer_supported = false;
         gpu_timer_active = false;
+        gpu_timer_active_slot = 0u;
+        query_frame_count = 0u;
 
         rast_cull_back.Reset();
         rast_no_cull.Reset();
@@ -1397,7 +1636,7 @@ bool Dx11Renderer::init(const GpuConfig& config, std::string& out_error) {
         !compile_hlsl_blob(shaders::kShadowVS, "main", "vs_4_0", sh_vs_blob, out_error) ||
         !compile_hlsl_blob(shaders::kShadowInstancedVS, "main", "vs_4_0", sh_inst_vs_blob, out_error) ||
         !compile_hlsl_blob(shaders::kMesh3DPS, "main", "ps_4_0", m_ps_blob, out_error) ||
-        !compile_hlsl_blob(shaders::kSkyboxPS, "main", "ps_5_0", sky_ps_blob, out_error) ||
+        !compile_hlsl_blob(shaders::kSkyboxPS, "main", "ps_4_0", sky_ps_blob, out_error) ||
         !compile_hlsl_blob(shaders::kBillboard3DVS, "main", "vs_4_0", bb_vs_blob, out_error) ||
         !compile_hlsl_blob(shaders::kBillboard3DPS, "main", "ps_4_0", bb_ps_blob, out_error) ||
         !compile_hlsl_blob(shaders::kWaterVS, "main", "vs_4_0", water_vs_blob, out_error) ||
@@ -1591,15 +1830,15 @@ bool Dx11Renderer::init(const GpuConfig& config, std::string& out_error) {
         return false;
     }
 
-    // Compile post-processing & bloom shaders (ps_5_0)
+    // Compile post-processing & bloom shaders (vs_4_0 / ps_4_0 for FL 10_0+ compatibility)
     ComPtr<ID3DBlob> fs_vs_blob;
     ComPtr<ID3DBlob> bright_ps_blob;
     ComPtr<ID3DBlob> blur_ps_blob;
     ComPtr<ID3DBlob> post_ps_blob;
-    if (!compile_hlsl_blob(shaders::kFullscreenVS, "main", "vs_5_0", fs_vs_blob, out_error) ||
-        !compile_hlsl_blob(shaders::kBloomBrightPS, "main", "ps_5_0", bright_ps_blob, out_error) ||
-        !compile_hlsl_blob(shaders::kBloomBlurPS, "main", "ps_5_0", blur_ps_blob, out_error) ||
-        !compile_hlsl_blob(shaders::kPostCompositePS, "main", "ps_5_0", post_ps_blob, out_error)) {
+    if (!compile_hlsl_blob(shaders::kFullscreenVS, "main", "vs_4_0", fs_vs_blob, out_error) ||
+        !compile_hlsl_blob(shaders::kBloomBrightPS, "main", "ps_4_0", bright_ps_blob, out_error) ||
+        !compile_hlsl_blob(shaders::kBloomBlurPS, "main", "ps_4_0", blur_ps_blob, out_error) ||
+        !compile_hlsl_blob(shaders::kPostCompositePS, "main", "ps_4_0", post_ps_blob, out_error)) {
         impl_->reset();
         return false;
     }
@@ -1810,19 +2049,32 @@ bool Dx11Renderer::init(const GpuConfig& config, std::string& out_error) {
         return false;
     }
 
-    // Optional GPU timestamp queries (clean fallback if unsupported)
+    // Optional GPU timestamp queries (3-frame ring buffer, clean fallback if unsupported)
     {
-        D3D11_QUERY_DESC qd{};
-        qd.Query = D3D11_QUERY_TIMESTAMP_DISJOINT;
-        (void)impl_->device->CreateQuery(&qd, impl_->query_disjoint.GetAddressOf());
-        qd.Query = D3D11_QUERY_TIMESTAMP;
-        (void)impl_->device->CreateQuery(&qd, impl_->query_ts_begin.GetAddressOf());
-        (void)impl_->device->CreateQuery(&qd, impl_->query_ts_end.GetAddressOf());
-        if (!impl_->query_disjoint || !impl_->query_ts_begin || !impl_->query_ts_end) {
-            impl_->query_disjoint.Reset();
-            impl_->query_ts_begin.Reset();
-            impl_->query_ts_end.Reset();
+        bool all_ok = true;
+        for (u32 i = 0u; i < Impl::kGpuTimerRingSize; ++i) {
+            D3D11_QUERY_DESC qd{};
+            qd.Query = D3D11_QUERY_TIMESTAMP_DISJOINT;
+            (void)impl_->device->CreateQuery(&qd, impl_->query_disjoint[i].GetAddressOf());
+            qd.Query = D3D11_QUERY_TIMESTAMP;
+            (void)impl_->device->CreateQuery(&qd, impl_->query_ts_begin[i].GetAddressOf());
+            (void)impl_->device->CreateQuery(&qd, impl_->query_ts_end[i].GetAddressOf());
+            if (!impl_->query_disjoint[i] || !impl_->query_ts_begin[i] || !impl_->query_ts_end[i]) {
+                all_ok = false;
+                break;
+            }
         }
+        if (!all_ok) {
+            for (u32 i = 0u; i < Impl::kGpuTimerRingSize; ++i) {
+                impl_->query_disjoint[i].Reset();
+                impl_->query_ts_begin[i].Reset();
+                impl_->query_ts_end[i].Reset();
+            }
+        }
+        impl_->gpu_timer_supported = all_ok;
+        impl_->gpu_timer_active = false;
+        impl_->gpu_timer_active_slot = 0u;
+        impl_->query_frame_count = 0u;
     }
 
     impl_->initialized = true;
@@ -1877,7 +2129,7 @@ bool Dx11Renderer::resize(u32 new_width, u32 new_height, std::string& out_error)
         return false;
     }
 
-    impl_->frame_finalized = false;
+    impl_->frame_finalized = true;
     return true;
 }
 
@@ -2010,6 +2262,19 @@ u32 Dx11Renderer::create_texture_from_png_file(const std::string& path_utf8, boo
     return create_texture_rgba8(tex_w, tex_h, rgba.data(), pixel_art);
 }
 
+u32 Dx11Renderer::create_texture_from_png_memory(const u8* data, usize size, bool pixel_art) {
+    if (!is_initialized() || data == nullptr || size == 0u) {
+        return 0u;
+    }
+    u32 tex_w = 0u;
+    u32 tex_h = 0u;
+    std::vector<u8> rgba;
+    if (!decode_image_memory_wic_rgba8(data, size, tex_w, tex_h, rgba)) {
+        return 0u;
+    }
+    return create_texture_rgba8(tex_w, tex_h, rgba.data(), pixel_art);
+}
+
 void Dx11Renderer::destroy_texture(u32 texture_id) {
     if (!impl_ || texture_id == 0u) {
         return;
@@ -2031,15 +2296,19 @@ void Dx11Renderer::begin_frame(f32 clear_r, f32 clear_g, f32 clear_b) {
     impl_->pending_texts.clear();
     impl_->pending_ui_rects.clear();
 
-    if (impl_->gpu_timer_active && impl_->query_disjoint && impl_->query_ts_end) {
-        impl_->context->End(impl_->query_ts_end.Get());
-        impl_->context->End(impl_->query_disjoint.Get());
+    if (impl_->gpu_timer_active && impl_->gpu_timer_supported) {
+        const u32 prev_slot = impl_->gpu_timer_active_slot;
+        impl_->context->End(impl_->query_ts_end[prev_slot].Get());
+        impl_->context->End(impl_->query_disjoint[prev_slot].Get());
         impl_->gpu_timer_active = false;
+        ++impl_->query_frame_count;
     }
-    if (impl_->query_disjoint && impl_->query_ts_begin && impl_->query_ts_end) {
-        impl_->context->Begin(impl_->query_disjoint.Get());
-        impl_->context->End(impl_->query_ts_begin.Get());
+    if (impl_->gpu_timer_supported) {
+        const u32 slot = static_cast<u32>(impl_->query_frame_count % Impl::kGpuTimerRingSize);
+        impl_->context->Begin(impl_->query_disjoint[slot].Get());
+        impl_->context->End(impl_->query_ts_begin[slot].Get());
         impl_->gpu_timer_active = true;
+        impl_->gpu_timer_active_slot = slot;
     }
 
     const f32 clear_color[4] = {clear_r, clear_g, clear_b, 1.0f};
@@ -2243,7 +2512,7 @@ void Dx11Renderer::draw_skybox_3d(const Camera3D& cam) {
     }
 
     const Vec3 fwd = vec3_normalize(vec3_sub(cam.target, cam.pos));
-    const Vec3 right = vec3_normalize(vec3_cross(cam.up, fwd));
+    const Vec3 right = safe_right_axis(cam.up, fwd);
     const Vec3 up = vec3_cross(fwd, right);
     const f32 aspect = static_cast<f32>(impl_->width) / static_cast<f32>(std::max(impl_->height, 1u));
     const f32 tan_half = std::tan(cam.fov_deg * (kPi / 360.0f));
@@ -2576,6 +2845,7 @@ void Dx11Renderer::draw_3d_mesh_pbr(const Camera3D& cam,
     impl_->context->DrawIndexed(index_count, 0u, 0);
 
     impl_->stats.triangles_3d += index_count / 3u;
+    impl_->stats.lights_active = std::max(impl_->stats.lights_active, active_pl);
     impl_->frame_finalized = false;
 }
 
@@ -2590,129 +2860,21 @@ void Dx11Renderer::draw_3d_mesh_instanced(const Camera3D& cam,
                                           Vec3 light_dir,
                                           const PointLight3D* lights,
                                           u32 light_count) {
-    if (!is_initialized() || verts == nullptr || vert_count == 0u || indices == nullptr || index_count < 3u ||
-        instances == nullptr || instance_count == 0u) {
+    if (!is_initialized()) {
         return;
     }
-
-    const usize vb_bytes = static_cast<usize>(vert_count) * sizeof(MeshVertex3D);
-    const usize ib_bytes = static_cast<usize>(index_count) * sizeof(u32);
-    const usize inst_bytes = static_cast<usize>(instance_count) * sizeof(MeshInstance3D);
-    if (!ensure_dynamic_buffer(impl_->device.Get(), impl_->mesh_vb, impl_->mesh_vb_cap, vb_bytes, D3D11_BIND_VERTEX_BUFFER) ||
-        !ensure_dynamic_buffer(impl_->device.Get(), impl_->mesh_ib, impl_->mesh_ib_cap, ib_bytes, D3D11_BIND_INDEX_BUFFER) ||
-        !ensure_dynamic_buffer(impl_->device.Get(), impl_->mesh_inst_vb, impl_->mesh_inst_vb_cap, inst_bytes, D3D11_BIND_VERTEX_BUFFER)) {
-        return;
-    }
-
-    D3D11_MAPPED_SUBRESOURCE mapped{};
-    if (FAILED(impl_->context->Map(impl_->mesh_vb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) return;
-    std::memcpy(mapped.pData, verts, vb_bytes);
-    impl_->context->Unmap(impl_->mesh_vb.Get(), 0u);
-
-    if (FAILED(impl_->context->Map(impl_->mesh_ib.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) return;
-    std::memcpy(mapped.pData, indices, ib_bytes);
-    impl_->context->Unmap(impl_->mesh_ib.Get(), 0u);
-
-    if (FAILED(impl_->context->Map(impl_->mesh_inst_vb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) return;
-    std::memcpy(mapped.pData, instances, inst_bytes);
-    impl_->context->Unmap(impl_->mesh_inst_vb.Get(), 0u);
-
-    const f32 aspect = static_cast<f32>(impl_->width) / static_cast<f32>(std::max(impl_->height, 1u));
-    const Mat4 view = mat4_look_at_lh(cam.pos, cam.target, cam.up);
-    const Mat4 proj = mat4_perspective_fov_lh(cam.fov_deg, aspect, cam.near_z, cam.far_z);
-    const Vec3 norm_light = vec3_normalize(light_dir);
-    const u32 active_pl = (lights != nullptr) ? std::min(light_count, kMaxPointLights3D) : 0u;
-
-    auto resolve_srv = [&](u32 tex_id) -> ID3D11ShaderResourceView* {
-        if (tex_id != 0u) {
-            const usize idx = static_cast<usize>(tex_id - 1u);
-            if (idx < impl_->textures.size() && impl_->textures[idx].alive && impl_->textures[idx].srv) {
-                return impl_->textures[idx].srv.Get();
-            }
-        }
-        return impl_->white_srv.Get();
-    };
-
-    MeshCB cb{};
-    cb.model = Mat4::identity();
-    cb.view_proj = Mat4::multiply(view, proj);
-    cb.light_view_proj = impl_->light_view_proj;
-    cb.light_dir_x = norm_light.x;
-    cb.light_dir_y = norm_light.y;
-    cb.light_dir_z = norm_light.z;
-    cb.ambient = 0.22f;
-    cb.point_light_count = static_cast<f32>(active_pl);
-    cb.cam_pos_x = cam.pos.x;
-    cb.cam_pos_y = cam.pos.y;
-    cb.cam_pos_z = cam.pos.z;
-    cb.fog_r = impl_->fog_3d.r;
-    cb.fog_g = impl_->fog_3d.g;
-    cb.fog_b = impl_->fog_3d.b;
-    cb.fog_enabled = impl_->fog_3d.enabled ? 1.0f : 0.0f;
-    cb.fog_start = impl_->fog_3d.start;
-    cb.fog_end = impl_->fog_3d.end;
-    cb.pbr_roughness = material.roughness;
-    cb.pbr_metallic = material.metallic;
-    cb.pbr_emissive = material.emissive;
-    cb.pbr_normal_scale = material.normal_scale;
-    cb.has_normal_map = impl_->is_texture_valid(material.normal_tex_id) ? 1.0f : 0.0f;
-    cb.has_orm_map = impl_->is_texture_valid(material.orm_tex_id) ? 1.0f : 0.0f;
-    cb.shadow_enabled = impl_->shadow_map_valid ? 1.0f : 0.0f;
-    cb.shadow_bias = impl_->shadow_cfg.bias;
-    cb.shadow_strength = impl_->shadow_cfg.strength;
-    cb.inv_shadow_res = 1.0f / static_cast<f32>(kShadowMapSize);
-    for (u32 i = 0; i < active_pl; ++i) {
-        cb.point_lights[i].pos_x = lights[i].pos.x;
-        cb.point_lights[i].pos_y = lights[i].pos.y;
-        cb.point_lights[i].pos_z = lights[i].pos.z;
-        cb.point_lights[i].radius = lights[i].radius;
-        cb.point_lights[i].r = lights[i].r;
-        cb.point_lights[i].g = lights[i].g;
-        cb.point_lights[i].b = lights[i].b;
-        cb.point_lights[i].intensity = lights[i].intensity;
-    }
-
-    if (FAILED(impl_->context->Map(impl_->mesh_cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) return;
-    std::memcpy(mapped.pData, &cb, sizeof(cb));
-    impl_->context->Unmap(impl_->mesh_cb.Get(), 0u);
-
-    ID3D11RenderTargetView* hdr_rtv = impl_->hdr_rtv.Get();
-    impl_->context->OMSetRenderTargets(1u, &hdr_rtv, impl_->dsv.Get());
-
-    const f32 blend_factor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    impl_->context->OMSetBlendState(impl_->alpha_blend_state.Get(), blend_factor, 0xFFFFFFFFu);
-    impl_->context->OMSetDepthStencilState(impl_->depth_enabled_state.Get(), 0u);
-    impl_->context->RSSetState(impl_->rast_cull_back.Get());
-
-    const UINT strides[2] = {sizeof(MeshVertex3D), sizeof(MeshInstance3D)};
-    const UINT offsets[2] = {0u, 0u};
-    ID3D11Buffer* vbs[2] = {impl_->mesh_vb.Get(), impl_->mesh_inst_vb.Get()};
-    ID3D11Buffer* cbs[1] = {impl_->mesh_cb.Get()};
-    ID3D11ShaderResourceView* srvs[4] = {
-        resolve_srv(material.albedo_tex_id),
-        resolve_srv(material.normal_tex_id),
-        resolve_srv(material.orm_tex_id),
-        impl_->shadow_srv.Get(),
-    };
-    ID3D11SamplerState* samps[2] = {
-        impl_->resolve_texture_sampler(material.albedo_tex_id),
-        impl_->sampler_shadow_pcf.Get(),
-    };
-
-    impl_->context->IASetInputLayout(impl_->mesh_inst_layout.Get());
-    impl_->context->IASetVertexBuffers(0u, 2u, vbs, strides, offsets);
-    impl_->context->IASetIndexBuffer(impl_->mesh_ib.Get(), DXGI_FORMAT_R32_UINT, 0u);
-    impl_->context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    impl_->context->VSSetConstantBuffers(0u, 1u, cbs);
-    impl_->context->PSSetConstantBuffers(0u, 1u, cbs);
-    impl_->context->VSSetShader(impl_->mesh_inst_vs.Get(), nullptr, 0u);
-    impl_->context->PSSetShader(impl_->mesh_ps.Get(), nullptr, 0u);
-    impl_->context->PSSetShaderResources(0u, 4u, srvs);
-    impl_->context->PSSetSamplers(0u, 2u, samps);
-    impl_->context->DrawIndexedInstanced(index_count, instance_count, 0u, 0, 0u);
-
-    impl_->stats.triangles_3d += (index_count / 3u) * instance_count;
-    impl_->frame_finalized = false;
+    impl_->draw_3d_mesh_instanced_internal(cam,
+                                           verts,
+                                           vert_count,
+                                           indices,
+                                           index_count,
+                                           instances,
+                                           instance_count,
+                                           material,
+                                           light_dir,
+                                           lights,
+                                           light_count,
+                                           true);
 }
 
 void Dx11Renderer::draw_3d_mesh_skinned(const Camera3D& cam,
@@ -2838,6 +3000,7 @@ void Dx11Renderer::draw_3d_mesh_skinned(const Camera3D& cam,
     impl_->context->DrawIndexed(index_count, 0u, 0);
 
     impl_->stats.triangles_3d += index_count / 3u;
+    impl_->stats.lights_active = std::max(impl_->stats.lights_active, active_pl);
     impl_->frame_finalized = false;
 }
 
@@ -2871,7 +3034,7 @@ void Dx11Renderer::draw_3d_billboards(const Camera3D& cam,
     const Mat4 view = mat4_look_at_lh(cam.pos, cam.target, cam.up);
     const Mat4 proj = mat4_perspective_fov_lh(cam.fov_deg, aspect, cam.near_z, cam.far_z);
     const Vec3 fwd = vec3_normalize(vec3_sub(cam.target, cam.pos));
-    const Vec3 right = vec3_normalize(vec3_cross(cam.up, fwd));
+    const Vec3 right = safe_right_axis(cam.up, fwd);
     const Vec3 up = vec3_cross(fwd, right);
 
     BillboardCB bcb{};
@@ -2942,13 +3105,32 @@ void Dx11Renderer::draw_3d_decals(const Camera3D& cam,
         insts[i].b = d.b;
         insts[i].a = d.a;
     }
-    Material3D mat{};
-    mat.roughness = 0.85f;
-    mat.metallic = 0.0f;
-    mat.albedo_tex_id = decals[0].texture_id;
-    draw_3d_mesh_instanced(cam, quad_v.data(), static_cast<u32>(quad_v.size()),
-                           quad_i.data(), static_cast<u32>(quad_i.size()),
-                           insts.data(), count, mat);
+    u32 run_start = 0u;
+    while (run_start < count) {
+        const u32 tex_id = decals[run_start].texture_id;
+        u32 run_end = run_start + 1u;
+        while (run_end < count && decals[run_end].texture_id == tex_id) {
+            ++run_end;
+        }
+        Material3D mat{};
+        mat.roughness = 0.85f;
+        mat.metallic = 0.0f;
+        mat.albedo_tex_id = tex_id;
+        impl_->draw_3d_mesh_instanced_internal(cam,
+                                               quad_v.data(),
+                                               static_cast<u32>(quad_v.size()),
+                                               quad_i.data(),
+                                               static_cast<u32>(quad_i.size()),
+                                               insts.data() + run_start,
+                                               run_end - run_start,
+                                               mat,
+                                               {0.4f, 0.8f, -0.4f},
+                                               nullptr,
+                                               0u,
+                                               false);
+        run_start = run_end;
+    }
+    impl_->context->OMSetDepthStencilState(impl_->depth_enabled_state.Get(), 0u);
 }
 
 void Dx11Renderer::draw_3d_water(const Camera3D& cam,
@@ -3299,23 +3481,28 @@ void Dx11Renderer::end_frame() {
     impl_->draw_pending_hud_text();
     impl_->unbind_ps_srvs();
 
-    if (impl_->gpu_timer_active && impl_->query_disjoint && impl_->query_ts_begin && impl_->query_ts_end) {
-        ctx->End(impl_->query_ts_end.Get());
-        ctx->End(impl_->query_disjoint.Get());
+    if (impl_->gpu_timer_active && impl_->gpu_timer_supported) {
+        const u32 slot = impl_->gpu_timer_active_slot;
+        ctx->End(impl_->query_ts_end[slot].Get());
+        ctx->End(impl_->query_disjoint[slot].Get());
         impl_->gpu_timer_active = false;
 
-        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT disjoint_data{};
-        UINT64 ts_begin = 0u;
-        UINT64 ts_end = 0u;
-        if (ctx->GetData(impl_->query_disjoint.Get(), &disjoint_data, sizeof(disjoint_data), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK &&
-            !disjoint_data.Disjoint &&
-            disjoint_data.Frequency > 0u &&
-            ctx->GetData(impl_->query_ts_begin.Get(), &ts_begin, sizeof(ts_begin), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK &&
-            ctx->GetData(impl_->query_ts_end.Get(), &ts_end, sizeof(ts_end), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK &&
-            ts_end >= ts_begin) {
-            const f64 delta_ms = (static_cast<f64>(ts_end - ts_begin) * 1000.0) / static_cast<f64>(disjoint_data.Frequency);
-            impl_->stats.gpu_frame_ms = static_cast<f32>(delta_ms);
+        if (impl_->query_frame_count >= 2u) {
+            const u32 read_slot = static_cast<u32>((impl_->query_frame_count + 1u) % Impl::kGpuTimerRingSize);
+            D3D11_QUERY_DATA_TIMESTAMP_DISJOINT disjoint_data{};
+            UINT64 ts_begin = 0u;
+            UINT64 ts_end = 0u;
+            if (ctx->GetData(impl_->query_disjoint[read_slot].Get(), &disjoint_data, sizeof(disjoint_data), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK &&
+                !disjoint_data.Disjoint &&
+                disjoint_data.Frequency > 0u &&
+                ctx->GetData(impl_->query_ts_begin[read_slot].Get(), &ts_begin, sizeof(ts_begin), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK &&
+                ctx->GetData(impl_->query_ts_end[read_slot].Get(), &ts_end, sizeof(ts_end), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK &&
+                ts_end >= ts_begin) {
+                const f64 delta_ms = (static_cast<f64>(ts_end - ts_begin) * 1000.0) / static_cast<f64>(disjoint_data.Frequency);
+                impl_->stats.gpu_frame_ms = static_cast<f32>(delta_ms);
+            }
         }
+        ++impl_->query_frame_count;
     }
 
     impl_->frame_finalized = true;
@@ -3417,6 +3604,10 @@ u32 Dx11Renderer::create_texture_rgba8(u32 /*width*/, u32 /*height*/, const u8* 
 }
 
 u32 Dx11Renderer::create_texture_from_png_file(const std::string& /*path_utf8*/, bool /*pixel_art*/) {
+    return 0u;
+}
+
+u32 Dx11Renderer::create_texture_from_png_memory(const u8* /*data*/, usize /*size*/, bool /*pixel_art*/) {
     return 0u;
 }
 

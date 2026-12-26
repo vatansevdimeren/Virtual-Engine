@@ -9,8 +9,10 @@
 #include "geai/types.hpp"
 #include "geai/wav_loader.hpp"
 
+#include <atomic>
 #include <cmath>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -92,10 +94,13 @@ struct FrameCaptureBuffer {
     std::vector<geai::gpu::WaterPlane3D> waters_3d;
     std::vector<geai::gpu::PointLight3D> lights_3d;
     std::vector<DeferredTexture> textures;             // 1-based handles returned to DLLs
+    std::vector<u32> free_texture_slots;
     std::vector<u32> pending_destroy_gpu_textures;
     std::vector<BuiltinMesh3D> custom_meshes;          // 100-based handles returned to DLLs
     std::vector<CustomSkinnedMesh3D> skinned_meshes;   // 1-based handles returned to DLLs
     std::vector<std::unique_ptr<geai::pak::PakReader>> mounted_paks;
+    mutable std::mutex audio_mutex;
+    std::atomic<f32> master_volume{1.0f};
     geai::audio::wav::SampleMixer wav_mixer;
     geai::audio3d::Listener3D audio_listener_3d{};
     geai::audio::dsp::SchroederReverb live_reverb{};

@@ -395,7 +395,8 @@ inline Vec3f closest_point_on_triangle(Vec3f p, const Triangle3D& t) noexcept {
 
     const f32 vc = d1 * d4 - d3 * d2;
     if (vc <= 0.0f && d1 >= 0.0f && d3 <= 0.0f) {
-        const f32 v = d1 / (d1 - d3);
+        const f32 denom = d1 - d3;
+        const f32 v = (denom > 1e-12f) ? (d1 / denom) : 0.0f;
         return t.a + ab * v;  // Edge AB
     }
 
@@ -408,13 +409,15 @@ inline Vec3f closest_point_on_triangle(Vec3f p, const Triangle3D& t) noexcept {
 
     const f32 vb = d5 * d2 - d1 * d6;
     if (vb <= 0.0f && d2 >= 0.0f && d6 <= 0.0f) {
-        const f32 w = d2 / (d2 - d6);
+        const f32 denom = d2 - d6;
+        const f32 w = (denom > 1e-12f) ? (d2 / denom) : 0.0f;
         return t.a + ac * w;  // Edge AC
     }
 
     const f32 va = d3 * d6 - d5 * d4;
     if (va <= 0.0f && (d4 - d3) >= 0.0f && (d5 - d6) >= 0.0f) {
-        const f32 w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        const f32 denom = (d4 - d3) + (d5 - d6);
+        const f32 w = (denom > 1e-12f) ? ((d4 - d3) / denom) : 0.0f;
         return t.b + (t.c - t.b) * w;  // Edge BC
     }
 
@@ -721,10 +724,10 @@ inline SweepResult sweep_sphere_triangle(Vec3f start, Vec3f delta, f32 radius, c
     // Sample inside the slab interval (guarantees no tunneling through thin triangles even for huge delta),
     // then refine with binary search.
     const f32 seg_len = delta.length() * (t_hi - t_lo);
-    const u32 samples = std::clamp(
-        static_cast<u32>(std::ceil(seg_len / std::max(radius * 0.25f, 1e-3f))),
-        16u,
-        128u);
+    const f32 raw = std::ceil(seg_len / std::max(radius * 0.25f, 1e-3f));
+    const u32 samples = std::isfinite(raw)
+                            ? static_cast<u32>(std::clamp(raw, 16.0f, 128.0f))
+                            : 128u;
     f32 hit_hi = -1.0f;
     f32 prev_t = t_lo;
 

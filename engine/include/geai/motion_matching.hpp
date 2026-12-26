@@ -313,8 +313,16 @@ inline void step_active_ragdoll_joint(
         std::swap(j.min_angle, j.max_angle);
     }
 
+    if (!std::isfinite(j.angle)) {
+        j.angle = 0.0f;
+    }
+    if (!std::isfinite(j.ang_vel)) {
+        j.ang_vel = 0.0f;
+    }
+
+    const f32 safe_target = std::isfinite(target_angle) ? target_angle : j.angle;
     const f32 strength = std::isfinite(motor_strength) ? std::max(0.0f, motor_strength) : 0.0f;
-    const f32 clamped_target = std::clamp(target_angle, j.min_angle, j.max_angle);
+    const f32 clamped_target = std::clamp(safe_target, j.min_angle, j.max_angle);
     const f32 error = clamped_target - j.angle;
     const f32 torque = strength * (j.stiffness * error - j.damping * j.ang_vel);
 

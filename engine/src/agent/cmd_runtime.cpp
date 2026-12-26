@@ -113,6 +113,7 @@ struct WindowState {
     i32 mouse_x = 0;
     i32 mouse_y = 0;
     u32 mouse_buttons = 0u;
+    f32 mouse_wheel = 0.0f;
     bool f1_pressed = false;
     bool f2_pressed = false;
     bool f3_pressed = false;
@@ -188,8 +189,13 @@ LRESULT CALLBACK agent_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
 
+        case WM_MOUSEWHEEL:
+            state->mouse_wheel += static_cast<f32>(GET_WHEEL_DELTA_WPARAM(wp)) / static_cast<f32>(WHEEL_DELTA);
+            return 0;
+
         case WM_KILLFOCUS:
             state->mouse_buttons = 0u;
+            state->mouse_wheel = 0.0f;
             return 0;
 
         case WM_KEYDOWN: {
@@ -675,6 +681,7 @@ int cmd_module_run(int argc, char** argv) {
         f32 master_volume = 0.8f;
         bool audio_muted = false;
         mixer.set_volume(master_volume);
+        capture.master_volume.store(master_volume, std::memory_order_relaxed);
         geai::platform::AudioOutput audio_out;
         audio_out.set_post_mix_callback(
             [](void* user, i16* stereo_pcm, usize sample_count) noexcept {
@@ -788,19 +795,24 @@ int cmd_module_run(int argc, char** argv) {
                 if (!audio_muted && master_volume <= 0.01f) {
                     master_volume = 0.5f;
                 }
-                mixer.set_volume(audio_muted ? 0.0f : master_volume);
+                const f32 eff_vol = audio_muted ? 0.0f : master_volume;
+                mixer.set_volume(eff_vol);
+                capture.master_volume.store(eff_vol, std::memory_order_relaxed);
             }
             if (win_state.vol_up_pressed) {
                 win_state.vol_up_pressed = false;
                 master_volume = std::min(1.0f, master_volume + 0.1f);
                 audio_muted = false;
                 mixer.set_volume(master_volume);
+                capture.master_volume.store(master_volume, std::memory_order_relaxed);
             }
             if (win_state.vol_down_pressed) {
                 win_state.vol_down_pressed = false;
                 master_volume = std::max(0.0f, master_volume - 0.1f);
                 audio_muted = (master_volume <= 0.001f);
-                mixer.set_volume(audio_muted ? 0.0f : master_volume);
+                const f32 eff_vol = audio_muted ? 0.0f : master_volume;
+                mixer.set_volume(eff_vol);
+                capture.master_volume.store(eff_vol, std::memory_order_relaxed);
             }
             if (win_state.f12_pressed) {
                 win_state.f12_pressed = false;
@@ -883,6 +895,10 @@ int cmd_module_run(int argc, char** argv) {
                 ctx.mouse_buttons = (GetForegroundWindow() == hwnd && !mouse_over_context)
                                         ? win_state.mouse_buttons
                                         : 0u;
+                ctx.mouse_wheel = (GetForegroundWindow() == hwnd && !mouse_over_context)
+                                      ? win_state.mouse_wheel
+                                      : 0.0f;
+                win_state.mouse_wheel = 0.0f;
                 ctx.mouse_x = static_cast<f32>(win_state.mouse_x);
                 ctx.mouse_y = static_cast<f32>(win_state.mouse_y);
                 ctx.mouse_world_x = capture.camera.center_x + nx * capture.camera.view_width;
@@ -944,7 +960,7 @@ int cmd_module_run(int argc, char** argv) {
                     std::snprintf(line2, sizeof(line2),
                                   "QUADS:%u MESH3D:%u LIGHTS:%u RELOADS:%u",
                                   static_cast<unsigned>(capture.quads.size() + capture.billboards_3d.size()),
-                                  static_cast<unsigned>(capture.meshes_3d.size() + capture.meshes_3d_pbr.size()),
+                                  static_cast<unsigned>(capture.meshes_3d.size() + capture.meshes_3d_pbr.size() + capture.skinned_meshes_3d.size()),
                                   static_cast<unsigned>(capture.lights.size() + capture.lights_3d.size()),
                                   static_cast<unsigned>(total_reloads));
                     char line3[128];
@@ -971,7 +987,7 @@ int cmd_module_run(int argc, char** argv) {
                     cwp.cpu_ms = last_tick_ms;
                     cwp.gpu_ms = static_cast<double>(renderer.stats().gpu_frame_ms);
                     cwp.quads = static_cast<u32>(capture.quads.size() + capture.billboards_3d.size());
-                    cwp.meshes_3d = static_cast<u32>(capture.meshes_3d.size() + capture.meshes_3d_pbr.size());
+                    cwp.meshes_3d = static_cast<u32>(capture.meshes_3d.size() + capture.meshes_3d_pbr.size() + capture.skinned_meshes_3d.size());
                     cwp.lights = static_cast<u32>(capture.lights.size() + capture.lights_3d.size());
                     cwp.events = static_cast<u32>(orchestrator.events().size());
                     cwp.anomalies = capture.anomalies;
@@ -1017,7 +1033,9 @@ int cmd_module_run(int argc, char** argv) {
                     }
                     if (act.volume_changed) {
                         audio_muted = (master_volume <= 0.001f);
-                        mixer.set_volume(audio_muted ? 0.0f : master_volume);
+                        const f32 eff_vol = audio_muted ? 0.0f : master_volume;
+                        mixer.set_volume(eff_vol);
+                        capture.master_volume.store(eff_vol, std::memory_order_relaxed);
                     }
                 }
                 prev_ui_mouse_buttons = cur_ui_mouse;
@@ -1156,6 +1174,7 @@ int cmd_module_run(int argc, char** argv) {
         const auto sfx_bank = build_agent_sfx_bank();
         wav_mixer.load(sfx_bank, geai::audio::builtin_music());
         wav_mixer.set_volume(0.85f);
+        capture.master_volume.store(0.85f, std::memory_order_relaxed);
         capture.mixer = &wav_mixer;
         wav_pcm.reserve(static_cast<usize>(ticks) * kAudioFramesPerTick * 2u);
         tick_pcm.resize(static_cast<usize>(kAudioFramesPerTick) * 2u);
@@ -1261,7 +1280,7 @@ int cmd_module_run(int argc, char** argv) {
                 cwp.cpu_ms = us * 0.001;
                 cwp.gpu_ms = static_cast<double>(renderer.stats().gpu_frame_ms);
                 cwp.quads = static_cast<u32>(capture.quads.size() + capture.billboards_3d.size());
-                cwp.meshes_3d = static_cast<u32>(capture.meshes_3d.size() + capture.meshes_3d_pbr.size());
+                cwp.meshes_3d = static_cast<u32>(capture.meshes_3d.size() + capture.meshes_3d_pbr.size() + capture.skinned_meshes_3d.size());
                 cwp.lights = static_cast<u32>(capture.lights.size() + capture.lights_3d.size());
                 cwp.events = static_cast<u32>(orchestrator.events().size());
                 cwp.anomalies = capture.anomalies;
@@ -1867,7 +1886,7 @@ int cmd_context_dump(int argc, char** argv) {
               << ",\"sfx_events\":" << capture.sfx_events
               << ",\"draw_stats\":{"
               << "\"quads\":" << (capture.quads.size() + capture.billboards_3d.size())
-              << ",\"meshes_3d\":" << (capture.meshes_3d.size() + capture.meshes_3d_pbr.size())
+              << ",\"meshes_3d\":" << (capture.meshes_3d.size() + capture.meshes_3d_pbr.size() + capture.skinned_meshes_3d.size())
               << ",\"billboards_3d\":" << capture.billboards_3d.size()
               << ",\"lights_2d\":" << capture.lights.size()
               << ",\"lights_3d\":" << capture.lights_3d.size()

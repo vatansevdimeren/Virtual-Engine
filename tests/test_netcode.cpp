@@ -4,6 +4,7 @@
 
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -271,6 +272,40 @@ void test_rollback_config_clamping_and_window() {
     NetInputFrame stale{0u, 1u, 1u, 99, 99};
     CHECK(!s_max.receive_remote_input(stale));
     CHECK(!s_max.is_dirty());
+
+    // Extreme input_delay is clamped safely without overflowing ring_size_.
+    RollbackConfig extreme{16u, 0xFFFFFFFFu, 2u};
+    RollbackSession s_ext(
+        extreme,
+        [&](std::vector<u8>& out) { save_sim_state(s, out); },
+        [&](const std::vector<u8>& in) { load_sim_state(s, in); },
+        [&](u32 f, const std::vector<NetInputFrame>& in) { advance_sim_state(s, f, in); });
+    CHECK(s_ext.config().input_delay <= 1024u);
+
+    // Future input that would alias an active rollback-window slot must be rejected,
+    // leaving the active rollback window intact.
+    SimState alias_state{};
+    RollbackConfig alias_cfg{16u, 20u, 2u};  // ring_size_ = max(16 + 20 + 8, 32) = 44
+    RollbackSession s_alias(
+        alias_cfg,
+        [&](std::vector<u8>& out) { save_sim_state(alias_state, out); },
+        [&](const std::vector<u8>& in) { load_sim_state(alias_state, in); },
+        [&](u32 f, const std::vector<NetInputFrame>& in) { advance_sim_state(alias_state, f, in); });
+    for (u32 f = 0; f < 16u; ++f) {
+        s_alias.step_frame();
+    }
+    // At current_frame_=16, ring_size_=44, max_rollback=16 -> max allowed future delta is 27 (frame 43).
+    // Frame 44 (= 16 + 28) aliases frame 0 (which is in the active rollback window [0..15]) and must be rejected.
+    NetInputFrame aliasing_future{44u, 1u, 1u, 12, 34};
+    CHECK(!s_alias.receive_remote_input(aliasing_future));
+    // Verify local input with input_delay=20 (frame 16+20=36) is still accepted without aliasing.
+    NetInputFrame local_in{16u, 0u, 1u, 5, 0};
+    CHECK(!s_alias.submit_local_input(0u, local_in));
+    // Active rollback slot (frame 0) must still detect a late remote misprediction cleanly.
+    NetInputFrame late_p1{0u, 1u, 1u, 7, 0};
+    CHECK(s_alias.receive_remote_input(late_p1));
+    CHECK(s_alias.is_dirty());
+    CHECK(s_alias.earliest_dirty_frame() == 0u);
 }
 
 void test_snapshot_interpolator() {
@@ -330,6 +365,23 @@ void test_snapshot_interpolator() {
     CHECK(interp.sample(0.0, out));
     CHECK(out.size() == 1);
     CHECK(near_f32(out[0].x, 0.0f));
+
+    // Non-finite timestamps in push_snapshot and sample must be safely rejected.
+    const size_t count_before = interp.snapshot_count();
+    const f64 qnan = std::numeric_limits<f64>::quiet_NaN();
+    const f64 pinf = std::numeric_limits<f64>::infinity();
+    const f64 ninf = -std::numeric_limits<f64>::infinity();
+    interp.push_snapshot(qnan, {EntityPose{9, 1.0f, 2.0f, 3.0f, 0.0f}});
+    interp.push_snapshot(pinf, {EntityPose{9, 1.0f, 2.0f, 3.0f, 0.0f}});
+    interp.push_snapshot(ninf, {EntityPose{9, 1.0f, 2.0f, 3.0f, 0.0f}});
+    CHECK(interp.snapshot_count() == count_before);
+
+    CHECK(!interp.sample(qnan, out));
+    CHECK(out.empty());
+    CHECK(!interp.sample(pinf, out));
+    CHECK(out.empty());
+    CHECK(!interp.sample(ninf, out));
+    CHECK(out.empty());
 }
 
 }  // namespace
