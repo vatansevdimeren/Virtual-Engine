@@ -290,6 +290,22 @@ struct alignas(16) PostCB {
     f32 inv_height = 1.0f / 360.0f;
     f32 bloom_threshold = 0.85f;
     f32 enable_bloom = 1.0f;
+
+    // params2: ssao_strength, saturation, contrast, temperature
+    f32 ssao_strength = 0.32f;
+    f32 saturation = 1.0f;
+    f32 contrast = 1.0f;
+    f32 temperature = 0.0f;
+
+    // params3: chromatic_aberration, film_grain, pad0, pad1
+    f32 chromatic_aberration = 0.0f;
+    f32 film_grain = 0.0f;
+    f32 pad0 = 0.0f;
+    f32 pad1 = 0.0f;
+};
+
+struct alignas(16) BonePaletteCB {
+    Mat4 bones[kMaxBones]{};
 };
 
 struct alignas(16) BlurCB {
@@ -441,6 +457,7 @@ struct Dx11Renderer::Impl {
     ComPtr<ID3D11ShaderResourceView> bloom_b_srv;
     ComPtr<ID3D11Texture2D> depth_tex;
     ComPtr<ID3D11DepthStencilView> dsv;
+    ComPtr<ID3D11ShaderResourceView> depth_srv;
     ComPtr<ID3D11Texture2D> staging_tex;
 
     // Built-in textures & samplers
@@ -478,14 +495,19 @@ struct Dx11Renderer::Impl {
     // 3D lit mesh pipeline
     ComPtr<ID3D11VertexShader> mesh_vs;
     ComPtr<ID3D11VertexShader> mesh_inst_vs;
+    ComPtr<ID3D11VertexShader> mesh_skinned_vs;
     ComPtr<ID3D11VertexShader> shadow_vs;
     ComPtr<ID3D11VertexShader> shadow_inst_vs;
     ComPtr<ID3D11PixelShader> mesh_ps;
     ComPtr<ID3D11InputLayout> mesh_layout;
     ComPtr<ID3D11InputLayout> mesh_inst_layout;
+    ComPtr<ID3D11InputLayout> mesh_skinned_layout;
     ComPtr<ID3D11Buffer> mesh_cb;
+    ComPtr<ID3D11Buffer> bone_cb;
     ComPtr<ID3D11Buffer> mesh_vb;
     usize mesh_vb_cap = 0;
+    ComPtr<ID3D11Buffer> mesh_skinned_vb;
+    usize mesh_skinned_vb_cap = 0;
     ComPtr<ID3D11Buffer> mesh_ib;
     usize mesh_ib_cap = 0;
     ComPtr<ID3D11Buffer> mesh_inst_vb;
@@ -543,6 +565,7 @@ struct Dx11Renderer::Impl {
 
     void release_size_dependent_targets() {
         staging_tex.Reset();
+        depth_srv.Reset();
         dsv.Reset();
         depth_tex.Reset();
         bloom_b_srv.Reset();
@@ -640,25 +663,37 @@ struct Dx11Renderer::Impl {
             return false;
         }
 
-        // Depth stencil texture & view
+        // Depth stencil texture (R24G8_TYPELESS) with DSV + SRV for depth-based SSAO
         D3D11_TEXTURE2D_DESC ds_desc{};
         ds_desc.Width = w;
         ds_desc.Height = h;
         ds_desc.MipLevels = 1u;
         ds_desc.ArraySize = 1u;
-        ds_desc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+        ds_desc.Format = DXGI_FORMAT_R24G8_TYPELESS;
         ds_desc.SampleDesc.Count = 1u;
         ds_desc.Usage = D3D11_USAGE_DEFAULT;
-        ds_desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+        ds_desc.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
 
         hr = device->CreateTexture2D(&ds_desc, nullptr, depth_tex.GetAddressOf());
         if (FAILED(hr)) {
             out_error = hr_message("Failed to create depth stencil texture", hr);
             return false;
         }
-        hr = device->CreateDepthStencilView(depth_tex.Get(), nullptr, dsv.GetAddressOf());
+        D3D11_DEPTH_STENCIL_VIEW_DESC dsv_desc{};
+        dsv_desc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+        dsv_desc.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+        hr = device->CreateDepthStencilView(depth_tex.Get(), &dsv_desc, dsv.GetAddressOf());
         if (FAILED(hr)) {
             out_error = hr_message("Failed to create depth stencil view", hr);
+            return false;
+        }
+        D3D11_SHADER_RESOURCE_VIEW_DESC dsrv_desc{};
+        dsrv_desc.Format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+        dsrv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        dsrv_desc.Texture2D.MipLevels = 1u;
+        hr = device->CreateShaderResourceView(depth_tex.Get(), &dsrv_desc, depth_srv.GetAddressOf());
+        if (FAILED(hr)) {
+            out_error = hr_message("Failed to create depth shader resource view", hr);
             return false;
         }
 
@@ -937,17 +972,22 @@ struct Dx11Renderer::Impl {
 
         mesh_ib.Reset();
         mesh_vb.Reset();
+        mesh_skinned_vb.Reset();
         mesh_inst_vb.Reset();
+        bone_cb.Reset();
         mesh_cb.Reset();
+        mesh_skinned_layout.Reset();
         mesh_inst_layout.Reset();
         mesh_layout.Reset();
         mesh_ps.Reset();
         shadow_inst_vs.Reset();
         shadow_vs.Reset();
+        mesh_skinned_vs.Reset();
         mesh_inst_vs.Reset();
         mesh_vs.Reset();
         mesh_ib_cap = 0;
         mesh_vb_cap = 0;
+        mesh_skinned_vb_cap = 0;
         mesh_inst_vb_cap = 0;
 
         sampler_shadow_pcf.Reset();
@@ -1327,6 +1367,7 @@ bool Dx11Renderer::init(const GpuConfig& config, std::string& out_error) {
     // Compile 3D mesh, instanced mesh, shadow, skybox, and billboard shaders
     ComPtr<ID3DBlob> m_vs_blob;
     ComPtr<ID3DBlob> m_inst_vs_blob;
+    ComPtr<ID3DBlob> m_skin_vs_blob;
     ComPtr<ID3DBlob> sh_vs_blob;
     ComPtr<ID3DBlob> sh_inst_vs_blob;
     ComPtr<ID3DBlob> m_ps_blob;
@@ -1335,6 +1376,7 @@ bool Dx11Renderer::init(const GpuConfig& config, std::string& out_error) {
     ComPtr<ID3DBlob> bb_ps_blob;
     if (!compile_hlsl_blob(shaders::kMesh3DVS, "main", "vs_4_0", m_vs_blob, out_error) ||
         !compile_hlsl_blob(shaders::kMesh3DInstancedVS, "main", "vs_4_0", m_inst_vs_blob, out_error) ||
+        !compile_hlsl_blob(shaders::kMesh3DSkinnedVS, "main", "vs_4_0", m_skin_vs_blob, out_error) ||
         !compile_hlsl_blob(shaders::kShadowVS, "main", "vs_4_0", sh_vs_blob, out_error) ||
         !compile_hlsl_blob(shaders::kShadowInstancedVS, "main", "vs_4_0", sh_inst_vs_blob, out_error) ||
         !compile_hlsl_blob(shaders::kMesh3DPS, "main", "ps_4_0", m_ps_blob, out_error) ||
@@ -1352,6 +1394,10 @@ bool Dx11Renderer::init(const GpuConfig& config, std::string& out_error) {
                                                  m_inst_vs_blob->GetBufferSize(),
                                                  nullptr,
                                                  impl_->mesh_inst_vs.GetAddressOf())) ||
+        FAILED(impl_->device->CreateVertexShader(m_skin_vs_blob->GetBufferPointer(),
+                                                 m_skin_vs_blob->GetBufferSize(),
+                                                 nullptr,
+                                                 impl_->mesh_skinned_vs.GetAddressOf())) ||
         FAILED(impl_->device->CreateVertexShader(sh_vs_blob->GetBufferPointer(),
                                                  sh_vs_blob->GetBufferSize(),
                                                  nullptr,
@@ -1412,6 +1458,23 @@ bool Dx11Renderer::init(const GpuConfig& config, std::string& out_error) {
                                                 m_inst_vs_blob->GetBufferSize(),
                                                 impl_->mesh_inst_layout.GetAddressOf()))) {
         out_error = "Failed to create 3D instanced mesh input layout.";
+        impl_->reset();
+        return false;
+    }
+    const D3D11_INPUT_ELEMENT_DESC mesh_skin_elems[] = {
+        {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, static_cast<UINT>(offsetof(SkinnedVertex3D, px)), D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, static_cast<UINT>(offsetof(SkinnedVertex3D, nx)), D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, static_cast<UINT>(offsetof(SkinnedVertex3D, r)), D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, static_cast<UINT>(offsetof(SkinnedVertex3D, u)), D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"BLENDINDICES", 0, DXGI_FORMAT_R32G32B32A32_UINT, 0, static_cast<UINT>(offsetof(SkinnedVertex3D, bone_idx)), D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"BLENDWEIGHT", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, static_cast<UINT>(offsetof(SkinnedVertex3D, bone_weight)), D3D11_INPUT_PER_VERTEX_DATA, 0},
+    };
+    if (FAILED(impl_->device->CreateInputLayout(mesh_skin_elems,
+                                                static_cast<UINT>(sizeof(mesh_skin_elems) / sizeof(mesh_skin_elems[0])),
+                                                m_skin_vs_blob->GetBufferPointer(),
+                                                m_skin_vs_blob->GetBufferSize(),
+                                                impl_->mesh_skinned_layout.GetAddressOf()))) {
+        out_error = "Failed to create 3D skinned mesh input layout.";
         impl_->reset();
         return false;
     }
@@ -1584,6 +1647,12 @@ bool Dx11Renderer::init(const GpuConfig& config, std::string& out_error) {
     cb_desc.ByteWidth = static_cast<UINT>((sizeof(MeshCB) + 15u) & ~usize{15u});
     if (FAILED(impl_->device->CreateBuffer(&cb_desc, nullptr, impl_->mesh_cb.GetAddressOf()))) {
         out_error = "Failed to create 3D mesh constant buffer.";
+        impl_->reset();
+        return false;
+    }
+    cb_desc.ByteWidth = static_cast<UINT>((sizeof(BonePaletteCB) + 15u) & ~usize{15u});
+    if (FAILED(impl_->device->CreateBuffer(&cb_desc, nullptr, impl_->bone_cb.GetAddressOf()))) {
+        out_error = "Failed to create bone palette constant buffer.";
         impl_->reset();
         return false;
     }
@@ -2613,6 +2682,132 @@ void Dx11Renderer::draw_3d_mesh_instanced(const Camera3D& cam,
     impl_->frame_finalized = false;
 }
 
+void Dx11Renderer::draw_3d_mesh_skinned(const Camera3D& cam,
+                                        const SkinnedVertex3D* verts,
+                                        u32 vert_count,
+                                        const u32* indices,
+                                        u32 index_count,
+                                        const Mat4* bone_matrices,
+                                        u32 bone_count,
+                                        const Material3D& material,
+                                        Vec3 light_dir,
+                                        const PointLight3D* lights,
+                                        u32 light_count,
+                                        const Mat4* model_matrix) {
+    if (!is_initialized() || verts == nullptr || vert_count == 0u || indices == nullptr || index_count < 3u) {
+        return;
+    }
+
+    const usize vb_bytes = static_cast<usize>(vert_count) * sizeof(SkinnedVertex3D);
+    const usize ib_bytes = static_cast<usize>(index_count) * sizeof(u32);
+    if (!ensure_dynamic_buffer(impl_->device.Get(), impl_->mesh_skinned_vb, impl_->mesh_skinned_vb_cap, vb_bytes, D3D11_BIND_VERTEX_BUFFER) ||
+        !ensure_dynamic_buffer(impl_->device.Get(), impl_->mesh_ib, impl_->mesh_ib_cap, ib_bytes, D3D11_BIND_INDEX_BUFFER)) {
+        return;
+    }
+
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(impl_->context->Map(impl_->mesh_skinned_vb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) return;
+    std::memcpy(mapped.pData, verts, vb_bytes);
+    impl_->context->Unmap(impl_->mesh_skinned_vb.Get(), 0u);
+
+    if (FAILED(impl_->context->Map(impl_->mesh_ib.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) return;
+    std::memcpy(mapped.pData, indices, ib_bytes);
+    impl_->context->Unmap(impl_->mesh_ib.Get(), 0u);
+
+    BonePaletteCB bcb{};
+    const u32 active_bones = (bone_matrices != nullptr) ? std::min(bone_count, kMaxBones) : 0u;
+    for (u32 i = 0u; i < kMaxBones; ++i) {
+        bcb.bones[i] = (i < active_bones) ? bone_matrices[i] : Mat4::identity();
+    }
+    if (FAILED(impl_->context->Map(impl_->bone_cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) return;
+    std::memcpy(mapped.pData, &bcb, sizeof(bcb));
+    impl_->context->Unmap(impl_->bone_cb.Get(), 0u);
+
+    const f32 aspect = static_cast<f32>(impl_->width) / static_cast<f32>(std::max(impl_->height, 1u));
+    const Mat4 view = mat4_look_at_lh(cam.pos, cam.target, cam.up);
+    const Mat4 proj = mat4_perspective_fov_lh(cam.fov_deg, aspect, cam.near_z, cam.far_z);
+    const Vec3 norm_light = vec3_normalize(light_dir);
+    const u32 active_pl = (lights != nullptr) ? std::min(light_count, kMaxPointLights3D) : 0u;
+
+    auto resolve_srv = [&](u32 tex_id) -> ID3D11ShaderResourceView* {
+        if (impl_->is_texture_valid(tex_id)) {
+            return impl_->textures[static_cast<usize>(tex_id - 1u)].srv.Get();
+        }
+        return impl_->white_srv.Get();
+    };
+
+    MeshCB cb{};
+    cb.model = (model_matrix != nullptr) ? *model_matrix : Mat4::identity();
+    cb.view_proj = Mat4::multiply(view, proj);
+    cb.light_view_proj = impl_->light_view_proj;
+    cb.light_dir_x = norm_light.x; cb.light_dir_y = norm_light.y; cb.light_dir_z = norm_light.z;
+    cb.ambient = 0.22f;
+    cb.point_light_count = static_cast<f32>(active_pl);
+    cb.cam_pos_x = cam.pos.x; cb.cam_pos_y = cam.pos.y; cb.cam_pos_z = cam.pos.z;
+    cb.fog_r = impl_->fog_3d.r; cb.fog_g = impl_->fog_3d.g; cb.fog_b = impl_->fog_3d.b;
+    cb.fog_enabled = impl_->fog_3d.enabled ? 1.0f : 0.0f;
+    cb.fog_start = impl_->fog_3d.start; cb.fog_end = impl_->fog_3d.end;
+    cb.pbr_roughness = material.roughness;
+    cb.pbr_metallic = material.metallic;
+    cb.pbr_emissive = material.emissive;
+    cb.pbr_normal_scale = material.normal_scale;
+    cb.has_normal_map = impl_->is_texture_valid(material.normal_tex_id) ? 1.0f : 0.0f;
+    cb.has_orm_map = impl_->is_texture_valid(material.orm_tex_id) ? 1.0f : 0.0f;
+    cb.shadow_enabled = impl_->shadow_map_valid ? 1.0f : 0.0f;
+    cb.shadow_bias = impl_->shadow_cfg.bias;
+    cb.shadow_strength = impl_->shadow_cfg.strength;
+    cb.inv_shadow_res = 1.0f / static_cast<f32>(kShadowMapSize);
+    for (u32 i = 0; i < active_pl; ++i) {
+        cb.point_lights[i].pos_x = lights[i].pos.x; cb.point_lights[i].pos_y = lights[i].pos.y; cb.point_lights[i].pos_z = lights[i].pos.z;
+        cb.point_lights[i].radius = lights[i].radius;
+        cb.point_lights[i].r = lights[i].r; cb.point_lights[i].g = lights[i].g; cb.point_lights[i].b = lights[i].b;
+        cb.point_lights[i].intensity = lights[i].intensity;
+    }
+
+    if (FAILED(impl_->context->Map(impl_->mesh_cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) return;
+    std::memcpy(mapped.pData, &cb, sizeof(cb));
+    impl_->context->Unmap(impl_->mesh_cb.Get(), 0u);
+
+    ID3D11RenderTargetView* hdr_rtv = impl_->hdr_rtv.Get();
+    impl_->context->OMSetRenderTargets(1u, &hdr_rtv, impl_->dsv.Get());
+
+    const f32 blend_factor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    impl_->context->OMSetBlendState(impl_->alpha_blend_state.Get(), blend_factor, 0xFFFFFFFFu);
+    impl_->context->OMSetDepthStencilState(impl_->depth_enabled_state.Get(), 0u);
+    impl_->context->RSSetState(impl_->rast_cull_back.Get());
+
+    const UINT stride = sizeof(SkinnedVertex3D);
+    const UINT offset = 0u;
+    ID3D11Buffer* vbs[1] = {impl_->mesh_skinned_vb.Get()};
+    ID3D11Buffer* vs_cbs[2] = {impl_->mesh_cb.Get(), impl_->bone_cb.Get()};
+    ID3D11Buffer* ps_cbs[1] = {impl_->mesh_cb.Get()};
+    ID3D11ShaderResourceView* srvs[4] = {
+        resolve_srv(material.albedo_tex_id),
+        resolve_srv(material.normal_tex_id),
+        resolve_srv(material.orm_tex_id),
+        impl_->shadow_srv.Get(),
+    };
+    ID3D11SamplerState* samps[2] = {
+        impl_->resolve_texture_sampler(material.albedo_tex_id),
+        impl_->sampler_shadow_pcf.Get(),
+    };
+
+    impl_->context->IASetInputLayout(impl_->mesh_skinned_layout.Get());
+    impl_->context->IASetVertexBuffers(0u, 1u, vbs, &stride, &offset);
+    impl_->context->IASetIndexBuffer(impl_->mesh_ib.Get(), DXGI_FORMAT_R32_UINT, 0u);
+    impl_->context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    impl_->context->VSSetConstantBuffers(0u, 2u, vs_cbs);
+    impl_->context->PSSetConstantBuffers(0u, 1u, ps_cbs);
+    impl_->context->VSSetShader(impl_->mesh_skinned_vs.Get(), nullptr, 0u);
+    impl_->context->PSSetShader(impl_->mesh_ps.Get(), nullptr, 0u);
+    impl_->context->PSSetShaderResources(0u, 4u, srvs);
+    impl_->context->PSSetSamplers(0u, 2u, samps);
+    impl_->context->DrawIndexed(index_count, 0u, 0);
+
+    impl_->stats.triangles_3d += index_count / 3u;
+    impl_->frame_finalized = false;
+}
+
 void Dx11Renderer::draw_3d_billboards(const Camera3D& cam,
                                       const Billboard3D* billboards,
                                       u32 count) {
@@ -2836,6 +3031,12 @@ void Dx11Renderer::end_frame() {
     pcb.inv_height = 1.0f / static_cast<f32>(std::max(impl_->height, 1u));
     pcb.bloom_threshold = impl_->post_cfg.bloom_threshold;
     pcb.enable_bloom = impl_->post_cfg.enable_bloom ? 1.0f : 0.0f;
+    pcb.ssao_strength = impl_->post_cfg.ssao_strength;
+    pcb.saturation = impl_->post_cfg.saturation;
+    pcb.contrast = impl_->post_cfg.contrast;
+    pcb.temperature = impl_->post_cfg.temperature;
+    pcb.chromatic_aberration = impl_->post_cfg.chromatic_aberration;
+    pcb.film_grain = impl_->post_cfg.film_grain;
 
     D3D11_MAPPED_SUBRESOURCE mapped{};
     if (SUCCEEDED(ctx->Map(impl_->post_cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
@@ -2923,8 +3124,8 @@ void Dx11Renderer::end_frame() {
 
     ID3D11RenderTargetView* rtv = impl_->rtv.Get();
     ctx->OMSetRenderTargets(1u, &rtv, nullptr);
-    ID3D11ShaderResourceView* comp_srvs[2] = {impl_->hdr_srv.Get(), impl_->bloom_a_srv.Get()};
-    ctx->PSSetShaderResources(0u, 2u, comp_srvs);
+    ID3D11ShaderResourceView* comp_srvs[3] = {impl_->hdr_srv.Get(), impl_->bloom_a_srv.Get(), impl_->depth_srv.Get()};
+    ctx->PSSetShaderResources(0u, 3u, comp_srvs);
     ctx->PSSetShader(
         impl_->custom_post_ps ? impl_->custom_post_ps.Get() : impl_->default_post_ps.Get(),
         nullptr,
@@ -3109,6 +3310,7 @@ void Dx11Renderer::draw_shadow_caster_instanced(const MeshVertex3D* /*verts*/, u
 void Dx11Renderer::end_shadow_pass() {}
 void Dx11Renderer::draw_3d_mesh_pbr(const Camera3D& /*cam*/, const MeshVertex3D* /*verts*/, u32 /*vert_count*/, const u32* /*indices*/, u32 /*index_count*/, const Material3D& /*material*/, Vec3 /*light_dir*/, const PointLight3D* /*lights*/, u32 /*light_count*/, const Mat4* /*model_matrix*/) {}
 void Dx11Renderer::draw_3d_mesh_instanced(const Camera3D& /*cam*/, const MeshVertex3D* /*verts*/, u32 /*vert_count*/, const u32* /*indices*/, u32 /*index_count*/, const MeshInstance3D* /*instances*/, u32 /*instance_count*/, const Material3D& /*material*/, Vec3 /*light_dir*/, const PointLight3D* /*lights*/, u32 /*light_count*/) {}
+void Dx11Renderer::draw_3d_mesh_skinned(const Camera3D& /*cam*/, const SkinnedVertex3D* /*verts*/, u32 /*vert_count*/, const u32* /*indices*/, u32 /*index_count*/, const Mat4* /*bone_matrices*/, u32 /*bone_count*/, const Material3D& /*material*/, Vec3 /*light_dir*/, const PointLight3D* /*lights*/, u32 /*light_count*/, const Mat4* /*model_matrix*/) {}
 void Dx11Renderer::draw_3d_billboards(const Camera3D& /*cam*/, const Billboard3D* /*billboards*/, u32 /*count*/) {}
 
 void Dx11Renderer::draw_ui_rect_screen(f32 /*x_px*/,

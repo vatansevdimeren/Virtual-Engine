@@ -381,6 +381,68 @@ float4 main(VSIn input) : SV_POSITION {
 }
 )HLSL";
 
+inline constexpr const char* kMesh3DSkinnedVS = R"HLSL(
+cbuffer MeshCB : register(b0) {
+    row_major float4x4 model;
+    row_major float4x4 view_proj;
+    row_major float4x4 light_view_proj;
+    float4 light_dir;
+    float4 point_meta;
+    float4 fog_color_enable;
+    float4 fog_range_pbr;
+    float4 pbr_extra;
+    float4 shadow_params;
+    struct {
+        float4 pos_radius;
+        float4 color_int;
+    } point_lights[8];
+};
+
+cbuffer BonePaletteCB : register(b1) {
+    row_major float4x4 bones[64];
+};
+
+struct VSIn {
+    float3 pos       : POSITION;
+    float3 normal    : NORMAL;
+    float4 color     : COLOR0;
+    float2 uv        : TEXCOORD0;
+    uint4  bone_idx  : BLENDINDICES0;
+    float4 bone_w    : BLENDWEIGHT0;
+};
+
+struct PSIn {
+    float4 sv_pos     : SV_POSITION;
+    float3 world_pos  : TEXCOORD0;
+    float3 normal     : NORMAL;
+    float4 color      : COLOR0;
+    float2 uv         : TEXCOORD1;
+    float4 shadow_pos : TEXCOORD2;
+};
+
+PSIn main(VSIn input) {
+    uint4 bi = min(input.bone_idx, uint4(63u, 63u, 63u, 63u));
+    float4x4 skin = bones[bi.x] * input.bone_w.x +
+                    bones[bi.y] * input.bone_w.y +
+                    bones[bi.z] * input.bone_w.z +
+                    bones[bi.w] * input.bone_w.w;
+    float4 skinned_pos = mul(float4(input.pos, 1.0f), skin);
+    float3 skinned_n   = mul(float4(input.normal, 0.0f), skin).xyz;
+
+    PSIn o;
+    float4 world = mul(skinned_pos, model);
+    o.sv_pos = mul(world, view_proj);
+    o.world_pos = world.xyz;
+    float3 wn = mul(float4(skinned_n, 0.0f), model).xyz;
+    float wn_len = length(wn);
+    o.normal = (wn_len > 1e-5f) ? (wn / wn_len) : float3(0.0f, 1.0f, 0.0f);
+    o.color = input.color;
+    o.uv = input.uv;
+    o.shadow_pos = mul(world, light_view_proj);
+    return o;
+}
+)HLSL";
+
 inline constexpr const char* kMesh3DPS = R"HLSL(
 cbuffer MeshCB : register(b0) {
     row_major float4x4 model;
@@ -746,10 +808,13 @@ inline constexpr const char* kPostCompositePS = R"HLSL(
 cbuffer PostCB : register(b0) {
     float4 params0; // time_sec, exposure, bloom_intensity, vignette
     float4 params1; // inv_width, inv_height, bloom_threshold, enable_bloom
+    float4 params2; // ssao_strength, saturation, contrast, temperature
+    float4 params3; // chromatic_aberration, film_grain, pad0, pad1
 };
 
 Texture2D g_scene_tex : register(t0);
 Texture2D g_bloom_tex : register(t1);
+Texture2D g_depth_tex : register(t2);
 SamplerState g_linear_clamp : register(s0);
 
 struct PSIn {
@@ -764,6 +829,32 @@ float3 tonemap_aces(float3 x) {
     const float d = 0.59f;
     const float e = 0.14f;
     return saturate((x * (a * x + b)) / (x * (c * x + d) + e));
+}
+
+float compute_depth_ssao(float2 uv, float2 inv_res, float strength) {
+    if (strength <= 0.001f) {
+        return 1.0f;
+    }
+    float d0 = g_depth_tex.Sample(g_linear_clamp, uv).r;
+    if (d0 >= 0.9995f) {
+        return 1.0f; // Sky or 2D pass (depth cleared to 1.0)
+    }
+    static const float2 kKernel[12] = {
+        float2( 1.0f,  0.0f), float2(-1.0f,  0.0f), float2( 0.0f,  1.0f), float2( 0.0f, -1.0f),
+        float2( 0.7f,  0.7f), float2(-0.7f,  0.7f), float2( 0.7f, -0.7f), float2(-0.7f, -0.7f),
+        float2( 2.2f,  1.0f), float2(-2.2f, -1.0f), float2( 1.0f, -2.2f), float2(-1.0f,  2.2f),
+    };
+    float occ = 0.0f;
+    [unroll]
+    for (int i = 0; i < 12; ++i) {
+        float ds = g_depth_tex.Sample(g_linear_clamp, uv + kKernel[i] * inv_res * 3.0f).r;
+        float diff = d0 - ds;
+        if (diff > 0.00025f && diff < 0.018f) {
+            occ += saturate(diff * 140.0f);
+        }
+    }
+    float ao = 1.0f - saturate((occ / 12.0f) * strength * 1.65f);
+    return clamp(ao, 0.35f, 1.0f);
 }
 
 float3 sample_scene_fxaa(float2 uv, float2 inv_res) {
@@ -806,15 +897,45 @@ float3 sample_scene_fxaa(float2 uv, float2 inv_res) {
 
 float4 main(PSIn input) : SV_TARGET {
     float3 hdr = sample_scene_fxaa(input.uv, params1.xy);
+    float2 centered = input.uv - float2(0.5f, 0.5f);
+
+    // Optional radial Chromatic Aberration
+    if (params3.x > 0.001f) {
+        float2 ca_off = centered * params3.x * 0.012f;
+        hdr.r = g_scene_tex.Sample(g_linear_clamp, input.uv + ca_off).r;
+        hdr.b = g_scene_tex.Sample(g_linear_clamp, input.uv - ca_off).b;
+    }
+
+    // Depth-reconstructed Screen-Space Ambient Occlusion (active on 3D geometry)
+    float ssao = compute_depth_ssao(input.uv, params1.xy, params2.x);
+    hdr *= ssao;
+
     float3 bloom = g_bloom_tex.Sample(g_linear_clamp, input.uv).rgb;
     float3 color = hdr + bloom * (params0.z * params1.w);
     color *= max(params0.y, 0.001f);
 
-    float2 centered = input.uv - float2(0.5f, 0.5f);
+    // White-balance Temperature shift
+    if (abs(params2.w) > 0.001f) {
+        color.r *= (1.0f + params2.w * 0.14f);
+        color.b *= (1.0f - params2.w * 0.14f);
+    }
+
     float vig = 1.0f - saturate(dot(centered, centered) * params0.w * 1.8f);
     color *= vig;
 
     color = tonemap_aces(max(color, 0.0f));
+
+    // Saturation & Contrast grading
+    float luma = dot(color, float3(0.2126f, 0.7152f, 0.0722f));
+    color = lerp(float3(luma, luma, luma), color, max(params2.y, 0.0f));
+    color = saturate((color - 0.5f) * max(params2.z, 0.1f) + 0.5f);
+
+    // Optional Film Grain
+    if (params3.y > 0.001f) {
+        float n = frac(sin(dot(input.uv * 1024.0f + params0.x * 17.0f, float2(12.9898f, 78.233f))) * 43758.5453f);
+        color += (n - 0.5f) * params3.y * 0.06f;
+    }
+
     color = pow(max(color, 0.0f), float3(1.0f / 2.2f, 1.0f / 2.2f, 1.0f / 2.2f));
     return float4(saturate(color), 1.0f);
 }

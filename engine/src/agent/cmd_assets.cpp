@@ -331,7 +331,7 @@ int cmd_capabilities() {
         << "{"
         << "\"ok\":true,"
         << "\"engine\":\"Virtual Engine (GameEngineForAI)\","
-        << "\"version\":\"4.0.0\","
+        << "\"version\":\"5.0.0\","
         << "\"module_abi_version\":" << GEAI_MODULE_API_VERSION << ","
         << "\"zero_mcp\":true,"
         << "\"zero_third_party_deps\":true,"

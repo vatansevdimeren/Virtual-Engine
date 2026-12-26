@@ -16,6 +16,7 @@ namespace geai::gpu {
 inline constexpr u32 kMaxPointLights = 64u;
 inline constexpr u32 kMaxPointLights3D = 8u;
 inline constexpr u32 kMaxOccluders2D = 32u;
+inline constexpr u32 kMaxBones = 64u;
 
 // ============================================================================
 // Data Types
@@ -96,6 +97,13 @@ struct PostProcessConfig {
     f32 exposure = 1.15f;
     f32 vignette = 0.25f;
     f32 time_sec = 0.0f;
+    // AAA v5.0 Depth-based SSAO & Cinematic Color Grading
+    f32 ssao_strength = 0.32f;
+    f32 saturation = 1.0f;
+    f32 contrast = 1.0f;
+    f32 temperature = 0.0f;          // -1.0 (cool) .. +1.0 (warm)
+    f32 chromatic_aberration = 0.0f; // 0.0 .. 1.0 radial lens CA
+    f32 film_grain = 0.0f;           // 0.0 .. 1.0 cinema grain
 };
 
 struct TextDraw {
@@ -132,6 +140,15 @@ struct MeshVertex3D {
     f32 a = 1.0f;
     f32 u = 0.0f;
     f32 v = 0.0f;
+};
+
+struct SkinnedVertex3D {
+    f32 px = 0.0f, py = 0.0f, pz = 0.0f;
+    f32 nx = 0.0f, ny = 1.0f, nz = 0.0f;
+    f32 r = 1.0f, g = 1.0f, b = 1.0f, a = 1.0f;
+    f32 u = 0.0f, v = 0.0f;
+    u32 bone_idx[4]{0u, 0u, 0u, 0u};
+    f32 bone_weight[4]{1.0f, 0.0f, 0.0f, 0.0f};
 };
 
 struct Fog3D {
@@ -387,6 +404,19 @@ public:
                                 Vec3 light_dir = {0.4f, 0.8f, -0.4f},
                                 const PointLight3D* lights = nullptr,
                                 u32 light_count = 0);
+
+    void draw_3d_mesh_skinned(const Camera3D& cam,
+                              const SkinnedVertex3D* verts,
+                              u32 vert_count,
+                              const u32* indices,
+                              u32 index_count,
+                              const Mat4* bone_matrices,
+                              u32 bone_count,
+                              const Material3D& material,
+                              Vec3 light_dir = {0.4f, 0.8f, -0.4f},
+                              const PointLight3D* lights = nullptr,
+                              u32 light_count = 0,
+                              const Mat4* model_matrix = nullptr);
 
     void draw_3d_billboards(const Camera3D& cam,
                             const Billboard3D* billboards,

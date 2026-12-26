@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 
 project(GameEngineForAI
-    VERSION 4.0.0
+    VERSION 5.0.0
     DESCRIPTION "Bare-Metal C++20 AI-First Deterministic Game Engine"
     LANGUAGES C CXX
 )
@@ -361,6 +361,12 @@ if(GEAI_BUILD_TESTS)
     geai_add_test(test_resource_cache "tests/test_resource_cache.cpp")
     geai_add_test(test_prefab "tests/test_prefab.cpp")
     geai_add_test(test_audio_3d "tests/test_audio_3d.cpp")
+    geai_add_test(test_navmesh_3d "tests/test_navmesh_3d.cpp")
+    geai_add_test(test_ai_tactical "tests/test_ai_tactical.cpp")
+    geai_add_test(test_world_streaming "tests/test_world_streaming.cpp")
+    geai_add_test(test_render_graph "tests/test_render_graph.cpp")
+    geai_add_test(test_reflection "tests/test_reflection.cpp")
+    geai_add_test(test_destruction_acoustics "tests/test_destruction_acoustics.cpp")
 
     if(TARGET geai_agent)
         add_test(NAME agent_capabilities

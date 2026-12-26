@@ -2,6 +2,23 @@
 
 All notable changes to **GameEngineForAI** are documented in this file.
 
+## [5.0.0] - 2026-12-26
+
+### Added — AAA Engine Architecture Milestone
+- **DX11 GPU Renderer v5.0 (`gpu_renderer.hpp`, `shaders_hlsl.hpp`, `dx11_renderer.cpp`)**:
+  - **Depth-Reconstructed Screen-Space Ambient Occlusion (SSAO)**: Upgraded main depth buffer to `DXGI_FORMAT_R24G8_TYPELESS` (`D24_UNORM_S8_UINT` DSV + `R24_UNORM_X8_TYPELESS` SRV) with 12-tap depth-based SSAO in `kPostCompositePS` (zero extra geometry passes).
+  - **AAA Cinematic Color Grading Stack**: Added `ssao_strength`, `saturation`, `contrast`, `temperature`, `chromatic_aberration`, and `film_grain` to `PostProcessConfig` & `PostCB`.
+  - **Hardware GPU Skeletal Skinning**: Added `SkinnedVertex3D`, `kMaxBones = 64`, `BonePaletteCB`, `kMesh3DSkinnedVS`, and `draw_3d_mesh_skinned()` sharing the full GGX PBR + PCF Shadow Map pixel shader.
+- **6 New Zero-Dependency AAA C++20 Subsystems**:
+  - **`geai/navmesh_3d.hpp`**: 3D convex-polygon `NavMesh3D`, auto-adjacency edge welding, portal A*, **Simple Stupid Funnel Algorithm** string-pulling, and deterministic **RVO Crowd Avoidance** (`step_rvo_crowd`).
+  - **`geai/ai_tactical.hpp`**: 64-fact bitmask A* **GOAP** planner (`plan_goap`), Unreal-style **EQS** spatial query generators/scorers, and **AI Perception** (sight cone, hearing radius, memory decay).
+  - **`geai/world_streaming.hpp`**: 6-plane Gribb-Hartmann `Frustum3D` culling, hysteresis **Mesh LOD Selector**, and cell-based **Open-World Streaming** (`WorldPartitionManager`) with per-tick load budgets.
+  - **`geai/render_graph.hpp`**: Frostbite/UE5-style declarative **Render Graph / Frame Graph** with DAG compilation, cycle detection, **dead-pass culling**, transient **resource lifetime aliasing**, and Mermaid export.
+  - **`geai/reflection.hpp`**: Zero-UB C++20 **Runtime Type Reflection** (`TypeRegistry`) with auto-JSON/binary serialization, range clamping, and AI-readable `schema_json()`.
+  - **`geai/destruction_acoustics.hpp`**: Deterministic **Voronoi Box Fracture** (`fracture_box` + `step_debris`) and **Surface Material Acoustic Router** (8 materials + priority `ReverbZone` solver).
+- **AAA Gap Analysis & Brainstorm Log**: `docs/AAA_GAP_AND_IDEAS.md`.
+- **Tests**: **98 / 98 CTests** total (added `test_navmesh_3d`, `test_ai_tactical`, `test_world_streaming`, `test_render_graph`, `test_reflection`, `test_destruction_acoustics`, plus GPU SSAO/Skinning/ColorGrading tests).
+
 ## [4.0.0] - 2026-12-26
 
 ### Added — 100-Task Production Engine Milestone

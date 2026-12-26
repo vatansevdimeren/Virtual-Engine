@@ -1046,6 +1046,34 @@ void test_3d_v3_shadows_skybox_pbr_instancing_billboards() {
     const geai::usize sky_px = (4u * kW + kW / 2u) * 3u;
     CHECK(rgb[sky_px + 2u] > 100u && rgb[sky_px + 2u] > rgb[sky_px + 0u]);
 
+    // AAA v5.0: Hardware GPU Skeletal Skinning + Depth SSAO + Cinematic Color Grading
+    std::vector<geai::gpu::SkinnedVertex3D> sk_verts(cube_v.size());
+    for (geai::usize i = 0u; i < cube_v.size(); ++i) {
+        sk_verts[i].px = cube_v[i].px; sk_verts[i].py = cube_v[i].py; sk_verts[i].pz = cube_v[i].pz;
+        sk_verts[i].nx = cube_v[i].nx; sk_verts[i].ny = cube_v[i].ny; sk_verts[i].nz = cube_v[i].nz;
+        sk_verts[i].r = 0.2f; sk_verts[i].g = 0.9f; sk_verts[i].b = 0.4f; sk_verts[i].a = 1.0f;
+        sk_verts[i].u = cube_v[i].u; sk_verts[i].v = cube_v[i].v;
+        sk_verts[i].bone_idx[0] = 0u;
+        sk_verts[i].bone_weight[0] = 1.0f;
+    }
+    geai::gpu::Mat4 bones[2] = {geai::gpu::Mat4::rotation_y(0.45f), geai::gpu::Mat4::identity()};
+    pp.ssao_strength = 0.45f;
+    pp.saturation = 1.12f;
+    pp.contrast = 1.08f;
+    pp.temperature = 0.15f;
+    pp.chromatic_aberration = 0.25f;
+    pp.film_grain = 0.15f;
+    renderer.set_post_process(pp);
+
+    renderer.begin_frame(0.02f, 0.03f, 0.05f);
+    renderer.draw_3d_mesh_skinned(
+        cam, sk_verts.data(), static_cast<geai::u32>(sk_verts.size()),
+        cube_i.data(), static_cast<geai::u32>(cube_i.size()),
+        bones, 2u, mat, sky.sun_dir);
+    std::vector<geai::u8> rgb_skin;
+    CHECK(renderer.readback_rgb24(rgb_skin));
+    CHECK(renderer.stats().triangles_3d == cube_i.size() / 3u);
+
     renderer.shutdown();
 }
 
