@@ -442,10 +442,20 @@ public:
             slot = oldest_slot;
         }
 
-        const u32 assigned_handle = next_handle_;
-        ++next_handle_;
-        if (next_handle_ == 0u) {
-            next_handle_ = 1u;
+        u32 assigned_handle = 0u;
+        for (usize attempt = 0u; attempt <= kMaxVoices; ++attempt) {
+            if (next_handle_ == 0u) {
+                next_handle_ = 1u;
+            }
+            const u32 candidate = next_handle_;
+            ++next_handle_;
+            if (next_handle_ == 0u) {
+                next_handle_ = 1u;
+            }
+            if (!is_voice_playing(candidate)) {
+                assigned_handle = candidate;
+                break;
+            }
         }
 
         Voice& v = voices_[slot];
@@ -487,6 +497,9 @@ public:
                           f32 volume,
                           f32 pan,
                           f32 pitch = -1.0f) noexcept {
+        if (!std::isfinite(pitch)) {
+            return false;
+        }
         if (voice_handle == 0u) {
             return false;
         }

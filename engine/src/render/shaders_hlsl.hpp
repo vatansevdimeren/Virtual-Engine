@@ -707,9 +707,12 @@ float4 main(PSIn input) : SV_TARGET {
                            cam_up_pad.xyz * (ndc.y * cam_fwd_fov.w));
 
     if (cam_up_pad.w > 0.5f) {
-        float2 env_uv = float2(atan2(ray.z, ray.x) / (2.0f * 3.14159265f) + 0.5f,
-                               asin(clamp(ray.y, -1.0f, 1.0f)) / 3.14159265f + 0.5f);
-        float3 env_col = g_env_tex.Sample(g_env_samp, env_uv).rgb;
+        float horiz_len_sq = ray.x * ray.x + ray.z * ray.z;
+        float env_u = (horiz_len_sq > 1e-8f)
+            ? (atan2(ray.z, ray.x) / (2.0f * 3.14159265f) + 0.5f)
+            : 0.5f;
+        float env_v = clamp(0.5f - asin(clamp(ray.y, -1.0f, 1.0f)) / 3.14159265f, 0.001f, 0.999f);
+        float3 env_col = g_env_tex.SampleLevel(g_env_samp, float2(env_u, env_v), 0.0f).rgb;
         return float4(max(env_col, 0.0f), 1.0f);
     }
 
@@ -1064,6 +1067,10 @@ float3 sample_scene_fxaa(float2 uv, float2 inv_res) {
 }
 
 float4 main(PSIn input) : SV_TARGET {
+    if (params3.z > 0.5f) {
+        return float4(saturate(g_scene_tex.SampleLevel(g_linear_clamp, input.uv, 0.0f).rgb), 1.0f);
+    }
+
     float3 hdr = sample_scene_fxaa(input.uv, params1.xy);
     float2 centered = input.uv - float2(0.5f, 0.5f);
 

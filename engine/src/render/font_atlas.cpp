@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 
 #if GEAI_PLATFORM_WINDOWS
@@ -246,7 +247,7 @@ void measure_text(const FontAtlas& atlas,
                   f32& out_h) noexcept {
     out_w = 0.0f;
     out_h = 0.0f;
-    if (utf8.empty() || scale <= 0.0f) {
+    if (utf8.empty() || !std::isfinite(scale) || scale <= 0.0f) {
         return;
     }
 
@@ -285,8 +286,9 @@ std::vector<std::string> wrap_text(const FontAtlas& atlas,
         return lines;
     }
 
-    // Split on explicit newlines only when wrapping width or scale is non-positive.
-    if (scale <= 0.0f || max_width_px <= 0.0f) {
+    // Split on explicit newlines only when wrapping width or scale is non-positive or non-finite.
+    if (!std::isfinite(scale) || scale <= 0.0f ||
+        !std::isfinite(max_width_px) || max_width_px <= 0.0f) {
         usize pos = 0u;
         while (pos <= utf8.size()) {
             const usize nl = utf8.find('\n', pos);
@@ -309,16 +311,21 @@ std::vector<std::string> wrap_text(const FontAtlas& atlas,
 
     auto append_broken_word = [&](std::string_view word,
                                   std::string& cur_line,
-                                  f32& cur_w) {
+                                  f32& cur_w,
+                                  bool& emitted_in_para) {
         usize off = 0u;
         while (off < word.size()) {
             const usize cp_start = off;
             const u32 cp = decode_utf8_next(word, off);
+            if (cp == static_cast<u32>('\r')) {
+                continue;
+            }
             const f32 cw = codepoint_advance_px(atlas, cp, scale);
             if (!cur_line.empty() && (cur_w + cw > max_width_px)) {
                 lines.push_back(std::move(cur_line));
                 cur_line.clear();
                 cur_w = 0.0f;
+                emitted_in_para = true;
             }
             cur_line.append(word.substr(cp_start, off - cp_start));
             cur_w += cw;
@@ -340,21 +347,22 @@ std::vector<std::string> wrap_text(const FontAtlas& atlas,
         } else {
             std::string cur_line;
             f32 cur_w = 0.0f;
+            bool emitted_in_para = false;
             usize off = 0u;
 
             while (off < para.size()) {
-                // Skip leading/inter-word ASCII spaces
-                while (off < para.size() && para[off] == ' ') {
+                // Skip leading/inter-word ASCII spaces and stray CR
+                while (off < para.size() && (para[off] == ' ' || para[off] == '\r')) {
                     ++off;
                 }
                 if (off >= para.size()) {
                     break;
                 }
 
-                // Scan next word up to space
+                // Scan next word up to space or CR
                 const usize word_start = off;
                 f32 word_w = 0.0f;
-                while (off < para.size() && para[off] != ' ') {
+                while (off < para.size() && para[off] != ' ' && para[off] != '\r') {
                     const u32 cp = decode_utf8_next(para, off);
                     word_w += codepoint_advance_px(atlas, cp, scale);
                 }
@@ -365,7 +373,7 @@ std::vector<std::string> wrap_text(const FontAtlas& atlas,
                         cur_line.assign(word.data(), word.size());
                         cur_w = word_w;
                     } else {
-                        append_broken_word(word, cur_line, cur_w);
+                        append_broken_word(word, cur_line, cur_w, emitted_in_para);
                     }
                 } else if (cur_w + sp_w + word_w <= max_width_px) {
                     cur_line.push_back(' ');
@@ -375,16 +383,17 @@ std::vector<std::string> wrap_text(const FontAtlas& atlas,
                     lines.push_back(std::move(cur_line));
                     cur_line.clear();
                     cur_w = 0.0f;
+                    emitted_in_para = true;
                     if (word_w <= max_width_px) {
                         cur_line.assign(word.data(), word.size());
                         cur_w = word_w;
                     } else {
-                        append_broken_word(word, cur_line, cur_w);
+                        append_broken_word(word, cur_line, cur_w, emitted_in_para);
                     }
                 }
             }
 
-            if (!cur_line.empty() || lines.empty()) {
+            if (!cur_line.empty() || !emitted_in_para) {
                 lines.push_back(std::move(cur_line));
             }
         }
@@ -729,6 +738,8 @@ void build_font_atlas_rgba8(std::vector<u8>& out_rgba) {
                 DeleteObject(font);
             }
             SelectObject(mem_dc, old_bmp);
+            DeleteObject(dib);
+        } else if (dib) {
             DeleteObject(dib);
         }
         DeleteDC(mem_dc);

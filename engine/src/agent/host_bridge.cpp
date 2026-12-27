@@ -1209,7 +1209,13 @@ bool is_valid_save_slot_name(const char* slot_name) noexcept {
             return false;
         }
     }
-    return len > 0u;
+    if (len == 0u) {
+        return false;
+    }
+    if (is_windows_reserved_name(std::string_view(slot_name, len))) {
+        return false;
+    }
+    return true;
 }
 
 }  // namespace
@@ -1732,11 +1738,11 @@ int cb_ui_slider(void* user, uint32_t id,
     const bool lmb_down = (buf->ui_mouse_buttons & GEAI_MOUSE_LMB) != 0u;
     const bool lmb_prev = (buf->ui_prev_mouse_buttons & GEAI_MOUSE_LMB) != 0u;
 
+    if (!lmb_down) {
+        buf->ui_active_slider_id = 0u;
+    }
     if (hovered && lmb_down && !lmb_prev) {
         buf->ui_active_slider_id = slider_key;
-    }
-    if (!lmb_down && buf->ui_active_slider_id == slider_key) {
-        buf->ui_active_slider_id = 0u;
     }
     const bool active = lmb_down && (buf->ui_active_slider_id == slider_key);
 
@@ -2073,6 +2079,36 @@ std::vector<SomMark> draw_som_overlay(geai::gpu::Dx11Renderer& renderer,
                 CapturedEntityMeta em{};
                 em.entity_id = static_cast<u32>(idx + 1u);
                 em.name = "mesh_pbr_" + std::to_string(idx);
+                em.tag = "mesh3d";
+                em.x = inst.model_mat4[12];
+                em.y = inst.model_mat4[13];
+                em.z = inst.model_mat4[14];
+                em.radius = std::clamp(matrix_scale(inst.model_mat4) * 0.5f, 0.35f, 4.0f);
+                synthesized.push_back(std::move(em));
+            }
+        } else if (!capture.meshes_3d_pbr_v2.empty()) {
+            std::vector<usize> candidates;
+            candidates.reserve(capture.meshes_3d_pbr_v2.size());
+            for (usize i = 0u; i < capture.meshes_3d_pbr_v2.size(); ++i) {
+                if (matrix_scale(capture.meshes_3d_pbr_v2[i].model_mat4) <= 40.0f) {
+                    candidates.push_back(i);
+                }
+            }
+            if (candidates.empty()) {
+                for (usize i = 0u; i < capture.meshes_3d_pbr_v2.size(); ++i) {
+                    candidates.push_back(i);
+                }
+            }
+            const usize count = std::min<usize>(candidates.size(), kMaxSynthesized);
+            synthesized.reserve(count);
+            for (usize k = 0u; k < count; ++k) {
+                const usize idx = (count == candidates.size())
+                                      ? candidates[k]
+                                      : candidates[(k * candidates.size()) / count];
+                const auto& inst = capture.meshes_3d_pbr_v2[idx];
+                CapturedEntityMeta em{};
+                em.entity_id = static_cast<u32>(idx + 1u);
+                em.name = "mesh_pbr_v2_" + std::to_string(idx);
                 em.tag = "mesh3d";
                 em.x = inst.model_mat4[12];
                 em.y = inst.model_mat4[13];

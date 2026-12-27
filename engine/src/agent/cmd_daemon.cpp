@@ -35,6 +35,9 @@ struct DaemonSession {
     geai::module::MultiModuleSnapshot snapshot;
     u64 snapshot_tick = 0u;
     u32 snapshot_buttons = 0u;
+    u32 snapshot_ui_mouse_buttons = 0u;
+    u32 snapshot_ui_prev_mouse_buttons = 0u;
+    u32 snapshot_ui_active_slider_id = 0u;
     bool has_snapshot = false;
 
     ~DaemonSession() noexcept {
@@ -86,6 +89,23 @@ struct DaemonSession {
         capture.req_window_title.clear();
         capture.req_vsync = true;
         capture.req_quit = false;
+        capture.physics_3d = geai::physics3d::PhysicsWorld3D{};
+        capture.physics_3d_arena.shutdown();
+        capture.physics_3d_layers.clear();
+        capture.input_map = geai::input::InputMap{};
+        capture.has_input_map = false;
+        capture.ui_prev_mouse_buttons = 0u;
+        capture.ui_active_slider_id = 0u;
+        capture.ui_mouse_x = 0.0f;
+        capture.ui_mouse_y = 0.0f;
+        capture.ui_mouse_buttons = 0u;
+        capture.ui_buttons_mask = 0u;
+        {
+            std::scoped_lock lock(capture.audio_mutex);
+            capture.wav_mixer = geai::audio::wav::SampleMixer{};
+            capture.live_reverb_enabled = false;
+            capture.audio_listener_3d = geai::audio3d::Listener3D{};
+        }
     }
 
     void close() {
@@ -104,6 +124,9 @@ struct DaemonSession {
         snapshot = geai::module::MultiModuleSnapshot{};
         snapshot_tick = 0u;
         snapshot_buttons = 0u;
+        snapshot_ui_mouse_buttons = 0u;
+        snapshot_ui_prev_mouse_buttons = 0u;
+        snapshot_ui_active_slider_id = 0u;
         has_snapshot = false;
         tick = 0u;
         dll_path.clear();
@@ -182,6 +205,8 @@ int dispatch_daemon_subcommand(int argc, char** argv) {
     if (sub == "capabilities") return cmd_capabilities();
     if (sub == "style-init") return cmd_style_init(argc, argv);
     if (sub == "asset-gen") return cmd_asset_gen(argc, argv);
+    if (sub == "asset-gen-3d") return cmd_asset_gen_3d(argc, argv);
+    if (sub == "sfx-gen") return cmd_sfx_gen(argc, argv);
     if (sub == "audit-visual") return cmd_audit_visual(argc, argv);
     if (sub == "new-game") return cmd_new_game(argc, argv);
     if (sub == "scene-validate") return cmd_scene_validate(argc, argv);
@@ -397,6 +422,18 @@ int cmd_daemon(int /*argc*/, char** argv) {
                 session.ctx.tick = session.tick;
                 session.ctx.dt = 1.0f / 60.0f;
                 session.capture.clear_frame();
+                session.capture.ui_prev_mouse_buttons = session.capture.ui_mouse_buttons;
+                session.capture.ui_mouse_x = (session.width > 0u)
+                                                 ? (mouse_x * 640.0f / static_cast<f32>(session.width))
+                                                 : mouse_x;
+                session.capture.ui_mouse_y = (session.height > 0u)
+                                                 ? (mouse_y * 360.0f / static_cast<f32>(session.height))
+                                                 : mouse_y;
+                session.capture.ui_mouse_buttons = mouse_buttons;
+                session.capture.ui_buttons_mask = buttons;
+                if ((session.capture.ui_mouse_buttons & GEAI_MOUSE_LMB) == 0u) {
+                    session.capture.ui_active_slider_id = 0u;
+                }
 
                 const int rc = session.orch.tick_all(session.ctx);
                 if (rc != 0) {
@@ -414,6 +451,7 @@ int cmd_daemon(int /*argc*/, char** argv) {
             const usize quads = session.capture.quads.size() + session.capture.billboards_3d.size();
             const usize meshes_3d = session.capture.meshes_3d.size() +
                                     session.capture.meshes_3d_pbr.size() +
+                                    session.capture.meshes_3d_pbr_v2.size() +
                                     session.capture.skinned_meshes_3d.size();
             const usize entities = session.capture.entities_meta.size();
 
@@ -439,6 +477,7 @@ int cmd_daemon(int /*argc*/, char** argv) {
             const usize quads = session.capture.quads.size() + session.capture.billboards_3d.size();
             const usize meshes_3d = session.capture.meshes_3d.size() +
                                     session.capture.meshes_3d_pbr.size() +
+                                    session.capture.meshes_3d_pbr_v2.size() +
                                     session.capture.skinned_meshes_3d.size();
 
             std::cout << "{\"id\":" << id_json
@@ -516,6 +555,9 @@ int cmd_daemon(int /*argc*/, char** argv) {
             }
             session.snapshot_tick = session.tick;
             session.snapshot_buttons = session.ctx.buttons;
+            session.snapshot_ui_mouse_buttons = session.capture.ui_mouse_buttons;
+            session.snapshot_ui_prev_mouse_buttons = session.capture.ui_prev_mouse_buttons;
+            session.snapshot_ui_active_slider_id = session.capture.ui_active_slider_id;
             session.has_snapshot = true;
 
             std::cout << "{\"id\":" << id_json
@@ -543,6 +585,9 @@ int cmd_daemon(int /*argc*/, char** argv) {
             session.ctx.tick = session.tick;
             session.ctx.buttons = session.snapshot_buttons;
             session.ctx.prev_buttons = session.snapshot_buttons;
+            session.capture.ui_mouse_buttons = session.snapshot_ui_mouse_buttons;
+            session.capture.ui_prev_mouse_buttons = session.snapshot_ui_prev_mouse_buttons;
+            session.capture.ui_active_slider_id = session.snapshot_ui_active_slider_id;
 
             const u64 state_hash = session.orch.combined_state_hash(session.ctx);
             std::cout << "{\"id\":" << id_json

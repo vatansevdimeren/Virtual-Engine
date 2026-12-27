@@ -1698,6 +1698,79 @@ void test_phase4_aaa_rendering_completeness() {
     renderer.destroy_texture(mask_tex);
     renderer.shutdown();
 }
+
+void test_utf8_text_and_shadow_viewport_regressions() {
+    constexpr geai::u32 kW = 240u;
+    constexpr geai::u32 kH = 120u;
+
+    geai::gpu::Dx11Renderer renderer;
+    geai::gpu::GpuConfig cfg{};
+    cfg.width = kW;
+    cfg.height = kH;
+    cfg.headless = true;
+
+    std::string err;
+    CHECK(renderer.init(cfg, err));
+    if (!renderer.is_initialized()) {
+        return;
+    }
+
+    geai::gpu::PostProcessConfig pp{};
+    pp.enable_bloom = false;
+    pp.vignette = 0.0f;
+    renderer.set_post_process(pp);
+
+    // 1. Turkish UTF-8 text ("ğĞüÜşŞıİöÖçÇ") must render non-zero pixels via draw_text_screen.
+    const std::string turkish_utf8 =
+        "\xC4\x9F\xC4\x9E\xC3\xBC\xC3\x9C\xC5\x9F\xC5\x9E"
+        "\xC4\xB1\xC4\xB0\xC3\xB6\xC3\x96\xC3\xA7\xC3\x87";
+    renderer.begin_frame(0.0f, 0.0f, 0.0f);
+    renderer.draw_text_screen(10.0f, 16.0f, 2.0f, 1.0f, 1.0f, 1.0f, 1.0f, turkish_utf8);
+
+    std::vector<geai::u8> rgb;
+    CHECK(renderer.readback_rgb24(rgb));
+
+    geai::u32 utf8_lit_px = 0u;
+    for (geai::u32 y = 10u; y < 44u; ++y) {
+        for (geai::u32 x = 8u; x < kW - 8u; ++x) {
+            const geai::usize idx = (static_cast<geai::usize>(y) * kW + x) * 3u;
+            if (rgb[idx + 0u] > 80u || rgb[idx + 1u] > 80u || rgb[idx + 2u] > 80u) {
+                ++utf8_lit_px;
+            }
+        }
+    }
+    CHECK(utf8_lit_px > 40u);
+
+    // 2. end_shadow_pass() must preserve the active custom viewport.
+    const geai::gpu::Camera2D cam2d{0.0f, 0.0f, 10.0f, 10.0f};
+    geai::gpu::Quad2D full_quad{};
+    full_quad.w = 10.0f;
+    full_quad.h = 10.0f;
+    full_quad.r = 1.0f;
+    full_quad.g = 1.0f;
+    full_quad.b = 1.0f;
+    full_quad.a = 1.0f;
+
+    geai::gpu::ShadowConfig3D scfg{};
+    scfg.enabled = true;
+    renderer.begin_frame(0.0f, 0.0f, 0.0f);
+    renderer.set_viewport(0u, 0u, kW / 2u, kH);
+    renderer.begin_shadow_pass(scfg);
+    renderer.end_shadow_pass();
+    renderer.draw_2d_scene(cam2d, &full_quad, 1u, nullptr, 0u, 1.0f);
+    renderer.reset_viewport();
+
+    CHECK(renderer.readback_rgb24(rgb));
+    auto pixel_at = [&](geai::u32 x, geai::u32 y) -> const geai::u8* {
+        return rgb.data() + (static_cast<geai::usize>(y) * kW + x) * 3u;
+    };
+    const geai::u8* left_px = pixel_at(kW / 4u, kH / 2u);
+    const geai::u8* right_px = pixel_at((kW * 3u) / 4u, kH / 2u);
+    CHECK(left_px[0] > 150u && left_px[1] > 150u && left_px[2] > 150u);
+    CHECK(right_px[0] < 10u && right_px[1] < 10u && right_px[2] < 10u);
+
+    renderer.shutdown();
+}
 #endif
 
 }  // namespace
@@ -1722,6 +1795,7 @@ int main() {
     test_regressions_topdown_multidecal_resize_and_png_memory();
     test_v6_skinned_shadows_emissive_decals_and_billboards();
     test_phase4_aaa_rendering_completeness();
+    test_utf8_text_and_shadow_viewport_regressions();
 #else
     geai::gpu::Dx11Renderer renderer;
     geai::gpu::GpuConfig cfg{};

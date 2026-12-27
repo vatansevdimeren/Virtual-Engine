@@ -530,6 +530,12 @@ int cmd_qa_gate(int argc, char** argv) {
         ctx.tick = t;
         ctx.dt = 1.0f / 60.0f;
         capture.clear_frame();
+        capture.ui_prev_mouse_buttons = capture.ui_mouse_buttons;
+        capture.ui_mouse_buttons = ctx.mouse_buttons;
+        capture.ui_buttons_mask = ctx.buttons;
+        if ((capture.ui_mouse_buttons & GEAI_MOUSE_LMB) == 0u) {
+            capture.ui_active_slider_id = 0u;
+        }
         if (orch.tick_all(ctx) != 0) {
             renderer.shutdown();
             orch.unload_all(&ctx);
@@ -537,7 +543,7 @@ int cmd_qa_gate(int argc, char** argv) {
             return 1;
         }
         max_quads = std::max<u32>(max_quads, static_cast<u32>(capture.quads.size() + capture.billboards_3d.size()));
-        max_meshes = std::max<u32>(max_meshes, static_cast<u32>(capture.meshes_3d.size() + capture.meshes_3d_pbr.size() + capture.skinned_meshes_3d.size()));
+        max_meshes = std::max<u32>(max_meshes, static_cast<u32>(capture.meshes_3d.size() + capture.meshes_3d_pbr.size() + capture.meshes_3d_pbr_v2.size() + capture.skinned_meshes_3d.size()));
         max_lights = std::max<u32>(max_lights, static_cast<u32>(capture.lights.size() + capture.lights_3d.size()));
         if (strip.frame_count() < 4u && (t == 0u || ((t + 1u) % stride == 0u))) {
             render_captured_frame(renderer, capture, mesh_cache, false, static_cast<f32>(t) / 60.0f);
@@ -806,13 +812,19 @@ int cmd_test_scenario(int argc, char** argv) {
         ctx.tick = t;
         ctx.dt = 1.0f / 60.0f;
         capture.clear_frame();
+        capture.ui_prev_mouse_buttons = capture.ui_mouse_buttons;
+        capture.ui_mouse_buttons = ctx.mouse_buttons;
+        capture.ui_buttons_mask = ctx.buttons;
+        if ((capture.ui_mouse_buttons & GEAI_MOUSE_LMB) == 0u) {
+            capture.ui_active_slider_id = 0u;
+        }
         if (orch.tick_all(ctx) != 0) {
             orch.unload_all(&ctx);
             print_json_error("Scenario tick_all failed at tick " + std::to_string(t));
             return 1;
         }
         max_quads = std::max<u32>(max_quads, static_cast<u32>(capture.quads.size() + capture.billboards_3d.size()));
-        max_meshes = std::max<u32>(max_meshes, static_cast<u32>(capture.meshes_3d.size() + capture.meshes_3d_pbr.size() + capture.skinned_meshes_3d.size()));
+        max_meshes = std::max<u32>(max_meshes, static_cast<u32>(capture.meshes_3d.size() + capture.meshes_3d_pbr.size() + capture.meshes_3d_pbr_v2.size() + capture.skinned_meshes_3d.size()));
         max_lights = std::max<u32>(max_lights, static_cast<u32>(capture.lights.size() + capture.lights_3d.size()));
     }
 
@@ -968,7 +980,8 @@ int cmd_playtest_bot(int argc, char** argv) {
         total_us += std::chrono::duration<f64, std::micro>(t1 - t0).count();
 
         const u32 draws = static_cast<u32>(capture.quads.size() + capture.meshes_3d.size() +
-                                           capture.meshes_3d_pbr.size() + capture.skinned_meshes_3d.size() +
+                                           capture.meshes_3d_pbr.size() + capture.meshes_3d_pbr_v2.size() +
+                                           capture.skinned_meshes_3d.size() +
                                            capture.billboards_3d.size() + capture.decals_3d.size() +
                                            capture.waters_3d.size());
         max_draws = std::max(max_draws, draws);

@@ -30,6 +30,10 @@
 #include <unistd.h>
 #endif
 
+#if defined(_MSC_VER)
+#include <malloc.h>
+#endif
+
 namespace geai::module {
 
 #if defined(_MSC_VER)
@@ -46,8 +50,12 @@ static int invoke_init_seh(int (*fn)(GeaiHostContext*),
     __try {
         rc = fn(ctx);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
+        const unsigned long code = GetExceptionCode();
+        if (code == EXCEPTION_STACK_OVERFLOW) {
+            (void)_resetstkoflw();
+        }
         if (out_exc_code != nullptr) {
-            *out_exc_code = GetExceptionCode();
+            *out_exc_code = code;
         }
         return -1;
     }
@@ -67,8 +75,12 @@ static int invoke_tick_seh(int (*fn)(GeaiHostContext*),
     __try {
         rc = fn(ctx);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
+        const unsigned long code = GetExceptionCode();
+        if (code == EXCEPTION_STACK_OVERFLOW) {
+            (void)_resetstkoflw();
+        }
         if (out_exc_code != nullptr) {
-            *out_exc_code = GetExceptionCode();
+            *out_exc_code = code;
         }
         return -1;
     }
@@ -87,10 +99,89 @@ static void invoke_shutdown_seh(void (*fn)(GeaiHostContext*),
     __try {
         fn(ctx);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
+        const unsigned long code = GetExceptionCode();
+        if (code == EXCEPTION_STACK_OVERFLOW) {
+            (void)_resetstkoflw();
+        }
         if (out_exc_code != nullptr) {
-            *out_exc_code = GetExceptionCode();
+            *out_exc_code = code;
         }
     }
+}
+
+static u64 invoke_state_hash_seh(uint64_t (*fn)(const GeaiHostContext*),
+                                 const GeaiHostContext* ctx,
+                                 unsigned long* out_exc_code) noexcept {
+    if (out_exc_code != nullptr) {
+        *out_exc_code = 0UL;
+    }
+    if (fn == nullptr) {
+        return 0ULL;
+    }
+    u64 h = 0ULL;
+    __try {
+        h = fn(ctx);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        const unsigned long code = GetExceptionCode();
+        if (code == EXCEPTION_STACK_OVERFLOW) {
+            (void)_resetstkoflw();
+        }
+        if (out_exc_code != nullptr) {
+            *out_exc_code = code;
+        }
+        return 0ULL;
+    }
+    return h;
+}
+
+static const GeaiModuleExports* invoke_entry_seh(GeaiModuleEntryFn fn,
+                                                 unsigned long* out_exc_code) noexcept {
+    if (out_exc_code != nullptr) {
+        *out_exc_code = 0UL;
+    }
+    if (fn == nullptr) {
+        return nullptr;
+    }
+    const GeaiModuleExports* exp = nullptr;
+    __try {
+        exp = fn();
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        const unsigned long code = GetExceptionCode();
+        if (code == EXCEPTION_STACK_OVERFLOW) {
+            (void)_resetstkoflw();
+        }
+        if (out_exc_code != nullptr) {
+            *out_exc_code = code;
+        }
+        return nullptr;
+    }
+    return exp;
+}
+
+static const GeaiSystemManifest* invoke_get_manifest_seh(
+    const GeaiSystemManifest* (*fn)(uint32_t),
+    uint32_t index,
+    unsigned long* out_exc_code) noexcept {
+    if (out_exc_code != nullptr) {
+        *out_exc_code = 0UL;
+    }
+    if (fn == nullptr) {
+        return nullptr;
+    }
+    const GeaiSystemManifest* m = nullptr;
+    __try {
+        m = fn(index);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        const unsigned long code = GetExceptionCode();
+        if (code == EXCEPTION_STACK_OVERFLOW) {
+            (void)_resetstkoflw();
+        }
+        if (out_exc_code != nullptr) {
+            *out_exc_code = code;
+        }
+        return nullptr;
+    }
+    return m;
 }
 #else
 static int invoke_init_seh(int (*fn)(GeaiHostContext*),
@@ -127,6 +218,42 @@ static void invoke_shutdown_seh(void (*fn)(GeaiHostContext*),
         return;
     }
     fn(ctx);
+}
+
+static u64 invoke_state_hash_seh(uint64_t (*fn)(const GeaiHostContext*),
+                                 const GeaiHostContext* ctx,
+                                 unsigned long* out_exc_code) noexcept {
+    if (out_exc_code != nullptr) {
+        *out_exc_code = 0UL;
+    }
+    if (fn == nullptr) {
+        return 0ULL;
+    }
+    return fn(ctx);
+}
+
+static const GeaiModuleExports* invoke_entry_seh(GeaiModuleEntryFn fn,
+                                                 unsigned long* out_exc_code) noexcept {
+    if (out_exc_code != nullptr) {
+        *out_exc_code = 0UL;
+    }
+    if (fn == nullptr) {
+        return nullptr;
+    }
+    return fn();
+}
+
+static const GeaiSystemManifest* invoke_get_manifest_seh(
+    const GeaiSystemManifest* (*fn)(uint32_t),
+    uint32_t index,
+    unsigned long* out_exc_code) noexcept {
+    if (out_exc_code != nullptr) {
+        *out_exc_code = 0UL;
+    }
+    if (fn == nullptr) {
+        return nullptr;
+    }
+    return fn(index);
 }
 #endif
 
@@ -421,7 +548,15 @@ bool shadow_load_dll(const std::filesystem::path& src_fs_path,
     }
 
     const auto entry_fn = reinterpret_cast<GeaiModuleEntryFn>(raw_entry);
-    const GeaiModuleExports* exp = entry_fn();
+    unsigned long entry_exc = 0UL;
+    const GeaiModuleExports* exp = invoke_entry_seh(entry_fn, &entry_exc);
+    if (entry_exc != 0UL) {
+        release_shadow_library(raw_handle, shadow_fs_path);
+        const CrashDiagnostic diag =
+            make_crash_diagnostic(entry_exc, 0u, display_path, GEAI_MODULE_ENTRY_SYMBOL);
+        out_error = diag.summary;
+        return false;
+    }
     if (exp == nullptr) {
         release_shadow_library(raw_handle, shadow_fs_path);
         out_error = "Entry point returned null GeaiModuleExports for: " + display_path;
@@ -449,7 +584,16 @@ bool shadow_load_dll(const std::filesystem::path& src_fs_path,
     if (exp->system_count > 0 && exp->get_manifest != nullptr) {
         collected.reserve(exp->system_count);
         for (u32 i = 0; i < exp->system_count; ++i) {
-            const GeaiSystemManifest* m = exp->get_manifest(i);
+            unsigned long man_exc = 0UL;
+            const GeaiSystemManifest* m = invoke_get_manifest_seh(exp->get_manifest, i, &man_exc);
+            if (man_exc != 0UL) {
+                const std::string mod_name = resolve_module_name(exp, display_path);
+                release_shadow_library(raw_handle, shadow_fs_path);
+                const CrashDiagnostic diag =
+                    make_crash_diagnostic(man_exc, 0u, mod_name, "get_manifest:" + std::to_string(i));
+                out_error = diag.summary;
+                return false;
+            }
             if (m != nullptr) {
                 collected.push_back(*m);
             }
@@ -1357,7 +1501,11 @@ u64 MultiModuleOrchestrator::combined_state_hash(const GeaiHostContext& base_ctx
         u64 mod_hash = 0ULL;
         if (exp != nullptr && exp->state_hash != nullptr) {
             GeaiHostContext mod_ctx = make_module_ctx_const(base_ctx, slot);
-            mod_hash = exp->state_hash(&mod_ctx);
+            unsigned long exc_code = 0UL;
+            mod_hash = invoke_state_hash_seh(exp->state_hash, &mod_ctx, &exc_code);
+            if (exc_code != 0UL) {
+                mod_hash = static_cast<u64>(exc_code);
+            }
         }
         for (u32 b = 0; b < 8u; ++b) {
             const u64 byte_val = (mod_hash >> (b * 8u)) & 0xFFULL;

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <span>
@@ -444,6 +445,79 @@ inline gpu::Mat4 make_trs_row_major(const f32 t[3], const f32 q_in[4], const f32
     return m;
 }
 
+inline void decompose_trs_row_major(const gpu::Mat4& m,
+                                    f32 out_t[3],
+                                    f32 out_q[4],
+                                    f32 out_s[3]) noexcept {
+    out_t[0] = m.m[12];
+    out_t[1] = m.m[13];
+    out_t[2] = m.m[14];
+
+    f32 sx = std::sqrt(m.m[0] * m.m[0] + m.m[1] * m.m[1] + m.m[2] * m.m[2]);
+    f32 sy = std::sqrt(m.m[4] * m.m[4] + m.m[5] * m.m[5] + m.m[6] * m.m[6]);
+    f32 sz = std::sqrt(m.m[8] * m.m[8] + m.m[9] * m.m[9] + m.m[10] * m.m[10]);
+
+    const f32 det =
+        m.m[0] * (m.m[5] * m.m[10] - m.m[6] * m.m[9]) -
+        m.m[1] * (m.m[4] * m.m[10] - m.m[6] * m.m[8]) +
+        m.m[2] * (m.m[4] * m.m[9] - m.m[5] * m.m[8]);
+    if (det < 0.0f) {
+        sx = -sx;
+    }
+
+    out_s[0] = sx;
+    out_s[1] = sy;
+    out_s[2] = sz;
+
+    const f32 inv_sx = (std::fabs(sx) > 1e-6f) ? (1.0f / sx) : 0.0f;
+    const f32 inv_sy = (std::fabs(sy) > 1e-6f) ? (1.0f / sy) : 0.0f;
+    const f32 inv_sz = (std::fabs(sz) > 1e-6f) ? (1.0f / sz) : 0.0f;
+
+    const f32 r00 = (inv_sx != 0.0f) ? (m.m[0] * inv_sx) : 1.0f;
+    const f32 r01 = (inv_sx != 0.0f) ? (m.m[1] * inv_sx) : 0.0f;
+    const f32 r02 = (inv_sx != 0.0f) ? (m.m[2] * inv_sx) : 0.0f;
+
+    const f32 r10 = (inv_sy != 0.0f) ? (m.m[4] * inv_sy) : 0.0f;
+    const f32 r11 = (inv_sy != 0.0f) ? (m.m[5] * inv_sy) : 1.0f;
+    const f32 r12 = (inv_sy != 0.0f) ? (m.m[6] * inv_sy) : 0.0f;
+
+    const f32 r20 = (inv_sz != 0.0f) ? (m.m[8] * inv_sz) : 0.0f;
+    const f32 r21 = (inv_sz != 0.0f) ? (m.m[9] * inv_sz) : 0.0f;
+    const f32 r22 = (inv_sz != 0.0f) ? (m.m[10] * inv_sz) : 1.0f;
+
+    const f32 trace = r00 + r11 + r22;
+    if (trace > 0.0f) {
+        const f32 s = 2.0f * std::sqrt(std::max(0.0f, trace + 1.0f));
+        const f32 inv_s = (s > 1e-6f) ? (1.0f / s) : 0.0f;
+        out_q[0] = (r12 - r21) * inv_s;
+        out_q[1] = (r20 - r02) * inv_s;
+        out_q[2] = (r01 - r10) * inv_s;
+        out_q[3] = 0.25f * s;
+    } else if (r00 > r11 && r00 > r22) {
+        const f32 s = 2.0f * std::sqrt(std::max(0.0f, 1.0f + r00 - r11 - r22));
+        const f32 inv_s = (s > 1e-6f) ? (1.0f / s) : 0.0f;
+        out_q[0] = 0.25f * s;
+        out_q[1] = (r01 + r10) * inv_s;
+        out_q[2] = (r02 + r20) * inv_s;
+        out_q[3] = (r12 - r21) * inv_s;
+    } else if (r11 > r22) {
+        const f32 s = 2.0f * std::sqrt(std::max(0.0f, 1.0f + r11 - r00 - r22));
+        const f32 inv_s = (s > 1e-6f) ? (1.0f / s) : 0.0f;
+        out_q[0] = (r01 + r10) * inv_s;
+        out_q[1] = 0.25f * s;
+        out_q[2] = (r12 + r21) * inv_s;
+        out_q[3] = (r20 - r02) * inv_s;
+    } else {
+        const f32 s = 2.0f * std::sqrt(std::max(0.0f, 1.0f + r22 - r00 - r11));
+        const f32 inv_s = (s > 1e-6f) ? (1.0f / s) : 0.0f;
+        out_q[0] = (r02 + r20) * inv_s;
+        out_q[1] = (r12 + r21) * inv_s;
+        out_q[2] = 0.25f * s;
+        out_q[3] = (r01 - r10) * inv_s;
+    }
+    quat_normalize(out_q);
+}
+
 }  // namespace detail
 
 // ============================================================================
@@ -481,6 +555,7 @@ struct GltfSkin {
 struct GltfAnimChannel {
     u32 target_node = 0u;
     std::string path;  // "translation", "rotation", "scale"
+    bool step_interpolation = false;
     std::vector<f32> times;
     std::vector<f32> values;
 };
@@ -1112,6 +1187,7 @@ inline bool load_glb_scene_memory(const u8* data,
                     return false;
                 }
                 node.has_matrix = true;
+                detail::decompose_trs_row_major(node.matrix, node.translation, node.rotation, node.scale);
             }
             if (const json::Value* mesh_val = node_obj.find("mesh"); mesh_val != nullptr) {
                 u64 mesh_u64 = 0;
@@ -1242,8 +1318,14 @@ inline bool load_glb_scene_memory(const u8* data,
                 out_error = "combined vertex count exceeds 32-bit index range";
                 return false;
             }
+            const usize base_index_sz = scene.indices.size();
+            if (base_index_sz > static_cast<usize>(std::numeric_limits<u32>::max()) ||
+                prim_indices.size() > static_cast<usize>(std::numeric_limits<u32>::max()) - base_index_sz) {
+                out_error = "combined index count exceeds 32-bit index range";
+                return false;
+            }
             const u32 base_vertex = static_cast<u32>(base_vertex_sz);
-            const u32 first_index = static_cast<u32>(scene.indices.size());
+            const u32 first_index = static_cast<u32>(base_index_sz);
 
             scene.verts.insert(scene.verts.end(), prim_verts.begin(), prim_verts.end());
 
@@ -1433,6 +1515,27 @@ inline bool load_glb_scene_memory(const u8* data,
         }
     }
 
+    // 4b. Post-load index validation for submeshes and nodes.
+    for (const GltfSubMesh& sub : scene.submeshes) {
+        if (sub.material_idx >= 0 &&
+            static_cast<usize>(sub.material_idx) >= scene.materials.size()) {
+            out_error = "primitive material index out of range";
+            return false;
+        }
+    }
+    for (const GltfNode& node : scene.nodes) {
+        if (node.mesh_idx >= 0 &&
+            static_cast<usize>(node.mesh_idx) >= meshes->size()) {
+            out_error = "node mesh index out of range";
+            return false;
+        }
+        if (node.skin_idx >= 0 &&
+            static_cast<usize>(node.skin_idx) >= scene.skins.size()) {
+            out_error = "node skin index out of range";
+            return false;
+        }
+    }
+
     // 5. Keyframe animations.
     if (const json::Value* anims = root.find("animations"); anims != nullptr && anims->is_array()) {
         scene.animations.reserve(anims->size());
@@ -1466,24 +1569,26 @@ inline bool load_glb_scene_memory(const u8* data,
                     out_error = "animation channel has invalid 'sampler' index";
                     return false;
                 }
-                const json::Value& target = ch_obj.find("target") != nullptr
-                    ? *ch_obj.find("target")
-                    : ch_obj;
-                if (!target.is_object()) {
-                    out_error = "animation channel target is not an object";
+                const json::Value* target_val = ch_obj.find("target");
+                if (target_val == nullptr || !target_val->is_object()) {
+                    out_error = "animation channel missing valid 'target' object";
                     return false;
+                }
+                const json::Value& target = *target_val;
+
+                const json::Value* node_val = target.find("node");
+                if (node_val == nullptr) {
+                    continue;  // glTF 2.0 section 5.7.1: skip channel when target.node is omitted.
                 }
 
                 GltfAnimChannel ch;
                 u64 target_node = 0;
-                if (const json::Value* node_val = target.find("node"); node_val != nullptr) {
-                    if (!detail::parse_nonneg_u64(node_val, target_node) ||
-                        target_node > static_cast<u64>(std::numeric_limits<u32>::max())) {
-                        out_error = "animation channel target node index is invalid";
-                        return false;
-                    }
-                    ch.target_node = static_cast<u32>(target_node);
+                if (!detail::parse_nonneg_u64(node_val, target_node) ||
+                    target_node > static_cast<u64>(std::numeric_limits<u32>::max())) {
+                    out_error = "animation channel target node index is invalid";
+                    return false;
                 }
+                ch.target_node = static_cast<u32>(target_node);
                 ch.path = std::string(target.string_at("path"));
                 if (ch.path != "translation" && ch.path != "rotation" && ch.path != "scale") {
                     continue;  // Ignore unsupported paths such as "weights".
@@ -1534,6 +1639,7 @@ inline bool load_glb_scene_memory(const u8* data,
                     out_error = "animation sampler has unsupported interpolation mode";
                     return false;
                 }
+                ch.step_interpolation = (interp == "STEP");
                 if (out_view.count != in_view.count) {
                     out_error = "animation sampler output keyframe count does not match input count";
                     return false;
@@ -1581,7 +1687,9 @@ inline bool load_glb_scene_file(const std::string& path_utf8,
     out_scene = GltfScene{};
     out_error.clear();
 
-    std::ifstream file(path_utf8, std::ios::binary | std::ios::ate);
+    const std::filesystem::path fs_path(
+        std::u8string_view(reinterpret_cast<const char8_t*>(path_utf8.data()), path_utf8.size()));
+    std::ifstream file(fs_path, std::ios::binary | std::ios::ate);
     if (!file.is_open()) {
         out_error = "failed to open GLB file: " + path_utf8;
         return false;
@@ -1616,7 +1724,9 @@ inline bool load_glb_file(const std::string& path,
     out_i.clear();
     out_error.clear();
 
-    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    const std::filesystem::path fs_path(
+        std::u8string_view(reinterpret_cast<const char8_t*>(path.data()), path.size()));
+    std::ifstream file(fs_path, std::ios::binary | std::ios::ate);
     if (!file.is_open()) {
         out_error = "failed to open GLB file: " + path;
         return false;
@@ -1662,18 +1772,22 @@ inline void init_rest_poses(const GltfScene& scene, std::vector<NodePose>& poses
     for (usize i = 0; i < scene.nodes.size(); ++i) {
         const GltfNode& n = scene.nodes[i];
         NodePose& p = poses[i];
-        p.t[0] = n.translation[0];
-        p.t[1] = n.translation[1];
-        p.t[2] = n.translation[2];
-        p.r[0] = n.rotation[0];
-        p.r[1] = n.rotation[1];
-        p.r[2] = n.rotation[2];
-        p.r[3] = n.rotation[3];
-        p.s[0] = n.scale[0];
-        p.s[1] = n.scale[1];
-        p.s[2] = n.scale[2];
         p.use_raw_matrix = n.has_matrix;
         p.raw_matrix = n.matrix;
+        if (n.has_matrix) {
+            decompose_trs_row_major(n.matrix, p.t, p.r, p.s);
+        } else {
+            p.t[0] = n.translation[0];
+            p.t[1] = n.translation[1];
+            p.t[2] = n.translation[2];
+            p.r[0] = n.rotation[0];
+            p.r[1] = n.rotation[1];
+            p.r[2] = n.rotation[2];
+            p.r[3] = n.rotation[3];
+            p.s[0] = n.scale[0];
+            p.s[1] = n.scale[1];
+            p.s[2] = n.scale[2];
+        }
     }
 }
 
@@ -1723,7 +1837,9 @@ inline void sample_anim_into_poses(const GltfAnimClip& clip,
             }
             k0 = (k1 > 0u) ? (k1 - 1u) : 0u;
             const f32 dt = ch.times[k1] - ch.times[k0];
-            alpha = (dt > 1e-6f) ? std::clamp((sample_t - ch.times[k0]) / dt, 0.0f, 1.0f) : 0.0f;
+            alpha = (ch.step_interpolation || dt <= 1e-6f)
+                ? 0.0f
+                : std::clamp((sample_t - ch.times[k0]) / dt, 0.0f, 1.0f);
         }
 
         NodePose& dst = poses[ch.target_node];

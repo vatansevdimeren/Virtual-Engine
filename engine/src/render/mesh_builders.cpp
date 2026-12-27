@@ -106,6 +106,11 @@ bool parse_obj_index(const std::string& token,
     return true;
 }
 
+std::string_view strip_inline_comment(std::string_view line) noexcept {
+    const usize hash = line.find('#');
+    return (hash == std::string_view::npos) ? line : line.substr(0u, hash);
+}
+
 std::string trim_whitespace(std::string_view sv) {
     const usize start = sv.find_first_not_of(" \t\r\n");
     if (start == std::string_view::npos) {
@@ -469,12 +474,13 @@ bool load_obj_mesh(const std::string& obj_text,
 
     while (std::getline(stream, line)) {
         ++line_num;
-        // Strip leading whitespace and ignore comments/empty lines.
-        const usize first = line.find_first_not_of(" \t\r\n");
-        if (first == std::string::npos || line[first] == '#') {
+        // Strip inline comments, trim leading whitespace, and skip empty lines.
+        const std::string_view content = strip_inline_comment(line);
+        const usize first = content.find_first_not_of(" \t\r\n");
+        if (first == std::string_view::npos) {
             continue;
         }
-        std::istringstream ls(line.substr(first));
+        std::istringstream ls(std::string(content.substr(first)));
         std::string tag;
         ls >> tag;
 
@@ -582,11 +588,12 @@ bool parse_mtl_materials(const std::string& mtl_text, std::vector<ObjMaterial>& 
     bool has_current = false;
 
     while (std::getline(stream, line)) {
-        const usize first = line.find_first_not_of(" \t\r\n");
-        if (first == std::string::npos || line[first] == '#') {
+        const std::string_view content = strip_inline_comment(line);
+        const usize first = content.find_first_not_of(" \t\r\n");
+        if (first == std::string_view::npos) {
             continue;
         }
-        std::istringstream ls(line.substr(first));
+        std::istringstream ls(std::string(content.substr(first)));
         std::string tag;
         ls >> tag;
 
@@ -714,11 +721,12 @@ bool load_obj_scene(const std::string& obj_text,
 
     while (std::getline(stream, line)) {
         ++line_num;
-        const usize first = line.find_first_not_of(" \t\r\n");
-        if (first == std::string::npos || line[first] == '#') {
+        const std::string_view content = strip_inline_comment(line);
+        const usize first = content.find_first_not_of(" \t\r\n");
+        if (first == std::string_view::npos) {
             continue;
         }
-        std::istringstream ls(line.substr(first));
+        std::istringstream ls(std::string(content.substr(first)));
         std::string tag;
         ls >> tag;
 

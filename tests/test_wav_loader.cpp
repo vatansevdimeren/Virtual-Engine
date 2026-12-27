@@ -296,6 +296,9 @@ void test_voice_handles_params_and_buses() {
     CHECK(buf[buf.size() - 1u] > 5000);
 
     // 2. set_voice_params dynamically updates volume & pan (and optional pitch) of a live voice.
+    CHECK(!mixer.set_voice_params(loop_handle, 0.5f, 0.0f, std::numeric_limits<f32>::quiet_NaN()));
+    CHECK(!mixer.set_voice_params(loop_handle, 0.5f, 0.0f, std::numeric_limits<f32>::infinity()));
+    CHECK(!mixer.set_voice_params(loop_handle, 0.5f, 0.0f, -std::numeric_limits<f32>::infinity()));
     CHECK(mixer.set_voice_params(loop_handle, 0.5f, -1.0f, 2.0f));
     std::fill(buf.begin(), buf.end(), static_cast<i16>(0));
     mixer.render(buf);

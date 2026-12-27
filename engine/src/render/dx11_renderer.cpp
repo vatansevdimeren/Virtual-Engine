@@ -531,6 +531,8 @@ struct Dx11Renderer::Impl {
     bool frame_finalized = true;
     u32 width = 0;
     u32 height = 0;
+    u32 vp_x = 0;
+    u32 vp_y = 0;
     u32 vp_width = 0;
     u32 vp_height = 0;
     u32 bloom_width = 0;
@@ -572,6 +574,7 @@ struct Dx11Renderer::Impl {
     // Built-in textures & samplers
     ComPtr<ID3D11Texture2D> white_tex;
     ComPtr<ID3D11ShaderResourceView> white_srv;
+    detail::FontAtlas font_atlas;
     ComPtr<ID3D11Texture2D> font_tex;
     ComPtr<ID3D11ShaderResourceView> font_srv;
     ComPtr<ID3D11SamplerState> sampler_point_clamp;
@@ -837,6 +840,8 @@ struct Dx11Renderer::Impl {
 
         width = w;
         height = h;
+        vp_x = 0u;
+        vp_y = 0u;
         vp_width = w;
         vp_height = h;
         bloom_width = bw;
@@ -1026,57 +1031,56 @@ struct Dx11Renderer::Impl {
         }
 
         hud_verts.clear();
+        const f32 atlas_lh = std::max(font_atlas.line_height, 1.0f);
+        const detail::GlyphInfo* space_glyph = font_atlas.find_glyph(static_cast<u32>(' '));
+
         for (const TextDraw& td : pending_texts) {
             const f32 s = std::max(td.scale, 0.25f);
-            const f32 char_w = static_cast<f32>(detail::kGlyphW) * s;
-            const f32 char_h = static_cast<f32>(detail::kGlyphH) * s;
-            const f32 adv_x = static_cast<f32>(detail::kGlyphW + 1u) * s;
+            const f32 norm_s = s * (static_cast<f32>(detail::kGlyphH) / atlas_lh);
             const f32 line_h = static_cast<f32>(detail::kGlyphH + 2u) * s;
+            const f32 tab_adv = (space_glyph && space_glyph->advance > 0.0f)
+                                    ? (space_glyph->advance * norm_s * 4.0f)
+                                    : (static_cast<f32>(detail::kGlyphW + 1u) * s * 4.0f);
 
             f32 cur_x = td.x;
             f32 cur_y = td.y;
-            for (char ch : td.text) {
-                if (ch == '\r') {
+            usize off = 0u;
+            while (off < td.text.size()) {
+                const u32 cp = detail::decode_utf8_next(td.text, off);
+                if (cp == 0u || cp == static_cast<u32>('\r')) {
                     continue;
                 }
-                if (ch == '\n') {
+                if (cp == static_cast<u32>('\n')) {
                     cur_x = td.x;
                     cur_y += line_h;
                     continue;
                 }
-                if (ch == '\t') {
-                    cur_x += adv_x * 4.0f;
+                if (cp == static_cast<u32>('\t')) {
+                    cur_x += tab_adv;
                     continue;
                 }
-                const unsigned char uch = static_cast<unsigned char>(ch);
-                if (uch < 32u) {
+                if (cp < 32u) {
                     continue;
                 }
-                const u32 glyph_idx = (uch <= 127u) ? static_cast<u32>(uch - 32u) : 95u;
-                const u32 col = glyph_idx % detail::kFontCols;
-                const u32 row = glyph_idx / detail::kFontCols;
+                const detail::GlyphInfo* g = font_atlas.find_glyph(cp);
+                if (!g) {
+                    continue;
+                }
+                if (g->width > 0.0f && g->height > 0.0f) {
+                    const f32 x0 = cur_x + g->x_offset * norm_s;
+                    const f32 y0 = cur_y + g->y_offset * norm_s;
+                    const f32 x1 = x0 + g->width * norm_s;
+                    const f32 y1 = y0 + g->height * norm_s;
 
-                const f32 px0 = static_cast<f32>(col * detail::kFontCellW);
-                const f32 py0 = static_cast<f32>(row * detail::kFontCellH);
-                const f32 u0 = px0 / static_cast<f32>(detail::kFontAtlasW);
-                const f32 v0 = py0 / static_cast<f32>(detail::kFontAtlasH);
-                const f32 u1 = (px0 + static_cast<f32>(detail::kGlyphAtlasW)) / static_cast<f32>(detail::kFontAtlasW);
-                const f32 v1 = (py0 + static_cast<f32>(detail::kGlyphAtlasH)) / static_cast<f32>(detail::kFontAtlasH);
+                    hud_verts.push_back(TextVertex{x0, y0, g->u0, g->v0, td.r, td.g, td.b, td.a});
+                    hud_verts.push_back(TextVertex{x1, y0, g->u1, g->v0, td.r, td.g, td.b, td.a});
+                    hud_verts.push_back(TextVertex{x1, y1, g->u1, g->v1, td.r, td.g, td.b, td.a});
 
-                const f32 x0 = cur_x;
-                const f32 y0 = cur_y;
-                const f32 x1 = cur_x + char_w;
-                const f32 y1 = cur_y + char_h;
-
-                hud_verts.push_back(TextVertex{x0, y0, u0, v0, td.r, td.g, td.b, td.a});
-                hud_verts.push_back(TextVertex{x1, y0, u1, v0, td.r, td.g, td.b, td.a});
-                hud_verts.push_back(TextVertex{x1, y1, u1, v1, td.r, td.g, td.b, td.a});
-
-                hud_verts.push_back(TextVertex{x0, y0, u0, v0, td.r, td.g, td.b, td.a});
-                hud_verts.push_back(TextVertex{x1, y1, u1, v1, td.r, td.g, td.b, td.a});
-                hud_verts.push_back(TextVertex{x0, y1, u0, v1, td.r, td.g, td.b, td.a});
-
-                cur_x += adv_x;
+                    hud_verts.push_back(TextVertex{x0, y0, g->u0, g->v0, td.r, td.g, td.b, td.a});
+                    hud_verts.push_back(TextVertex{x1, y1, g->u1, g->v1, td.r, td.g, td.b, td.a});
+                    hud_verts.push_back(TextVertex{x0, y1, g->u0, g->v1, td.r, td.g, td.b, td.a});
+                }
+                cur_x += g->advance * norm_s;
             }
         }
         pending_texts.clear();
@@ -1380,6 +1384,7 @@ struct Dx11Renderer::Impl {
         sampler_point_clamp.Reset();
         font_srv.Reset();
         font_tex.Reset();
+        font_atlas = {};
         white_srv.Reset();
         white_tex.Reset();
 
@@ -1396,6 +1401,8 @@ struct Dx11Renderer::Impl {
         frame_finalized = true;
         width = 0;
         height = 0;
+        vp_x = 0;
+        vp_y = 0;
         vp_width = 0;
         vp_height = 0;
         bloom_width = 0;
@@ -1608,14 +1615,19 @@ bool Dx11Renderer::init(const GpuConfig& config, std::string& out_error) {
         }
     }
 
-    // Built-in 5x9 bitmap font atlas texture
+    // Built-in UTF-8 TrueType/bitmap font atlas texture
     {
-        std::vector<u8> font_rgba;
-        detail::build_font_atlas_rgba8(font_rgba);
+        if (!detail::build_default_font_atlas(impl_->font_atlas, 30) ||
+            impl_->font_atlas.width == 0u || impl_->font_atlas.height == 0u ||
+            impl_->font_atlas.rgba.empty()) {
+            out_error = "Failed to build default UTF-8 font atlas.";
+            impl_->reset();
+            return false;
+        }
 
         D3D11_TEXTURE2D_DESC td{};
-        td.Width = detail::kFontAtlasW;
-        td.Height = detail::kFontAtlasH;
+        td.Width = impl_->font_atlas.width;
+        td.Height = impl_->font_atlas.height;
         td.MipLevels = 1u;
         td.ArraySize = 1u;
         td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -1624,12 +1636,12 @@ bool Dx11Renderer::init(const GpuConfig& config, std::string& out_error) {
         td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
 
         D3D11_SUBRESOURCE_DATA init_data{};
-        init_data.pSysMem = font_rgba.data();
-        init_data.SysMemPitch = detail::kFontAtlasW * 4u;
+        init_data.pSysMem = impl_->font_atlas.rgba.data();
+        init_data.SysMemPitch = impl_->font_atlas.width * 4u;
 
         if (FAILED(impl_->device->CreateTexture2D(&td, &init_data, impl_->font_tex.GetAddressOf())) ||
             FAILED(impl_->device->CreateShaderResourceView(impl_->font_tex.Get(), nullptr, impl_->font_srv.GetAddressOf()))) {
-            out_error = "Failed to create bitmap font atlas texture.";
+            out_error = "Failed to create UTF-8 font atlas texture.";
             impl_->reset();
             return false;
         }
@@ -2467,6 +2479,8 @@ void Dx11Renderer::begin_frame(f32 clear_r, f32 clear_g, f32 clear_b) {
     impl_->context->ClearRenderTargetView(hdr_rtv, clear_color);
     impl_->context->ClearDepthStencilView(impl_->dsv.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0u);
 
+    impl_->vp_x = 0u;
+    impl_->vp_y = 0u;
     impl_->vp_width = impl_->width;
     impl_->vp_height = impl_->height;
     D3D11_VIEWPORT vp{};
@@ -2487,6 +2501,8 @@ void Dx11Renderer::set_viewport(u32 x, u32 y, u32 w, u32 h) {
     if (!is_initialized() || w == 0u || h == 0u) {
         return;
     }
+    impl_->vp_x = x;
+    impl_->vp_y = y;
     impl_->vp_width = w;
     impl_->vp_height = h;
     D3D11_VIEWPORT vp{};
@@ -2503,6 +2519,8 @@ void Dx11Renderer::reset_viewport() {
     if (!is_initialized()) {
         return;
     }
+    impl_->vp_x = 0u;
+    impl_->vp_y = 0u;
     impl_->vp_width = impl_->width;
     impl_->vp_height = impl_->height;
     D3D11_VIEWPORT vp{};
@@ -2947,11 +2965,11 @@ void Dx11Renderer::end_shadow_pass() {
     ID3D11RenderTargetView* hdr_rtv = impl_->hdr_rtv.Get();
     impl_->context->OMSetRenderTargets(1u, &hdr_rtv, impl_->dsv.Get());
 
-    impl_->vp_width = impl_->width;
-    impl_->vp_height = impl_->height;
     D3D11_VIEWPORT vp{};
-    vp.Width = static_cast<f32>(impl_->width);
-    vp.Height = static_cast<f32>(impl_->height);
+    vp.TopLeftX = static_cast<f32>(impl_->vp_x);
+    vp.TopLeftY = static_cast<f32>(impl_->vp_y);
+    vp.Width = static_cast<f32>(std::max(impl_->vp_width, 1u));
+    vp.Height = static_cast<f32>(std::max(impl_->vp_height, 1u));
     vp.MinDepth = 0.0f;
     vp.MaxDepth = 1.0f;
     impl_->context->RSSetViewports(1u, &vp);
@@ -3312,7 +3330,7 @@ void Dx11Renderer::draw_3d_billboards(const Camera3D& cam,
     std::memcpy(mapped.pData, gpu_bbs.data(), vb_bytes);
     impl_->context->Unmap(impl_->bb_vb.Get(), 0u);
 
-    const f32 aspect = static_cast<f32>(impl_->width) / static_cast<f32>(std::max(impl_->height, 1u));
+    const f32 aspect = static_cast<f32>(std::max(impl_->vp_width, 1u)) / static_cast<f32>(std::max(impl_->vp_height, 1u));
     const Mat4 view = mat4_look_at_lh(cam.pos, cam.target, cam.up);
     const Mat4 proj = mat4_perspective_fov_lh(cam.fov_deg, aspect, cam.near_z, cam.far_z);
     const Vec3 fwd = vec3_normalize(vec3_sub(cam.target, cam.pos));
@@ -3483,7 +3501,7 @@ void Dx11Renderer::draw_3d_water(const Camera3D& cam,
     std::memcpy(mapped.pData, indices.data(), ib_bytes);
     impl_->context->Unmap(impl_->mesh_ib.Get(), 0u);
 
-    const f32 aspect = static_cast<f32>(impl_->width) / static_cast<f32>(std::max(impl_->height, 1u));
+    const f32 aspect = static_cast<f32>(std::max(impl_->vp_width, 1u)) / static_cast<f32>(std::max(impl_->vp_height, 1u));
     const Mat4 view = mat4_look_at_lh(cam.pos, cam.target, cam.up);
     const Mat4 proj = mat4_perspective_fov_lh(cam.fov_deg, aspect, cam.near_z, cam.far_z);
     const Vec3 norm_light = vec3_normalize(light_dir);
@@ -3564,7 +3582,10 @@ void Dx11Renderer::draw_3d_line(const Camera3D& cam,
                                 f32 r,
                                 f32 g,
                                 f32 b_col) {
-    if (!is_initialized()) {
+    if (!is_initialized() ||
+        !std::isfinite(a.x) || !std::isfinite(a.y) || !std::isfinite(a.z) ||
+        !std::isfinite(b.x) || !std::isfinite(b.y) || !std::isfinite(b.z) ||
+        !std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b_col)) {
         return;
     }
     const DebugVertex3D verts[2] = {
@@ -3581,7 +3602,10 @@ void Dx11Renderer::draw_3d_sphere_wire(const Camera3D& cam,
                                        f32 g,
                                        f32 b_col,
                                        u32 segments) {
-    if (!is_initialized() || radius <= 0.0f) {
+    if (!is_initialized() ||
+        !std::isfinite(center.x) || !std::isfinite(center.y) || !std::isfinite(center.z) ||
+        !std::isfinite(radius) || radius <= 0.0f ||
+        !std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b_col)) {
         return;
     }
     const u32 segs = std::clamp(segments, 4u, 128u);
@@ -3617,7 +3641,10 @@ void Dx11Renderer::draw_2d_line(const Camera2D& cam,
                                 f32 r,
                                 f32 g,
                                 f32 b_col) {
-    if (!is_initialized()) {
+    if (!is_initialized() ||
+        !std::isfinite(x0) || !std::isfinite(y0) ||
+        !std::isfinite(x1) || !std::isfinite(y1) ||
+        !std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b_col)) {
         return;
     }
 
@@ -3726,6 +3753,9 @@ void Dx11Renderer::end_frame() {
     auto* ctx = impl_->context.Get();
     impl_->unbind_ps_srvs();
 
+    const bool debug_bypass = (impl_->debug_view_mode == DebugViewMode::Depth ||
+                               impl_->debug_view_mode == DebugViewMode::WorldNormal);
+
     // Update PostCB
     PostCB pcb{};
     pcb.time_sec = impl_->post_cfg.time_sec;
@@ -3735,13 +3765,14 @@ void Dx11Renderer::end_frame() {
     pcb.inv_width = 1.0f / static_cast<f32>(std::max(impl_->width, 1u));
     pcb.inv_height = 1.0f / static_cast<f32>(std::max(impl_->height, 1u));
     pcb.bloom_threshold = impl_->post_cfg.bloom_threshold;
-    pcb.enable_bloom = impl_->post_cfg.enable_bloom ? 1.0f : 0.0f;
+    pcb.enable_bloom = (impl_->post_cfg.enable_bloom && !debug_bypass) ? 1.0f : 0.0f;
     pcb.ssao_strength = impl_->post_cfg.ssao_strength;
     pcb.saturation = impl_->post_cfg.saturation;
     pcb.contrast = impl_->post_cfg.contrast;
     pcb.temperature = impl_->post_cfg.temperature;
     pcb.chromatic_aberration = impl_->post_cfg.chromatic_aberration;
     pcb.film_grain = impl_->post_cfg.film_grain;
+    pcb.pad0 = debug_bypass ? 1.0f : 0.0f;
 
     D3D11_MAPPED_SUBRESOURCE mapped{};
     if (SUCCEEDED(ctx->Map(impl_->post_cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
@@ -3764,7 +3795,7 @@ void Dx11Renderer::end_frame() {
     ctx->PSSetSamplers(0u, 1u, linear_samps);
 
     // Passes 1–3: Half-resolution Bloom (Bright-Pass + Horizontal & Vertical 9-tap Gaussian Blur)
-    if (impl_->post_cfg.enable_bloom) {
+    if (impl_->post_cfg.enable_bloom && !debug_bypass) {
         D3D11_VIEWPORT bvp{};
         bvp.Width = static_cast<f32>(impl_->bloom_width);
         bvp.Height = static_cast<f32>(impl_->bloom_height);
@@ -3832,7 +3863,7 @@ void Dx11Renderer::end_frame() {
     ID3D11ShaderResourceView* comp_srvs[3] = {impl_->hdr_srv.Get(), impl_->bloom_a_srv.Get(), impl_->depth_srv.Get()};
     ctx->PSSetShaderResources(0u, 3u, comp_srvs);
     ctx->PSSetShader(
-        impl_->custom_post_ps ? impl_->custom_post_ps.Get() : impl_->default_post_ps.Get(),
+        (impl_->custom_post_ps && !debug_bypass) ? impl_->custom_post_ps.Get() : impl_->default_post_ps.Get(),
         nullptr,
         0u);
     ctx->Draw(3u, 0u);

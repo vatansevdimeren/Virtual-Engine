@@ -493,6 +493,12 @@ bool run_determinism_check(const std::vector<std::string>& dll_paths,
         check_ctx.tick = t;
         check_ctx.dt = 1.0f / 60.0f;
         check_buf.clear_frame();
+        check_buf.ui_prev_mouse_buttons = check_buf.ui_mouse_buttons;
+        check_buf.ui_mouse_buttons = check_ctx.mouse_buttons;
+        check_buf.ui_buttons_mask = check_ctx.buttons;
+        if ((check_buf.ui_mouse_buttons & GEAI_MOUSE_LMB) == 0u) {
+            check_buf.ui_active_slider_id = 0u;
+        }
         if (check_orch.tick_all(check_ctx) != 0) {
             out_error = "Determinism replay tick_all failed";
             check_orch.unload_all(&check_ctx);

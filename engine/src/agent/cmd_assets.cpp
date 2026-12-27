@@ -838,7 +838,13 @@ int cmd_package(int argc, char** argv) {
     }
     // Pack assets into assets.gpak if --assets provided
     size_t packed_entries = 0u;
-    if (!assets_dir.empty() && std::filesystem::exists(assets_dir)) {
+    if (!assets_dir.empty()) {
+        std::error_code assets_ec;
+        if (!std::filesystem::exists(assets_dir, assets_ec) || assets_ec ||
+            !std::filesystem::is_directory(assets_dir, assets_ec) || assets_ec) {
+            print_json_error("Assets directory does not exist: " + assets_dir.generic_string());
+            return 1;
+        }
         geai::pak::PakWriter writer;
         std::string pak_err;
         if (!writer.add_directory(assets_dir.string(), "assets", pak_err) ||
@@ -866,14 +872,36 @@ int cmd_package(int argc, char** argv) {
         }
     }
     // Write zero-console Windows VBScript launcher
+    auto vbs_escape = [](std::string_view s, std::string& out) -> bool {
+        out.clear();
+        out.reserve(s.size() + 8u);
+        for (char c : s) {
+            if (c == '\r' || c == '\n') {
+                return false;
+            }
+            if (c == '"') {
+                out += "\"\"";
+            } else {
+                out.push_back(c);
+            }
+        }
+        return true;
+    };
+    const std::string dll_filename = dll_path.filename().string();
+    std::string vbs_dll;
+    std::string vbs_runner;
+    if (!vbs_escape(dll_filename, vbs_dll) || !vbs_escape(runner_name, vbs_runner)) {
+        print_json_error("Invalid control character in DLL or runner filename for play_silent.vbs");
+        return 1;
+    }
     const std::filesystem::path silent_launcher_path = out_dir / "play_silent.vbs";
     {
         std::ofstream vbs(silent_launcher_path, std::ios::binary | std::ios::trunc);
         vbs << "Dim sh, dll\r\n"
             << "Set sh = CreateObject(\"WScript.Shell\")\r\n"
             << "sh.CurrentDirectory = CreateObject(\"Scripting.FileSystemObject\").GetParentFolderName(WScript.ScriptFullName)\r\n"
-            << "dll = \"" << dll_path.filename().string() << "\"\r\n"
-            << "sh.Run \"\"\"" << runner_name << "\"\" module-run \"\"\" & dll & \"\"\" --window\", 0, False\r\n";
+            << "dll = \"" << vbs_dll << "\"\r\n"
+            << "sh.Run \"\"\"" << vbs_runner << "\"\" module-run \"\"\" & dll & \"\"\" --window\", 0, False\r\n";
         vbs.flush();
         if (!vbs.good()) {
             print_json_error("Failed to write play_silent.vbs");
@@ -1851,26 +1879,30 @@ int cmd_sfx_gen(int argc, char** argv) {
         delay.process_stereo(stereo.data(), frames);
     } else if (kind == "explosion") {
         geai::audio::dsp::BiquadFilter lp;
-        lp.configure(geai::audio::dsp::FilterType::LowPass, 2600.0f, 0.85f, static_cast<f32>(kSr));
+        lp.configure(geai::audio::dsp::FilterType::LowPass, 2910.0f, 0.9f, static_cast<f32>(kSr));
         f64 sub_phase = 0.0;
-        for (usize i = 0u; i < frames; ++i) {
-            const f64 t = static_cast<f64>(i) / sr_d;
-            const f64 u = t / static_cast<f64>(dur);
-            if ((i & 63u) == 0u) {
-                const f32 cutoff = static_cast<f32>(2800.0 * std::exp(-3.8 * u) + 110.0);
-                lp.configure(geai::audio::dsp::FilterType::LowPass, cutoff, 0.9f, static_cast<f32>(kSr));
+        for (usize block_start = 0u; block_start < frames; block_start += 64u) {
+            const usize block_len = std::min<usize>(64u, frames - block_start);
+            const f64 t_block = static_cast<f64>(block_start) / sr_d;
+            const f64 u_block = t_block / static_cast<f64>(dur);
+            const f32 cutoff = static_cast<f32>(2800.0 * std::exp(-3.8 * u_block) + 110.0);
+            lp.configure(geai::audio::dsp::FilterType::LowPass, cutoff, 0.9f, static_cast<f32>(kSr));
+            for (usize k = 0u; k < block_len; ++k) {
+                const usize i = block_start + k;
+                const f64 t = static_cast<f64>(i) / sr_d;
+                const f64 u = t / static_cast<f64>(dur);
+                const f32 env = static_cast<f32>(std::exp(-3.2 * u));
+                const f32 sub_env = static_cast<f32>(std::exp(-5.5 * u));
+                const f64 sub_hz = (95.0 * static_cast<f64>(pitch_jitter)) * std::exp(-2.4 * u) + 26.0;
+                sub_phase += kTwoPi * (sub_hz / sr_d);
+                const f32 sub = static_cast<f32>(std::sin(sub_phase)) * sub_env * 0.72f;
+                const f32 nl = rng.next_bipolar() * env * 0.85f;
+                const f32 nr = rng.next_bipolar() * env * 0.85f;
+                stereo[i * 2u + 0u] = nl + sub;
+                stereo[i * 2u + 1u] = nr + sub;
             }
-            const f32 env = static_cast<f32>(std::exp(-3.2 * u));
-            const f32 sub_env = static_cast<f32>(std::exp(-5.5 * u));
-            const f64 sub_hz = (95.0 * static_cast<f64>(pitch_jitter)) * std::exp(-2.4 * u) + 26.0;
-            sub_phase += kTwoPi * (sub_hz / sr_d);
-            const f32 sub = static_cast<f32>(std::sin(sub_phase)) * sub_env * 0.72f;
-            const f32 nl = rng.next_bipolar() * env * 0.85f;
-            const f32 nr = rng.next_bipolar() * env * 0.85f;
-            stereo[i * 2u + 0u] = nl + sub;
-            stereo[i * 2u + 1u] = nr + sub;
+            lp.process_stereo(&stereo[block_start * 2u], block_len);
         }
-        lp.process_stereo(stereo.data(), frames);
         geai::audio::dsp::SchroederReverb rev(0.28f, 0.78f, 0.45f);
         rev.process_stereo(stereo.data(), frames);
     } else if (kind == "jump") {

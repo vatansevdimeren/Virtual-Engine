@@ -917,6 +917,192 @@ void test_multi_primitive_multi_material_glb() {
     }
 }
 
+void test_step_interpolation_missing_target_node_and_oob_indices() {
+    // Shared binary buffer:
+    //   0..35:  3 x VEC3 positions (36 bytes)
+    //   36..43: 2 x SCALAR float times [0.0, 1.0] (8 bytes)
+    //   44..67: 2 x VEC3 float translations [(1, 2, 3), (11, 22, 33)] (24 bytes)
+    std::vector<u8> bin;
+    const f32 pos[9] = {0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
+    for (f32 f : pos) geai::gltf::detail::append_f32_le(bin, f);
+    geai::gltf::detail::append_f32_le(bin, 0.0f);
+    geai::gltf::detail::append_f32_le(bin, 1.0f);
+    const f32 tr[6] = {1.0f, 2.0f, 3.0f, 11.0f, 22.0f, 33.0f};
+    for (f32 f : tr) geai::gltf::detail::append_f32_le(bin, f);
+
+    // 1. STEP interpolation holds k0 until k1 is reached.
+    {
+        const std::string json = R"({
+            "asset": {"version": "2.0"},
+            "buffers": [{"byteLength": 68}],
+            "bufferViews": [
+                {"buffer": 0, "byteOffset": 0, "byteLength": 36},
+                {"buffer": 0, "byteOffset": 36, "byteLength": 8},
+                {"buffer": 0, "byteOffset": 44, "byteLength": 24}
+            ],
+            "accessors": [
+                {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"},
+                {"bufferView": 1, "componentType": 5126, "count": 2, "type": "SCALAR"},
+                {"bufferView": 2, "componentType": 5126, "count": 2, "type": "VEC3"}
+            ],
+            "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+            "nodes": [{"name": "Joint0"}],
+            "skins": [{"name": "StepSkin", "joints": [0]}],
+            "animations": [{
+                "name": "StepAnim",
+                "samplers": [{"input": 1, "output": 2, "interpolation": "STEP"}],
+                "channels": [{"sampler": 0, "target": {"node": 0, "path": "translation"}}]
+            }]
+        })";
+        const std::vector<u8> glb = pack_raw_glb(json, bin);
+        geai::gltf::GltfScene scene;
+        std::string err;
+        CHECK(geai::gltf::load_glb_scene_memory(glb.data(), glb.size(), scene, err));
+        CHECK(err.empty());
+        CHECK(scene.animations.size() == 1u);
+        if (scene.animations.size() == 1u && scene.animations[0u].channels.size() == 1u) {
+            CHECK(scene.animations[0u].channels[0u].step_interpolation);
+        }
+
+        std::vector<geai::gpu::Mat4> bones_mid;
+        CHECK(geai::gltf::evaluate_skin_matrices(scene, 0u, 0u, 0.75f, false, bones_mid) == 1u);
+        if (bones_mid.size() == 1u) {
+            CHECK(approx(bones_mid[0u].m[12], 1.0f, 1e-4f));
+            CHECK(approx(bones_mid[0u].m[13], 2.0f, 1e-4f));
+            CHECK(approx(bones_mid[0u].m[14], 3.0f, 1e-4f));
+        }
+
+        std::vector<geai::gpu::Mat4> bones_end;
+        CHECK(geai::gltf::evaluate_skin_matrices(scene, 0u, 0u, 1.0f, false, bones_end) == 1u);
+        if (bones_end.size() == 1u) {
+            CHECK(approx(bones_end[0u].m[12], 11.0f, 1e-4f));
+            CHECK(approx(bones_end[0u].m[13], 22.0f, 1e-4f));
+            CHECK(approx(bones_end[0u].m[14], 33.0f, 1e-4f));
+        }
+    }
+
+    // 2. Animation channel without target.node is skipped (glTF 2.0 section 5.7.1) instead of animating node 0.
+    {
+        const std::string json = R"({
+            "asset": {"version": "2.0"},
+            "buffers": [{"byteLength": 68}],
+            "bufferViews": [
+                {"buffer": 0, "byteOffset": 0, "byteLength": 36},
+                {"buffer": 0, "byteOffset": 36, "byteLength": 8},
+                {"buffer": 0, "byteOffset": 44, "byteLength": 24}
+            ],
+            "accessors": [
+                {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"},
+                {"bufferView": 1, "componentType": 5126, "count": 2, "type": "SCALAR"},
+                {"bufferView": 2, "componentType": 5126, "count": 2, "type": "VEC3"}
+            ],
+            "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+            "nodes": [{"name": "Node0"}],
+            "animations": [{
+                "name": "NoNodeAnim",
+                "samplers": [{"input": 1, "output": 2, "interpolation": "LINEAR"}],
+                "channels": [{"sampler": 0, "target": {"path": "translation"}}]
+            }]
+        })";
+        const std::vector<u8> glb = pack_raw_glb(json, bin);
+        geai::gltf::GltfScene scene;
+        std::string err;
+        CHECK(geai::gltf::load_glb_scene_memory(glb.data(), glb.size(), scene, err));
+        CHECK(err.empty());
+        CHECK(scene.animations.size() == 1u);
+        if (scene.animations.size() == 1u) {
+            CHECK(scene.animations[0u].channels.empty());
+        }
+    }
+
+    // 3. Animation channel missing target object entirely must be rejected.
+    {
+        const std::string json = R"({
+            "asset": {"version": "2.0"},
+            "buffers": [{"byteLength": 68}],
+            "bufferViews": [
+                {"buffer": 0, "byteOffset": 0, "byteLength": 36},
+                {"buffer": 0, "byteOffset": 36, "byteLength": 8},
+                {"buffer": 0, "byteOffset": 44, "byteLength": 24}
+            ],
+            "accessors": [
+                {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"},
+                {"bufferView": 1, "componentType": 5126, "count": 2, "type": "SCALAR"},
+                {"bufferView": 2, "componentType": 5126, "count": 2, "type": "VEC3"}
+            ],
+            "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+            "animations": [{
+                "name": "MissingTarget",
+                "samplers": [{"input": 1, "output": 2, "interpolation": "LINEAR"}],
+                "channels": [{"sampler": 0}]
+            }]
+        })";
+        const std::vector<u8> glb = pack_raw_glb(json, bin);
+        geai::gltf::GltfScene scene;
+        std::string err;
+        CHECK(!geai::gltf::load_glb_scene_memory(glb.data(), glb.size(), scene, err));
+        CHECK(!err.empty());
+    }
+
+    // 4. Out-of-bounds primitive material_idx must be rejected.
+    {
+        const std::string json = R"({
+            "asset": {"version": "2.0"},
+            "buffers": [{"byteLength": 36}],
+            "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 36}],
+            "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}],
+            "materials": [{"name": "OnlyMat"}],
+            "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "material": 5}]}]
+        })";
+        const std::vector<u8> glb = pack_raw_glb(json, bin);
+        geai::gltf::GltfScene scene;
+        std::string err;
+        CHECK(!geai::gltf::load_glb_scene_memory(glb.data(), glb.size(), scene, err));
+        CHECK(!err.empty());
+    }
+
+    // 5. blend_skin_matrices preserves decomposed rest TRS for a has_matrix node when only one clip animates it.
+    {
+        geai::gltf::GltfScene scene;
+        geai::gltf::GltfNode bone0;
+        bone0.name = "MatrixBone";
+        bone0.has_matrix = true;
+        bone0.matrix = geai::gltf::detail::mat4_identity();
+        bone0.matrix.m[12] = 10.0f;
+        bone0.matrix.m[13] = 20.0f;
+        bone0.matrix.m[14] = 0.0f;
+        scene.nodes.push_back(bone0);
+
+        geai::gltf::GltfSkin skin;
+        skin.joint_nodes = {0u};
+        skin.inverse_bind_matrices = {geai::gltf::detail::mat4_identity()};
+        scene.skins.push_back(skin);
+
+        // Clip 0: empty (rest pose from matrix -> translation (10, 20, 0))
+        geai::gltf::GltfAnimClip clip_rest;
+        clip_rest.duration = 1.0f;
+        scene.animations.push_back(clip_rest);
+
+        // Clip 1: animates translation to (30, 40, 0)
+        geai::gltf::GltfAnimClip clip_move;
+        clip_move.duration = 1.0f;
+        geai::gltf::GltfAnimChannel ch;
+        ch.target_node = 0u;
+        ch.path = "translation";
+        ch.times = {0.0f, 1.0f};
+        ch.values = {30.0f, 40.0f, 0.0f, 30.0f, 40.0f, 0.0f};
+        clip_move.channels.push_back(ch);
+        scene.animations.push_back(clip_move);
+
+        std::vector<geai::gpu::Mat4> blended;
+        CHECK(geai::gltf::blend_skin_matrices(scene, 0u, 0u, 0.0f, 1u, 0.0f, 0.5f, false, blended) == 1u);
+        if (blended.size() == 1u) {
+            CHECK(approx(blended[0u].m[12], 20.0f, 1e-4f));
+            CHECK(approx(blended[0u].m[13], 30.0f, 1e-4f));
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -931,5 +1117,6 @@ int main() {
     test_parent_child_hierarchy_propagation();
     test_blend_skin_matrices();
     test_multi_primitive_multi_material_glb();
+    test_step_interpolation_missing_target_node_and_oob_indices();
     return ::test::finish("test_gltf");
 }

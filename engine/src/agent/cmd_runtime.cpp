@@ -1367,10 +1367,13 @@ int cmd_module_run(int argc, char** argv) {
                 ctx.dt = static_cast<f32>(kDt);
                 capture.clear_frame();
                 capture.ui_prev_mouse_buttons = capture.ui_mouse_buttons;
-                capture.ui_mouse_x = ctx.mouse_x;
-                capture.ui_mouse_y = ctx.mouse_y;
+                capture.ui_mouse_x = ctx.mouse_x * 640.0f / static_cast<f32>(cur_w);
+                capture.ui_mouse_y = ctx.mouse_y * 360.0f / static_cast<f32>(cur_h);
                 capture.ui_mouse_buttons = ctx.mouse_buttons;
                 capture.ui_buttons_mask = ctx.buttons;
+                if ((capture.ui_mouse_buttons & GEAI_MOUSE_LMB) == 0u) {
+                    capture.ui_active_slider_id = 0u;
+                }
 
                 if (!record_inputs_path.empty()) {
                     recorded_inputs.push_back(GeaiInputRecord{
@@ -1432,7 +1435,7 @@ int cmd_module_run(int argc, char** argv) {
                     std::snprintf(line2, sizeof(line2),
                                   "QUADS:%u MESH3D:%u LIGHTS:%u RELOADS:%u",
                                   static_cast<unsigned>(capture.quads.size() + capture.billboards_3d.size()),
-                                  static_cast<unsigned>(capture.meshes_3d.size() + capture.meshes_3d_pbr.size() + capture.skinned_meshes_3d.size()),
+                                  static_cast<unsigned>(capture.meshes_3d.size() + capture.meshes_3d_pbr.size() + capture.meshes_3d_pbr_v2.size() + capture.skinned_meshes_3d.size()),
                                   static_cast<unsigned>(capture.lights.size() + capture.lights_3d.size()),
                                   static_cast<unsigned>(total_reloads));
                     char line3[128];
@@ -1459,7 +1462,7 @@ int cmd_module_run(int argc, char** argv) {
                     cwp.cpu_ms = last_tick_ms;
                     cwp.gpu_ms = static_cast<double>(renderer.stats().gpu_frame_ms);
                     cwp.quads = static_cast<u32>(capture.quads.size() + capture.billboards_3d.size());
-                    cwp.meshes_3d = static_cast<u32>(capture.meshes_3d.size() + capture.meshes_3d_pbr.size() + capture.skinned_meshes_3d.size());
+                    cwp.meshes_3d = static_cast<u32>(capture.meshes_3d.size() + capture.meshes_3d_pbr.size() + capture.meshes_3d_pbr_v2.size() + capture.skinned_meshes_3d.size());
                     cwp.lights = static_cast<u32>(capture.lights.size() + capture.lights_3d.size());
                     cwp.events = static_cast<u32>(orchestrator.events().size());
                     cwp.anomalies = capture.anomalies;
@@ -1686,6 +1689,9 @@ int cmd_module_run(int argc, char** argv) {
     const u32 snap_tick = ticks / 2u;
     geai::module::MultiModuleSnapshot mid_snapshot;
     u32 snap_prev_buttons = 0u;
+    u32 snap_ui_mouse_buttons = 0u;
+    u32 snap_ui_prev_mouse_buttons = 0u;
+    u32 snap_ui_active_slider_id = 0u;
     bool mid_snapshot_saved = false;
     usize next_capture = 0u;
 
@@ -1693,6 +1699,9 @@ int cmd_module_run(int argc, char** argv) {
         if (verify_snapshot && t == snap_tick) {
             mid_snapshot_saved = orchestrator.save_all_snapshots(mid_snapshot);
             snap_prev_buttons = ctx.buttons;
+            snap_ui_mouse_buttons = capture.ui_mouse_buttons;
+            snap_ui_prev_mouse_buttons = capture.ui_prev_mouse_buttons;
+            snap_ui_active_slider_id = capture.ui_active_slider_id;
         }
 
         ctx.prev_buttons = ctx.buttons;
@@ -1710,6 +1719,14 @@ int cmd_module_run(int argc, char** argv) {
         ctx.tick = t;
         ctx.dt = 1.0f / 60.0f;
         capture.clear_frame();
+        capture.ui_prev_mouse_buttons = capture.ui_mouse_buttons;
+        capture.ui_mouse_x = ctx.mouse_x * 640.0f / static_cast<f32>(width);
+        capture.ui_mouse_y = ctx.mouse_y * 360.0f / static_cast<f32>(height);
+        capture.ui_mouse_buttons = ctx.mouse_buttons;
+        capture.ui_buttons_mask = ctx.buttons;
+        if ((capture.ui_mouse_buttons & GEAI_MOUSE_LMB) == 0u) {
+            capture.ui_active_slider_id = 0u;
+        }
 
         if (!record_inputs_path.empty()) {
             recorded_inputs.push_back(GeaiInputRecord{
@@ -1763,7 +1780,7 @@ int cmd_module_run(int argc, char** argv) {
                     cwp.cpu_ms = us * 0.001;
                     cwp.gpu_ms = static_cast<double>(renderer.stats().gpu_frame_ms);
                     cwp.quads = static_cast<u32>(capture.quads.size() + capture.billboards_3d.size());
-                    cwp.meshes_3d = static_cast<u32>(capture.meshes_3d.size() + capture.meshes_3d_pbr.size() + capture.skinned_meshes_3d.size());
+                    cwp.meshes_3d = static_cast<u32>(capture.meshes_3d.size() + capture.meshes_3d_pbr.size() + capture.meshes_3d_pbr_v2.size() + capture.skinned_meshes_3d.size());
                     cwp.lights = static_cast<u32>(capture.lights.size() + capture.lights_3d.size());
                     cwp.events = static_cast<u32>(orchestrator.events().size());
                     cwp.anomalies = capture.anomalies;
@@ -1802,8 +1819,10 @@ int cmd_module_run(int argc, char** argv) {
                 const geai::gpu::Camera3D cams[3] = {base_cam, overhead_cam, iso_cam};
                 const bool has_any_3d_scene =
                     orig_has_3d || !capture.meshes_3d.empty() || !capture.meshes_3d_pbr.empty() ||
-                    !capture.skinned_meshes_3d.empty() || !capture.billboards_3d.empty() ||
-                    !capture.decals_3d.empty() || !capture.waters_3d.empty();
+                    !capture.meshes_3d_pbr_v2.empty() || !capture.skinned_meshes_3d.empty() ||
+                    !capture.billboards_3d.empty() || !capture.decals_3d.empty() ||
+                    !capture.waters_3d.empty() || !capture.debug_boxes_3d.empty() ||
+                    !capture.lines_3d.empty() || !capture.spheres_wire_3d.empty();
 
                 for (u32 cam_idx = 0u; cam_idx < 3u; ++cam_idx) {
                     if (has_any_3d_scene) {
@@ -1897,6 +1916,9 @@ int cmd_module_run(int argc, char** argv) {
             snapshot_error = "Failed to save or restore mid-run snapshot";
         } else {
             ctx.buttons = snap_prev_buttons;
+            capture.ui_mouse_buttons = snap_ui_mouse_buttons;
+            capture.ui_prev_mouse_buttons = snap_ui_prev_mouse_buttons;
+            capture.ui_active_slider_id = snap_ui_active_slider_id;
             for (u32 t = snap_tick; t < ticks; ++t) {
                 ctx.prev_buttons = ctx.buttons;
                 if (t < scripted_inputs.size()) {
@@ -1913,6 +1935,14 @@ int cmd_module_run(int argc, char** argv) {
                 ctx.tick = t;
                 ctx.dt = 1.0f / 60.0f;
                 capture.clear_frame();
+                capture.ui_prev_mouse_buttons = capture.ui_mouse_buttons;
+                capture.ui_mouse_x = ctx.mouse_x * 640.0f / static_cast<f32>(width);
+                capture.ui_mouse_y = ctx.mouse_y * 360.0f / static_cast<f32>(height);
+                capture.ui_mouse_buttons = ctx.mouse_buttons;
+                capture.ui_buttons_mask = ctx.buttons;
+                if ((capture.ui_mouse_buttons & GEAI_MOUSE_LMB) == 0u) {
+                    capture.ui_active_slider_id = 0u;
+                }
                 const int rc = orchestrator.tick_all(ctx);
                 if (rc != 0) {
                     snapshot_verified = false;
@@ -2439,7 +2469,7 @@ int cmd_context_dump(int argc, char** argv) {
               << ",\"sfx_events\":" << capture.sfx_events
               << ",\"draw_stats\":{"
               << "\"quads\":" << (capture.quads.size() + capture.billboards_3d.size())
-              << ",\"meshes_3d\":" << (capture.meshes_3d.size() + capture.meshes_3d_pbr.size() + capture.skinned_meshes_3d.size())
+              << ",\"meshes_3d\":" << (capture.meshes_3d.size() + capture.meshes_3d_pbr.size() + capture.meshes_3d_pbr_v2.size() + capture.skinned_meshes_3d.size())
               << ",\"billboards_3d\":" << capture.billboards_3d.size()
               << ",\"lights_2d\":" << capture.lights.size()
               << ",\"lights_3d\":" << capture.lights_3d.size()
