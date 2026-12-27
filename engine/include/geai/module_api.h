@@ -386,8 +386,75 @@ typedef struct GeaiArtStyle {
 /* Mouse button bitmask flags for GeaiHostContext::mouse_buttons */
 enum GeaiMouseButtonBit {
     GEAI_MOUSE_LMB = 1u << 0,
-    GEAI_MOUSE_RMB = 1u << 1
+    GEAI_MOUSE_RMB = 1u << 1,
+    GEAI_MOUSE_MMB = 1u << 2
 };
+
+/* Full per-tick keyboard, raw mouse delta, gamepad analogs & UTF-32 text input (ABI v4.5) */
+typedef struct GeaiInputState {
+    uint8_t keys[256];          /* 1 if Win32 VK_* key is currently held */
+    uint8_t keys_pressed[256];  /* 1 on the tick the key transitioned up -> down */
+    float mouse_dx;             /* Per-tick mouse delta X in pixels (raw or cursor delta) */
+    float mouse_dy;             /* Per-tick mouse delta Y in pixels */
+    float gamepad_lx;           /* Left stick X [-1..1] */
+    float gamepad_ly;           /* Left stick Y [-1..1] */
+    float gamepad_rx;           /* Right stick X [-1..1] */
+    float gamepad_ry;           /* Right stick Y [-1..1] */
+    float gamepad_lt;           /* Left trigger [0..1] */
+    float gamepad_rt;           /* Right trigger [0..1] */
+    uint32_t gamepad_buttons;   /* Raw XInput button bitmask */
+    uint32_t text_utf32[16];    /* UTF-32 code points typed this tick (WM_CHAR) */
+    uint32_t text_len;          /* Number of valid entries in text_utf32 (0..16) */
+} GeaiInputState;
+
+/* Live window / swap-chain state exposed to modules (ABI v4.5) */
+typedef struct GeaiWindowInfo {
+    uint32_t framebuffer_w;
+    uint32_t framebuffer_h;
+    uint32_t is_fullscreen;
+    uint32_t cursor_locked;
+    uint32_t vsync;
+    float render_alpha;         /* Fixed-step interpolation alpha [0..1] */
+} GeaiWindowInfo;
+
+/* Live semantic entity telemetry primitive (ABI v4.6) */
+typedef struct GeaiEntityMeta {
+    uint32_t entity_id;
+    const char* name;
+    const char* tag;
+    float x, y, z;
+    float radius;
+    float health;
+    uint32_t flags;
+} GeaiEntityMeta;
+
+/* 3D Physics Raycast Hit result (ABI v4.6) */
+typedef struct GeaiRaycastHit3D {
+    uint32_t hit;
+    uint32_t body_id;
+    float t;
+    float px, py, pz;
+    float nx, ny, nz;
+} GeaiRaycastHit3D;
+
+/* 3D PBR v2 mesh instance with emissive map, alpha mode & culling (ABI v4.6) */
+typedef struct GeaiMesh3DPbrV2Instance {
+    uint32_t mesh_id;
+    float model_mat4[16];
+    float r, g, b, a;
+    float roughness;
+    float metallic;
+    float emissive;
+    float normal_scale;
+    uint32_t albedo_tex_id;
+    uint32_t normal_tex_id;
+    uint32_t orm_tex_id;
+    uint32_t emissive_tex_id;
+    uint32_t cast_shadow;
+    uint32_t alpha_mode;   /* 0=Opaque, 1=Mask, 2=Blend */
+    float alpha_cutoff;    /* Default 0.5 */
+    uint32_t double_sided; /* 0=back-face cull, 1=double-sided */
+} GeaiMesh3DPbrV2Instance;
 
 typedef struct GeaiHostContext {
     uint32_t api_version;
@@ -478,6 +545,35 @@ typedef struct GeaiHostContext {
                                      uint32_t loop,
                                      float* out_bone_matrices_16,
                                      uint32_t max_bones);
+    /* v4.5 Full Input, Window Control, Audio Voice/Bus & Sandboxed Save-Load (append-only, all nullable). */
+    const GeaiInputState* input_state;
+    const GeaiWindowInfo* window_info;
+    void (*set_cursor_locked)(void* user, uint32_t locked);
+    void (*set_window_title)(void* user, const char* title_utf8);
+    void (*set_fullscreen)(void* user, uint32_t fullscreen);
+    void (*set_vsync)(void* user, uint32_t vsync);
+    void (*request_quit)(void* user);
+    uint32_t (*play_wav_voice)(void* user, uint32_t clip_id, float volume, float pan, float pitch, uint32_t loop, uint32_t bus_id);
+    void (*stop_wav_voice)(void* user, uint32_t voice_id);
+    void (*update_wav_voice_3d)(void* user, uint32_t voice_id, float x, float y, float z, float min_dist, float max_dist, float volume);
+    void (*set_audio_bus_volume)(void* user, uint32_t bus_id, float volume);
+    int (*save_write)(void* user, const char* slot_name, const void* data, size_t size);
+    int (*save_read)(void* user, const char* slot_name, void* out_buf, size_t capacity, size_t* out_size);
+    /* v4.6 Live semantic entity telemetry (append-only, nullable). */
+    void (*report_entity_meta)(void* user, const GeaiEntityMeta* meta);
+    /* v4.6 Live 3D Physics/Raycast, Immediate UI Widgets, InputMap Runtime & Gizmo/PBRv2 (append-only, all nullable). */
+    void (*physics_3d_clear)(void* user);
+    uint32_t (*physics_3d_add_box)(void* user, float min_x, float min_y, float min_z, float max_x, float max_y, float max_z, uint32_t layer_mask);
+    int (*physics_3d_raycast)(void* user, float ox, float oy, float oz, float dx, float dy, float dz, float max_dist, uint32_t layer_mask, GeaiRaycastHit3D* out_hit);
+    int (*physics_3d_sphere_overlap)(void* user, float cx, float cy, float cz, float radius, uint32_t layer_mask, uint32_t* out_body_id);
+    int (*ui_button)(void* user, uint32_t id, float x, float y, float w, float h, const char* label, float r, float g, float b);
+    int (*ui_slider)(void* user, uint32_t id, float x, float y, float w, float h, const char* label, float* value_inout, float min_val, float max_val);
+    void (*emit_line_3d)(void* user, float ax, float ay, float az, float bx, float by, float bz, float r, float g, float b);
+    void (*emit_sphere_wire_3d)(void* user, float cx, float cy, float cz, float radius, float r, float g, float b);
+    void (*emit_line_2d)(void* user, float x0, float y0, float x1, float y1, float r, float g, float b);
+    void (*emit_mesh_3d_pbr_v2)(void* user, const GeaiMesh3DPbrV2Instance* mesh);
+    int (*load_input_map)(void* user, const char* json_path_utf8);
+    int (*is_action_down)(void* user, const char* action_name);
 } GeaiHostContext;
 
 /* ============================================================================

@@ -5,18 +5,21 @@
 ---
 
 ## 1. What This Repo Is
-**Virtual Engine (`GameEngineForAI` v6.1.0 / ABI v4.3)** — Zero-dependency, bare-metal **C++20** AI-First Deterministic Game Engine (2D / 2.5D / 3D) built for **15–40 parallel AI coding agents** with **zero MCP servers** and **zero extra API keys** required.
+**Virtual Engine (`GameEngineForAI` v7.0.0 / ABI v4.6)** — Zero-dependency, bare-metal **C++20** AI-First Deterministic Game Engine (2D / 2.5D / 3D) built for **15–40 parallel AI coding agents** with **zero MCP servers** and **zero extra API keys** required.
 
 - **Build Standard:** C++20 & C11, MSVC `/W4 /WX /permissive- /fp:precise` (**0 warnings**, **0 memory leaks**, **0 third-party deps**).
 - **Determinism:** Fixed 60 Hz, `/fp:precise` (`-fno-fast-math -ffp-contract=off`), `PCG32`, FNV-1a 64-bit hashes, `LinearArena` `memcpy` snapshots.
 - **Namespace:** `geai::` (C ABIs in `engine_api.h` & `module_api.h` use `extern "C"`).
+- **Honest Architecture Boundary:**
+  - **Wired Runtime Systems** (executed by `geai_agent` + DX11 + WASAPI + ABI v4.6): Multi-DLL orchestrator, full input/window/audio-voice/sandboxed-save callbacks, live 3D physics raycast/overlap, immediate UI widgets (`ui_button`/`ui_slider`), `input_map.json` runtime, PBR v2 + 3D/2D gizmos, glTF 2.0 scene/animation loader, `.gpak` VFS, Set-of-Mark (`--som`), and 2×2 multi-camera (`--multi-cam`).
+  - **Header-Only C++20 Libraries** (`engine/include/geai/*.hpp`): Embeddable deterministic modules (OBB/CCD, vehicles, terrain, navmesh 3D, GOAP/EQS, behavior trees, IK, motion matching, rollback netcode, reflection, etc.) tested via CTest and `#include`d directly by gameplay DLLs as needed.
 
 ---
 
 ## 2. Build, Test & Agent Gate Commands (Windows / VS 2022)
 
 ```powershell
-# Build & run all 103 CTests (presets: debug, release, release-avx2)
+# Build & run all 109 CTests (presets: debug, release, release-avx2)
 cmd /c '"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" >nul && cmake --build --preset release && ctest --preset release --output-on-failure'
 
 # Multi-agent conflict & ownership gate (must exit 0 before merge)
@@ -31,8 +34,10 @@ cmd /c '"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Bu
 # Create user-configurable art direction & anti-slop quality contract (presets: tactical_clean, pixel_art, noir, cozy_pastel, retro_crt, cyberpunk, custom)
 .\build\release\geai_agent.exe style-init games\my_game\style.json --preset pixel_art
 
-# Generate deterministic procedural textures & 4-frame pixel-art spritesheets driven by style.json
+# Generate deterministic 2D textures/sprites, procedural 3D .glb meshes, and procedural .wav SFX
 .\build\release\geai_agent.exe asset-gen games\my_game\assets\brick.png --kind brick --size 64 --style games\my_game\style.json
+.\build\release\geai_agent.exe asset-gen-3d games\my_game\assets\tree.glb --kind tree
+.\build\release\geai_agent.exe sfx-gen games\my_game\assets\laser.wav --kind laser --duration 0.2
 
 # Scaffold a complete non-slop multi-agent starter game (templates: topdown, platformer, fps3d, racing3d)
 .\build\release\geai_agent.exe new-game games\my_game --name my_game --template topdown --style pixel_art
@@ -50,8 +55,10 @@ cmd /c '"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Bu
 # Package a gameplay DLL + assets (.gpak) + runner into a standalone playable folder
 .\build\release\geai_agent.exe package build\release\apex_horizon.dll --out dist\apex_horizon --assets games\apex_horizon\manifests --name apex_horizon
 
-# Headless DLL run (+ optional --pak assets.gpak VFS mount) + determinism + snapshot + DX11 HDR PNG strip + anti-slop visual audit
+# Headless DLL run (+ --pak VFS, --som Vision-AI overlay, --multi-cam 2x2 sheet) + determinism + snapshot + anti-slop audit
 .\build\release\geai_agent.exe module-run build\release\neon_crypt.dll --ticks 180 --frames 4 --style noir --pak dist\assets.gpak --debug --verify-determinism --verify-snapshot --out strip.png
+.\build\release\geai_agent.exe module-run build\release\apex_horizon.dll --ticks 60 --frames 1 --som --som-json som.json --out som.png
+.\build\release\geai_agent.exe module-run build\release\apex_horizon.dll --ticks 60 --multi-cam --out multicam.png
 .\build\release\geai_agent.exe audit-visual strip.png --frames 4 --style noir
 
 # Scaffold a new conflict-free agent system + manifest
@@ -88,7 +95,7 @@ Open **only** the row matching your task:
 | **Rollback Netcode** | `net.hpp` | header-only | `test_save_net.cpp` |
 | **Spatial Audio & WAV** | `audio.hpp`, `audio_output.hpp` | `audio/*.cpp`, `platform/audio_output.cpp` | `test_audio.cpp` |
 | **DX11 2D/3D GPU** | `gpu_renderer.hpp`, `sprite_atlas.hpp` | `render/dx11_renderer.cpp` | `test_gpu_renderer.cpp` |
-| **ABI v4.3 Hot-Reload** | `module_api.h`, `module_host.hpp` | `module/module_host.cpp` | `test_module_v2.cpp` |
+| **ABI v4.6 Hot-Reload** | `module_api.h`, `module_host.hpp` | `module/module_host.cpp`, `agent/host_bridge.cpp` | `test_module_v2.cpp`, `test_v62_glb_vfs.cpp`, `test_v70_runtime_abi.cpp` |
 | **Style & Anti-Slop QA** | `style.hpp`, `anti_slop.hpp`, `vector_art.hpp` | header-only | `test_style_audit.cpp` |
 | **Scene/Assets/Input/Level/QA** | `scene.hpp`, `materials_assets.hpp`, `input_map.hpp`, `level_kit.hpp`, `sequencer_qa.hpp` | header-only | `test_agent_suite.cpp` |
 | **glTF 2.0 / GLB 3D Loader** | `gltf.hpp` | header-only | `test_gltf.cpp` |

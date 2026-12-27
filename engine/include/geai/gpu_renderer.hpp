@@ -27,6 +27,19 @@ enum class BlendMode : u8 {
     Additive = 1,
 };
 
+enum class AlphaMode3D : u8 {
+    Opaque = 0,
+    Mask = 1,
+    Blend = 2,
+};
+
+enum class DebugViewMode : u32 {
+    Lit = 0,
+    Depth = 1,
+    WorldNormal = 2,
+    Wireframe = 3,
+};
+
 struct Vec3 {
     f32 x = 0.0f;
     f32 y = 0.0f;
@@ -176,6 +189,7 @@ struct Skybox3D {
     f32 sun_g = 0.94f;
     f32 sun_b = 0.82f;
     f32 sun_intensity = 2.2f;
+    u32 env_tex_id = 0u;
 };
 
 struct Material3D {
@@ -187,6 +201,9 @@ struct Material3D {
     u32 normal_tex_id = 0u;
     u32 orm_tex_id = 0u;       // R = AO, G = Roughness, B = Metallic
     u32 emissive_tex_id = 0u;  // RGB emissive map
+    AlphaMode3D alpha_mode = AlphaMode3D::Opaque;
+    f32 alpha_cutoff = 0.5f;
+    bool double_sided = false;
 };
 
 struct ShadowConfig3D {
@@ -325,12 +342,46 @@ bool load_obj_mesh(const std::string& obj_text,
                    std::vector<u32>& out_i,
                    std::string& out_error);
 
+struct ObjMaterial {
+    std::string name;
+    f32 kd[3]{1.0f, 1.0f, 1.0f};
+    f32 ks[3]{0.0f, 0.0f, 0.0f};
+    f32 roughness = 0.5f;
+    f32 metallic = 0.0f;
+    std::string map_kd;
+    std::string map_bump;
+};
+
+struct ObjSubMesh {
+    std::string name;
+    std::string material_name;
+    u32 first_index = 0u;
+    u32 index_count = 0u;
+};
+
+struct ObjScene {
+    std::vector<MeshVertex3D> verts;
+    std::vector<u32> indices;
+    std::vector<ObjSubMesh> submeshes;
+    std::vector<ObjMaterial> materials;
+    std::string mtllib;
+};
+
+bool parse_mtl_materials(const std::string& mtl_text, std::vector<ObjMaterial>& out_materials);
+
+bool load_obj_scene(const std::string& obj_text,
+                    const std::string& mtl_text,
+                    ObjScene& out_scene,
+                    std::string& out_error);
+
 // ============================================================================
 // Zero-Dependency DirectX 11 GPU Renderer (PIMPL: no Windows headers exposed)
 // ============================================================================
 
 class Dx11Renderer {
 public:
+    using DebugViewMode = geai::gpu::DebugViewMode;
+
     Dx11Renderer();
     ~Dx11Renderer();
 
@@ -353,6 +404,11 @@ public:
 
     void set_fog_3d(const Fog3D& fog);
     const Fog3D& fog_3d() const noexcept;
+
+    void set_debug_view_mode(DebugViewMode mode);
+    void set_wireframe_3d(bool enabled);
+    void set_viewport(u32 x, u32 y, u32 w, u32 h);
+    void reset_viewport();
 
     void set_skybox_3d(const Skybox3D& sky);
     const Skybox3D& skybox_3d() const noexcept;
@@ -476,6 +532,30 @@ public:
                            f32 r,
                            f32 g,
                            f32 b);
+
+    void draw_3d_line(const Camera3D& cam,
+                      Vec3 a,
+                      Vec3 b,
+                      f32 r,
+                      f32 g,
+                      f32 b_col);
+
+    void draw_3d_sphere_wire(const Camera3D& cam,
+                             Vec3 center,
+                             f32 radius,
+                             f32 r,
+                             f32 g,
+                             f32 b_col,
+                             u32 segments = 16u);
+
+    void draw_2d_line(const Camera2D& cam,
+                      f32 x0,
+                      f32 y0,
+                      f32 x1,
+                      f32 y1,
+                      f32 r,
+                      f32 g,
+                      f32 b_col);
 
     void draw_ui_rect_screen(f32 x_px,
                              f32 y_px,

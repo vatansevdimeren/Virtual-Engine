@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 
 project(GameEngineForAI
-    VERSION 6.2.0
+    VERSION 7.0.0
     DESCRIPTION "Bare-Metal C++20 AI-First Deterministic Game Engine"
     LANGUAGES C CXX
 )
@@ -334,6 +334,17 @@ if(GEAI_BUILD_TESTS)
         set_tests_properties(test_v62_glb_vfs PROPERTIES FAIL_REGULAR_EXPRESSION "Detected memory leaks")
     endif()
 
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_v70_runtime_abi.cpp")
+        add_executable(test_v70_runtime_abi
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_v70_runtime_abi.cpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/host_bridge.cpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/agent_common.cpp")
+        target_include_directories(test_v70_runtime_abi PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/engine/src")
+        target_link_libraries(test_v70_runtime_abi PRIVATE geai_core geai_gpu geai_platform geai_module geai_build_options)
+        add_test(NAME test_v70_runtime_abi COMMAND test_v70_runtime_abi)
+        set_tests_properties(test_v70_runtime_abi PROPERTIES FAIL_REGULAR_EXPRESSION "Detected memory leaks")
+    endif()
+
     geai_add_test(test_physics3d_particles "tests/test_physics3d_particles.cpp")
     geai_add_test(test_nav_procgen "tests/test_nav_procgen.cpp")
     geai_add_test(test_anim_ui "tests/test_anim_ui.cpp")
@@ -389,6 +400,10 @@ if(GEAI_BUILD_TESTS)
             COMMAND geai_agent asset-gen agent_test_brick.png --kind brick --size 64 --style pixel_art --seed 42)
         add_test(NAME agent_asset_gen_hd_hero
             COMMAND geai_agent asset-gen agent_test_hd_hero.png --kind hd_hero --size 256 --style tactical_clean)
+        add_test(NAME agent_asset_gen_3d
+            COMMAND geai_agent asset-gen-3d test_proc_tree.glb --kind tree)
+        add_test(NAME agent_sfx_gen
+            COMMAND geai_agent sfx-gen test_proc_laser.wav --kind laser --duration 0.2)
         if(WIN32)
             add_test(NAME agent_new_game_fps3d
                 COMMAND powershell -NoProfile -Command "Remove-Item -Recurse -Force -ErrorAction SilentlyContinue '${CMAKE_CURRENT_BINARY_DIR}/test_scaffold_fps3d'; & '$<TARGET_FILE:geai_agent>' new-game '${CMAKE_CURRENT_BINARY_DIR}/test_scaffold_fps3d' --name test_fps --template fps3d --style tactical_clean; exit $LASTEXITCODE")
@@ -470,6 +485,10 @@ if(GEAI_BUILD_TESTS)
                 COMMAND geai_agent package $<TARGET_FILE:apex_horizon> --out agent_pkg_apex_horizon --assets "${CMAKE_CURRENT_SOURCE_DIR}/games/apex_horizon/manifests" --name apex_horizon)
             add_test(NAME agent_playtest_bot_apex_horizon
                 COMMAND geai_agent playtest-bot $<TARGET_FILE:apex_horizon> --persona explorer --ticks 300)
+            add_test(NAME agent_som_apex_horizon
+                COMMAND geai_agent module-run $<TARGET_FILE:apex_horizon> --ticks 60 --frames 1 --som --som-json test_apex_som.json --out test_apex_som.png)
+            add_test(NAME agent_multicam_apex_horizon
+                COMMAND geai_agent module-run $<TARGET_FILE:apex_horizon> --ticks 60 --multi-cam --out test_apex_multicam.png)
         endif()
     endif()
 

@@ -265,11 +265,130 @@ void test_malformed_rejection() {
     CHECK(!load_wav_file("nonexistent_geai_test_file_12345.wav", clip, err));
 }
 
+void test_voice_handles_params_and_buses() {
+    // Constant +0.5 stereo clip (64 frames) so amplitude and panning are exact and deterministic.
+    AudioClip const_clip;
+    const_clip.sample_rate = audio::kSampleRate;
+    const_clip.channels = 2u;
+    const_clip.stereo_pcm.assign(64u * 2u, 0.5f);
+
+    SampleMixer mixer;
+    const u32 clip_id = mixer.add_clip(const_clip);
+
+    // Invalid play_voice calls return 0.
+    CHECK(mixer.play_voice(99u) == 0u);
+    CHECK(mixer.play_voice(clip_id, std::numeric_limits<f32>::quiet_NaN()) == 0u);
+    CHECK(mixer.play_voice(clip_id, -0.5f) == 0u);
+    CHECK(mixer.play_voice(clip_id, 1.0f, 0.0f, 0.0f) == 0u);
+    CHECK(!mixer.is_voice_playing(0u));
+    CHECK(!mixer.stop_voice(0u));
+
+    // 1. Looping voice plays continuously across multiple clip lengths until stop_voice silences it.
+    const u32 loop_handle = mixer.play_voice(clip_id, 0.8f, 0.0f, 1.0f, true, 0u);
+    CHECK(loop_handle != 0u);
+    CHECK(mixer.is_voice_playing(loop_handle));
+
+    std::vector<i16> buf(256u * 2u, 0);  // 4x the clip length
+    mixer.render(buf);
+    CHECK(mixer.is_voice_playing(loop_handle));
+    CHECK(buf[0] > 5000);
+    CHECK(buf[buf.size() - 2u] > 5000);
+    CHECK(buf[buf.size() - 1u] > 5000);
+
+    // 2. set_voice_params dynamically updates volume & pan (and optional pitch) of a live voice.
+    CHECK(mixer.set_voice_params(loop_handle, 0.5f, -1.0f, 2.0f));
+    std::fill(buf.begin(), buf.end(), static_cast<i16>(0));
+    mixer.render(buf);
+    CHECK(mixer.is_voice_playing(loop_handle));
+    i32 max_l = 0;
+    i32 max_r = 0;
+    for (usize i = 0u; i < 256u; ++i) {
+        max_l = std::max(max_l, static_cast<i32>(std::abs(static_cast<i32>(buf[i * 2u]))));
+        max_r = std::max(max_r, static_cast<i32>(std::abs(static_cast<i32>(buf[i * 2u + 1u]))));
+    }
+    CHECK(max_l > 5000);
+    CHECK(max_r == 0);
+
+    // Pan hard right and reduce volume.
+    CHECK(mixer.set_voice_params(loop_handle, 0.25f, 1.0f));
+    std::fill(buf.begin(), buf.end(), static_cast<i16>(0));
+    mixer.render(buf);
+    i32 max_l_right = 0;
+    i32 max_r_right = 0;
+    for (usize i = 0u; i < 256u; ++i) {
+        max_l_right = std::max(max_l_right, static_cast<i32>(std::abs(static_cast<i32>(buf[i * 2u]))));
+        max_r_right = std::max(max_r_right, static_cast<i32>(std::abs(static_cast<i32>(buf[i * 2u + 1u]))));
+    }
+    CHECK(max_l_right == 0);
+    CHECK(max_r_right > 2000);
+    CHECK(max_r_right < max_l);
+
+    // Stop the looping voice and confirm silence + inactive status.
+    CHECK(mixer.stop_voice(loop_handle));
+    CHECK(!mixer.is_voice_playing(loop_handle));
+    CHECK(!mixer.stop_voice(loop_handle));
+    CHECK(!mixer.set_voice_params(loop_handle, 1.0f, 0.0f));
+
+    std::fill(buf.begin(), buf.end(), static_cast<i16>(0));
+    mixer.render(buf);
+    for (i16 s : buf) {
+        CHECK(s == 0);
+    }
+
+    // 3. Audio buses: muting Music bus (1u) silences Music voices while SFX bus (0u) stays audible.
+    CHECK(mixer.bus_volume(0u) == 1.0f);
+    CHECK(mixer.bus_volume(1u) == 1.0f);
+    CHECK(mixer.bus_volume(2u) == 1.0f);
+    CHECK(mixer.bus_volume(3u) == 1.0f);
+    mixer.set_bus_volume(1u, 5.0f);
+    CHECK(mixer.bus_volume(1u) == 2.0f);
+    mixer.set_bus_volume(1u, -2.0f);
+    CHECK(mixer.bus_volume(1u) == 0.0f);
+    mixer.set_bus_volume(1u, std::numeric_limits<f32>::quiet_NaN());
+    CHECK(mixer.bus_volume(1u) == 0.0f);
+
+    const u32 music_handle = mixer.play_voice(clip_id, 1.0f, 0.0f, 1.0f, true, 1u);
+    CHECK(music_handle > loop_handle);
+    CHECK(mixer.is_voice_playing(music_handle));
+
+    // Only Music voice active while Music bus is muted -> silent output.
+    std::fill(buf.begin(), buf.end(), static_cast<i16>(0));
+    mixer.render(buf);
+    for (i16 s : buf) {
+        CHECK(s == 0);
+    }
+
+    // Start an SFX bus (0u) voice while Music bus (1u) remains muted -> SFX is audible.
+    const u32 sfx_handle = mixer.play_voice(clip_id, 0.8f, 0.0f, 1.0f, true, 0u);
+    CHECK(sfx_handle > music_handle);
+    CHECK(mixer.is_voice_playing(sfx_handle));
+
+    std::fill(buf.begin(), buf.end(), static_cast<i16>(0));
+    mixer.render(buf);
+    i32 peak_sfx = 0;
+    for (i16 s : buf) {
+        peak_sfx = std::max(peak_sfx, static_cast<i32>(std::abs(static_cast<i32>(s))));
+    }
+    CHECK(peak_sfx > 5000);
+
+    // Unmute Music bus and confirm combined amplitude increases.
+    mixer.set_bus_volume(1u, 1.0f);
+    CHECK(mixer.bus_volume(1u) == 1.0f);
+    std::fill(buf.begin(), buf.end(), static_cast<i16>(0));
+    mixer.render(buf);
+    i32 peak_both = 0;
+    for (i16 s : buf) {
+        peak_both = std::max(peak_both, static_cast<i32>(std::abs(static_cast<i32>(s))));
+    }
+    CHECK(peak_both > peak_sfx);
+}
+
 }  // namespace
 
 int main() {
     test_round_trip_and_mixer();
     test_formats_and_resampling();
     test_malformed_rejection();
+    test_voice_handles_params_and_buses();
     return ::test::finish("test_wav_loader");
 }

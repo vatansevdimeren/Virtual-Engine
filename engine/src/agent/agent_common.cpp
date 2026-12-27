@@ -311,7 +311,7 @@ std::string normalize_slashes(std::string path) {
 
 void print_usage() {
     std::cout
-        << "geai_agent - GameEngineForAI v6.2 (ABI v4.4) CLI-First Agent Processor & Live DX11 Host\n"
+        << "geai_agent - GameEngineForAI v7.0 (ABI v4.6) CLI-First Agent Processor & Live DX11 Host\n"
         << "\n"
         << "Usage:\n"
         << "  geai_agent capabilities\n"
@@ -319,6 +319,10 @@ void print_usage() {
         << "  geai_agent style-init <out.style.json> [--preset tactical_clean|pixel_art|noir|cozy_pastel|retro_crt|cyberpunk|custom]\n"
         << "  geai_agent asset-gen <out.png> --kind <hd_hero|hd_enemy|hd_orb|hd_tile|hd_crate|brick|metal|wood|grass|water|grid|hero_sheet|enemy_sheet>\n"
         << "                                   [--vector-json <recipe.json>] [--size N] [--style <file.json|preset>] [--seed S]\n"
+        << "  geai_agent asset-gen-3d <out.glb> --kind <crate|barrel|pillar|tree|rock|arch|sword|shield|chest|tower|wall|stairs|car|spaceship|robot|humanoid>\n"
+        << "                                   [--scale S] [--color #RRGGBB] [--seed N]\n"
+        << "  geai_agent sfx-gen <out.wav> --kind <laser|explosion|hit|pickup|jump|footstep|ui_click|alarm|engine_loop|ambient_wind>\n"
+        << "                                   [--duration S] [--seed N]\n"
         << "  geai_agent audit-visual <image.png> [--frames N] [--style <file.json|preset>]\n"
         << "  geai_agent new-game <game_dir> --name <game_name> [--template topdown|platformer|fps3d|racing3d] [--style <preset>]\n"
         << "  geai_agent scene-validate <scene.json>\n"
@@ -341,6 +345,8 @@ void print_usage() {
         << "                                   [--fuzz-ticks N] [--seed S]\n"
         << "                                   [--record-inputs file.bin] [--replay-inputs file.bin]\n"
         << "                                   [--export-wav file.wav] [--profile] [--window] [--context-window]\n"
+        << "                                   [--som] [--som-json file.json] [--multi-cam]\n"
+        << "                                   [--debug-view lit|depth|normal|wireframe]\n"
         << "  geai_agent context-dump <dll_path> [dll_path2 ...] [--ticks N]\n"
         << "  geai_agent render-3d-demo [--out demo3d.png] [--width W] [--height H] [--obj mesh.obj]\n"
         << "  geai_agent check-shader <hlsl_file> [--entry main] [--profile ps_5_0]\n"

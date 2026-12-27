@@ -1421,9 +1421,289 @@ void test_v6_skinned_shadows_emissive_decals_and_billboards() {
     renderer.shutdown();
 }
 
+void test_obj_scene_and_mtl_loader() {
+    const std::string mtl_text = R"MTL(
+# Material library for Phase 3B test
+newmtl RedMetal
+Kd 0.9 0.1 0.1
+Ks 0.8 0.8 0.8
+Ns 200.0
+Pm 0.9
+map_Kd textures/red_metal.png
+map_Bump textures/red_metal_bump.png
+
+newmtl BlueMatte
+Kd 0.1 0.2 0.85
+Ks 0.05 0.05 0.05
+Ns 5.0
+Pm 0.0
+bump textures/blue_matte_bump.png
+)MTL";
+
+    const std::string obj_text = R"OBJ(
+mtllib props.mtl
+v -1.0 -1.0 0.0
+v -1.0  1.0 0.0
+v  1.0  1.0 0.0
+v  1.0 -1.0 0.0
+v  2.0 -1.0 0.0
+v  3.0  1.0 0.0
+v  4.0 -1.0 0.0
+vt 0.0 0.0
+vt 1.0 1.0
+vn 0.0 0.0 -1.0
+o MetalPlate
+usemtl RedMetal
+f 1/1/1 2/2/1 3/2/1 4/1/1
+g MatteFin
+usemtl BlueMatte
+f 5/1/1 6/2/1 7/1/1
+)OBJ";
+
+    geai::gpu::ObjScene scene;
+    std::string err;
+    CHECK(geai::gpu::load_obj_scene(obj_text, mtl_text, scene, err));
+    CHECK(err.empty());
+    CHECK(scene.mtllib == "props.mtl");
+    CHECK(scene.materials.size() == 2u);
+    CHECK(scene.submeshes.size() == 2u);
+
+    // Material properties
+    CHECK(scene.materials[0].name == "RedMetal");
+    CHECK(std::fabs(scene.materials[0].metallic - 0.9f) < 1e-4f);
+    CHECK(scene.materials[0].map_kd == "textures/red_metal.png");
+    CHECK(scene.materials[0].map_bump == "textures/red_metal_bump.png");
+    CHECK(scene.materials[1].name == "BlueMatte");
+    CHECK(std::fabs(scene.materials[1].metallic - 0.0f) < 1e-4f);
+    CHECK(scene.materials[0].roughness < scene.materials[1].roughness);
+    CHECK(scene.materials[1].map_bump == "textures/blue_matte_bump.png");
+
+    // Submesh ranges (quad -> 6 indices, triangle -> 3 indices)
+    CHECK(scene.submeshes[0].name == "MetalPlate");
+    CHECK(scene.submeshes[0].material_name == "RedMetal");
+    CHECK(scene.submeshes[0].first_index == 0u);
+    CHECK(scene.submeshes[0].index_count == 6u);
+
+    CHECK(scene.submeshes[1].name == "MatteFin");
+    CHECK(scene.submeshes[1].material_name == "BlueMatte");
+    CHECK(scene.submeshes[1].first_index == 6u);
+    CHECK(scene.submeshes[1].index_count == 3u);
+    CHECK(scene.indices.size() == 9u);
+
+    // Distinct vertex colors per submesh
+    const geai::gpu::MeshVertex3D& v_red = scene.verts[scene.indices[scene.submeshes[0].first_index]];
+    const geai::gpu::MeshVertex3D& v_blue = scene.verts[scene.indices[scene.submeshes[1].first_index]];
+    CHECK(v_red.r > 0.8f && v_red.b < 0.2f);
+    CHECK(v_blue.b > 0.8f && v_blue.r < 0.2f);
+    CHECK(std::fabs(v_red.r - v_blue.r) > 0.5f);
+    CHECK(std::fabs(v_red.b - v_blue.b) > 0.5f);
+
+    // Missing material defaults to white
+    geai::gpu::ObjScene no_mtl_scene;
+    CHECK(geai::gpu::load_obj_scene(obj_text, "", no_mtl_scene, err));
+    CHECK(no_mtl_scene.materials.empty());
+    CHECK(no_mtl_scene.submeshes.size() == 2u);
+    CHECK(std::fabs(no_mtl_scene.verts[0].r - 1.0f) < 1e-5f);
+    CHECK(std::fabs(no_mtl_scene.verts[0].g - 1.0f) < 1e-5f);
+    CHECK(std::fabs(no_mtl_scene.verts[0].b - 1.0f) < 1e-5f);
+}
+
+#if GEAI_PLATFORM_WINDOWS
+void test_phase4_aaa_rendering_completeness() {
+    constexpr geai::u32 kW = 160u;
+    constexpr geai::u32 kH = 90u;
+
+    geai::gpu::Dx11Renderer renderer;
+    geai::gpu::GpuConfig cfg{};
+    cfg.width = kW;
+    cfg.height = kH;
+    cfg.headless = true;
+
+    std::string err;
+    CHECK(renderer.init(cfg, err));
+    if (!renderer.is_initialized()) {
+        return;
+    }
+
+    geai::gpu::PostProcessConfig pp{};
+    pp.enable_bloom = false;
+    pp.vignette = 0.0f;
+    pp.ssao_strength = 0.0f;
+    renderer.set_post_process(pp);
+
+    auto pixel_at = [&](const std::vector<geai::u8>& rgb, geai::u32 x, geai::u32 y) -> const geai::u8* {
+        return rgb.data() + (static_cast<geai::usize>(y) * kW + x) * 3u;
+    };
+
+    geai::gpu::Camera3D cam{};
+    cam.pos = {0.0f, 0.0f, -4.0f};
+    cam.target = {0.0f, 0.0f, 0.0f};
+    cam.up = {0.0f, 1.0f, 0.0f};
+    cam.fov_deg = 60.0f;
+
+    // Front-facing quad in XY plane at z = 0 (CW facing -Z camera in LH)
+    const geai::gpu::MeshVertex3D front_quad[4] = {
+        {-2.0f, -2.0f, 0.0f,  0.0f, 0.0f, -1.0f,  1.0f, 1.0f, 1.0f, 1.0f,  0.0f, 1.0f},
+        {-2.0f,  2.0f, 0.0f,  0.0f, 0.0f, -1.0f,  1.0f, 1.0f, 1.0f, 1.0f,  0.0f, 0.0f},
+        { 2.0f,  2.0f, 0.0f,  0.0f, 0.0f, -1.0f,  1.0f, 1.0f, 1.0f, 1.0f,  1.0f, 0.0f},
+        { 2.0f, -2.0f, 0.0f,  0.0f, 0.0f, -1.0f,  1.0f, 1.0f, 1.0f, 1.0f,  1.0f, 1.0f},
+    };
+    const geai::u32 front_idx[6] = {0u, 1u, 2u, 0u, 2u, 3u};
+    const geai::u32 back_idx[6] = {0u, 2u, 1u, 0u, 3u, 2u};
+
+    // 1. AlphaMode3D::Mask cutout test
+    // 2x1 texture: left pixel alpha=0 (discarded), right pixel opaque red (alpha=255)
+    const geai::u8 mask_px[8] = {
+        255u, 0u, 0u, 0u,
+        255u, 0u, 0u, 255u,
+    };
+    const geai::u32 mask_tex = renderer.create_texture_rgba8(2u, 1u, mask_px, true);
+    CHECK(mask_tex != 0u);
+
+    geai::gpu::Material3D mask_mat{};
+    mask_mat.albedo_tex_id = mask_tex;
+    mask_mat.emissive = 1.0f;
+    mask_mat.alpha_mode = geai::gpu::AlphaMode3D::Mask;
+    mask_mat.alpha_cutoff = 0.5f;
+
+    renderer.begin_frame(0.0f, 0.0f, 0.8f);
+    renderer.draw_3d_mesh_pbr(cam, front_quad, 4u, front_idx, 6u, mask_mat, {0.0f, 0.0f, -1.0f});
+    std::vector<geai::u8> rgb;
+    CHECK(renderer.readback_rgb24(rgb));
+
+    const geai::u8* left_cutout = pixel_at(rgb, kW / 2u - 16u, kH / 2u);
+    const geai::u8* right_solid = pixel_at(rgb, kW / 2u + 16u, kH / 2u);
+    // Left half must be discarded -> blue background visible
+    CHECK(left_cutout[2] > left_cutout[0] + 60);
+    // Right half must be opaque red
+    CHECK(right_solid[0] > right_solid[2] + 60);
+
+    // 2. double_sided test (back-facing quad culled when false, visible when true)
+    geai::gpu::Material3D ds_mat{};
+    ds_mat.emissive = 1.0f;
+    ds_mat.double_sided = false;
+
+    renderer.begin_frame(0.0f, 0.0f, 0.0f);
+    renderer.draw_3d_mesh_pbr(cam, front_quad, 4u, back_idx, 6u, ds_mat, {0.0f, 0.0f, -1.0f});
+    CHECK(renderer.readback_rgb24(rgb));
+    const geai::u8* culled_mid = pixel_at(rgb, kW / 2u, kH / 2u);
+    CHECK(culled_mid[0] < 10u && culled_mid[1] < 10u && culled_mid[2] < 10u);
+
+    ds_mat.double_sided = true;
+    renderer.begin_frame(0.0f, 0.0f, 0.0f);
+    renderer.draw_3d_mesh_pbr(cam, front_quad, 4u, back_idx, 6u, ds_mat, {0.0f, 0.0f, -1.0f});
+    CHECK(renderer.readback_rgb24(rgb));
+    const geai::u8* visible_mid = pixel_at(rgb, kW / 2u, kH / 2u);
+    CHECK(visible_mid[0] > 150u && visible_mid[1] > 150u && visible_mid[2] > 150u);
+
+    // 3. DebugViewMode::WorldNormal test (normal (0, 1, 0) -> rgb (0.5, 1.0, 0.5), G dominates R/B)
+    geai::gpu::MeshVertex3D up_normal_quad[4] = {
+        front_quad[0], front_quad[1], front_quad[2], front_quad[3],
+    };
+    for (int i = 0; i < 4; ++i) {
+        up_normal_quad[i].nx = 0.0f;
+        up_normal_quad[i].ny = 1.0f;
+        up_normal_quad[i].nz = 0.0f;
+    }
+    renderer.set_debug_view_mode(geai::gpu::DebugViewMode::WorldNormal);
+    renderer.begin_frame(0.0f, 0.0f, 0.0f);
+    renderer.draw_3d_mesh_pbr(cam, up_normal_quad, 4u, front_idx, 6u, geai::gpu::Material3D{});
+    CHECK(renderer.readback_rgb24(rgb));
+    const geai::u8* wn_mid = pixel_at(rgb, kW / 2u, kH / 2u);
+    CHECK(wn_mid[1] > wn_mid[0] + 15 && wn_mid[1] > wn_mid[2] + 15);
+    renderer.set_debug_view_mode(geai::gpu::DebugViewMode::Lit);
+
+    // 4. draw_3d_line, draw_3d_sphere_wire, draw_2d_line
+    renderer.begin_frame(0.0f, 0.0f, 0.0f);
+    renderer.draw_3d_line(cam, {-1.5f, 0.0f, 0.0f}, {1.5f, 0.0f, 0.0f}, 0.0f, 2.0f, 0.0f);
+    CHECK(renderer.readback_rgb24(rgb));
+    geai::u32 line3d_green_px = 0u;
+    for (geai::u32 y = kH / 2u - 3u; y <= kH / 2u + 3u; ++y) {
+        for (geai::u32 x = kW / 2u - 20u; x <= kW / 2u + 20u; ++x) {
+            const geai::u8* p = pixel_at(rgb, x, y);
+            if (p[1] > 150u && p[0] < 40u && p[2] < 40u) {
+                ++line3d_green_px;
+            }
+        }
+    }
+    CHECK(line3d_green_px > 10u);
+
+    renderer.begin_frame(0.0f, 0.0f, 0.0f);
+    renderer.draw_3d_sphere_wire(cam, {0.0f, 0.0f, 0.0f}, 1.2f, 0.0f, 2.0f, 2.0f, 16u);
+    CHECK(renderer.readback_rgb24(rgb));
+    geai::u32 sphere_cyan_px = 0u;
+    for (geai::u32 y = 0u; y < kH; ++y) {
+        for (geai::u32 x = 0u; x < kW; ++x) {
+            const geai::u8* p = pixel_at(rgb, x, y);
+            if (p[1] > 150u && p[2] > 150u && p[0] < 40u) {
+                ++sphere_cyan_px;
+            }
+        }
+    }
+    CHECK(sphere_cyan_px > 30u);
+
+    const geai::gpu::Camera2D cam2d{0.0f, 0.0f, 10.0f, 10.0f};
+    renderer.begin_frame(0.0f, 0.0f, 0.0f);
+    renderer.draw_2d_line(cam2d, -4.0f, 0.0f, 4.0f, 0.0f, 2.0f, 2.0f, 0.0f);
+    CHECK(renderer.readback_rgb24(rgb));
+    geai::u32 line2d_yellow_px = 0u;
+    for (geai::u32 y = kH / 2u - 3u; y <= kH / 2u + 3u; ++y) {
+        for (geai::u32 x = kW / 2u - 20u; x <= kW / 2u + 20u; ++x) {
+            const geai::u8* p = pixel_at(rgb, x, y);
+            if (p[0] > 150u && p[1] > 150u && p[2] < 40u) {
+                ++line2d_yellow_px;
+            }
+        }
+    }
+    CHECK(line2d_yellow_px > 10u);
+
+    // 5. set_viewport / reset_viewport test (render only to left half)
+    geai::gpu::Quad2D full_quad{};
+    full_quad.w = 10.0f;
+    full_quad.h = 10.0f;
+    full_quad.r = 1.0f;
+    full_quad.g = 1.0f;
+    full_quad.b = 1.0f;
+    full_quad.a = 1.0f;
+
+    renderer.begin_frame(0.0f, 0.0f, 0.0f);
+    renderer.set_viewport(0u, 0u, kW / 2u, kH);
+    renderer.draw_2d_scene(cam2d, &full_quad, 1u, nullptr, 0u, 1.0f);
+    renderer.reset_viewport();
+    CHECK(renderer.readback_rgb24(rgb));
+    const geai::u8* vp_left = pixel_at(rgb, kW / 4u, kH / 2u);
+    const geai::u8* vp_right = pixel_at(rgb, (kW * 3u) / 4u, kH / 2u);
+    CHECK(vp_left[0] > 150u && vp_left[1] > 150u && vp_left[2] > 150u);
+    CHECK(vp_right[0] < 10u && vp_right[1] < 10u && vp_right[2] < 10u);
+
+    // 6. Skybox3D::env_tex_id equirectangular HDRI texture test
+    const geai::u8 env_px[4 * 2 * 4] = {
+        255u, 0u, 230u, 255u,  255u, 0u, 230u, 255u,  255u, 0u, 230u, 255u,  255u, 0u, 230u, 255u,
+        255u, 0u, 230u, 255u,  255u, 0u, 230u, 255u,  255u, 0u, 230u, 255u,  255u, 0u, 230u, 255u,
+    };
+    const geai::u32 env_tex = renderer.create_texture_rgba8(4u, 2u, env_px, false);
+    CHECK(env_tex != 0u);
+
+    geai::gpu::Skybox3D sky{};
+    sky.enabled = true;
+    sky.env_tex_id = env_tex;
+    renderer.set_skybox_3d(sky);
+    renderer.begin_frame(0.0f, 0.0f, 0.0f);
+    renderer.draw_skybox_3d(cam);
+    CHECK(renderer.readback_rgb24(rgb));
+    const geai::u8* sky_mid = pixel_at(rgb, kW / 2u, kH / 2u);
+    CHECK(sky_mid[0] > 160u && sky_mid[2] > 140u && sky_mid[1] < 20u);
+
+    renderer.destroy_texture(env_tex);
+    renderer.destroy_texture(mask_tex);
+    renderer.shutdown();
+}
+#endif
+
 }  // namespace
 
 int main() {
+    test_obj_scene_and_mtl_loader();
 #if GEAI_PLATFORM_WINDOWS
     test_hlsl_validation();
     test_2d_lighting_and_hot_reload();
@@ -1441,6 +1721,7 @@ int main() {
     test_3d_v3_shadows_skybox_pbr_instancing_billboards();
     test_regressions_topdown_multidecal_resize_and_png_memory();
     test_v6_skinned_shadows_emissive_decals_and_billboards();
+    test_phase4_aaa_rendering_completeness();
 #else
     geai::gpu::Dx11Renderer renderer;
     geai::gpu::GpuConfig cfg{};

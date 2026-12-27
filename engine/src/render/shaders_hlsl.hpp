@@ -489,7 +489,7 @@ cbuffer MeshCB : register(b0) {
     float4 fog_range_pbr;    // x = fog_start, y = fog_end, z = roughness, w = metallic
     float4 pbr_extra;        // x = emissive, y = normal_scale, z = has_normal_map, w = has_orm_map
     float4 shadow_params;    // x = shadow_enabled, y = bias, z = strength, w = inv_shadow_res
-    float4 pbr_extra2;       // x = has_emissive_map, yzw = pad
+    float4 pbr_extra2;       // x = has_emissive_map, y = alpha_cutoff (<0 disabled), z = debug_view_mode, w = pad
     struct {
         float4 pos_radius;
         float4 color_int;
@@ -577,10 +577,21 @@ float3 ggx_spec(float3 n, float3 v, float3 l, float roughness, float3 f0) {
 float4 main(PSIn input) : SV_TARGET {
     float4 tex_sample = g_mesh_tex.Sample(g_mesh_samp, input.uv);
     float4 base = tex_sample * input.color;
+    if (pbr_extra2.y >= 0.0f && base.a < pbr_extra2.y) {
+        discard;
+    }
 
     float3 n = normalize(input.normal);
     if (pbr_extra.z > 0.5f) {
         n = perturb_normal(n, input.world_pos, input.uv, pbr_extra.y);
+    }
+
+    if (pbr_extra2.z > 1.5f && pbr_extra2.z < 2.5f) {
+        return float4(n * 0.5f + 0.5f, 1.0f);
+    }
+    if (pbr_extra2.z > 0.5f && pbr_extra2.z < 1.5f) {
+        float d = saturate(length(input.world_pos - point_meta.yzw) / 60.0f);
+        return float4(d, d, d, 1.0f);
     }
 
     float roughness = clamp(fog_range_pbr.z, 0.08f, 0.98f);
@@ -673,13 +684,16 @@ inline constexpr const char* kSkyboxPS = R"HLSL(
 cbuffer SkyCB : register(b0) {
     float4 cam_fwd_fov;    // xyz = forward, w = tan(fov/2)
     float4 cam_right_asp;  // xyz = right, w = aspect
-    float4 cam_up_pad;     // xyz = up
+    float4 cam_up_pad;     // xyz = up, w = has_env_tex
     float4 zenith_col;     // rgb
     float4 horizon_col;    // rgb
     float4 ground_col;     // rgb
     float4 sun_dir_int;    // xyz = dir toward sun, w = intensity
     float4 sun_col;        // rgb
 };
+
+Texture2D g_env_tex    : register(t0);
+SamplerState g_env_samp : register(s0);
 
 struct PSIn {
     float4 sv_pos : SV_POSITION;
@@ -691,6 +705,13 @@ float4 main(PSIn input) : SV_TARGET {
     float3 ray = normalize(cam_fwd_fov.xyz +
                            cam_right_asp.xyz * (ndc.x * cam_right_asp.w * cam_fwd_fov.w) +
                            cam_up_pad.xyz * (ndc.y * cam_fwd_fov.w));
+
+    if (cam_up_pad.w > 0.5f) {
+        float2 env_uv = float2(atan2(ray.z, ray.x) / (2.0f * 3.14159265f) + 0.5f,
+                               asin(clamp(ray.y, -1.0f, 1.0f)) / 3.14159265f + 0.5f);
+        float3 env_col = g_env_tex.Sample(g_env_samp, env_uv).rgb;
+        return float4(max(env_col, 0.0f), 1.0f);
+    }
 
     float h = ray.y;
     float3 sky;

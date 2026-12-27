@@ -19,6 +19,7 @@ namespace geai::audio::wav {
 inline constexpr usize kMaxWavBytes = 64u * 1024u * 1024u;  // 64 MiB hard cap
 inline constexpr u32 kMaxSampleRate = 384000u;
 inline constexpr usize kMaxResampledFrames = 32u * 1024u * 1024u;
+inline constexpr u32 kAudioBusCount = 4u;  // 0=SFX, 1=Music, 2=UI, 3=Voice
 
 struct AudioClip {
     u32 sample_rate = kSampleRate;      // Source sample rate in Hz
@@ -378,7 +379,9 @@ public:
     static constexpr usize kMaxVoices = 16u;
 
     struct Voice {
+        u32 handle = 0u;
         u32 clip_id = 0u;
+        u32 bus_id = 0u;
         f64 position = 0.0;
         f32 gain_left = 0.0f;
         f32 gain_right = 0.0f;
@@ -401,25 +404,26 @@ public:
 
     usize clip_count() const noexcept { return clips_.size(); }
 
-    bool play(u32 clip_id,
-              f32 gain = 1.0f,
-              f32 pan = 0.0f,
-              f32 pitch = 1.0f,
-              bool loop = false) noexcept {
+    u32 play_voice(u32 clip_id,
+                   f32 volume = 1.0f,
+                   f32 pan = 0.0f,
+                   f32 pitch = 1.0f,
+                   bool loop = false,
+                   u32 bus_id = 0u) noexcept {
         if (clip_id >= clips_.size() || clips_[clip_id].empty()) {
-            return false;
+            return 0u;
         }
-        if (!std::isfinite(gain) || !std::isfinite(pan) || !std::isfinite(pitch)) {
-            return false;
+        if (!std::isfinite(volume) || !std::isfinite(pan) || !std::isfinite(pitch)) {
+            return 0u;
         }
-        if (gain < 0.0f || pitch <= 0.0f) {
-            return false;
+        if (volume < 0.0f || pitch <= 0.0f) {
+            return 0u;
         }
 
         const f32 clamped_pan = std::clamp(pan, -1.0f, 1.0f);
         const f32 clamped_pitch = std::clamp(pitch, 0.0625f, 16.0f);
-        const f32 left_gain = gain * std::clamp(1.0f - clamped_pan, 0.0f, 1.0f);
-        const f32 right_gain = gain * std::clamp(1.0f + clamped_pan, 0.0f, 1.0f);
+        const f32 left_gain = volume * std::clamp(1.0f - clamped_pan, 0.0f, 1.0f);
+        const f32 right_gain = volume * std::clamp(1.0f + clamped_pan, 0.0f, 1.0f);
 
         usize slot = kMaxVoices;
         u64 oldest_age = static_cast<u64>(-1);
@@ -438,8 +442,16 @@ public:
             slot = oldest_slot;
         }
 
+        const u32 assigned_handle = next_handle_;
+        ++next_handle_;
+        if (next_handle_ == 0u) {
+            next_handle_ = 1u;
+        }
+
         Voice& v = voices_[slot];
+        v.handle = assigned_handle;
         v.clip_id = clip_id;
+        v.bus_id = (bus_id < kAudioBusCount) ? bus_id : 0u;
         v.position = 0.0;
         v.gain_left = left_gain;
         v.gain_right = right_gain;
@@ -447,7 +459,78 @@ public:
         v.age = next_age_++;
         v.loop = loop;
         v.active = true;
-        return true;
+        return assigned_handle;
+    }
+
+    bool play(u32 clip_id,
+              f32 gain = 1.0f,
+              f32 pan = 0.0f,
+              f32 pitch = 1.0f,
+              bool loop = false) noexcept {
+        return play_voice(clip_id, gain, pan, pitch, loop, 0u) != 0u;
+    }
+
+    bool stop_voice(u32 voice_handle) noexcept {
+        if (voice_handle == 0u) {
+            return false;
+        }
+        for (Voice& v : voices_) {
+            if (v.active && v.handle == voice_handle) {
+                v = Voice{};
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool set_voice_params(u32 voice_handle,
+                          f32 volume,
+                          f32 pan,
+                          f32 pitch = -1.0f) noexcept {
+        if (voice_handle == 0u) {
+            return false;
+        }
+        if (!std::isfinite(volume) || !std::isfinite(pan) || volume < 0.0f) {
+            return false;
+        }
+        for (Voice& v : voices_) {
+            if (v.active && v.handle == voice_handle) {
+                const f32 clamped_pan = std::clamp(pan, -1.0f, 1.0f);
+                v.gain_left = volume * std::clamp(1.0f - clamped_pan, 0.0f, 1.0f);
+                v.gain_right = volume * std::clamp(1.0f + clamped_pan, 0.0f, 1.0f);
+                if (pitch > 0.0f && std::isfinite(pitch)) {
+                    v.pitch = std::clamp(pitch, 0.0625f, 16.0f);
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool is_voice_playing(u32 voice_handle) const noexcept {
+        if (voice_handle == 0u) {
+            return false;
+        }
+        for (const Voice& v : voices_) {
+            if (v.active && v.handle == voice_handle) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void set_bus_volume(u32 bus_id, f32 volume) noexcept {
+        if (bus_id >= kAudioBusCount || !std::isfinite(volume)) {
+            return;
+        }
+        bus_volumes_[bus_id] = std::clamp(volume, 0.0f, 2.0f);
+    }
+
+    f32 bus_volume(u32 bus_id) const noexcept {
+        if (bus_id >= kAudioBusCount) {
+            return 0.0f;
+        }
+        return bus_volumes_[bus_id];
     }
 
     void stop_all() noexcept {
@@ -515,8 +598,9 @@ public:
 
                 const f32 sample_l = s0_l + (s1_l - s0_l) * frac;
                 const f32 sample_r = s0_r + (s1_r - s0_r) * frac;
-                sum_l += sample_l * v.gain_left;
-                sum_r += sample_r * v.gain_right;
+                const f32 bus_gain = bus_volumes_[v.bus_id < kAudioBusCount ? v.bus_id : 0u];
+                sum_l += sample_l * v.gain_left * bus_gain;
+                sum_r += sample_r * v.gain_right * bus_gain;
 
                 v.position += static_cast<f64>(v.pitch);
                 if (v.position >= clip_len) {
@@ -540,6 +624,8 @@ private:
     std::vector<AudioClip> clips_;
     std::array<Voice, kMaxVoices> voices_{};
     u64 next_age_ = 1u;
+    u32 next_handle_ = 1u;
+    std::array<f32, kAudioBusCount> bus_volumes_{1.0f, 1.0f, 1.0f, 1.0f};
 };
 
 }  // namespace geai::audio::wav

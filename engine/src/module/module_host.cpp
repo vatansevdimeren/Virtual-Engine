@@ -22,6 +22,9 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#ifdef exception_code
+#undef exception_code
+#endif
 #else
 #include <dlfcn.h>
 #include <unistd.h>
@@ -29,7 +32,145 @@
 
 namespace geai::module {
 
+#if defined(_MSC_VER)
+static int invoke_init_seh(int (*fn)(GeaiHostContext*),
+                           GeaiHostContext* ctx,
+                           unsigned long* out_exc_code) noexcept {
+    if (out_exc_code != nullptr) {
+        *out_exc_code = 0UL;
+    }
+    if (fn == nullptr) {
+        return 0;
+    }
+    int rc = 0;
+    __try {
+        rc = fn(ctx);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (out_exc_code != nullptr) {
+            *out_exc_code = GetExceptionCode();
+        }
+        return -1;
+    }
+    return rc;
+}
+
+static int invoke_tick_seh(int (*fn)(GeaiHostContext*),
+                           GeaiHostContext* ctx,
+                           unsigned long* out_exc_code) noexcept {
+    if (out_exc_code != nullptr) {
+        *out_exc_code = 0UL;
+    }
+    if (fn == nullptr) {
+        return 0;
+    }
+    int rc = 0;
+    __try {
+        rc = fn(ctx);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (out_exc_code != nullptr) {
+            *out_exc_code = GetExceptionCode();
+        }
+        return -1;
+    }
+    return rc;
+}
+
+static void invoke_shutdown_seh(void (*fn)(GeaiHostContext*),
+                                GeaiHostContext* ctx,
+                                unsigned long* out_exc_code) noexcept {
+    if (out_exc_code != nullptr) {
+        *out_exc_code = 0UL;
+    }
+    if (fn == nullptr) {
+        return;
+    }
+    __try {
+        fn(ctx);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (out_exc_code != nullptr) {
+            *out_exc_code = GetExceptionCode();
+        }
+    }
+}
+#else
+static int invoke_init_seh(int (*fn)(GeaiHostContext*),
+                           GeaiHostContext* ctx,
+                           unsigned long* out_exc_code) noexcept {
+    if (out_exc_code != nullptr) {
+        *out_exc_code = 0UL;
+    }
+    if (fn == nullptr) {
+        return 0;
+    }
+    return fn(ctx);
+}
+
+static int invoke_tick_seh(int (*fn)(GeaiHostContext*),
+                           GeaiHostContext* ctx,
+                           unsigned long* out_exc_code) noexcept {
+    if (out_exc_code != nullptr) {
+        *out_exc_code = 0UL;
+    }
+    if (fn == nullptr) {
+        return 0;
+    }
+    return fn(ctx);
+}
+
+static void invoke_shutdown_seh(void (*fn)(GeaiHostContext*),
+                                GeaiHostContext* ctx,
+                                unsigned long* out_exc_code) noexcept {
+    if (out_exc_code != nullptr) {
+        *out_exc_code = 0UL;
+    }
+    if (fn == nullptr) {
+        return;
+    }
+    fn(ctx);
+}
+#endif
+
 namespace {
+
+const char* exception_code_name(u32 code) noexcept {
+    switch (code) {
+        case 0xC0000005u: return "ACCESS_VIOLATION";
+        case 0xC0000094u: return "INT_DIVIDE_BY_ZERO";
+        case 0xC000001Du: return "ILLEGAL_INSTRUCTION";
+        case 0xC00000FDu: return "STACK_OVERFLOW";
+        case 0xC000008Cu: return "ARRAY_BOUNDS_EXCEEDED";
+        default:          return "UNKNOWN_EXCEPTION";
+    }
+}
+
+std::string resolve_module_name(const GeaiModuleExports* exp, const std::string& fallback_path) {
+    if (exp != nullptr && exp->module_name != nullptr && exp->module_name[0] != '\0') {
+        return std::string(exp->module_name);
+    }
+    if (!fallback_path.empty()) {
+        return fallback_path;
+    }
+    return "<unknown>";
+}
+
+CrashDiagnostic make_crash_diagnostic(unsigned long exc_code,
+                                      u64 tick,
+                                      std::string module_name,
+                                      std::string phase) {
+    CrashDiagnostic diag;
+    diag.crashed = true;
+    diag.exception_code = static_cast<u32>(exc_code);
+    diag.tick = tick;
+    diag.module_name = module_name.empty() ? std::string("<unknown>") : std::move(module_name);
+    diag.phase = std::move(phase);
+
+    char hex_buf[16];
+    std::snprintf(hex_buf, sizeof(hex_buf), "0x%08X", static_cast<unsigned int>(diag.exception_code));
+    diag.summary = "Module '" + diag.module_name + "' crashed during " + diag.phase +
+                   " at tick " + std::to_string(diag.tick) + " with " +
+                   exception_code_name(diag.exception_code) + " (" + hex_buf + ")";
+    return diag;
+}
 
 std::atomic<u64> g_shadow_counter{1ULL};
 
@@ -428,11 +569,13 @@ ModuleHost::ModuleHost(ModuleHost&& other) noexcept
       shadow_path_(std::move(other.shadow_path_)),
       manifests_(std::move(other.manifests_)),
       loaded_mtime_ns_(other.loaded_mtime_ns_),
-      reload_count_(other.reload_count_) {
+      reload_count_(other.reload_count_),
+      last_crash_(std::move(other.last_crash_)) {
     other.lib_handle_ = nullptr;
     other.exports_ = nullptr;
     other.loaded_mtime_ns_ = 0;
     other.reload_count_ = 0;
+    other.last_crash_ = CrashDiagnostic{};
 }
 
 ModuleHost& ModuleHost::operator=(ModuleHost&& other) noexcept {
@@ -446,11 +589,13 @@ ModuleHost& ModuleHost::operator=(ModuleHost&& other) noexcept {
         manifests_ = std::move(other.manifests_);
         loaded_mtime_ns_ = other.loaded_mtime_ns_;
         reload_count_ = other.reload_count_;
+        last_crash_ = std::move(other.last_crash_);
 
         other.lib_handle_ = nullptr;
         other.exports_ = nullptr;
         other.loaded_mtime_ns_ = 0;
         other.reload_count_ = 0;
+        other.last_crash_ = CrashDiagnostic{};
     }
     return *this;
 }
@@ -555,14 +700,23 @@ bool ModuleHost::check_and_reload(GeaiHostContext* ctx, std::string& out_error) 
             std::memcpy(state_backup.data(), ctx->persistent_state, ctx->persistent_capacity);
         }
 
-        const int rc = new_exports->on_hot_reload(ctx);
-        if (rc != 0) {
+        unsigned long exc_code = 0UL;
+        const int rc = invoke_init_seh(new_exports->on_hot_reload, ctx, &exc_code);
+        if (exc_code != 0UL || rc != 0) {
             if (has_state_buf) {
                 std::memcpy(ctx->persistent_state, state_backup.data(), state_backup.size());
             }
+            const std::string mod_name = resolve_module_name(new_exports, source_path_);
             release_shadow_library(new_handle, new_shadow_path);
-            out_error = "on_hot_reload failed with code " + std::to_string(rc) +
-                        " (restored persistent state and kept previous live module)";
+            if (exc_code != 0UL) {
+                const u64 tick = (ctx != nullptr) ? ctx->tick : 0u;
+                last_crash_ = make_crash_diagnostic(exc_code, tick, mod_name, "on_hot_reload");
+                out_error = last_crash_.summary +
+                            " (restored persistent state and kept previous live module)";
+            } else {
+                out_error = "on_hot_reload failed with code " + std::to_string(rc) +
+                            " (restored persistent state and kept previous live module)";
+            }
             return false;
         }
     }
@@ -584,7 +738,12 @@ bool ModuleHost::check_and_reload(GeaiHostContext* ctx, std::string& out_error) 
 
 void ModuleHost::unload(GeaiHostContext* ctx) {
     if (ctx != nullptr && exports_ != nullptr && exports_->on_shutdown != nullptr) {
-        exports_->on_shutdown(ctx);
+        const std::string mod_name = resolve_module_name(exports_, source_path_);
+        unsigned long exc_code = 0UL;
+        invoke_shutdown_seh(exports_->on_shutdown, ctx, &exc_code);
+        if (exc_code != 0UL) {
+            last_crash_ = make_crash_diagnostic(exc_code, ctx->tick, mod_name, "on_shutdown");
+        }
     }
 
     release_shadow_library(lib_handle_, shadow_path_);
@@ -822,8 +981,13 @@ int MultiModuleOrchestrator::init_all(GeaiHostContext& base_ctx) {
             continue;
         }
         GeaiHostContext mod_ctx = make_module_ctx(base_ctx, slot);
-        const int rc = exp->on_init(&mod_ctx);
-        if (rc != 0) {
+        unsigned long exc_code = 0UL;
+        const int rc = invoke_init_seh(exp->on_init, &mod_ctx, &exc_code);
+        if (exc_code != 0UL || rc != 0) {
+            if (exc_code != 0UL) {
+                const std::string mod_name = resolve_module_name(exp, slot.host.source_path());
+                last_crash_ = make_crash_diagnostic(exc_code, base_ctx.tick, mod_name, "on_init");
+            }
             // Roll back already-initialized modules in reverse order.
             for (usize j = i; j > 0; --j) {
                 if (initialized[j - 1] == 0u) {
@@ -833,10 +997,15 @@ int MultiModuleOrchestrator::init_all(GeaiHostContext& base_ctx) {
                 const GeaiModuleExports* prev_exp = prev.host.exports();
                 if (prev_exp != nullptr && prev_exp->on_shutdown != nullptr) {
                     GeaiHostContext prev_ctx = make_module_ctx(base_ctx, prev);
-                    prev_exp->on_shutdown(&prev_ctx);
+                    unsigned long shut_exc = 0UL;
+                    invoke_shutdown_seh(prev_exp->on_shutdown, &prev_ctx, &shut_exc);
+                    if (shut_exc != 0UL && !last_crash_.crashed) {
+                        const std::string prev_name = resolve_module_name(prev_exp, prev.host.source_path());
+                        last_crash_ = make_crash_diagnostic(shut_exc, base_ctx.tick, prev_name, "on_shutdown");
+                    }
                 }
             }
-            return rc;
+            return (rc != 0) ? rc : -1;
         }
         initialized[i] = 1u;
     }
@@ -859,7 +1028,13 @@ int MultiModuleOrchestrator::tick_all(GeaiHostContext& base_ctx) {
                 continue;
             }
             GeaiHostContext mod_ctx = make_module_ctx(base_ctx, slot);
-            const int rc = exp->on_tick(&mod_ctx);
+            unsigned long exc_code = 0UL;
+            const int rc = invoke_tick_seh(exp->on_tick, &mod_ctx, &exc_code);
+            if (exc_code != 0UL) {
+                const std::string mod_name = resolve_module_name(exp, slot.host.source_path());
+                last_crash_ = make_crash_diagnostic(exc_code, base_ctx.tick, mod_name, "on_tick");
+                return (rc != 0) ? rc : -1;
+            }
             if (rc != 0) {
                 return rc;
             }
@@ -876,12 +1051,20 @@ int MultiModuleOrchestrator::tick_all(GeaiHostContext& base_ctx) {
 
         if (slot.has_per_system_tick) {
             if (entry.tick_fn != nullptr) {
+                unsigned long exc_code = 0UL;
                 const auto t0 = Clock::now();
-                const int rc = entry.tick_fn(&mod_ctx);
+                const int rc = invoke_tick_seh(entry.tick_fn, &mod_ctx, &exc_code);
                 const auto t1 = Clock::now();
                 if (idx < system_timings_.size()) {
                     const f64 elapsed_us = std::chrono::duration<f64, std::micro>(t1 - t0).count();
                     record_timing_sample(system_timings_[idx], elapsed_us);
+                }
+                if (exc_code != 0UL) {
+                    const std::string mod_name =
+                        resolve_module_name(slot.host.exports(), slot.host.source_path());
+                    last_crash_ =
+                        make_crash_diagnostic(exc_code, base_ctx.tick, mod_name, "on_tick:" + entry.name);
+                    return (rc != 0) ? rc : -1;
                 }
                 if (rc != 0) {
                     return rc;
@@ -892,12 +1075,18 @@ int MultiModuleOrchestrator::tick_all(GeaiHostContext& base_ctx) {
                 module_fallback_ticked[entry.module_index] = 1;
                 const GeaiModuleExports* exp = slot.host.exports();
                 if (exp != nullptr && exp->on_tick != nullptr) {
+                    unsigned long exc_code = 0UL;
                     const auto t0 = Clock::now();
-                    const int rc = exp->on_tick(&mod_ctx);
+                    const int rc = invoke_tick_seh(exp->on_tick, &mod_ctx, &exc_code);
                     const auto t1 = Clock::now();
                     if (idx < system_timings_.size()) {
                         const f64 elapsed_us = std::chrono::duration<f64, std::micro>(t1 - t0).count();
                         record_timing_sample(system_timings_[idx], elapsed_us);
+                    }
+                    if (exc_code != 0UL) {
+                        const std::string mod_name = resolve_module_name(exp, slot.host.source_path());
+                        last_crash_ = make_crash_diagnostic(exc_code, base_ctx.tick, mod_name, "on_tick");
+                        return (rc != 0) ? rc : -1;
                     }
                     if (rc != 0) {
                         return rc;
@@ -958,14 +1147,23 @@ int MultiModuleOrchestrator::tick_all_parallel(GeaiHostContext& base_ctx,
             ModuleSlot& slot = modules_[entry.module_index];
             GeaiHostContext mod_ctx = make_module_ctx(base_ctx, slot);
 
+            unsigned long exc_code = 0UL;
             const auto t0 = Clock::now();
             const int rc = slot.has_per_system_tick
-                               ? entry.tick_fn(&mod_ctx)
-                               : slot.host.exports()->on_tick(&mod_ctx);
+                               ? invoke_tick_seh(entry.tick_fn, &mod_ctx, &exc_code)
+                               : invoke_tick_seh(slot.host.exports()->on_tick, &mod_ctx, &exc_code);
             const auto t1 = Clock::now();
             if (sched_idx < system_timings_.size()) {
                 const f64 elapsed_us = std::chrono::duration<f64, std::micro>(t1 - t0).count();
                 record_timing_sample(system_timings_[sched_idx], elapsed_us);
+            }
+            if (exc_code != 0UL) {
+                const std::string mod_name =
+                    resolve_module_name(slot.host.exports(), slot.host.source_path());
+                const std::string phase_str =
+                    slot.has_per_system_tick ? ("on_tick:" + entry.name) : std::string("on_tick");
+                last_crash_ = make_crash_diagnostic(exc_code, base_ctx.tick, mod_name, phase_str);
+                return (rc != 0) ? rc : -1;
             }
             if (rc != 0) {
                 return rc;
@@ -981,6 +1179,7 @@ int MultiModuleOrchestrator::tick_all_parallel(GeaiHostContext& base_ctx,
             std::vector<std::vector<GeaiEvent>>* event_buckets = nullptr;
             std::vector<ParallelEventSink>* sinks = nullptr;
             std::vector<int>* return_codes = nullptr;
+            std::vector<unsigned long>* exc_codes = nullptr;
             std::vector<f64>* elapsed_us = nullptr;
         };
 
@@ -989,6 +1188,7 @@ int MultiModuleOrchestrator::tick_all_parallel(GeaiHostContext& base_ctx,
         std::vector<std::vector<GeaiEvent>> event_buckets(count);
         std::vector<ParallelEventSink> sinks(count);
         std::vector<int> return_codes(count, 0);
+        std::vector<unsigned long> exc_codes(count, 0UL);
         std::vector<f64> elapsed_us(count, 0.0);
 
         for (usize k = 0; k < count; ++k) {
@@ -1004,6 +1204,7 @@ int MultiModuleOrchestrator::tick_all_parallel(GeaiHostContext& base_ctx,
             &event_buckets,
             &sinks,
             &return_codes,
+            &exc_codes,
             &elapsed_us,
         };
 
@@ -1021,13 +1222,15 @@ int MultiModuleOrchestrator::tick_all_parallel(GeaiHostContext& base_ctx,
                     mod_ctx.event_user = &(*ctx->sinks)[k];
                 }
 
+                unsigned long exc_code = 0UL;
                 const auto t0 = Clock::now();
                 const int rc = slot.has_per_system_tick
-                                   ? entry.tick_fn(&mod_ctx)
-                                   : slot.host.exports()->on_tick(&mod_ctx);
+                                   ? invoke_tick_seh(entry.tick_fn, &mod_ctx, &exc_code)
+                                   : invoke_tick_seh(slot.host.exports()->on_tick, &mod_ctx, &exc_code);
                 const auto t1 = Clock::now();
 
                 (*ctx->return_codes)[k] = rc;
+                (*ctx->exc_codes)[k] = exc_code;
                 (*ctx->elapsed_us)[k] = std::chrono::duration<f64, std::micro>(t1 - t0).count();
             }
         };
@@ -1053,6 +1256,17 @@ int MultiModuleOrchestrator::tick_all_parallel(GeaiHostContext& base_ctx,
             }
         }
         for (usize k = 0; k < count; ++k) {
+            if (exc_codes[k] != 0UL) {
+                const usize sched_idx = runnable[k];
+                const ScheduledSystem& entry = schedule_[sched_idx];
+                const ModuleSlot& slot = modules_[entry.module_index];
+                const std::string mod_name =
+                    resolve_module_name(slot.host.exports(), slot.host.source_path());
+                const std::string phase_str =
+                    slot.has_per_system_tick ? ("on_tick:" + entry.name) : std::string("on_tick");
+                last_crash_ = make_crash_diagnostic(exc_codes[k], base_ctx.tick, mod_name, phase_str);
+                return (return_codes[k] != 0) ? return_codes[k] : -1;
+            }
             if (return_codes[k] != 0) {
                 return return_codes[k];
             }
@@ -1097,6 +1311,9 @@ u32 MultiModuleOrchestrator::check_and_reload_all(GeaiHostContext& base_ctx, std
         if (slot.host.check_and_reload(&mod_ctx, err)) {
             ++reloaded;
         } else if (!err.empty()) {
+            if (slot.host.last_crash().crashed) {
+                last_crash_ = slot.host.last_crash();
+            }
             if (!out_errors.empty()) {
                 out_errors += "\n";
             }
@@ -1286,6 +1503,9 @@ void MultiModuleOrchestrator::unload_all(GeaiHostContext* base_ctx) {
         if (base_ctx != nullptr) {
             GeaiHostContext mod_ctx = make_module_ctx(*base_ctx, slot);
             slot.host.unload(&mod_ctx);
+            if (slot.host.last_crash().crashed && !last_crash_.crashed) {
+                last_crash_ = slot.host.last_crash();
+            }
         } else {
             slot.host.unload(nullptr);
         }

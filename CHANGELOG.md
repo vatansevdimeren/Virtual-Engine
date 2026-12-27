@@ -2,6 +2,27 @@
 
 All notable changes to **GameEngineForAI** are documented in this file.
 
+## [7.0.0] - 2026-12-27
+
+### Added — Phases 1–6 Runtime ABI v4.5/v4.6, AI-Vision Inspection, Procedural 3D/SFX & 109 CTests
+- **Phase 1 — Full Input, Window Control, Audio Voices/Buses & Sandboxed Save/Load (ABI v4.5)**:
+  - Exposed `GeaiInputState` (256-key `keys`/`keys_pressed`, raw `mouse_dx`/`mouse_dy`, gamepad dual-stick/trigger analogs, UTF-32 `WM_CHAR` text input) and `GeaiWindowInfo` (`framebuffer_w/h`, `is_fullscreen`, `cursor_locked`, `vsync`, `render_alpha`) on `GeaiHostContext`.
+  - Wired host window-control callbacks (`set_cursor_locked`, `set_window_title`, `set_fullscreen`, `set_vsync`, `request_quit`), voice/bus audio control (`play_wav_voice`, `stop_wav_voice`, `update_wav_voice_3d`, `set_audio_bus_volume`), and traversal-proof atomic `save_write` / `save_read` (strict alphanumeric/`_`/`-` slot validation, 16 MiB cap, `.tmp` rename).
+- **Phase 2 — AI-Vision Set-of-Mark (`--som`), Multi-Camera (`--multi-cam`) & Semantic Entity Telemetry (ABI v4.6)**:
+  - Added `report_entity_meta` (`GeaiEntityMeta`) and `serialize_entities_meta_json()` for structured live entity telemetry.
+  - Added `--som` / `--som-json <file.json>` Set-of-Mark visual/JSON entity bounding-box annotation and `--multi-cam` 2×2 multi-angle inspection sheet capture in `geai_agent module-run`.
+- **Phase 3 — Procedural 3D Mesh & Sound Effect Generators (`geai_agent` 28 Commands)**:
+  - `geai_agent asset-gen-3d <out.glb> --kind <tree|rock|pillar|crate|ship|turret|building>`: Zero-dependency procedural `.glb` 3D mesh generator.
+  - `geai_agent sfx-gen <out.wav> --kind <laser|explosion|jump|pickup|hit|footstep|engine|ambient> [--duration S]`: Zero-dependency procedural RIFF `.wav` sound synthesizer.
+- **Phase 4 — Live 3D Physics/Raycast, Immediate UI Widgets & InputMap Runtime (ABI v4.6)**:
+  - Wired host 3D physics world callbacks: `physics_3d_clear`, `physics_3d_add_box`, `physics_3d_raycast`, `physics_3d_sphere_overlap`.
+  - Wired immediate-mode interactive UI widgets (`ui_button`, `ui_slider`) and declarative `input_map.json` runtime (`load_input_map`, `is_action_down`).
+- **Phase 5 — DX11 PBR v2 & 3D/2D Wireframe Debug Gizmos (ABI v4.6)**:
+  - Added `emit_mesh_3d_pbr_v2` (`GeaiMesh3DPbrV2Instance` with emissive texture map, `alpha_mode` Opaque/Mask/Blend, `alpha_cutoff`, `double_sided`) and debug gizmos (`emit_line_3d`, `emit_sphere_wire_3d`, `emit_line_2d`).
+- **Phase 6 — End-to-End Runtime ABI Test, CLI CTests & Honest Architecture Docs**:
+  - Added `tests/test_v70_runtime_abi.cpp` (`test_v70_runtime_abi`) plus 4 CLI CTests (`agent_asset_gen_3d`, `agent_sfx_gen`, `agent_som_apex_horizon`, `agent_multicam_apex_horizon`) -> **109 CTests** total.
+  - Synced `CMakeLists.txt` (`VERSION 7.0.0`), `README.md`, `AI_CONTEXT.md`, and `CHANGELOG.md` with clear separation between Wired Runtime Systems and Header-Only C++20 Libraries.
+
 ## [6.2.0] - 2026-12-26
 
 ### Added & Fixed — ABI v4.4 Full glTF 2.0 Scene/Anim Runtime, Core Bugfixes & 104 CTests

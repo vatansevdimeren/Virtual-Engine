@@ -560,6 +560,363 @@ void test_scene_skin_and_animation_validation() {
     }
 }
 
+void transform_point_row(const f32 p[3], const geai::gpu::Mat4& m, f32 out[3]) {
+    out[0] = p[0] * m.m[0] + p[1] * m.m[4] + p[2] * m.m[8] + m.m[12];
+    out[1] = p[0] * m.m[1] + p[1] * m.m[5] + p[2] * m.m[9] + m.m[13];
+    out[2] = p[0] * m.m[2] + p[1] * m.m[6] + p[2] * m.m[10] + m.m[14];
+}
+
+void test_parent_child_hierarchy_propagation() {
+    // Build a GLB with a 2-bone hierarchy:
+    //   Node 0: mesh node (mesh=0, skin=0)
+    //   Node 1: ParentJoint, rest translation=(0, 1, 0), children=[2]
+    //   Node 2: ChildJoint,  rest translation=(2, 0, 0) -> rest world=(2, 1, 0)
+    //   IBM[0] = T(0, -1, 0), IBM[1] = T(-2, -1, 0)
+    //   Anim 0 ("RotateAndMoveParent", duration 1.0):
+    //     Node 1 translation: t=0 -> (0, 1, 0), t=1 -> (10, 1, 0)
+    //     Node 1 rotation:    t=0 -> (0, 0, 0, 1), t=1 -> +90 deg around Z (0, 0, sin(45), cos(45))
+    constexpr f32 kHalfSqrt2 = 0.7071067811865475f;
+    std::vector<u8> bin;
+
+    // 0: POSITION (3 x VEC3 FLOAT, 36 bytes)
+    const usize pos_off = bin.size();
+    const f32 pos[9] = {0.0f, 0.0f, 0.0f, 2.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f};
+    for (f32 f : pos) geai::gltf::detail::append_f32_le(bin, f);
+
+    // 1: inverseBindMatrices (2 x MAT4 FLOAT, 128 bytes)
+    const usize ibm_off = bin.size();
+    const f32 ibm0[16] = {
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f,
+        0.0f, -1.0f, 0.0f, 1.0f,
+    };
+    const f32 ibm1[16] = {
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f,
+        -2.0f, -1.0f, 0.0f, 1.0f,
+    };
+    for (f32 f : ibm0) geai::gltf::detail::append_f32_le(bin, f);
+    for (f32 f : ibm1) geai::gltf::detail::append_f32_le(bin, f);
+
+    // 2: times (2 x SCALAR FLOAT, 8 bytes)
+    const usize t_off = bin.size();
+    geai::gltf::detail::append_f32_le(bin, 0.0f);
+    geai::gltf::detail::append_f32_le(bin, 1.0f);
+
+    // 3: parent translations (2 x VEC3 FLOAT, 24 bytes)
+    const usize tr_off = bin.size();
+    const f32 tr_vals[6] = {0.0f, 1.0f, 0.0f, 10.0f, 1.0f, 0.0f};
+    for (f32 f : tr_vals) geai::gltf::detail::append_f32_le(bin, f);
+
+    // 4: parent rotations (2 x VEC4 FLOAT, 32 bytes)
+    const usize rot_off = bin.size();
+    const f32 rot_vals[8] = {0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, kHalfSqrt2, kHalfSqrt2};
+    for (f32 f : rot_vals) geai::gltf::detail::append_f32_le(bin, f);
+
+    const std::string json =
+        "{"
+        "\"asset\":{\"version\":\"2.0\"},"
+        "\"buffers\":[{\"byteLength\":" + std::to_string(bin.size()) + "}],"
+        "\"bufferViews\":["
+            "{\"buffer\":0,\"byteOffset\":" + std::to_string(pos_off) + ",\"byteLength\":36},"
+            "{\"buffer\":0,\"byteOffset\":" + std::to_string(ibm_off) + ",\"byteLength\":128},"
+            "{\"buffer\":0,\"byteOffset\":" + std::to_string(t_off) + ",\"byteLength\":8},"
+            "{\"buffer\":0,\"byteOffset\":" + std::to_string(tr_off) + ",\"byteLength\":24},"
+            "{\"buffer\":0,\"byteOffset\":" + std::to_string(rot_off) + ",\"byteLength\":32}"
+        "],"
+        "\"accessors\":["
+            "{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},"
+            "{\"bufferView\":1,\"componentType\":5126,\"count\":2,\"type\":\"MAT4\"},"
+            "{\"bufferView\":2,\"componentType\":5126,\"count\":2,\"type\":\"SCALAR\"},"
+            "{\"bufferView\":3,\"componentType\":5126,\"count\":2,\"type\":\"VEC3\"},"
+            "{\"bufferView\":4,\"componentType\":5126,\"count\":2,\"type\":\"VEC4\"}"
+        "],"
+        "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}],"
+        "\"nodes\":["
+            "{\"name\":\"MeshNode\",\"mesh\":0,\"skin\":0},"
+            "{\"name\":\"ParentJoint\",\"translation\":[0,1,0],\"children\":[2]},"
+            "{\"name\":\"ChildJoint\",\"translation\":[2,0,0]}"
+        "],"
+        "\"skins\":[{\"name\":\"ArmSkin\",\"joints\":[1,2],\"inverseBindMatrices\":1}],"
+        "\"animations\":[{"
+            "\"name\":\"RotateAndMoveParent\","
+            "\"samplers\":["
+                "{\"input\":2,\"output\":3,\"interpolation\":\"LINEAR\"},"
+                "{\"input\":2,\"output\":4,\"interpolation\":\"LINEAR\"}"
+            "],"
+            "\"channels\":["
+                "{\"sampler\":0,\"target\":{\"node\":1,\"path\":\"translation\"}},"
+                "{\"sampler\":1,\"target\":{\"node\":1,\"path\":\"rotation\"}}"
+            "]"
+        "}]"
+        "}";
+
+    const std::vector<u8> glb = pack_raw_glb(json, bin);
+    geai::gltf::GltfScene scene;
+    std::string err;
+    CHECK(geai::gltf::load_glb_scene_memory(glb.data(), glb.size(), scene, err));
+    CHECK(err.empty());
+
+    // Verify parsed node hierarchy and parent links.
+    CHECK(scene.nodes.size() == 3u);
+    if (scene.nodes.size() == 3u) {
+        CHECK(scene.nodes[0u].mesh_idx == 0);
+        CHECK(scene.nodes[0u].skin_idx == 0);
+        CHECK(scene.nodes[1u].parent == -1);
+        CHECK(scene.nodes[1u].children.size() == 1u);
+        CHECK(scene.nodes[2u].parent == 1);
+        CHECK(approx(scene.nodes[1u].translation[1u], 1.0f));
+        CHECK(approx(scene.nodes[2u].translation[0u], 2.0f));
+    }
+
+    // At t = 0.0 (rest pose), both skin matrices should be identity.
+    std::vector<geai::gpu::Mat4> bones;
+    CHECK(geai::gltf::evaluate_skin_matrices(scene, 0u, 0u, 0.0f, false, bones) == 2u);
+    if (bones.size() == 2u) {
+        const f32 child_bind_pt[3] = {2.0f, 1.0f, 0.0f};
+        f32 out_pt[3]{};
+        transform_point_row(child_bind_pt, bones[1u], out_pt);
+        CHECK(approx(out_pt[0], 2.0f, 1e-4f));
+        CHECK(approx(out_pt[1], 1.0f, 1e-4f));
+        CHECK(approx(out_pt[2], 0.0f, 1e-4f));
+    }
+
+    // At t = 1.0, parent moved to (10, 1, 0) and rotated +90 deg around Z.
+    // Child local (2, 0, 0) rotates to (0, 2, 0) and translates to (10, 3, 0)!
+    CHECK(geai::gltf::evaluate_skin_matrices(scene, 0u, 0u, 1.0f, false, bones) == 2u);
+    if (bones.size() == 2u) {
+        const f32 parent_bind_pt[3] = {0.0f, 1.0f, 0.0f};
+        f32 p_out[3]{};
+        transform_point_row(parent_bind_pt, bones[0u], p_out);
+        CHECK(approx(p_out[0], 10.0f, 1e-4f));
+        CHECK(approx(p_out[1], 1.0f, 1e-4f));
+        CHECK(approx(p_out[2], 0.0f, 1e-4f));
+
+        const f32 child_bind_pt[3] = {2.0f, 1.0f, 0.0f};
+        f32 c_out[3]{};
+        transform_point_row(child_bind_pt, bones[1u], c_out);
+        CHECK(approx(c_out[0], 10.0f, 1e-4f));
+        CHECK(approx(c_out[1], 3.0f, 1e-4f));
+        CHECK(approx(c_out[2], 0.0f, 1e-4f));
+    }
+
+    // Verify cyclic node hierarchy is rejected cleanly.
+    {
+        std::vector<u8> cycle_bin(36u, 0u);
+        const std::string cycle_json = R"({
+            "asset": {"version": "2.0"},
+            "buffers": [{"byteLength": 36}],
+            "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 36}],
+            "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}],
+            "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+            "nodes": [
+                {"name": "A", "children": [1]},
+                {"name": "B", "children": [0]}
+            ]
+        })";
+        const std::vector<u8> cycle_glb = pack_raw_glb(cycle_json, cycle_bin);
+        geai::gltf::GltfScene bad_scene;
+        std::string cycle_err;
+        CHECK(!geai::gltf::load_glb_scene_memory(cycle_glb.data(), cycle_glb.size(), bad_scene, cycle_err));
+        CHECK(!cycle_err.empty());
+    }
+}
+
+void test_blend_skin_matrices() {
+    constexpr f32 kHalfSqrt2 = 0.7071067811865475f;
+
+    geai::gltf::GltfScene scene;
+    geai::gltf::GltfNode bone0;
+    bone0.name = "Root";
+    bone0.parent = -1;
+    scene.nodes.push_back(bone0);
+
+    geai::gltf::GltfSkin skin;
+    skin.name = "SingleBoneSkin";
+    skin.joint_nodes = {0u};
+    skin.inverse_bind_matrices = {geai::gltf::detail::mat4_identity()};
+    scene.skins.push_back(skin);
+
+    // Clip A: translate (0, 0, 0), rotate 0 deg around Z
+    geai::gltf::GltfAnimClip clip_a;
+    clip_a.name = "Idle";
+    clip_a.duration = 1.0f;
+    {
+        geai::gltf::GltfAnimChannel ch_t;
+        ch_t.target_node = 0u;
+        ch_t.path = "translation";
+        ch_t.times = {0.0f, 1.0f};
+        ch_t.values = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        clip_a.channels.push_back(ch_t);
+
+        geai::gltf::GltfAnimChannel ch_r;
+        ch_r.target_node = 0u;
+        ch_r.path = "rotation";
+        ch_r.times = {0.0f, 1.0f};
+        ch_r.values = {0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+        clip_a.channels.push_back(ch_r);
+    }
+    scene.animations.push_back(clip_a);
+
+    // Clip B: translate (4, 8, 0), rotate +90 deg around Z
+    geai::gltf::GltfAnimClip clip_b;
+    clip_b.name = "Action";
+    clip_b.duration = 1.0f;
+    {
+        geai::gltf::GltfAnimChannel ch_t;
+        ch_t.target_node = 0u;
+        ch_t.path = "translation";
+        ch_t.times = {0.0f, 1.0f};
+        ch_t.values = {4.0f, 8.0f, 0.0f, 4.0f, 8.0f, 0.0f};
+        clip_b.channels.push_back(ch_t);
+
+        geai::gltf::GltfAnimChannel ch_r;
+        ch_r.target_node = 0u;
+        ch_r.path = "rotation";
+        ch_r.times = {0.0f, 1.0f};
+        ch_r.values = {0.0f, 0.0f, kHalfSqrt2, kHalfSqrt2, 0.0f, 0.0f, kHalfSqrt2, kHalfSqrt2};
+        clip_b.channels.push_back(ch_r);
+    }
+    scene.animations.push_back(clip_b);
+
+    std::vector<geai::gpu::Mat4> bones0;
+    std::vector<geai::gpu::Mat4> bones_half;
+    std::vector<geai::gpu::Mat4> bones1;
+
+    // alpha = 0.0 -> matches Clip A
+    CHECK(geai::gltf::blend_skin_matrices(scene, 0u, 0u, 0.5f, 1u, 0.5f, 0.0f, true, bones0) == 1u);
+    if (bones0.size() == 1u) {
+        CHECK(approx(bones0[0u].m[12], 0.0f, 1e-4f));
+        CHECK(approx(bones0[0u].m[13], 0.0f, 1e-4f));
+        CHECK(approx(bones0[0u].m[0], 1.0f, 1e-4f));
+        CHECK(approx(bones0[0u].m[1], 0.0f, 1e-4f));
+    }
+
+    // alpha = 0.5 -> translation (2, 4, 0), rotation +45 deg around Z
+    CHECK(geai::gltf::blend_skin_matrices(scene, 0u, 0u, 0.5f, 1u, 0.5f, 0.5f, true, bones_half) == 1u);
+    if (bones_half.size() == 1u) {
+        CHECK(approx(bones_half[0u].m[12], 2.0f, 1e-4f));
+        CHECK(approx(bones_half[0u].m[13], 4.0f, 1e-4f));
+        CHECK(approx(bones_half[0u].m[0], kHalfSqrt2, 1e-4f));
+        CHECK(approx(bones_half[0u].m[1], kHalfSqrt2, 1e-4f));
+        CHECK(approx(bones_half[0u].m[4], -kHalfSqrt2, 1e-4f));
+        CHECK(approx(bones_half[0u].m[5], kHalfSqrt2, 1e-4f));
+    }
+
+    // alpha = 1.0 -> matches Clip B: translation (4, 8, 0), rotation +90 deg around Z
+    CHECK(geai::gltf::blend_skin_matrices(scene, 0u, 0u, 0.5f, 1u, 0.5f, 1.0f, true, bones1) == 1u);
+    if (bones1.size() == 1u) {
+        CHECK(approx(bones1[0u].m[12], 4.0f, 1e-4f));
+        CHECK(approx(bones1[0u].m[13], 8.0f, 1e-4f));
+        CHECK(approx(bones1[0u].m[0], 0.0f, 1e-4f));
+        CHECK(approx(bones1[0u].m[1], 1.0f, 1e-4f));
+        CHECK(approx(bones1[0u].m[4], -1.0f, 1e-4f));
+        CHECK(approx(bones1[0u].m[5], 0.0f, 1e-4f));
+    }
+}
+
+void test_multi_primitive_multi_material_glb() {
+    // 2 meshes, 3 total primitives, 3 materials:
+    //   Mesh 0 (Node 0): prim 0 (mat 0, 3 verts), prim 1 (mat 1, 3 verts)
+    //   Mesh 1 (Node 1): prim 0 (mat 2, 3 verts)
+    std::vector<u8> bin;
+
+    const usize p0_off = bin.size();
+    const f32 tri0[9] = {0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
+    for (f32 f : tri0) geai::gltf::detail::append_f32_le(bin, f);
+
+    const usize p1_off = bin.size();
+    const f32 tri1[9] = {10.0f, 0.0f, 0.0f, 11.0f, 0.0f, 0.0f, 10.0f, 1.0f, 0.0f};
+    for (f32 f : tri1) geai::gltf::detail::append_f32_le(bin, f);
+
+    const usize p2_off = bin.size();
+    const f32 tri2[9] = {20.0f, 0.0f, 0.0f, 21.0f, 0.0f, 0.0f, 20.0f, 1.0f, 0.0f};
+    for (f32 f : tri2) geai::gltf::detail::append_f32_le(bin, f);
+
+    const usize idx_off = bin.size();
+    geai::gltf::detail::append_u16_le(bin, 0u);
+    geai::gltf::detail::append_u16_le(bin, 1u);
+    geai::gltf::detail::append_u16_le(bin, 2u);
+    geai::gltf::detail::append_u16_le(bin, 0u);  // pad to 4 bytes
+
+    const std::string json =
+        "{"
+        "\"asset\":{\"version\":\"2.0\"},"
+        "\"buffers\":[{\"byteLength\":" + std::to_string(bin.size()) + "}],"
+        "\"bufferViews\":["
+            "{\"buffer\":0,\"byteOffset\":" + std::to_string(p0_off) + ",\"byteLength\":36},"
+            "{\"buffer\":0,\"byteOffset\":" + std::to_string(p1_off) + ",\"byteLength\":36},"
+            "{\"buffer\":0,\"byteOffset\":" + std::to_string(p2_off) + ",\"byteLength\":36},"
+            "{\"buffer\":0,\"byteOffset\":" + std::to_string(idx_off) + ",\"byteLength\":6}"
+        "],"
+        "\"accessors\":["
+            "{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},"
+            "{\"bufferView\":1,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},"
+            "{\"bufferView\":2,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},"
+            "{\"bufferView\":3,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"}"
+        "],"
+        "\"materials\":["
+            "{\"name\":\"MatRed\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[1,0,0,1]}},"
+            "{\"name\":\"MatGreen\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[0,1,0,1]}},"
+            "{\"name\":\"MatBlue\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[0,0,1,1]}}"
+        "],"
+        "\"nodes\":["
+            "{\"name\":\"BodyNode\",\"mesh\":0},"
+            "{\"name\":\"ArmorNode\",\"mesh\":1}"
+        "],"
+        "\"meshes\":["
+            "{\"primitives\":["
+                "{\"attributes\":{\"POSITION\":0},\"indices\":3,\"material\":0},"
+                "{\"attributes\":{\"POSITION\":1},\"indices\":3,\"material\":1}"
+            "]},"
+            "{\"primitives\":["
+                "{\"attributes\":{\"POSITION\":2},\"indices\":3,\"material\":2}"
+            "]}"
+        "]"
+        "}";
+
+    const std::vector<u8> glb = pack_raw_glb(json, bin);
+    geai::gltf::GltfScene scene;
+    std::string err;
+    CHECK(geai::gltf::load_glb_scene_memory(glb.data(), glb.size(), scene, err));
+    CHECK(err.empty());
+
+    CHECK(scene.materials.size() == 3u);
+    CHECK(scene.verts.size() == 9u);
+    CHECK(scene.indices.size() == 9u);
+    CHECK(scene.submeshes.size() == 3u);
+
+    if (scene.submeshes.size() == 3u) {
+        CHECK(scene.submeshes[0u].first_index == 0u);
+        CHECK(scene.submeshes[0u].index_count == 3u);
+        CHECK(scene.submeshes[0u].material_idx == 0);
+        CHECK(scene.submeshes[0u].node_idx == 0);
+
+        CHECK(scene.submeshes[1u].first_index == 3u);
+        CHECK(scene.submeshes[1u].index_count == 3u);
+        CHECK(scene.submeshes[1u].material_idx == 1);
+        CHECK(scene.submeshes[1u].node_idx == 0);
+
+        CHECK(scene.submeshes[2u].first_index == 6u);
+        CHECK(scene.submeshes[2u].index_count == 3u);
+        CHECK(scene.submeshes[2u].material_idx == 2);
+        CHECK(scene.submeshes[2u].node_idx == 1);
+    }
+
+    if (scene.indices.size() == 9u && scene.verts.size() == 9u) {
+        for (u32 k = 0u; k < 9u; ++k) {
+            CHECK(scene.indices[k] == k);
+        }
+        CHECK(approx(scene.verts[0u].px, 0.0f));
+        CHECK(approx(scene.verts[3u].px, 10.0f));
+        CHECK(approx(scene.verts[6u].px, 20.0f));
+        CHECK(approx(scene.bounds_min.x, 0.0f));
+        CHECK(approx(scene.bounds_max.x, 21.0f));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -571,5 +928,8 @@ int main() {
     test_file_roundtrip();
     test_pbr_skinned_animated_scene();
     test_scene_skin_and_animation_validation();
+    test_parent_child_hierarchy_propagation();
+    test_blend_skin_matrices();
+    test_multi_primitive_multi_material_glb();
     return ::test::finish("test_gltf");
 }

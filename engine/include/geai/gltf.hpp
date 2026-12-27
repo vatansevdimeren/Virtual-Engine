@@ -4,6 +4,7 @@
 #include "geai/json.hpp"
 #include "geai/types.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -326,6 +327,123 @@ inline void compute_normals(std::vector<gpu::MeshVertex3D>& vertices,
     }
 }
 
+inline constexpr gpu::Mat4 mat4_identity() noexcept {
+    return gpu::Mat4{{
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f,
+        0.0f, 0.0f, 0.0f, 1.0f,
+    }};
+}
+
+inline gpu::Mat4 mat4_multiply(const gpu::Mat4& a, const gpu::Mat4& b) noexcept {
+    gpu::Mat4 out{};
+    for (u32 r = 0u; r < 4u; ++r) {
+        for (u32 c = 0u; c < 4u; ++c) {
+            f32 sum = 0.0f;
+            for (u32 k = 0u; k < 4u; ++k) {
+                sum += a.m[r * 4u + k] * b.m[k * 4u + c];
+            }
+            out.m[r * 4u + c] = sum;
+        }
+    }
+    return out;
+}
+
+inline void quat_normalize(f32 q[4]) noexcept {
+    const f32 len_sq = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+    if (std::isfinite(len_sq) && len_sq > 1e-12f) {
+        const f32 inv_len = 1.0f / std::sqrt(len_sq);
+        q[0] *= inv_len;
+        q[1] *= inv_len;
+        q[2] *= inv_len;
+        q[3] *= inv_len;
+    } else {
+        q[0] = 0.0f;
+        q[1] = 0.0f;
+        q[2] = 0.0f;
+        q[3] = 1.0f;
+    }
+}
+
+inline void quat_slerp(const f32 a_in[4], const f32 b_in[4], f32 alpha, f32 out[4]) noexcept {
+    f32 a[4]{a_in[0], a_in[1], a_in[2], a_in[3]};
+    f32 b[4]{b_in[0], b_in[1], b_in[2], b_in[3]};
+    quat_normalize(a);
+    quat_normalize(b);
+
+    f32 dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+    if (dot < 0.0f) {
+        b[0] = -b[0];
+        b[1] = -b[1];
+        b[2] = -b[2];
+        b[3] = -b[3];
+        dot = -dot;
+    }
+    if (dot > 1.0f) {
+        dot = 1.0f;
+    }
+
+    if (dot > 0.9995f) {
+        for (usize i = 0; i < 4u; ++i) {
+            out[i] = a[i] + alpha * (b[i] - a[i]);
+        }
+        quat_normalize(out);
+        return;
+    }
+
+    const f32 theta = std::acos(dot);
+    const f32 sin_theta = std::sin(theta);
+    const f32 inv_sin = (std::fabs(sin_theta) > 1e-6f) ? (1.0f / sin_theta) : 0.0f;
+    const f32 w0 = std::sin((1.0f - alpha) * theta) * inv_sin;
+    const f32 w1 = std::sin(alpha * theta) * inv_sin;
+    for (usize i = 0; i < 4u; ++i) {
+        out[i] = w0 * a[i] + w1 * b[i];
+    }
+    quat_normalize(out);
+}
+
+inline gpu::Mat4 make_trs_row_major(const f32 t[3], const f32 q_in[4], const f32 s[3]) noexcept {
+    f32 q[4]{q_in[0], q_in[1], q_in[2], q_in[3]};
+    quat_normalize(q);
+    const f32 x = q[0];
+    const f32 y = q[1];
+    const f32 z = q[2];
+    const f32 w = q[3];
+    const f32 xx = x * x;
+    const f32 yy = y * y;
+    const f32 zz = z * z;
+    const f32 xy = x * y;
+    const f32 xz = x * z;
+    const f32 yz = y * z;
+    const f32 wx = w * x;
+    const f32 wy = w * y;
+    const f32 wz = w * z;
+
+    gpu::Mat4 m = mat4_identity();
+    // Row-vector convention: v' = v * (S * R * T)
+    m.m[0] = s[0] * (1.0f - 2.0f * (yy + zz));
+    m.m[1] = s[0] * (2.0f * (xy + wz));
+    m.m[2] = s[0] * (2.0f * (xz - wy));
+    m.m[3] = 0.0f;
+
+    m.m[4] = s[1] * (2.0f * (xy - wz));
+    m.m[5] = s[1] * (1.0f - 2.0f * (xx + zz));
+    m.m[6] = s[1] * (2.0f * (yz + wx));
+    m.m[7] = 0.0f;
+
+    m.m[8] = s[2] * (2.0f * (xz + wy));
+    m.m[9] = s[2] * (2.0f * (yz - wx));
+    m.m[10] = s[2] * (1.0f - 2.0f * (xx + yy));
+    m.m[11] = 0.0f;
+
+    m.m[12] = t[0];
+    m.m[13] = t[1];
+    m.m[14] = t[2];
+    m.m[15] = 1.0f;
+    return m;
+}
+
 }  // namespace detail
 
 // ============================================================================
@@ -373,6 +491,26 @@ struct GltfAnimClip {
     std::vector<GltfAnimChannel> channels;
 };
 
+struct GltfNode {
+    std::string name;
+    i32 parent = -1;
+    std::vector<u32> children;
+    f32 translation[3]{0.0f, 0.0f, 0.0f};
+    f32 rotation[4]{0.0f, 0.0f, 0.0f, 1.0f};
+    f32 scale[3]{1.0f, 1.0f, 1.0f};
+    bool has_matrix = false;
+    gpu::Mat4 matrix = detail::mat4_identity();
+    i32 mesh_idx = -1;
+    i32 skin_idx = -1;
+};
+
+struct GltfSubMesh {
+    u32 first_index = 0u;
+    u32 index_count = 0u;
+    i32 material_idx = -1;
+    i32 node_idx = -1;
+};
+
 struct GltfScene {
     std::vector<gpu::MeshVertex3D> verts;
     std::vector<GltfSkinVertexWeight> skin_weights;
@@ -381,6 +519,8 @@ struct GltfScene {
     std::vector<GltfEmbeddedImage> images;
     std::vector<GltfSkin> skins;
     std::vector<GltfAnimClip> animations;
+    std::vector<GltfNode> nodes;
+    std::vector<GltfSubMesh> submeshes;
     gpu::Vec3 bounds_min{};
     gpu::Vec3 bounds_max{};
 };
@@ -935,31 +1075,200 @@ inline bool load_glb_scene_memory(const u8* data,
 
     GltfScene scene;
 
-    // 1. Primary mesh primitive (with optional JOINTS_0 / WEIGHTS_0).
+    // 0. Scene node hierarchy (rest-pose TRS, optional matrix, children -> parent, cycle rejection).
+    if (const json::Value* nodes = root.find("nodes"); nodes != nullptr && nodes->is_array()) {
+        scene.nodes.reserve(nodes->size());
+        for (usize i = 0; i < nodes->size(); ++i) {
+            const json::Value& node_obj = (*nodes)[i];
+            if (!node_obj.is_object()) {
+                out_error = "node entry is not an object";
+                return false;
+            }
+            GltfNode node;
+            node.name = std::string(node_obj.string_at("name"));
+
+            if (const json::Value* t_val = node_obj.find("translation"); t_val != nullptr) {
+                if (!detail::read_f32_tuple(t_val, node.translation, 3u)) {
+                    out_error = "node 'translation' must be an array of 3 finite numbers";
+                    return false;
+                }
+            }
+            if (const json::Value* r_val = node_obj.find("rotation"); r_val != nullptr) {
+                if (!detail::read_f32_tuple(r_val, node.rotation, 4u)) {
+                    out_error = "node 'rotation' must be an array of 4 finite numbers";
+                    return false;
+                }
+                detail::quat_normalize(node.rotation);
+            }
+            if (const json::Value* s_val = node_obj.find("scale"); s_val != nullptr) {
+                if (!detail::read_f32_tuple(s_val, node.scale, 3u)) {
+                    out_error = "node 'scale' must be an array of 3 finite numbers";
+                    return false;
+                }
+            }
+            if (const json::Value* m_val = node_obj.find("matrix"); m_val != nullptr) {
+                if (!detail::read_f32_tuple(m_val, node.matrix.m, 16u)) {
+                    out_error = "node 'matrix' must be an array of 16 finite numbers";
+                    return false;
+                }
+                node.has_matrix = true;
+            }
+            if (const json::Value* mesh_val = node_obj.find("mesh"); mesh_val != nullptr) {
+                u64 mesh_u64 = 0;
+                if (!detail::parse_nonneg_u64(mesh_val, mesh_u64) ||
+                    mesh_u64 > static_cast<u64>(std::numeric_limits<i32>::max())) {
+                    out_error = "node has invalid 'mesh' index";
+                    return false;
+                }
+                node.mesh_idx = static_cast<i32>(mesh_u64);
+            }
+            if (const json::Value* skin_val = node_obj.find("skin"); skin_val != nullptr) {
+                u64 skin_u64 = 0;
+                if (!detail::parse_nonneg_u64(skin_val, skin_u64) ||
+                    skin_u64 > static_cast<u64>(std::numeric_limits<i32>::max())) {
+                    out_error = "node has invalid 'skin' index";
+                    return false;
+                }
+                node.skin_idx = static_cast<i32>(skin_u64);
+            }
+            if (const json::Value* ch_val = node_obj.find("children"); ch_val != nullptr) {
+                if (!ch_val->is_array()) {
+                    out_error = "node 'children' must be an array";
+                    return false;
+                }
+                node.children.reserve(ch_val->size());
+                for (usize c = 0; c < ch_val->size(); ++c) {
+                    u64 child_idx = 0;
+                    if (!detail::parse_nonneg_u64(&(*ch_val)[c], child_idx) ||
+                        child_idx > static_cast<u64>(std::numeric_limits<u32>::max())) {
+                        out_error = "node child index is invalid";
+                        return false;
+                    }
+                    node.children.push_back(static_cast<u32>(child_idx));
+                }
+            }
+            scene.nodes.push_back(std::move(node));
+        }
+
+        // Populate parent pointers and reject invalid / multi-parent / cyclic hierarchies.
+        const usize node_count = scene.nodes.size();
+        for (usize i = 0; i < node_count; ++i) {
+            for (const u32 child_idx : scene.nodes[i].children) {
+                if (static_cast<usize>(child_idx) >= node_count) {
+                    out_error = "node child index out of range";
+                    return false;
+                }
+                if (static_cast<usize>(child_idx) == i) {
+                    out_error = "node hierarchy contains self-parent cycle";
+                    return false;
+                }
+                if (scene.nodes[child_idx].parent != -1) {
+                    out_error = "node has multiple parents";
+                    return false;
+                }
+                scene.nodes[child_idx].parent = static_cast<i32>(i);
+            }
+        }
+        for (usize i = 0; i < node_count; ++i) {
+            i32 cur = scene.nodes[i].parent;
+            usize steps = 0u;
+            while (cur >= 0) {
+                if (static_cast<usize>(cur) == i || steps >= node_count) {
+                    out_error = "node hierarchy contains a cycle";
+                    return false;
+                }
+                cur = scene.nodes[static_cast<usize>(cur)].parent;
+                ++steps;
+            }
+        }
+    }
+
+    // 1. All primitives across all meshes (with optional JOINTS_0 / WEIGHTS_0 & GltfSubMesh records).
     const json::Value* meshes = root.find("meshes");
     if (meshes == nullptr || !meshes->is_array() || meshes->size() == 0u) {
         out_error = "glTF JSON missing non-empty 'meshes' array";
         return false;
     }
-    const json::Value& mesh0 = (*meshes)[0u];
-    if (!mesh0.is_object()) {
-        out_error = "meshes[0] is not an object";
-        return false;
-    }
-    const json::Value* primitives = mesh0.find("primitives");
-    if (primitives == nullptr || !primitives->is_array() || primitives->size() == 0u) {
-        out_error = "meshes[0] missing non-empty 'primitives' array";
-        return false;
-    }
-    const json::Value& prim0 = (*primitives)[0u];
-    if (!prim0.is_object()) {
-        out_error = "meshes[0].primitives[0] is not an object";
-        return false;
-    }
 
-    if (!detail::load_mesh_prim_attributes(
-            root, prim0, bin_slice, scene.verts, scene.indices, &scene.skin_weights, out_error)) {
-        return false;
+    for (usize m = 0; m < meshes->size(); ++m) {
+        const json::Value& mesh_obj = (*meshes)[m];
+        if (!mesh_obj.is_object()) {
+            out_error = "mesh entry is not an object";
+            return false;
+        }
+        const json::Value* primitives = mesh_obj.find("primitives");
+        if (primitives == nullptr || !primitives->is_array() || primitives->size() == 0u) {
+            out_error = "mesh missing non-empty 'primitives' array";
+            return false;
+        }
+
+        i32 mesh_node_idx = -1;
+        for (usize n = 0; n < scene.nodes.size(); ++n) {
+            if (scene.nodes[n].mesh_idx == static_cast<i32>(m)) {
+                mesh_node_idx = static_cast<i32>(n);
+                break;
+            }
+        }
+
+        for (usize p = 0; p < primitives->size(); ++p) {
+            const json::Value& prim = (*primitives)[p];
+            if (!prim.is_object()) {
+                out_error = "mesh primitive entry is not an object";
+                return false;
+            }
+
+            i32 material_idx = -1;
+            if (const json::Value* mat_val = prim.find("material"); mat_val != nullptr) {
+                u64 mat_u64 = 0;
+                if (!detail::parse_nonneg_u64(mat_val, mat_u64) ||
+                    mat_u64 > static_cast<u64>(std::numeric_limits<i32>::max())) {
+                    out_error = "primitive has invalid 'material' index";
+                    return false;
+                }
+                material_idx = static_cast<i32>(mat_u64);
+            }
+
+            std::vector<gpu::MeshVertex3D> prim_verts;
+            std::vector<u32> prim_indices;
+            std::vector<GltfSkinVertexWeight> prim_skin_weights;
+            if (!detail::load_mesh_prim_attributes(
+                    root, prim, bin_slice, prim_verts, prim_indices, &prim_skin_weights, out_error)) {
+                return false;
+            }
+
+            const usize base_vertex_sz = scene.verts.size();
+            if (base_vertex_sz > static_cast<usize>(std::numeric_limits<u32>::max()) ||
+                prim_verts.size() > static_cast<usize>(std::numeric_limits<u32>::max()) - base_vertex_sz) {
+                out_error = "combined vertex count exceeds 32-bit index range";
+                return false;
+            }
+            const u32 base_vertex = static_cast<u32>(base_vertex_sz);
+            const u32 first_index = static_cast<u32>(scene.indices.size());
+
+            scene.verts.insert(scene.verts.end(), prim_verts.begin(), prim_verts.end());
+
+            scene.indices.reserve(scene.indices.size() + prim_indices.size());
+            for (const u32 idx : prim_indices) {
+                scene.indices.push_back(base_vertex + idx);
+            }
+
+            if (!prim_skin_weights.empty()) {
+                if (scene.skin_weights.empty() && base_vertex_sz > 0u) {
+                    scene.skin_weights.resize(base_vertex_sz);
+                }
+                scene.skin_weights.insert(
+                    scene.skin_weights.end(), prim_skin_weights.begin(), prim_skin_weights.end());
+            } else if (!scene.skin_weights.empty()) {
+                scene.skin_weights.resize(scene.verts.size());
+            }
+
+            GltfSubMesh sub;
+            sub.first_index = first_index;
+            sub.index_count = static_cast<u32>(prim_indices.size());
+            sub.material_idx = material_idx;
+            sub.node_idx = mesh_node_idx;
+            scene.submeshes.push_back(sub);
+        }
     }
 
     // Compute axis-aligned bounding box.
@@ -1332,6 +1641,249 @@ inline bool load_glb_file(const std::string& path,
     }
 
     return load_glb_memory(std::span<const u8>(bytes.data(), bytes.size()), out_v, out_i, out_error);
+}
+
+// ============================================================================
+// glTF 2.0 Skeletal Hierarchy Evaluation & Animation Blending
+// ============================================================================
+
+namespace detail {
+
+struct NodePose {
+    f32 t[3]{0.0f, 0.0f, 0.0f};
+    f32 r[4]{0.0f, 0.0f, 0.0f, 1.0f};
+    f32 s[3]{1.0f, 1.0f, 1.0f};
+    bool use_raw_matrix = false;
+    gpu::Mat4 raw_matrix = mat4_identity();
+};
+
+inline void init_rest_poses(const GltfScene& scene, std::vector<NodePose>& poses) {
+    poses.resize(scene.nodes.size());
+    for (usize i = 0; i < scene.nodes.size(); ++i) {
+        const GltfNode& n = scene.nodes[i];
+        NodePose& p = poses[i];
+        p.t[0] = n.translation[0];
+        p.t[1] = n.translation[1];
+        p.t[2] = n.translation[2];
+        p.r[0] = n.rotation[0];
+        p.r[1] = n.rotation[1];
+        p.r[2] = n.rotation[2];
+        p.r[3] = n.rotation[3];
+        p.s[0] = n.scale[0];
+        p.s[1] = n.scale[1];
+        p.s[2] = n.scale[2];
+        p.use_raw_matrix = n.has_matrix;
+        p.raw_matrix = n.matrix;
+    }
+}
+
+inline void sample_anim_into_poses(const GltfAnimClip& clip,
+                                   f32 time_sec,
+                                   bool loop,
+                                   std::vector<NodePose>& poses) {
+    f32 sample_t = std::isfinite(time_sec) ? time_sec : 0.0f;
+    if (clip.duration > 0.0f) {
+        if (loop) {
+            sample_t = std::fmod(sample_t, clip.duration);
+            if (sample_t < 0.0f) {
+                sample_t += clip.duration;
+            }
+        } else {
+            sample_t = std::clamp(sample_t, 0.0f, clip.duration);
+        }
+    } else {
+        sample_t = 0.0f;
+    }
+
+    for (const GltfAnimChannel& ch : clip.channels) {
+        if (static_cast<usize>(ch.target_node) >= poses.size() || ch.times.empty()) {
+            continue;
+        }
+        const usize comp = (ch.path == "rotation") ? 4u : 3u;
+        if (ch.values.size() < ch.times.size() * comp) {
+            continue;
+        }
+
+        usize k0 = 0u;
+        usize k1 = 0u;
+        f32 alpha = 0.0f;
+        if (ch.times.size() == 1u || sample_t <= ch.times.front()) {
+            k0 = 0u;
+            k1 = 0u;
+            alpha = 0.0f;
+        } else if (sample_t >= ch.times.back()) {
+            k0 = ch.times.size() - 1u;
+            k1 = k0;
+            alpha = 0.0f;
+        } else {
+            const auto it = std::upper_bound(ch.times.begin(), ch.times.end(), sample_t);
+            k1 = static_cast<usize>(it - ch.times.begin());
+            if (k1 >= ch.times.size()) {
+                k1 = ch.times.size() - 1u;
+            }
+            k0 = (k1 > 0u) ? (k1 - 1u) : 0u;
+            const f32 dt = ch.times[k1] - ch.times[k0];
+            alpha = (dt > 1e-6f) ? std::clamp((sample_t - ch.times[k0]) / dt, 0.0f, 1.0f) : 0.0f;
+        }
+
+        NodePose& dst = poses[ch.target_node];
+        dst.use_raw_matrix = false;
+        if (ch.path == "translation") {
+            const f32* v0 = &ch.values[k0 * 3u];
+            const f32* v1 = &ch.values[k1 * 3u];
+            dst.t[0] = v0[0] + alpha * (v1[0] - v0[0]);
+            dst.t[1] = v0[1] + alpha * (v1[1] - v0[1]);
+            dst.t[2] = v0[2] + alpha * (v1[2] - v0[2]);
+        } else if (ch.path == "scale") {
+            const f32* v0 = &ch.values[k0 * 3u];
+            const f32* v1 = &ch.values[k1 * 3u];
+            dst.s[0] = v0[0] + alpha * (v1[0] - v0[0]);
+            dst.s[1] = v0[1] + alpha * (v1[1] - v0[1]);
+            dst.s[2] = v0[2] + alpha * (v1[2] - v0[2]);
+        } else if (ch.path == "rotation") {
+            const f32* q0 = &ch.values[k0 * 4u];
+            const f32* q1 = &ch.values[k1 * 4u];
+            quat_slerp(q0, q1, alpha, dst.r);
+        }
+    }
+}
+
+inline u32 compute_world_and_skin_matrices(const GltfScene& scene,
+                                           const GltfSkin& skin,
+                                           const std::vector<NodePose>& poses,
+                                           std::vector<gpu::Mat4>& out_bones) {
+    const usize node_count = scene.nodes.size();
+    std::vector<gpu::Mat4> local(node_count);
+    for (usize i = 0; i < node_count; ++i) {
+        const NodePose& p = poses[i];
+        local[i] = p.use_raw_matrix ? p.raw_matrix : make_trs_row_major(p.t, p.r, p.s);
+    }
+
+    std::vector<gpu::Mat4> world(node_count, mat4_identity());
+    std::vector<u8> state(node_count, 0u);  // 0 = unvisited, 1 = visiting, 2 = done
+
+    auto compute_world = [&](auto&& self, usize idx, usize depth) -> const gpu::Mat4& {
+        if (state[idx] == 2u) {
+            return world[idx];
+        }
+        if (state[idx] == 1u || depth > node_count) {
+            world[idx] = local[idx];
+            state[idx] = 2u;
+            return world[idx];
+        }
+        state[idx] = 1u;
+        const i32 parent = scene.nodes[idx].parent;
+        if (parent >= 0 && static_cast<usize>(parent) < node_count && static_cast<usize>(parent) != idx) {
+            const gpu::Mat4& parent_world = self(self, static_cast<usize>(parent), depth + 1u);
+            world[idx] = mat4_multiply(local[idx], parent_world);
+        } else {
+            world[idx] = local[idx];
+        }
+        state[idx] = 2u;
+        return world[idx];
+    };
+
+    for (usize i = 0; i < node_count; ++i) {
+        if (state[i] == 0u) {
+            (void)compute_world(compute_world, i, 0u);
+        }
+    }
+
+    const u32 bone_count = static_cast<u32>(
+        std::min<usize>(skin.joint_nodes.size(), static_cast<usize>(gpu::kMaxBones)));
+    out_bones.resize(bone_count);
+    for (u32 j = 0u; j < bone_count; ++j) {
+        const u32 joint_node = skin.joint_nodes[j];
+        const gpu::Mat4& world_m =
+            (static_cast<usize>(joint_node) < node_count) ? world[joint_node] : mat4_identity();
+        const gpu::Mat4& ibm =
+            (static_cast<usize>(j) < skin.inverse_bind_matrices.size())
+                ? skin.inverse_bind_matrices[j]
+                : mat4_identity();
+        out_bones[j] = mat4_multiply(ibm, world_m);
+    }
+    return bone_count;
+}
+
+}  // namespace detail
+
+inline u32 evaluate_skin_matrices(const GltfScene& scene,
+                                  u32 skin_idx,
+                                  u32 anim_idx,
+                                  f32 time_sec,
+                                  bool loop,
+                                  std::vector<gpu::Mat4>& out_bones) {
+    out_bones.clear();
+    if (static_cast<usize>(skin_idx) >= scene.skins.size()) {
+        return 0u;
+    }
+    const GltfSkin& skin = scene.skins[skin_idx];
+    if (skin.joint_nodes.empty()) {
+        return 0u;
+    }
+
+    std::vector<detail::NodePose> poses;
+    detail::init_rest_poses(scene, poses);
+    if (static_cast<usize>(anim_idx) < scene.animations.size()) {
+        detail::sample_anim_into_poses(scene.animations[anim_idx], time_sec, loop, poses);
+    }
+    return detail::compute_world_and_skin_matrices(scene, skin, poses, out_bones);
+}
+
+inline u32 blend_skin_matrices(const GltfScene& scene,
+                               u32 skin_idx,
+                               u32 anim_a,
+                               f32 time_a,
+                               u32 anim_b,
+                               f32 time_b,
+                               f32 blend_alpha,
+                               bool loop,
+                               std::vector<gpu::Mat4>& out_bones) {
+    out_bones.clear();
+    if (static_cast<usize>(skin_idx) >= scene.skins.size()) {
+        return 0u;
+    }
+    const GltfSkin& skin = scene.skins[skin_idx];
+    if (skin.joint_nodes.empty()) {
+        return 0u;
+    }
+
+    const f32 alpha = std::isfinite(blend_alpha) ? std::clamp(blend_alpha, 0.0f, 1.0f) : 0.0f;
+
+    std::vector<detail::NodePose> poses_a;
+    std::vector<detail::NodePose> poses_b;
+    detail::init_rest_poses(scene, poses_a);
+    detail::init_rest_poses(scene, poses_b);
+
+    if (static_cast<usize>(anim_a) < scene.animations.size()) {
+        detail::sample_anim_into_poses(scene.animations[anim_a], time_a, loop, poses_a);
+    }
+    if (static_cast<usize>(anim_b) < scene.animations.size()) {
+        detail::sample_anim_into_poses(scene.animations[anim_b], time_b, loop, poses_b);
+    }
+
+    const usize node_count = scene.nodes.size();
+    std::vector<detail::NodePose> blended(node_count);
+    for (usize i = 0; i < node_count; ++i) {
+        const detail::NodePose& a = poses_a[i];
+        const detail::NodePose& b = poses_b[i];
+        detail::NodePose& dst = blended[i];
+        if (a.use_raw_matrix && b.use_raw_matrix) {
+            dst.use_raw_matrix = true;
+            dst.raw_matrix = a.raw_matrix;
+        } else {
+            dst.use_raw_matrix = false;
+            dst.t[0] = a.t[0] + alpha * (b.t[0] - a.t[0]);
+            dst.t[1] = a.t[1] + alpha * (b.t[1] - a.t[1]);
+            dst.t[2] = a.t[2] + alpha * (b.t[2] - a.t[2]);
+            dst.s[0] = a.s[0] + alpha * (b.s[0] - a.s[0]);
+            dst.s[1] = a.s[1] + alpha * (b.s[1] - a.s[1]);
+            dst.s[2] = a.s[2] + alpha * (b.s[2] - a.s[2]);
+            detail::quat_slerp(a.r, b.r, alpha, dst.r);
+        }
+    }
+
+    return detail::compute_world_and_skin_matrices(scene, skin, blended, out_bones);
 }
 
 // ============================================================================

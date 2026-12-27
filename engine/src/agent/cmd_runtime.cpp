@@ -108,17 +108,33 @@ void enable_dpi_awareness() noexcept {
 struct WindowState {
     bool should_close = false;
     bool resized = false;
+    bool moved = false;
+    bool focus_lost = false;
+    bool focus_gained = false;
     u32 client_w = 0u;
     u32 client_h = 0u;
     i32 mouse_x = 0;
     i32 mouse_y = 0;
+    i32 prev_mouse_x = 0;
+    i32 prev_mouse_y = 0;
+    bool has_prev_mouse = false;
+    f32 raw_mouse_dx = 0.0f;
+    f32 raw_mouse_dy = 0.0f;
+    bool raw_mouse_received = false;
+    f32 move_mouse_dx = 0.0f;
+    f32 move_mouse_dy = 0.0f;
     u32 mouse_buttons = 0u;
     f32 mouse_wheel = 0.0f;
+    uint8_t keys[256]{};
+    uint8_t prev_keys[256]{};
+    uint32_t text_utf32[16]{};
+    uint32_t text_len = 0u;
     bool f1_pressed = false;
     bool f2_pressed = false;
     bool f3_pressed = false;
     bool f12_pressed = false;
     bool esc_pressed = false;
+    bool alt_enter_pressed = false;
     bool m_pressed = false;
     bool vol_up_pressed = false;
     bool vol_down_pressed = false;
@@ -152,10 +168,41 @@ LRESULT CALLBACK agent_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
 
-        case WM_MOUSEMOVE:
-            state->mouse_x = static_cast<i32>(static_cast<short>(LOWORD(lp)));
-            state->mouse_y = static_cast<i32>(static_cast<short>(HIWORD(lp)));
+        case WM_MOVE:
+            state->moved = true;
             return 0;
+
+        case WM_INPUT: {
+            UINT size = 0u;
+            if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lp), RID_INPUT, nullptr, &size, sizeof(RAWINPUTHEADER)) == 0u &&
+                size > 0u && size <= sizeof(RAWINPUT)) {
+                RAWINPUT raw{};
+                if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lp), RID_INPUT, &raw, &size, sizeof(RAWINPUTHEADER)) == size) {
+                    if (raw.header.dwType == RIM_TYPEMOUSE &&
+                        (raw.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0u) {
+                        state->raw_mouse_dx += static_cast<f32>(raw.data.mouse.lLastX);
+                        state->raw_mouse_dy += static_cast<f32>(raw.data.mouse.lLastY);
+                        state->raw_mouse_received = true;
+                    }
+                }
+            }
+            break;
+        }
+
+        case WM_MOUSEMOVE: {
+            const i32 nx = static_cast<i32>(static_cast<short>(LOWORD(lp)));
+            const i32 ny = static_cast<i32>(static_cast<short>(HIWORD(lp)));
+            if (state->has_prev_mouse) {
+                state->move_mouse_dx += static_cast<f32>(nx - state->prev_mouse_x);
+                state->move_mouse_dy += static_cast<f32>(ny - state->prev_mouse_y);
+            }
+            state->prev_mouse_x = nx;
+            state->prev_mouse_y = ny;
+            state->has_prev_mouse = true;
+            state->mouse_x = nx;
+            state->mouse_y = ny;
+            return 0;
+        }
 
         case WM_LBUTTONDOWN:
             state->mouse_x = static_cast<i32>(static_cast<short>(LOWORD(lp)));
@@ -189,17 +236,62 @@ LRESULT CALLBACK agent_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
 
+        case WM_MBUTTONDOWN:
+            state->mouse_x = static_cast<i32>(static_cast<short>(LOWORD(lp)));
+            state->mouse_y = static_cast<i32>(static_cast<short>(HIWORD(lp)));
+            state->mouse_buttons |= GEAI_MOUSE_MMB;
+            SetCapture(hwnd);
+            return 0;
+
+        case WM_MBUTTONUP:
+            state->mouse_x = static_cast<i32>(static_cast<short>(LOWORD(lp)));
+            state->mouse_y = static_cast<i32>(static_cast<short>(HIWORD(lp)));
+            state->mouse_buttons &= ~GEAI_MOUSE_MMB;
+            if (state->mouse_buttons == 0u) {
+                ReleaseCapture();
+            }
+            return 0;
+
         case WM_MOUSEWHEEL:
             state->mouse_wheel += static_cast<f32>(GET_WHEEL_DELTA_WPARAM(wp)) / static_cast<f32>(WHEEL_DELTA);
+            return 0;
+
+        case WM_CHAR:
+            if (wp > 0u && state->text_len < 16u) {
+                state->text_utf32[state->text_len++] = static_cast<uint32_t>(wp);
+            }
             return 0;
 
         case WM_KILLFOCUS:
             state->mouse_buttons = 0u;
             state->mouse_wheel = 0.0f;
+            std::memset(state->keys, 0, sizeof(state->keys));
+            state->raw_mouse_dx = 0.0f;
+            state->raw_mouse_dy = 0.0f;
+            state->raw_mouse_received = false;
+            state->move_mouse_dx = 0.0f;
+            state->move_mouse_dy = 0.0f;
+            state->has_prev_mouse = false;
+            state->text_len = 0u;
+            state->focus_lost = true;
             return 0;
 
-        case WM_KEYDOWN: {
+        case WM_SETFOCUS:
+            state->focus_gained = true;
+            return 0;
+
+        case WM_KEYDOWN:
+        case WM_SYSKEYDOWN: {
+            const u32 vk = static_cast<u32>(wp & 0xFFu);
+            state->keys[vk] = 1u;
             const bool is_repeat = (lp & (1LL << 30)) != 0;
+            if (msg == WM_SYSKEYDOWN) {
+                if (wp == VK_RETURN && !is_repeat && (lp & (1LL << 29)) != 0) {
+                    state->alt_enter_pressed = true;
+                    return 0;
+                }
+                break;  // Allow DefWindowProcA to handle Alt+F4 and system menus
+            }
             if (!is_repeat) {
                 if (wp == VK_F1) {
                     state->f1_pressed = true;
@@ -222,11 +314,149 @@ LRESULT CALLBACK agent_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
 
+        case WM_KEYUP:
+        case WM_SYSKEYUP: {
+            const u32 vk = static_cast<u32>(wp & 0xFFu);
+            state->keys[vk] = 0u;
+            if (msg == WM_SYSKEYUP) {
+                break;
+            }
+            return 0;
+        }
+
         default:
             break;
     }
     return DefWindowProcA(hwnd, msg, wp, lp);
 }
+
+struct FullGamepadState {
+    f32 left_x = 0.0f;
+    f32 left_y = 0.0f;
+    f32 right_x = 0.0f;
+    f32 right_y = 0.0f;
+    f32 left_trigger = 0.0f;
+    f32 right_trigger = 0.0f;
+    u32 buttons = 0u;
+    bool connected = false;
+};
+
+class FullXInputPoller {
+public:
+    FullXInputPoller() noexcept = default;
+    ~FullXInputPoller() {
+        if (lib_) {
+            FreeLibrary(lib_);
+            lib_ = nullptr;
+        }
+    }
+    FullXInputPoller(const FullXInputPoller&) = delete;
+    FullXInputPoller& operator=(const FullXInputPoller&) = delete;
+
+    bool poll(u64 now_ms, FullGamepadState& out) noexcept {
+        out = FullGamepadState{};
+        if (!loaded_) {
+            load();
+        }
+        if (!get_state_) {
+            return false;
+        }
+        if (slot_ < 4u) {
+            if (read_slot(slot_, out)) {
+                return true;
+            }
+            slot_ = 4u;
+            next_search_ms_ = now_ms + 250u;
+            return false;
+        }
+        if (now_ms < next_search_ms_) {
+            return false;
+        }
+        next_search_ms_ = now_ms + 250u;
+        const u32 try_slot = next_slot_;
+        next_slot_ = (next_slot_ + 1u) & 3u;
+        if (read_slot(try_slot, out)) {
+            slot_ = try_slot;
+            return true;
+        }
+        return false;
+    }
+
+private:
+    struct RawXInputGamepad {
+        WORD wButtons;
+        BYTE bLeftTrigger;
+        BYTE bRightTrigger;
+        SHORT sThumbLX;
+        SHORT sThumbLY;
+        SHORT sThumbRX;
+        SHORT sThumbRY;
+    };
+    struct RawXInputState {
+        DWORD dwPacketNumber;
+        RawXInputGamepad Gamepad;
+    };
+    using GetStateFn = DWORD(WINAPI*)(DWORD, RawXInputState*);
+
+    void load() noexcept {
+        loaded_ = true;
+        static constexpr const char* kDlls[] = {"xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll"};
+        for (const char* name : kDlls) {
+            lib_ = LoadLibraryA(name);
+            if (lib_) {
+                get_state_ = reinterpret_cast<GetStateFn>(
+                    reinterpret_cast<void*>(GetProcAddress(lib_, "XInputGetState")));
+                if (get_state_) {
+                    return;
+                }
+                FreeLibrary(lib_);
+                lib_ = nullptr;
+            }
+        }
+    }
+
+    static f32 norm_stick(SHORT v, f32 deadzone) noexcept {
+        const f32 fv = static_cast<f32>(v);
+        const f32 mag = std::fabs(fv);
+        if (mag <= deadzone) {
+            return 0.0f;
+        }
+        const f32 norm = (mag - deadzone) / (32767.0f - deadzone);
+        return std::clamp(fv < 0.0f ? -norm : norm, -1.0f, 1.0f);
+    }
+
+    static f32 norm_trigger(BYTE v) noexcept {
+        constexpr f32 kThresh = 30.0f;
+        const f32 fv = static_cast<f32>(v);
+        if (fv <= kThresh) {
+            return 0.0f;
+        }
+        return std::clamp((fv - kThresh) / (255.0f - kThresh), 0.0f, 1.0f);
+    }
+
+    bool read_slot(u32 slot, FullGamepadState& out) const noexcept {
+        RawXInputState st{};
+        if (!get_state_ || get_state_(slot, &st) != 0u) {
+            return false;
+        }
+        out.left_x = norm_stick(st.Gamepad.sThumbLX, 7849.0f);
+        out.left_y = norm_stick(st.Gamepad.sThumbLY, 7849.0f);
+        out.right_x = norm_stick(st.Gamepad.sThumbRX, 8689.0f);
+        out.right_y = norm_stick(st.Gamepad.sThumbRY, 8689.0f);
+        out.left_trigger = norm_trigger(st.Gamepad.bLeftTrigger);
+        out.right_trigger = norm_trigger(st.Gamepad.bRightTrigger);
+        out.buttons = static_cast<u32>(st.Gamepad.wButtons);
+        out.connected = true;
+        return true;
+    }
+
+    HMODULE lib_ = nullptr;
+    GetStateFn get_state_ = nullptr;
+    bool loaded_ = false;
+    u32 slot_ = 4u;
+    u32 next_slot_ = 0u;
+    u64 next_search_ms_ = 0u;
+};
 
 u32 poll_win32_buttons(HWND hwnd) noexcept {
     if (GetForegroundWindow() != hwnd) {
@@ -257,32 +487,35 @@ u32 poll_win32_buttons(HWND hwnd) noexcept {
     if ((GetAsyncKeyState('E') & 0x8000)) {
         buttons |= GEAI_BTN_INTERACT;
     }
-    if ((GetAsyncKeyState('P') & 0x8000)) {
+    if ((GetAsyncKeyState('P') & 0x8000) || (GetAsyncKeyState(VK_ESCAPE) & 0x8000)) {
         buttons |= GEAI_BTN_PAUSE;
     }
     return buttons;
 }
 
-u32 map_gamepad_buttons(const geai::platform::GamepadState& gp) noexcept {
-    constexpr i32 kDeadzone = 10000;
+u32 map_full_gamepad_buttons(const FullGamepadState& gp) noexcept {
+    constexpr f32 kStickThresh = 0.30f;
     u32 buttons = 0u;
-    if ((gp.buttons & geai::platform::PAD_LEFT) || gp.left_x < -kDeadzone) {
+    if ((gp.buttons & geai::platform::PAD_LEFT) || gp.left_x < -kStickThresh) {
         buttons |= GEAI_BTN_LEFT;
     }
-    if ((gp.buttons & geai::platform::PAD_RIGHT) || gp.left_x > kDeadzone) {
+    if ((gp.buttons & geai::platform::PAD_RIGHT) || gp.left_x > kStickThresh) {
         buttons |= GEAI_BTN_RIGHT;
     }
-    if ((gp.buttons & geai::platform::PAD_UP) || gp.left_y > kDeadzone) {
+    if ((gp.buttons & geai::platform::PAD_UP) || gp.left_y > kStickThresh) {
         buttons |= GEAI_BTN_UP;
     }
-    if ((gp.buttons & geai::platform::PAD_DOWN) || gp.left_y < -kDeadzone) {
+    if ((gp.buttons & geai::platform::PAD_DOWN) || gp.left_y < -kStickThresh) {
         buttons |= GEAI_BTN_DOWN;
     }
-    if ((gp.buttons & (geai::platform::PAD_A | geai::platform::PAD_X)) || gp.right_trigger > 64u) {
+    if ((gp.buttons & (geai::platform::PAD_A | geai::platform::PAD_X)) || gp.right_trigger > 0.25f) {
         buttons |= GEAI_BTN_ACTION;
     }
     if (gp.buttons & (geai::platform::PAD_B | geai::platform::PAD_Y)) {
         buttons |= GEAI_BTN_DASH;
+    }
+    if (gp.buttons & geai::platform::PAD_START) {
+        buttons |= GEAI_BTN_PAUSE;
     }
     return buttons;
 }
@@ -415,12 +648,16 @@ int cmd_module_run(int argc, char** argv) {
     bool debug = false;
     bool window_mode = false;
     bool context_window = false;
+    bool som_overlay = false;
+    bool multi_cam = false;
+    geai::gpu::DebugViewMode debug_view_mode = geai::gpu::DebugViewMode::Lit;
     bool verify_determinism = false;
     bool verify_snapshot = false;
     bool fuzz_mode = false;
     u64 fuzz_seed = 0x1337C0DEULL;
     bool profile = false;
     std::string out_path = "strip.png";
+    std::string som_json_path;
     std::string shader_path;
     std::string style_spec;
     std::string record_inputs_path;
@@ -467,6 +704,9 @@ int cmd_module_run(int argc, char** argv) {
             }
         } else if (arg == "--out" && i + 1 < argc) {
             out_path = argv[++i];
+        } else if (arg == "--som-json" && i + 1 < argc) {
+            som_json_path = argv[++i];
+            som_overlay = true;
         } else if (arg == "--shader" && i + 1 < argc) {
             shader_path = argv[++i];
         } else if (arg == "--style" && i + 1 < argc) {
@@ -487,6 +727,24 @@ int cmd_module_run(int argc, char** argv) {
             window_mode = true;
         } else if (arg == "--context-window") {
             context_window = true;
+        } else if (arg == "--som") {
+            som_overlay = true;
+        } else if (arg == "--multi-cam") {
+            multi_cam = true;
+        } else if (arg == "--debug-view" && i + 1 < argc) {
+            const std::string_view dv = argv[++i];
+            if (dv == "lit") {
+                debug_view_mode = geai::gpu::DebugViewMode::Lit;
+            } else if (dv == "depth") {
+                debug_view_mode = geai::gpu::DebugViewMode::Depth;
+            } else if (dv == "normal") {
+                debug_view_mode = geai::gpu::DebugViewMode::WorldNormal;
+            } else if (dv == "wireframe") {
+                debug_view_mode = geai::gpu::DebugViewMode::Wireframe;
+            } else {
+                print_json_error("Invalid --debug-view value (valid: lit, depth, normal, wireframe)");
+                return 1;
+            }
         } else if (arg == "--verify-determinism") {
             verify_determinism = true;
         } else if (arg == "--verify-snapshot") {
@@ -580,6 +838,12 @@ int cmd_module_run(int argc, char** argv) {
 
     GeaiHostContext ctx{};
     init_host_context(ctx, capture);
+    capture.window_info.framebuffer_w = width;
+    capture.window_info.framebuffer_h = height;
+    capture.window_info.is_fullscreen = 0u;
+    capture.window_info.cursor_locked = 0u;
+    capture.window_info.vsync = window_mode ? 1u : 0u;
+    capture.window_info.render_alpha = 1.0f;
 
     if (!pak_paths.empty()) {
         for (const auto& pak_path : pak_paths) {
@@ -666,6 +930,87 @@ int cmd_module_run(int argc, char** argv) {
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);
 
+        // Register HID generic mouse for WM_INPUT raw mouse delta (falls back to WM_MOUSEMOVE if unavailable).
+        {
+            RAWINPUTDEVICE rid{};
+            rid.usUsagePage = 0x01;  // HID_USAGE_PAGE_GENERIC
+            rid.usUsage = 0x02;      // HID_USAGE_GENERIC_MOUSE
+            rid.dwFlags = 0u;
+            rid.hwndTarget = hwnd;
+            (void)RegisterRawInputDevices(&rid, 1u, sizeof(rid));
+        }
+
+        bool is_fullscreen = false;
+        DWORD saved_window_style = static_cast<DWORD>(GetWindowLongA(hwnd, GWL_STYLE));
+        RECT saved_window_rect{};
+        GetWindowRect(hwnd, &saved_window_rect);
+        bool cursor_locked = false;
+        bool cursor_hidden = false;
+
+        auto apply_cursor_lock = [&](bool lock) {
+            cursor_locked = lock;
+            if (lock && GetForegroundWindow() == hwnd) {
+                RECT cr{};
+                if (GetClientRect(hwnd, &cr)) {
+                    POINT tl{cr.left, cr.top};
+                    POINT br{cr.right, cr.bottom};
+                    ClientToScreen(hwnd, &tl);
+                    ClientToScreen(hwnd, &br);
+                    RECT clip{tl.x, tl.y, br.x, br.y};
+                    ClipCursor(&clip);
+                }
+                if (!cursor_hidden) {
+                    ShowCursor(FALSE);
+                    cursor_hidden = true;
+                }
+            } else {
+                ClipCursor(nullptr);
+                if (cursor_hidden) {
+                    ShowCursor(TRUE);
+                    cursor_hidden = false;
+                }
+            }
+        };
+
+        auto apply_fullscreen = [&](bool want_fs) {
+            if (want_fs == is_fullscreen) {
+                return;
+            }
+            if (want_fs) {
+                saved_window_style = static_cast<DWORD>(GetWindowLongA(hwnd, GWL_STYLE));
+                GetWindowRect(hwnd, &saved_window_rect);
+                HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                MONITORINFO mi{};
+                mi.cbSize = sizeof(mi);
+                if (GetMonitorInfoA(mon, &mi)) {
+                    const DWORD fs_style =
+                        (saved_window_style & ~static_cast<DWORD>(WS_OVERLAPPEDWINDOW)) | WS_POPUP | WS_VISIBLE;
+                    SetWindowLongA(hwnd, GWL_STYLE, static_cast<LONG>(fs_style));
+                    SetWindowPos(hwnd,
+                                 HWND_TOP,
+                                 mi.rcMonitor.left,
+                                 mi.rcMonitor.top,
+                                 mi.rcMonitor.right - mi.rcMonitor.left,
+                                 mi.rcMonitor.bottom - mi.rcMonitor.top,
+                                 SWP_FRAMECHANGED | SWP_NOOWNERZORDER);
+                    is_fullscreen = true;
+                }
+            } else {
+                SetWindowLongA(hwnd, GWL_STYLE, static_cast<LONG>(saved_window_style));
+                SetWindowPos(hwnd,
+                             HWND_NOTOPMOST,
+                             saved_window_rect.left,
+                             saved_window_rect.top,
+                             saved_window_rect.right - saved_window_rect.left,
+                             saved_window_rect.bottom - saved_window_rect.top,
+                             SWP_FRAMECHANGED | SWP_NOOWNERZORDER);
+                is_fullscreen = false;
+            }
+            if (cursor_locked) {
+                apply_cursor_lock(true);
+            }
+        };
+
         geai::gpu::Dx11Renderer renderer;
         geai::gpu::GpuConfig cfg{};
         cfg.width = width;
@@ -680,6 +1025,7 @@ int cmd_module_run(int argc, char** argv) {
             print_json_error(err);
             return 1;
         }
+        renderer.set_debug_view_mode(debug_view_mode);
 
         if (!shader_source.empty()) {
             std::string shader_err;
@@ -715,7 +1061,7 @@ int cmd_module_run(int argc, char** argv) {
             capture.mixer = &mixer;
         }
 
-        geai::platform::Gamepad gamepad;
+        FullXInputPoller gamepad;
         BuiltinMeshCache mesh_cache;
         std::vector<GeaiInputRecord> recorded_inputs;
         if (!record_inputs_path.empty()) {
@@ -782,6 +1128,27 @@ int cmd_module_run(int argc, char** argv) {
             }
         };
 
+        auto apply_host_window_requests = [&]() {
+            if (capture.want_fullscreen_change) {
+                capture.want_fullscreen_change = false;
+                apply_fullscreen(capture.req_fullscreen);
+            }
+            if (capture.want_cursor_lock_change) {
+                capture.want_cursor_lock_change = false;
+                apply_cursor_lock(capture.req_cursor_locked);
+            }
+            if (capture.want_title_change) {
+                capture.want_title_change = false;
+                SetWindowTextA(hwnd, capture.req_window_title.c_str());
+            }
+            if (capture.req_quit) {
+                running = false;
+            }
+        };
+
+        // Apply any window control requests emitted during module init_all.
+        apply_host_window_requests();
+
         while (running && !win_state.should_close) {
             MSG msg{};
             while (PeekMessageA(&msg, nullptr, 0, 0, PM_REMOVE)) {
@@ -794,7 +1161,36 @@ int cmd_module_run(int argc, char** argv) {
 
             if (win_state.esc_pressed) {
                 win_state.esc_pressed = false;
-                running = false;
+                // Pause-safe ESC: unlock cursor first; never terminate the window.
+                if (cursor_locked) {
+                    apply_cursor_lock(false);
+                }
+            }
+            if (win_state.alt_enter_pressed) {
+                win_state.alt_enter_pressed = false;
+                apply_fullscreen(!is_fullscreen);
+            }
+            if (win_state.focus_lost) {
+                win_state.focus_lost = false;
+                if (cursor_locked) {
+                    ClipCursor(nullptr);
+                    if (cursor_hidden) {
+                        ShowCursor(TRUE);
+                        cursor_hidden = false;
+                    }
+                }
+            }
+            if (win_state.focus_gained) {
+                win_state.focus_gained = false;
+                if (cursor_locked) {
+                    apply_cursor_lock(true);
+                }
+            }
+            if (win_state.moved) {
+                win_state.moved = false;
+                if (cursor_locked) {
+                    apply_cursor_lock(true);
+                }
             }
             if (win_state.f1_pressed) {
                 win_state.f1_pressed = false;
@@ -850,6 +1246,9 @@ int cmd_module_run(int argc, char** argv) {
                         static_cast<f32>(win_state.client_w) / static_cast<f32>(win_state.client_h);
                     capture.target_aspect = aspect;
                     capture.camera.view_width = capture.camera.view_height * aspect;
+                    if (cursor_locked) {
+                        apply_cursor_lock(true);
+                    }
                 } else {
                     std::cerr << "[geai_agent] Resize failed: " << resize_err << '\n';
                 }
@@ -900,21 +1299,63 @@ int cmd_module_run(int argc, char** argv) {
                     mouse_over_context = (mx >= px && mx <= px + pw && my >= py && my <= py + ph);
                 }
 
+                const bool is_fg = (GetForegroundWindow() == hwnd);
                 u32 buttons = poll_win32_buttons(hwnd);
-                if (GetForegroundWindow() == hwnd) {
+                FullGamepadState gp{};
+                if (is_fg) {
                     const u64 now_ms = static_cast<u64>(GetTickCount64());
-                    geai::platform::GamepadState gp{};
                     if (gamepad.poll(now_ms, gp)) {
-                        buttons |= map_gamepad_buttons(gp);
+                        buttons |= map_full_gamepad_buttons(gp);
                     }
                 }
 
+                // Populate ABI v4.5 full input state
+                GeaiInputState& inp = capture.input_state;
+                for (u32 k = 0u; k < 256u; ++k) {
+                    const uint8_t cur_k = is_fg ? win_state.keys[k] : 0u;
+                    inp.keys[k] = cur_k;
+                    inp.keys_pressed[k] = (cur_k != 0u && win_state.prev_keys[k] == 0u) ? 1u : 0u;
+                    win_state.prev_keys[k] = cur_k;
+                }
+                const f32 dx = win_state.raw_mouse_received ? win_state.raw_mouse_dx : win_state.move_mouse_dx;
+                const f32 dy = win_state.raw_mouse_received ? win_state.raw_mouse_dy : win_state.move_mouse_dy;
+                inp.mouse_dx = (is_fg && !mouse_over_context) ? dx : 0.0f;
+                inp.mouse_dy = (is_fg && !mouse_over_context) ? dy : 0.0f;
+                win_state.raw_mouse_dx = 0.0f;
+                win_state.raw_mouse_dy = 0.0f;
+                win_state.raw_mouse_received = false;
+                win_state.move_mouse_dx = 0.0f;
+                win_state.move_mouse_dy = 0.0f;
+
+                inp.gamepad_lx = gp.left_x;
+                inp.gamepad_ly = gp.left_y;
+                inp.gamepad_rx = gp.right_x;
+                inp.gamepad_ry = gp.right_y;
+                inp.gamepad_lt = gp.left_trigger;
+                inp.gamepad_rt = gp.right_trigger;
+                inp.gamepad_buttons = gp.buttons;
+
+                const u32 tlen = is_fg ? std::min<u32>(win_state.text_len, 16u) : 0u;
+                inp.text_len = tlen;
+                for (u32 ti = 0u; ti < tlen; ++ti) {
+                    inp.text_utf32[ti] = win_state.text_utf32[ti];
+                }
+                win_state.text_len = 0u;
+
+                // Populate ABI v4.5 window info
+                capture.window_info.framebuffer_w = cur_w;
+                capture.window_info.framebuffer_h = cur_h;
+                capture.window_info.is_fullscreen = is_fullscreen ? 1u : 0u;
+                capture.window_info.cursor_locked = cursor_locked ? 1u : 0u;
+                capture.window_info.vsync = capture.req_vsync ? 1u : 0u;
+                capture.window_info.render_alpha = static_cast<f32>(std::clamp(accumulator / kDt, 0.0, 1.0));
+
                 ctx.prev_buttons = ctx.buttons;
                 ctx.buttons = buttons;
-                ctx.mouse_buttons = (GetForegroundWindow() == hwnd && !mouse_over_context)
+                ctx.mouse_buttons = (is_fg && !mouse_over_context)
                                         ? win_state.mouse_buttons
                                         : 0u;
-                ctx.mouse_wheel = (GetForegroundWindow() == hwnd && !mouse_over_context)
+                ctx.mouse_wheel = (is_fg && !mouse_over_context)
                                       ? win_state.mouse_wheel
                                       : 0.0f;
                 win_state.mouse_wheel = 0.0f;
@@ -925,6 +1366,11 @@ int cmd_module_run(int argc, char** argv) {
                 ctx.tick = total_ticks;
                 ctx.dt = static_cast<f32>(kDt);
                 capture.clear_frame();
+                capture.ui_prev_mouse_buttons = capture.ui_mouse_buttons;
+                capture.ui_mouse_x = ctx.mouse_x;
+                capture.ui_mouse_y = ctx.mouse_y;
+                capture.ui_mouse_buttons = ctx.mouse_buttons;
+                capture.ui_buttons_mask = ctx.buttons;
 
                 if (!record_inputs_path.empty()) {
                     recorded_inputs.push_back(GeaiInputRecord{
@@ -941,9 +1387,14 @@ int cmd_module_run(int argc, char** argv) {
                 const auto t_end = std::chrono::steady_clock::now();
                 last_tick_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
 
+                apply_host_window_requests();
+
                 if (tick_error != 0) {
                     std::cerr << "[geai_agent] tick_all returned error: " << tick_error << '\n';
                     running = false;
+                    break;
+                }
+                if (!running) {
                     break;
                 }
 
@@ -962,7 +1413,9 @@ int cmd_module_run(int argc, char** argv) {
                     debug,
                     static_cast<f32>(sim_time),
                     false,
-                    !bloom_user_override);
+                    !bloom_user_override,
+                    som_overlay,
+                    nullptr);
 
                 if (!bloom_user_override) {
                     bloom_enabled = renderer.post_process().enable_bloom;
@@ -1071,7 +1524,7 @@ int cmd_module_run(int argc, char** argv) {
                     }
                 }
 
-                if (!renderer.present(true)) {
+                if (!renderer.present(capture.req_vsync)) {
                     std::cerr << "[geai_agent] Swap chain present() failed\n";
                     running = false;
                 }
@@ -1079,6 +1532,9 @@ int cmd_module_run(int argc, char** argv) {
                 Sleep(1);
             }
         }
+
+        // Always release cursor clip & visibility before tearing down the window.
+        apply_cursor_lock(false);
 
         bool record_ok = true;
         if (!record_inputs_path.empty()) {
@@ -1172,6 +1628,7 @@ int cmd_module_run(int argc, char** argv) {
         print_json_error(err);
         return 1;
     }
+    renderer.set_debug_view_mode(debug_view_mode);
 
     if (!shader_source.empty()) {
         std::string shader_err;
@@ -1199,10 +1656,12 @@ int cmd_module_run(int argc, char** argv) {
         tick_pcm.resize(static_cast<usize>(kAudioFramesPerTick) * 2u);
     }
 
-    const u32 capture_count = frames < ticks ? frames : ticks;
+    const u32 capture_count = multi_cam ? 3u : (frames < ticks ? frames : ticks);
     std::vector<u32> capture_ticks;
     capture_ticks.reserve(capture_count);
-    if (capture_count == 1u || ticks == 1u) {
+    if (multi_cam) {
+        capture_ticks.push_back(ticks - 1u);
+    } else if (capture_count == 1u || ticks == 1u) {
         capture_ticks.push_back(ticks - 1u);
     } else {
         for (u32 i = 0u; i < capture_count; ++i) {
@@ -1216,6 +1675,7 @@ int cmd_module_run(int argc, char** argv) {
     strip.init(width, height, capture_count);
     BuiltinMeshCache mesh_cache;
     std::vector<u8> rgb24;
+    std::vector<SomMark> last_som_marks;
     std::vector<double> tick_times_us;
     tick_times_us.reserve(ticks);
     std::vector<GeaiInputRecord> recorded_inputs;
@@ -1282,47 +1742,95 @@ int cmd_module_run(int argc, char** argv) {
         }
 
         if (next_capture < capture_ticks.size() && t == capture_ticks[next_capture]) {
-            render_captured_frame(
-                renderer,
-                capture,
-                mesh_cache,
-                debug,
-                static_cast<f32>(t) * (1.0f / 60.0f),
-                !context_window);
+            auto capture_panel = [&](bool collect_som) -> bool {
+                render_captured_frame(
+                    renderer,
+                    capture,
+                    mesh_cache,
+                    debug,
+                    static_cast<f32>(t) * (1.0f / 60.0f),
+                    !context_window,
+                    true,
+                    som_overlay,
+                    collect_som ? &last_som_marks : nullptr);
 
-            if (context_window) {
-                geai::ui::UiContext headless_ui;
-                ContextWindowParams cwp{};
-                cwp.tick = static_cast<u64>(t + 1u);
-                cwp.state_hash = orchestrator.combined_state_hash(ctx);
-                cwp.fps = 60.0;
-                cwp.cpu_ms = us * 0.001;
-                cwp.gpu_ms = static_cast<double>(renderer.stats().gpu_frame_ms);
-                cwp.quads = static_cast<u32>(capture.quads.size() + capture.billboards_3d.size());
-                cwp.meshes_3d = static_cast<u32>(capture.meshes_3d.size() + capture.meshes_3d_pbr.size() + capture.skinned_meshes_3d.size());
-                cwp.lights = static_cast<u32>(capture.lights.size() + capture.lights_3d.size());
-                cwp.events = static_cast<u32>(orchestrator.events().size());
-                cwp.anomalies = capture.anomalies;
-                cwp.reloads = 0u;
-                cwp.schedule = &orchestrator.schedule();
-                cwp.interactive = false;
-                bool dummy_paused = false;
-                bool dummy_debug = debug;
-                bool dummy_bloom = renderer.post_process().enable_bloom;
-                f32 dummy_vol = 0.8f;
-                draw_context_window(
-                    renderer, headless_ui, cwp, dummy_paused, dummy_debug, dummy_bloom, dummy_vol);
-                renderer.end_frame();
-            }
+                if (context_window) {
+                    geai::ui::UiContext headless_ui;
+                    ContextWindowParams cwp{};
+                    cwp.tick = static_cast<u64>(t + 1u);
+                    cwp.state_hash = orchestrator.combined_state_hash(ctx);
+                    cwp.fps = 60.0;
+                    cwp.cpu_ms = us * 0.001;
+                    cwp.gpu_ms = static_cast<double>(renderer.stats().gpu_frame_ms);
+                    cwp.quads = static_cast<u32>(capture.quads.size() + capture.billboards_3d.size());
+                    cwp.meshes_3d = static_cast<u32>(capture.meshes_3d.size() + capture.meshes_3d_pbr.size() + capture.skinned_meshes_3d.size());
+                    cwp.lights = static_cast<u32>(capture.lights.size() + capture.lights_3d.size());
+                    cwp.events = static_cast<u32>(orchestrator.events().size());
+                    cwp.anomalies = capture.anomalies;
+                    cwp.reloads = 0u;
+                    cwp.schedule = &orchestrator.schedule();
+                    cwp.interactive = false;
+                    bool dummy_paused = false;
+                    bool dummy_debug = debug;
+                    bool dummy_bloom = renderer.post_process().enable_bloom;
+                    f32 dummy_vol = 0.8f;
+                    draw_context_window(
+                        renderer, headless_ui, cwp, dummy_paused, dummy_debug, dummy_bloom, dummy_vol);
+                    renderer.end_frame();
+                }
 
-            if (!renderer.readback_rgb24(rgb24)) {
-                capture.mixer = nullptr;
-                renderer.shutdown();
-                orchestrator.unload_all(&ctx);
-                print_json_error("Failed to read back GPU frame");
-                return 1;
+                if (!renderer.readback_rgb24(rgb24)) {
+                    return false;
+                }
+                strip.push_frame(rgb24.data());
+                return true;
+            };
+
+            if (multi_cam) {
+                const geai::gpu::Camera3D orig_cam = capture.camera_3d;
+                const bool orig_has_3d = capture.has_camera_3d;
+                const geai::gpu::Camera3D base_cam = orig_has_3d ? orig_cam : geai::gpu::Camera3D{};
+
+                geai::gpu::Camera3D overhead_cam = base_cam;
+                overhead_cam.pos = {base_cam.target.x, base_cam.target.y + 28.0f, base_cam.target.z - 0.5f};
+                overhead_cam.up = {0.0f, 1.0f, 0.0f};
+
+                geai::gpu::Camera3D iso_cam = base_cam;
+                iso_cam.pos = {base_cam.target.x + 16.0f, base_cam.target.y + 16.0f, base_cam.target.z - 16.0f};
+                iso_cam.up = {0.0f, 1.0f, 0.0f};
+
+                const geai::gpu::Camera3D cams[3] = {base_cam, overhead_cam, iso_cam};
+                const bool has_any_3d_scene =
+                    orig_has_3d || !capture.meshes_3d.empty() || !capture.meshes_3d_pbr.empty() ||
+                    !capture.skinned_meshes_3d.empty() || !capture.billboards_3d.empty() ||
+                    !capture.decals_3d.empty() || !capture.waters_3d.empty();
+
+                for (u32 cam_idx = 0u; cam_idx < 3u; ++cam_idx) {
+                    if (has_any_3d_scene) {
+                        capture.camera_3d = cams[cam_idx];
+                        capture.has_camera_3d = true;
+                    }
+                    if (!capture_panel(cam_idx == 0u)) {
+                        capture.camera_3d = orig_cam;
+                        capture.has_camera_3d = orig_has_3d;
+                        capture.mixer = nullptr;
+                        renderer.shutdown();
+                        orchestrator.unload_all(&ctx);
+                        print_json_error("Failed to read back GPU frame");
+                        return 1;
+                    }
+                }
+                capture.camera_3d = orig_cam;
+                capture.has_camera_3d = orig_has_3d;
+            } else {
+                if (!capture_panel(true)) {
+                    capture.mixer = nullptr;
+                    renderer.shutdown();
+                    orchestrator.unload_all(&ctx);
+                    print_json_error("Failed to read back GPU frame");
+                    return 1;
+                }
             }
-            strip.push_frame(rgb24.data());
             ++next_capture;
         }
     }
@@ -1364,6 +1872,17 @@ int cmd_module_run(int argc, char** argv) {
             return 1;
         }
         tf << orchestrator.export_chrome_trace_json();
+    }
+
+    if (!som_json_path.empty()) {
+        std::ofstream sf(som_json_path, std::ios::binary | std::ios::trunc);
+        if (!sf) {
+            renderer.shutdown();
+            orchestrator.unload_all(&ctx);
+            print_json_error("Failed to write Set-of-Mark JSON to: " + som_json_path);
+            return 1;
+        }
+        sf << serialize_som_marks_json(last_som_marks);
     }
 
     const bool used_warp = renderer.stats().used_warp;
@@ -1469,6 +1988,15 @@ int cmd_module_run(int argc, char** argv) {
     }
     if (!replay_inputs_path.empty()) {
         std::cout << ",\"replayed_inputs\":\"" << json_escape(replay_inputs_path) << "\"";
+    }
+    if (som_overlay) {
+        std::cout << ",\"som_marks_count\":" << last_som_marks.size();
+        if (!som_json_path.empty()) {
+            std::cout << ",\"som_json\":\"" << json_escape(som_json_path) << "\"";
+        }
+    }
+    if (multi_cam) {
+        std::cout << ",\"multi_cam\":true";
     }
     (void)profile;
     std::cout << ",\"profile_us\":{\"min\":" << format_double(prof.min_us)
@@ -1755,6 +2283,9 @@ int cmd_benchmark(int argc, char** argv) {
     FrameCaptureBuffer capture;
     GeaiHostContext ctx{};
     init_host_context(ctx, capture);
+    capture.window_info.framebuffer_w = 640u;
+    capture.window_info.framebuffer_h = 360u;
+    capture.window_info.render_alpha = 1.0f;
 
     const int init_rc = orchestrator.init_all(ctx);
     if (init_rc != 0) {
@@ -1855,6 +2386,9 @@ int cmd_context_dump(int argc, char** argv) {
     FrameCaptureBuffer capture;
     GeaiHostContext ctx{};
     init_host_context(ctx, capture);
+    capture.window_info.framebuffer_w = 640u;
+    capture.window_info.framebuffer_h = 360u;
+    capture.window_info.render_alpha = 1.0f;
 
     const int init_rc = orchestrator.init_all(ctx);
     if (init_rc != 0) {
@@ -1912,6 +2446,7 @@ int cmd_context_dump(int argc, char** argv) {
               << ",\"texts\":" << capture.texts.size()
               << ",\"ui_rects\":" << capture.ui_rects.size()
               << "}"
+              << ",\"entities\":" << serialize_entities_meta_json(capture)
               << ",\"memory_stats\":" << mem_json
               << ",\"controls\":[\"F1:stats\",\"F2:context-window\",\"F3:debug\",\"F12:screenshot\",\"M:mute\"]"
               << "}\n";

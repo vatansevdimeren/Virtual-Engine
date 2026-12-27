@@ -25,6 +25,12 @@ int main(int argc, char** argv) {
     if (cmd == "asset-gen") {
         return cmd_asset_gen(argc, argv);
     }
+    if (cmd == "asset-gen-3d") {
+        return cmd_asset_gen_3d(argc, argv);
+    }
+    if (cmd == "sfx-gen") {
+        return cmd_sfx_gen(argc, argv);
+    }
     if (cmd == "audit-visual") {
         return cmd_audit_visual(argc, argv);
     }

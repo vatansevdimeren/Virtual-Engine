@@ -538,8 +538,6 @@ void end_chunk(std::vector<u8>& out, usize start) {
     put_u32(out, crc32(out.data() + start + 4u, out.size() - start - 4u));
 }
 
-constexpr u32 kChannels = 3u;
-
 u8 predict(u32 filter, u32 left, u32 up, u32 corner) noexcept {
     switch (filter) {
         case 1u: return static_cast<u8>(left);
@@ -557,13 +555,13 @@ u8 predict(u32 filter, u32 left, u32 up, u32 corner) noexcept {
 }
 
 // Writes the filter number and the filtered row to out; returns how far it is from all zeros.
-u64 filter_row(u32 filter, const u8* row, const u8* above, u32 stride, u8* out) noexcept {
+u64 filter_row(u32 filter, const u8* row, const u8* above, u32 stride, u32 channels, u8* out) noexcept {
     *out++ = static_cast<u8>(filter);
     u64 sum = 0u;
     for (u32 x = 0; x < stride; ++x) {
-        const u32 left = x >= kChannels ? row[x - kChannels] : 0u;
+        const u32 left = x >= channels ? row[x - channels] : 0u;
         const u32 up = above != nullptr ? above[x] : 0u;
-        const u32 corner = above != nullptr && x >= kChannels ? above[x - kChannels] : 0u;
+        const u32 corner = above != nullptr && x >= channels ? above[x - channels] : 0u;
         const u8 v = static_cast<u8>(row[x] - predict(filter, left, up, corner));
         out[x] = v;
         sum += v < 128u ? v : 256u - v;
@@ -594,33 +592,31 @@ std::FILE* open_for_write(const char* path_utf8) {
 #endif
 }
 
-}  // namespace
-
-std::vector<u8> encode_png(const u8* rgb24, u32 width, u32 height) {
-    if (rgb24 == nullptr || width == 0u || height == 0u || width > SoftwareRenderer::kMaxDimension ||
+std::vector<u8> encode_png_impl(const u8* pixels, u32 width, u32 height, u32 channels, u8 color_type) {
+    if (pixels == nullptr || width == 0u || height == 0u || width > SoftwareRenderer::kMaxDimension ||
         height > SoftwareRenderer::kMaxDimension ||
         static_cast<u64>(width) * height > SoftwareRenderer::kMaxPixels) {
         return {};
     }
-    const u32 stride = width * kChannels;
+    const u32 stride = width * channels;
     const usize line = static_cast<usize>(stride) + 1u;
 
     // Flat areas compress best unfiltered, gradients with the filter that leaves the smallest numbers
     // in each row. Which one wins depends on the whole picture, so try both.
     std::vector<u8> raw(line * height);
     for (u32 y = 0; y < height; ++y) {
-        const u8* row = rgb24 + static_cast<usize>(y) * stride;
+        const u8* row = pixels + static_cast<usize>(y) * stride;
         raw[y * line] = 0u;
         std::copy(row, row + stride, raw.data() + y * line + 1u);
     }
     std::vector<u8> data = compress(raw);
     std::vector<u8> attempt(line);
     for (u32 y = 0; y < height; ++y) {
-        const u8* row = rgb24 + static_cast<usize>(y) * stride;
+        const u8* row = pixels + static_cast<usize>(y) * stride;
         const u8* above = y > 0u ? row - stride : nullptr;
         u64 best = ~0ULL;
         for (const u32 filter : {2u, 1u, 4u, 3u, 0u}) {
-            const u64 sum = filter_row(filter, row, above, stride, attempt.data());
+            const u64 sum = filter_row(filter, row, above, stride, channels, attempt.data());
             if (sum < best) {
                 best = sum;
                 std::copy(attempt.begin(), attempt.end(), raw.data() + y * line);
@@ -637,8 +633,8 @@ std::vector<u8> encode_png(const u8* rgb24, u32 width, u32 height) {
     usize chunk = begin_chunk(png, "IHDR");
     put_u32(png, width);
     put_u32(png, height);
-    constexpr u8 kFormat[5] = {8u, 2u, 0u, 0u, 0u};  // 8 bits per channel, RGB, no interlacing
-    png.insert(png.end(), std::begin(kFormat), std::end(kFormat));
+    const u8 format[5] = {8u, color_type, 0u, 0u, 0u};  // 8 bits per channel, no interlacing
+    png.insert(png.end(), std::begin(format), std::end(format));
     end_chunk(png, chunk);
     chunk = begin_chunk(png, "IDAT");
     png.insert(png.end(), data.begin(), data.end());
@@ -647,12 +643,8 @@ std::vector<u8> encode_png(const u8* rgb24, u32 width, u32 height) {
     return png;
 }
 
-bool write_png(const char* path_utf8, const u8* rgb24, u32 width, u32 height) {
-    if (path_utf8 == nullptr || path_utf8[0] == '\0') {
-        return false;
-    }
-    const std::vector<u8> png = encode_png(rgb24, width, height);
-    if (png.empty()) {
+bool write_png_bytes(const char* path_utf8, const std::vector<u8>& png) {
+    if (path_utf8 == nullptr || path_utf8[0] == '\0' || png.empty()) {
         return false;
     }
     std::FILE* file = open_for_write(path_utf8);
@@ -662,6 +654,30 @@ bool write_png(const char* path_utf8, const u8* rgb24, u32 width, u32 height) {
     const usize written = std::fwrite(png.data(), 1u, png.size(), file);
     const bool closed = std::fclose(file) == 0;
     return written == png.size() && closed;
+}
+
+}  // namespace
+
+std::vector<u8> encode_png(const u8* rgb24, u32 width, u32 height) {
+    return encode_png_impl(rgb24, width, height, 3u, 2u);
+}
+
+bool write_png(const char* path_utf8, const u8* rgb24, u32 width, u32 height) {
+    if (path_utf8 == nullptr || path_utf8[0] == '\0') {
+        return false;
+    }
+    return write_png_bytes(path_utf8, encode_png(rgb24, width, height));
+}
+
+std::vector<u8> encode_png_rgba(const u8* rgba32, u32 width, u32 height) {
+    return encode_png_impl(rgba32, width, height, 4u, 6u);
+}
+
+bool write_png_rgba(const char* path_utf8, const u8* rgba32, u32 width, u32 height) {
+    if (path_utf8 == nullptr || path_utf8[0] == '\0') {
+        return false;
+    }
+    return write_png_bytes(path_utf8, encode_png_rgba(rgba32, width, height));
 }
 
 }  // namespace geai::observer

@@ -56,7 +56,7 @@ static_assert(offsetof(MeshVertex3D, u) == 40, "MeshVertex3D::u offset");
 inline constexpr f32 kPi = 3.14159265358979323846f;
 inline constexpr u32 kMaxRenderTargetDim = 16384u;
 inline constexpr u64 kMaxTextureBytes = 256ULL * 1024ULL * 1024ULL;
-inline constexpr u32 kShadowMapSize = 1024u;
+inline constexpr u32 kShadowMapSize = 2048u;
 
 // ============================================================================
 // Left-handed vector / matrix helpers for 3D pass & OBJ loader
@@ -268,8 +268,8 @@ struct alignas(16) MeshCB {
     f32 shadow_strength = 0.72f;
     f32 inv_shadow_res = 1.0f / static_cast<f32>(kShadowMapSize);
     f32 has_emissive_map = 0.0f;
-    f32 pbr_pad0 = 0.0f;
-    f32 pbr_pad1 = 0.0f;
+    f32 alpha_cutoff = -1.0f;
+    f32 debug_view_mode = 0.0f;
     f32 pbr_pad2 = 0.0f;
     GpuPointLight3D point_lights[kMaxPointLights3D]{};
 };
@@ -531,6 +531,8 @@ struct Dx11Renderer::Impl {
     bool frame_finalized = true;
     u32 width = 0;
     u32 height = 0;
+    u32 vp_width = 0;
+    u32 vp_height = 0;
     u32 bloom_width = 0;
     u32 bloom_height = 0;
     GpuFrameStats stats{};
@@ -538,6 +540,8 @@ struct Dx11Renderer::Impl {
     Fog3D fog_3d{};
     Skybox3D skybox_3d{};
     ShadowConfig3D shadow_cfg{};
+    DebugViewMode debug_view_mode = DebugViewMode::Lit;
+    bool wireframe_3d = false;
     Mat4 light_view_proj = Mat4::identity();
     bool shadow_map_valid = false;
     std::vector<TextDraw> pending_texts;
@@ -622,7 +626,7 @@ struct Dx11Renderer::Impl {
     ComPtr<ID3D11Buffer> mesh_inst_vb;
     usize mesh_inst_vb_cap = 0;
 
-    // 3D Shadow Map (1024x1024 D32_FLOAT + PCF comparison sampler)
+    // 3D Shadow Map (2048x2048 D32_FLOAT + PCF comparison sampler)
     ComPtr<ID3D11Texture2D> shadow_tex;
     ComPtr<ID3D11DepthStencilView> shadow_dsv;
     ComPtr<ID3D11ShaderResourceView> shadow_srv;
@@ -668,6 +672,7 @@ struct Dx11Renderer::Impl {
     ComPtr<ID3D11DepthStencilState> depth_enabled_state;
     ComPtr<ID3D11RasterizerState> rast_no_cull;
     ComPtr<ID3D11RasterizerState> rast_cull_back;
+    ComPtr<ID3D11RasterizerState> rast_wireframe;
 
     // GPU frame timer queries (3-frame ring buffer)
     static constexpr u32 kGpuTimerRingSize = 3u;
@@ -832,9 +837,71 @@ struct Dx11Renderer::Impl {
 
         width = w;
         height = h;
+        vp_width = w;
+        vp_height = h;
         bloom_width = bw;
         bloom_height = bh;
         return true;
+    }
+
+    ID3D11RasterizerState* resolve_3d_rasterizer(const Material3D& material) const noexcept {
+        if (wireframe_3d || debug_view_mode == DebugViewMode::Wireframe) {
+            return rast_wireframe.Get();
+        }
+        return material.double_sided ? rast_no_cull.Get() : rast_cull_back.Get();
+    }
+
+    void draw_3d_lines_internal(const Camera3D& cam, const DebugVertex3D* verts, u32 vert_count) {
+        if (!initialized || verts == nullptr || vert_count < 2u) {
+            return;
+        }
+        const usize vb_bytes = static_cast<usize>(vert_count) * sizeof(DebugVertex3D);
+        if (!ensure_dynamic_buffer(device.Get(), debug3d_vb, debug3d_vb_cap, vb_bytes, D3D11_BIND_VERTEX_BUFFER)) {
+            return;
+        }
+
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(context->Map(debug3d_vb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
+            return;
+        }
+        std::memcpy(mapped.pData, verts, vb_bytes);
+        context->Unmap(debug3d_vb.Get(), 0u);
+
+        const f32 aspect = static_cast<f32>(std::max(vp_width, 1u)) / static_cast<f32>(std::max(vp_height, 1u));
+        const Mat4 view = mat4_look_at_lh(cam.pos, cam.target, cam.up);
+        const Mat4 proj = mat4_perspective_fov_lh(cam.fov_deg, aspect, cam.near_z, cam.far_z);
+
+        MeshCB cb{};
+        cb.model = Mat4::identity();
+        cb.view_proj = Mat4::multiply(view, proj);
+        if (FAILED(context->Map(mesh_cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
+            return;
+        }
+        std::memcpy(mapped.pData, &cb, sizeof(cb));
+        context->Unmap(mesh_cb.Get(), 0u);
+
+        ID3D11RenderTargetView* target_rtv = hdr_rtv.Get();
+        context->OMSetRenderTargets(1u, &target_rtv, dsv.Get());
+
+        const f32 blend_factor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        context->OMSetBlendState(alpha_blend_state.Get(), blend_factor, 0xFFFFFFFFu);
+        context->OMSetDepthStencilState(depth_enabled_state.Get(), 0u);
+        context->RSSetState(rast_no_cull.Get());
+
+        const UINT stride = sizeof(DebugVertex3D);
+        const UINT offset = 0u;
+        ID3D11Buffer* vbs[1] = {debug3d_vb.Get()};
+        ID3D11Buffer* cbs[1] = {mesh_cb.Get()};
+
+        context->IASetInputLayout(debug3d_layout.Get());
+        context->IASetVertexBuffers(0u, 1u, vbs, &stride, &offset);
+        context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
+        context->VSSetConstantBuffers(0u, 1u, cbs);
+        context->VSSetShader(debug3d_vs.Get(), nullptr, 0u);
+        context->PSSetShader(debug_ps.Get(), nullptr, 0u);
+        context->Draw(static_cast<UINT>(vert_count), 0u);
+
+        frame_finalized = false;
     }
 
     bool is_texture_valid(u32 tex_id) const noexcept {
@@ -1101,7 +1168,7 @@ struct Dx11Renderer::Impl {
         std::memcpy(mapped.pData, instances, inst_bytes);
         context->Unmap(mesh_inst_vb.Get(), 0u);
 
-        const f32 aspect = static_cast<f32>(width) / static_cast<f32>(std::max(height, 1u));
+        const f32 aspect = static_cast<f32>(std::max(vp_width, 1u)) / static_cast<f32>(std::max(vp_height, 1u));
         const Mat4 view = mat4_look_at_lh(cam.pos, cam.target, cam.up);
         const Mat4 proj = mat4_perspective_fov_lh(cam.fov_deg, aspect, cam.near_z, cam.far_z);
         const Vec3 norm_light = vec3_normalize(light_dir);
@@ -1146,6 +1213,8 @@ struct Dx11Renderer::Impl {
         cb.shadow_strength = shadow_cfg.strength;
         cb.inv_shadow_res = 1.0f / static_cast<f32>(kShadowMapSize);
         cb.has_emissive_map = is_texture_valid(material.emissive_tex_id) ? 1.0f : 0.0f;
+        cb.alpha_cutoff = (material.alpha_mode == AlphaMode3D::Mask) ? material.alpha_cutoff : -1.0f;
+        cb.debug_view_mode = static_cast<f32>(static_cast<u32>(debug_view_mode));
         for (u32 i = 0; i < active_pl; ++i) {
             cb.point_lights[i].pos_x = lights[i].pos.x;
             cb.point_lights[i].pos_y = lights[i].pos.y;
@@ -1165,10 +1234,11 @@ struct Dx11Renderer::Impl {
         context->OMSetRenderTargets(1u, &target_rtv, dsv.Get());
 
         const f32 blend_factor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        const bool use_depth_write = depth_write && (material.alpha_mode != AlphaMode3D::Blend);
         context->OMSetBlendState(alpha_blend_state.Get(), blend_factor, 0xFFFFFFFFu);
         context->OMSetDepthStencilState(
-            depth_write ? depth_enabled_state.Get() : depth_read_only_state.Get(), 0u);
-        context->RSSetState(rast_cull_back.Get());
+            use_depth_write ? depth_enabled_state.Get() : depth_read_only_state.Get(), 0u);
+        context->RSSetState(resolve_3d_rasterizer(material));
 
         const UINT strides[2] = {sizeof(MeshVertex3D), sizeof(MeshInstance3D)};
         const UINT offsets[2] = {0u, 0u};
@@ -1215,6 +1285,7 @@ struct Dx11Renderer::Impl {
         gpu_timer_active_slot = 0u;
         query_frame_count = 0u;
 
+        rast_wireframe.Reset();
         rast_cull_back.Reset();
         rast_no_cull.Reset();
         depth_enabled_state.Reset();
@@ -1325,8 +1396,12 @@ struct Dx11Renderer::Impl {
         frame_finalized = true;
         width = 0;
         height = 0;
+        vp_width = 0;
+        vp_height = 0;
         bloom_width = 0;
         bloom_height = 0;
+        debug_view_mode = DebugViewMode::Lit;
+        wireframe_3d = false;
         stats = {};
     }
 #endif
@@ -1382,6 +1457,18 @@ void Dx11Renderer::set_fog_3d(const Fog3D& fog) {
 const Fog3D& Dx11Renderer::fog_3d() const noexcept {
     static const Fog3D kDefault{};
     return impl_ ? impl_->fog_3d : kDefault;
+}
+
+void Dx11Renderer::set_debug_view_mode(DebugViewMode mode) {
+    if (impl_) {
+        impl_->debug_view_mode = mode;
+    }
+}
+
+void Dx11Renderer::set_wireframe_3d(bool enabled) {
+    if (impl_) {
+        impl_->wireframe_3d = enabled;
+    }
 }
 
 #if GEAI_PLATFORM_WINDOWS
@@ -1812,7 +1899,7 @@ bool Dx11Renderer::init(const GpuConfig& config, std::string& out_error) {
         return false;
     }
 
-    // 1024x1024 D32_FLOAT directional shadow map + PCF comparison sampler
+    // 2048x2048 D32_FLOAT directional shadow map + PCF comparison sampler
     {
         D3D11_TEXTURE2D_DESC smd{};
         smd.Width = kShadowMapSize;
@@ -2102,6 +2189,16 @@ bool Dx11Renderer::init(const GpuConfig& config, std::string& out_error) {
         return false;
     }
 
+    D3D11_RASTERIZER_DESC rast_wire{};
+    rast_wire.FillMode = D3D11_FILL_WIREFRAME;
+    rast_wire.CullMode = D3D11_CULL_NONE;
+    rast_wire.DepthClipEnable = TRUE;
+    if (FAILED(impl_->device->CreateRasterizerState(&rast_wire, impl_->rast_wireframe.GetAddressOf()))) {
+        out_error = "Failed to create wireframe rasterizer state.";
+        impl_->reset();
+        return false;
+    }
+
     // Optional GPU timestamp queries (3-frame ring buffer, clean fallback if unsupported)
     {
         bool all_ok = true;
@@ -2370,6 +2467,8 @@ void Dx11Renderer::begin_frame(f32 clear_r, f32 clear_g, f32 clear_b) {
     impl_->context->ClearRenderTargetView(hdr_rtv, clear_color);
     impl_->context->ClearDepthStencilView(impl_->dsv.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0u);
 
+    impl_->vp_width = impl_->width;
+    impl_->vp_height = impl_->height;
     D3D11_VIEWPORT vp{};
     vp.Width = static_cast<f32>(impl_->width);
     vp.Height = static_cast<f32>(impl_->height);
@@ -2382,6 +2481,38 @@ void Dx11Renderer::begin_frame(f32 clear_r, f32 clear_g, f32 clear_b) {
     impl_->stats.triangles_3d = 0u;
     impl_->shadow_map_valid = false;
     impl_->frame_finalized = false;
+}
+
+void Dx11Renderer::set_viewport(u32 x, u32 y, u32 w, u32 h) {
+    if (!is_initialized() || w == 0u || h == 0u) {
+        return;
+    }
+    impl_->vp_width = w;
+    impl_->vp_height = h;
+    D3D11_VIEWPORT vp{};
+    vp.TopLeftX = static_cast<f32>(x);
+    vp.TopLeftY = static_cast<f32>(y);
+    vp.Width = static_cast<f32>(w);
+    vp.Height = static_cast<f32>(h);
+    vp.MinDepth = 0.0f;
+    vp.MaxDepth = 1.0f;
+    impl_->context->RSSetViewports(1u, &vp);
+}
+
+void Dx11Renderer::reset_viewport() {
+    if (!is_initialized()) {
+        return;
+    }
+    impl_->vp_width = impl_->width;
+    impl_->vp_height = impl_->height;
+    D3D11_VIEWPORT vp{};
+    vp.TopLeftX = 0.0f;
+    vp.TopLeftY = 0.0f;
+    vp.Width = static_cast<f32>(impl_->width);
+    vp.Height = static_cast<f32>(impl_->height);
+    vp.MinDepth = 0.0f;
+    vp.MaxDepth = 1.0f;
+    impl_->context->RSSetViewports(1u, &vp);
 }
 
 void Dx11Renderer::draw_2d_scene(const Camera2D& cam,
@@ -2567,14 +2698,15 @@ void Dx11Renderer::draw_skybox_3d(const Camera3D& cam) {
     const Vec3 fwd = vec3_normalize(vec3_sub(cam.target, cam.pos));
     const Vec3 right = safe_right_axis(cam.up, fwd);
     const Vec3 up = vec3_cross(fwd, right);
-    const f32 aspect = static_cast<f32>(impl_->width) / static_cast<f32>(std::max(impl_->height, 1u));
+    const f32 aspect = static_cast<f32>(std::max(impl_->vp_width, 1u)) / static_cast<f32>(std::max(impl_->vp_height, 1u));
     const f32 tan_half = std::tan(cam.fov_deg * (kPi / 360.0f));
     const Vec3 sun = vec3_normalize(impl_->skybox_3d.sun_dir);
+    const bool has_env = impl_->is_texture_valid(impl_->skybox_3d.env_tex_id);
 
     SkyCB scb{};
     scb.cam_fwd_x = fwd.x; scb.cam_fwd_y = fwd.y; scb.cam_fwd_z = fwd.z; scb.tan_half_fov = tan_half;
     scb.cam_right_x = right.x; scb.cam_right_y = right.y; scb.cam_right_z = right.z; scb.aspect = aspect;
-    scb.cam_up_x = up.x; scb.cam_up_y = up.y; scb.cam_up_z = up.z;
+    scb.cam_up_x = up.x; scb.cam_up_y = up.y; scb.cam_up_z = up.z; scb.pad0 = has_env ? 1.0f : 0.0f;
     scb.zenith_r = impl_->skybox_3d.zenith_r; scb.zenith_g = impl_->skybox_3d.zenith_g; scb.zenith_b = impl_->skybox_3d.zenith_b;
     scb.horizon_r = impl_->skybox_3d.horizon_r; scb.horizon_g = impl_->skybox_3d.horizon_g; scb.horizon_b = impl_->skybox_3d.horizon_b;
     scb.ground_r = impl_->skybox_3d.ground_r; scb.ground_g = impl_->skybox_3d.ground_g; scb.ground_b = impl_->skybox_3d.ground_b;
@@ -2595,12 +2727,19 @@ void Dx11Renderer::draw_skybox_3d(const Camera3D& cam) {
     impl_->context->OMSetDepthStencilState(impl_->depth_disabled_state.Get(), 0u);
     impl_->context->RSSetState(impl_->rast_no_cull.Get());
 
+    ID3D11ShaderResourceView* env_srv = has_env
+        ? impl_->textures[static_cast<usize>(impl_->skybox_3d.env_tex_id - 1u)].srv.Get()
+        : impl_->white_srv.Get();
+    ID3D11SamplerState* env_samp = impl_->sampler_linear_wrap.Get();
+
     impl_->context->IASetInputLayout(nullptr);
     impl_->context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     impl_->context->VSSetShader(impl_->fs_vs.Get(), nullptr, 0u);
     impl_->context->PSSetShader(impl_->skybox_ps.Get(), nullptr, 0u);
     ID3D11Buffer* cbs[1] = {impl_->sky_cb.Get()};
     impl_->context->PSSetConstantBuffers(0u, 1u, cbs);
+    impl_->context->PSSetShaderResources(0u, 1u, &env_srv);
+    impl_->context->PSSetSamplers(0u, 1u, &env_samp);
     impl_->context->Draw(3u, 0u);
     impl_->frame_finalized = false;
 }
@@ -2808,6 +2947,8 @@ void Dx11Renderer::end_shadow_pass() {
     ID3D11RenderTargetView* hdr_rtv = impl_->hdr_rtv.Get();
     impl_->context->OMSetRenderTargets(1u, &hdr_rtv, impl_->dsv.Get());
 
+    impl_->vp_width = impl_->width;
+    impl_->vp_height = impl_->height;
     D3D11_VIEWPORT vp{};
     vp.Width = static_cast<f32>(impl_->width);
     vp.Height = static_cast<f32>(impl_->height);
@@ -2861,7 +3002,7 @@ void Dx11Renderer::draw_3d_mesh_pbr(const Camera3D& cam,
     std::memcpy(mapped.pData, indices, ib_bytes);
     impl_->context->Unmap(impl_->mesh_ib.Get(), 0u);
 
-    const f32 aspect = static_cast<f32>(impl_->width) / static_cast<f32>(std::max(impl_->height, 1u));
+    const f32 aspect = static_cast<f32>(std::max(impl_->vp_width, 1u)) / static_cast<f32>(std::max(impl_->vp_height, 1u));
     const Mat4 view = mat4_look_at_lh(cam.pos, cam.target, cam.up);
     const Mat4 proj = mat4_perspective_fov_lh(cam.fov_deg, aspect, cam.near_z, cam.far_z);
     const Vec3 norm_light = vec3_normalize(light_dir);
@@ -2906,6 +3047,8 @@ void Dx11Renderer::draw_3d_mesh_pbr(const Camera3D& cam,
     cb.shadow_strength = impl_->shadow_cfg.strength;
     cb.inv_shadow_res = 1.0f / static_cast<f32>(kShadowMapSize);
     cb.has_emissive_map = impl_->is_texture_valid(material.emissive_tex_id) ? 1.0f : 0.0f;
+    cb.alpha_cutoff = (material.alpha_mode == AlphaMode3D::Mask) ? material.alpha_cutoff : -1.0f;
+    cb.debug_view_mode = static_cast<f32>(static_cast<u32>(impl_->debug_view_mode));
     for (u32 i = 0; i < active_pl; ++i) {
         cb.point_lights[i].pos_x = lights[i].pos.x;
         cb.point_lights[i].pos_y = lights[i].pos.y;
@@ -2925,9 +3068,11 @@ void Dx11Renderer::draw_3d_mesh_pbr(const Camera3D& cam,
     impl_->context->OMSetRenderTargets(1u, &hdr_rtv, impl_->dsv.Get());
 
     const f32 blend_factor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const bool use_depth_write = (material.alpha_mode != AlphaMode3D::Blend);
     impl_->context->OMSetBlendState(impl_->alpha_blend_state.Get(), blend_factor, 0xFFFFFFFFu);
-    impl_->context->OMSetDepthStencilState(impl_->depth_enabled_state.Get(), 0u);
-    impl_->context->RSSetState(impl_->rast_cull_back.Get());
+    impl_->context->OMSetDepthStencilState(
+        use_depth_write ? impl_->depth_enabled_state.Get() : impl_->depth_read_only_state.Get(), 0u);
+    impl_->context->RSSetState(impl_->resolve_3d_rasterizer(material));
 
     const UINT stride = sizeof(MeshVertex3D);
     const UINT offset = 0u;
@@ -3032,7 +3177,7 @@ void Dx11Renderer::draw_3d_mesh_skinned(const Camera3D& cam,
     std::memcpy(mapped.pData, &bcb, sizeof(bcb));
     impl_->context->Unmap(impl_->bone_cb.Get(), 0u);
 
-    const f32 aspect = static_cast<f32>(impl_->width) / static_cast<f32>(std::max(impl_->height, 1u));
+    const f32 aspect = static_cast<f32>(std::max(impl_->vp_width, 1u)) / static_cast<f32>(std::max(impl_->vp_height, 1u));
     const Mat4 view = mat4_look_at_lh(cam.pos, cam.target, cam.up);
     const Mat4 proj = mat4_perspective_fov_lh(cam.fov_deg, aspect, cam.near_z, cam.far_z);
     const Vec3 norm_light = vec3_normalize(light_dir);
@@ -3067,6 +3212,8 @@ void Dx11Renderer::draw_3d_mesh_skinned(const Camera3D& cam,
     cb.shadow_strength = impl_->shadow_cfg.strength;
     cb.inv_shadow_res = 1.0f / static_cast<f32>(kShadowMapSize);
     cb.has_emissive_map = impl_->is_texture_valid(material.emissive_tex_id) ? 1.0f : 0.0f;
+    cb.alpha_cutoff = (material.alpha_mode == AlphaMode3D::Mask) ? material.alpha_cutoff : -1.0f;
+    cb.debug_view_mode = static_cast<f32>(static_cast<u32>(impl_->debug_view_mode));
     for (u32 i = 0; i < active_pl; ++i) {
         cb.point_lights[i].pos_x = lights[i].pos.x; cb.point_lights[i].pos_y = lights[i].pos.y; cb.point_lights[i].pos_z = lights[i].pos.z;
         cb.point_lights[i].radius = lights[i].radius;
@@ -3082,9 +3229,11 @@ void Dx11Renderer::draw_3d_mesh_skinned(const Camera3D& cam,
     impl_->context->OMSetRenderTargets(1u, &hdr_rtv, impl_->dsv.Get());
 
     const f32 blend_factor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const bool use_depth_write = (material.alpha_mode != AlphaMode3D::Blend);
     impl_->context->OMSetBlendState(impl_->alpha_blend_state.Get(), blend_factor, 0xFFFFFFFFu);
-    impl_->context->OMSetDepthStencilState(impl_->depth_enabled_state.Get(), 0u);
-    impl_->context->RSSetState(impl_->rast_cull_back.Get());
+    impl_->context->OMSetDepthStencilState(
+        use_depth_write ? impl_->depth_enabled_state.Get() : impl_->depth_read_only_state.Get(), 0u);
+    impl_->context->RSSetState(impl_->resolve_3d_rasterizer(material));
 
     const UINT stride = sizeof(SkinnedVertex3D);
     const UINT offset = 0u;
@@ -3406,55 +3555,120 @@ void Dx11Renderer::draw_3d_debug_box(const Camera3D& cam,
         c000, c010, c100, c110, c101, c111, c001, c011,
     };
 
-    const usize vb_bytes = sizeof(verts);
-    if (!ensure_dynamic_buffer(impl_->device.Get(),
-                               impl_->debug3d_vb,
-                               impl_->debug3d_vb_cap,
-                               vb_bytes,
-                               D3D11_BIND_VERTEX_BUFFER)) {
+    impl_->draw_3d_lines_internal(cam, verts, 24u);
+}
+
+void Dx11Renderer::draw_3d_line(const Camera3D& cam,
+                                Vec3 a,
+                                Vec3 b,
+                                f32 r,
+                                f32 g,
+                                f32 b_col) {
+    if (!is_initialized()) {
         return;
     }
+    const DebugVertex3D verts[2] = {
+        {a.x, a.y, a.z, r, g, b_col},
+        {b.x, b.y, b.z, r, g, b_col},
+    };
+    impl_->draw_3d_lines_internal(cam, verts, 2u);
+}
+
+void Dx11Renderer::draw_3d_sphere_wire(const Camera3D& cam,
+                                       Vec3 center,
+                                       f32 radius,
+                                       f32 r,
+                                       f32 g,
+                                       f32 b_col,
+                                       u32 segments) {
+    if (!is_initialized() || radius <= 0.0f) {
+        return;
+    }
+    const u32 segs = std::clamp(segments, 4u, 128u);
+    std::vector<DebugVertex3D> verts;
+    verts.reserve(static_cast<usize>(segs) * 6u);
+    const f32 step = (2.0f * kPi) / static_cast<f32>(segs);
+    for (u32 i = 0u; i < segs; ++i) {
+        const f32 a0 = static_cast<f32>(i) * step;
+        const f32 a1 = static_cast<f32>(i + 1u) * step;
+        const f32 c0 = std::cos(a0) * radius;
+        const f32 s0 = std::sin(a0) * radius;
+        const f32 c1 = std::cos(a1) * radius;
+        const f32 s1 = std::sin(a1) * radius;
+
+        // XY circle
+        verts.push_back({center.x + c0, center.y + s0, center.z, r, g, b_col});
+        verts.push_back({center.x + c1, center.y + s1, center.z, r, g, b_col});
+        // XZ circle
+        verts.push_back({center.x + c0, center.y, center.z + s0, r, g, b_col});
+        verts.push_back({center.x + c1, center.y, center.z + s1, r, g, b_col});
+        // YZ circle
+        verts.push_back({center.x, center.y + c0, center.z + s0, r, g, b_col});
+        verts.push_back({center.x, center.y + c1, center.z + s1, r, g, b_col});
+    }
+    impl_->draw_3d_lines_internal(cam, verts.data(), static_cast<u32>(verts.size()));
+}
+
+void Dx11Renderer::draw_2d_line(const Camera2D& cam,
+                                f32 x0,
+                                f32 y0,
+                                f32 x1,
+                                f32 y1,
+                                f32 r,
+                                f32 g,
+                                f32 b_col) {
+    if (!is_initialized()) {
+        return;
+    }
+
+    SceneCB cb{};
+    cb.cam_center_x = cam.center_x;
+    cb.cam_center_y = cam.center_y;
+    cb.cam_view_w = cam.view_width;
+    cb.cam_view_h = cam.view_height;
+    cb.inv_width = 1.0f / static_cast<f32>(std::max(impl_->width, 1u));
+    cb.inv_height = 1.0f / static_cast<f32>(std::max(impl_->height, 1u));
 
     D3D11_MAPPED_SUBRESOURCE mapped{};
-    if (FAILED(impl_->context->Map(impl_->debug3d_vb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
-        return;
-    }
-    std::memcpy(mapped.pData, verts, vb_bytes);
-    impl_->context->Unmap(impl_->debug3d_vb.Get(), 0u);
-
-    const f32 aspect = static_cast<f32>(impl_->width) / static_cast<f32>(std::max(impl_->height, 1u));
-    const Mat4 view = mat4_look_at_lh(cam.pos, cam.target, cam.up);
-    const Mat4 proj = mat4_perspective_fov_lh(cam.fov_deg, aspect, cam.near_z, cam.far_z);
-
-    MeshCB cb{};
-    cb.model = Mat4::identity();
-    cb.view_proj = Mat4::multiply(view, proj);
-    if (FAILED(impl_->context->Map(impl_->mesh_cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
+    if (FAILED(impl_->context->Map(impl_->scene_cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
         return;
     }
     std::memcpy(mapped.pData, &cb, sizeof(cb));
-    impl_->context->Unmap(impl_->mesh_cb.Get(), 0u);
+    impl_->context->Unmap(impl_->scene_cb.Get(), 0u);
+
+    const DebugVertex verts[2] = {
+        {x0, y0, r, g, b_col},
+        {x1, y1, r, g, b_col},
+    };
+    const usize bytes = sizeof(verts);
+    if (!ensure_dynamic_buffer(impl_->device.Get(), impl_->debug_vb, impl_->debug_vb_cap, bytes, D3D11_BIND_VERTEX_BUFFER)) {
+        return;
+    }
+    if (FAILED(impl_->context->Map(impl_->debug_vb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
+        return;
+    }
+    std::memcpy(mapped.pData, verts, bytes);
+    impl_->context->Unmap(impl_->debug_vb.Get(), 0u);
 
     ID3D11RenderTargetView* hdr_rtv = impl_->hdr_rtv.Get();
     impl_->context->OMSetRenderTargets(1u, &hdr_rtv, impl_->dsv.Get());
 
     const f32 blend_factor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     impl_->context->OMSetBlendState(impl_->alpha_blend_state.Get(), blend_factor, 0xFFFFFFFFu);
-    impl_->context->OMSetDepthStencilState(impl_->depth_enabled_state.Get(), 0u);
+    impl_->context->OMSetDepthStencilState(impl_->depth_disabled_state.Get(), 0u);
     impl_->context->RSSetState(impl_->rast_no_cull.Get());
 
-    const UINT stride = sizeof(DebugVertex3D);
+    const UINT stride = sizeof(DebugVertex);
     const UINT offset = 0u;
-    ID3D11Buffer* vbs[1] = {impl_->debug3d_vb.Get()};
-    ID3D11Buffer* cbs[1] = {impl_->mesh_cb.Get()};
-
-    impl_->context->IASetInputLayout(impl_->debug3d_layout.Get());
+    ID3D11Buffer* vbs[1] = {impl_->debug_vb.Get()};
+    ID3D11Buffer* cbs[1] = {impl_->scene_cb.Get()};
+    impl_->context->IASetInputLayout(impl_->debug_layout.Get());
     impl_->context->IASetVertexBuffers(0u, 1u, vbs, &stride, &offset);
     impl_->context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
     impl_->context->VSSetConstantBuffers(0u, 1u, cbs);
-    impl_->context->VSSetShader(impl_->debug3d_vs.Get(), nullptr, 0u);
+    impl_->context->VSSetShader(impl_->debug_vs.Get(), nullptr, 0u);
     impl_->context->PSSetShader(impl_->debug_ps.Get(), nullptr, 0u);
-    impl_->context->Draw(24u, 0u);
+    impl_->context->Draw(2u, 0u);
 
     impl_->frame_finalized = false;
 }
@@ -3762,6 +3976,8 @@ u32 Dx11Renderer::create_texture_from_png_memory(const u8* /*data*/, usize /*siz
 void Dx11Renderer::destroy_texture(u32 /*texture_id*/) {}
 
 void Dx11Renderer::begin_frame(f32 /*clear_r*/, f32 /*clear_g*/, f32 /*clear_b*/) {}
+void Dx11Renderer::set_viewport(u32 /*x*/, u32 /*y*/, u32 /*w*/, u32 /*h*/) {}
+void Dx11Renderer::reset_viewport() {}
 
 void Dx11Renderer::draw_2d_scene(const Camera2D& /*cam*/,
                                  const Quad2D* /*quads*/,
@@ -3791,6 +4007,30 @@ void Dx11Renderer::draw_3d_debug_box(const Camera3D& /*cam*/,
                                      f32 /*r*/,
                                      f32 /*g*/,
                                      f32 /*b*/) {}
+
+void Dx11Renderer::draw_3d_line(const Camera3D& /*cam*/,
+                                Vec3 /*a*/,
+                                Vec3 /*b*/,
+                                f32 /*r*/,
+                                f32 /*g*/,
+                                f32 /*b_col*/) {}
+
+void Dx11Renderer::draw_3d_sphere_wire(const Camera3D& /*cam*/,
+                                       Vec3 /*center*/,
+                                       f32 /*radius*/,
+                                       f32 /*r*/,
+                                       f32 /*g*/,
+                                       f32 /*b_col*/,
+                                       u32 /*segments*/) {}
+
+void Dx11Renderer::draw_2d_line(const Camera2D& /*cam*/,
+                                f32 /*x0*/,
+                                f32 /*y0*/,
+                                f32 /*x1*/,
+                                f32 /*y1*/,
+                                f32 /*r*/,
+                                f32 /*g*/,
+                                f32 /*b_col*/) {}
 
 void Dx11Renderer::set_skybox_3d(const Skybox3D& sky) {
     if (impl_) {

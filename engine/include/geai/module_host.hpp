@@ -12,6 +12,19 @@
 
 namespace geai::module {
 
+#ifdef exception_code
+#undef exception_code
+#endif
+
+struct CrashDiagnostic {
+    bool crashed = false;
+    u32 exception_code = 0u;
+    u64 tick = 0u;
+    std::string module_name;
+    std::string phase;
+    std::string summary;
+};
+
 // ============================================================================
 // Hot-Reloadable C++20 System DLL Host
 //
@@ -59,6 +72,7 @@ public:
     const std::vector<GeaiSystemManifest>& manifests() const noexcept { return manifests_; }
     const std::string& source_path() const noexcept { return source_path_; }
     const std::filesystem::path& shadow_path() const noexcept { return shadow_path_; }
+    const CrashDiagnostic& last_crash() const noexcept { return last_crash_; }
 
 private:
     void* lib_handle_ = nullptr;
@@ -69,6 +83,7 @@ private:
     std::vector<GeaiSystemManifest> manifests_;
     i64 loaded_mtime_ns_ = 0;
     u32 reload_count_ = 0;
+    CrashDiagnostic last_crash_;
 };
 
 // ============================================================================
@@ -189,6 +204,7 @@ public:
     const std::vector<ScheduledSystem>& schedule() const noexcept { return schedule_; }
     bool schedule_valid() const noexcept { return schedule_valid_; }
     const std::vector<SystemTiming>& system_timings() const noexcept { return system_timings_; }
+    const CrashDiagnostic& last_crash() const noexcept { return last_crash_; }
     std::string export_chrome_trace_json() const;
 
 private:
@@ -213,6 +229,7 @@ private:
     conflict::ConflictReport report_;
     bool schedule_valid_ = false;
     memory::LinearArena state_arena_;
+    CrashDiagnostic last_crash_;
 };
 
 }  // namespace geai::module

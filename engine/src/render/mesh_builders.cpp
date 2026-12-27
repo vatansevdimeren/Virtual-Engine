@@ -106,6 +106,31 @@ bool parse_obj_index(const std::string& token,
     return true;
 }
 
+std::string trim_whitespace(std::string_view sv) {
+    const usize start = sv.find_first_not_of(" \t\r\n");
+    if (start == std::string_view::npos) {
+        return {};
+    }
+    const usize end = sv.find_last_not_of(" \t\r\n");
+    return std::string(sv.substr(start, end - start + 1u));
+}
+
+std::string read_rest_trimmed(std::istringstream& ls) {
+    std::string rest;
+    std::getline(ls, rest);
+    return trim_whitespace(rest);
+}
+
+const ObjMaterial* find_material_by_name(const std::vector<ObjMaterial>& materials,
+                                         const std::string& name) noexcept {
+    for (const ObjMaterial& mat : materials) {
+        if (mat.name == name) {
+            return &mat;
+        }
+    }
+    return nullptr;
+}
+
 }  // namespace
 
 // ============================================================================
@@ -543,6 +568,270 @@ bool load_obj_mesh(const std::string& obj_text,
 
     if (out_i.empty()) {
         out_error = "OBJ mesh contains no valid faces.";
+        return false;
+    }
+    return true;
+}
+
+bool parse_mtl_materials(const std::string& mtl_text, std::vector<ObjMaterial>& out_materials) {
+    out_materials.clear();
+
+    std::istringstream stream(mtl_text);
+    std::string line;
+    ObjMaterial current{};
+    bool has_current = false;
+
+    while (std::getline(stream, line)) {
+        const usize first = line.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos || line[first] == '#') {
+            continue;
+        }
+        std::istringstream ls(line.substr(first));
+        std::string tag;
+        ls >> tag;
+
+        if (tag == "newmtl") {
+            if (has_current) {
+                out_materials.push_back(std::move(current));
+            }
+            current = ObjMaterial{};
+            current.name = read_rest_trimmed(ls);
+            has_current = true;
+            continue;
+        }
+
+        if (!has_current) {
+            continue;
+        }
+
+        if (tag == "Kd") {
+            f32 r = 1.0f;
+            f32 g = 1.0f;
+            f32 b = 1.0f;
+            if ((ls >> r >> g >> b) && std::isfinite(r) && std::isfinite(g) && std::isfinite(b)) {
+                current.kd[0] = std::clamp(r, 0.0f, 1.0f);
+                current.kd[1] = std::clamp(g, 0.0f, 1.0f);
+                current.kd[2] = std::clamp(b, 0.0f, 1.0f);
+            }
+        } else if (tag == "Ks") {
+            f32 r = 0.0f;
+            f32 g = 0.0f;
+            f32 b = 0.0f;
+            if ((ls >> r >> g >> b) && std::isfinite(r) && std::isfinite(g) && std::isfinite(b)) {
+                current.ks[0] = std::clamp(r, 0.0f, 1.0f);
+                current.ks[1] = std::clamp(g, 0.0f, 1.0f);
+                current.ks[2] = std::clamp(b, 0.0f, 1.0f);
+            }
+        } else if (tag == "Ns") {
+            f32 ns = 0.0f;
+            if ((ls >> ns) && std::isfinite(ns)) {
+                const f32 clamped_ns = std::max(ns, 0.0f);
+                current.roughness = std::clamp(std::sqrt(2.0f / (clamped_ns + 2.0f)), 0.04f, 1.0f);
+            }
+        } else if (tag == "Pr") {
+            f32 pr = 0.5f;
+            if ((ls >> pr) && std::isfinite(pr)) {
+                current.roughness = std::clamp(pr, 0.0f, 1.0f);
+            }
+        } else if (tag == "Pm") {
+            f32 pm = 0.0f;
+            if ((ls >> pm) && std::isfinite(pm)) {
+                current.metallic = std::clamp(pm, 0.0f, 1.0f);
+            }
+        } else if (tag == "map_Kd") {
+            current.map_kd = read_rest_trimmed(ls);
+        } else if (tag == "map_Bump" || tag == "map_bump" || tag == "bump") {
+            current.map_bump = read_rest_trimmed(ls);
+        }
+    }
+
+    if (has_current) {
+        out_materials.push_back(std::move(current));
+    }
+    return !out_materials.empty();
+}
+
+bool load_obj_scene(const std::string& obj_text,
+                    const std::string& mtl_text,
+                    ObjScene& out_scene,
+                    std::string& out_error) {
+    out_scene = ObjScene{};
+    out_error.clear();
+
+    if (!mtl_text.empty()) {
+        (void)parse_mtl_materials(mtl_text, out_scene.materials);
+    }
+
+    struct FaceRef {
+        i32 v = -1;
+        i32 vt = -1;
+        i32 vn = -1;
+    };
+
+    std::vector<Vec3> positions;
+    std::vector<std::pair<f32, f32>> texcoords;
+    std::vector<Vec3> normals;
+    std::vector<FaceRef> face_refs;
+    face_refs.reserve(8u);
+
+    std::string current_object_name = "default";
+    std::string current_material_name;
+    f32 cur_r = 1.0f;
+    f32 cur_g = 1.0f;
+    f32 cur_b = 1.0f;
+    bool submesh_open = false;
+
+    auto flush_submesh = [&]() {
+        if (!submesh_open || out_scene.submeshes.empty()) {
+            submesh_open = false;
+            return;
+        }
+        ObjSubMesh& active = out_scene.submeshes.back();
+        const u32 count = static_cast<u32>(out_scene.indices.size()) - active.first_index;
+        if (count == 0u) {
+            out_scene.submeshes.pop_back();
+        } else {
+            active.index_count = count;
+        }
+        submesh_open = false;
+    };
+
+    auto ensure_submesh = [&]() {
+        if (!submesh_open) {
+            ObjSubMesh sub{};
+            sub.name = current_object_name;
+            sub.material_name = current_material_name;
+            sub.first_index = static_cast<u32>(out_scene.indices.size());
+            sub.index_count = 0u;
+            out_scene.submeshes.push_back(std::move(sub));
+            submesh_open = true;
+        }
+    };
+
+    std::istringstream stream(obj_text);
+    std::string line;
+    u32 line_num = 0u;
+
+    while (std::getline(stream, line)) {
+        ++line_num;
+        const usize first = line.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos || line[first] == '#') {
+            continue;
+        }
+        std::istringstream ls(line.substr(first));
+        std::string tag;
+        ls >> tag;
+
+        if (tag == "mtllib") {
+            out_scene.mtllib = read_rest_trimmed(ls);
+        } else if (tag == "o" || tag == "g") {
+            flush_submesh();
+            const std::string obj_name = read_rest_trimmed(ls);
+            if (!obj_name.empty()) {
+                current_object_name = obj_name;
+            }
+        } else if (tag == "usemtl") {
+            flush_submesh();
+            current_material_name = read_rest_trimmed(ls);
+            const ObjMaterial* mat = find_material_by_name(out_scene.materials, current_material_name);
+            if (mat != nullptr) {
+                cur_r = mat->kd[0];
+                cur_g = mat->kd[1];
+                cur_b = mat->kd[2];
+            } else {
+                cur_r = 1.0f;
+                cur_g = 1.0f;
+                cur_b = 1.0f;
+            }
+        } else if (tag == "v") {
+            Vec3 p{};
+            if (!(ls >> p.x >> p.y >> p.z) ||
+                !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
+                out_error = "Invalid vertex on OBJ line " + std::to_string(line_num);
+                out_scene = ObjScene{};
+                return false;
+            }
+            positions.push_back(p);
+        } else if (tag == "vt") {
+            f32 u = 0.0f;
+            f32 v = 0.0f;
+            if (!(ls >> u >> v) || !std::isfinite(u) || !std::isfinite(v)) {
+                out_error = "Invalid texcoord on OBJ line " + std::to_string(line_num);
+                out_scene = ObjScene{};
+                return false;
+            }
+            texcoords.emplace_back(u, v);
+        } else if (tag == "vn") {
+            Vec3 n{};
+            if (!(ls >> n.x >> n.y >> n.z) ||
+                !std::isfinite(n.x) || !std::isfinite(n.y) || !std::isfinite(n.z)) {
+                out_error = "Invalid normal on OBJ line " + std::to_string(line_num);
+                out_scene = ObjScene{};
+                return false;
+            }
+            normals.push_back(vec3_normalize(n));
+        } else if (tag == "f") {
+            face_refs.clear();
+            std::string tok;
+            while (ls >> tok) {
+                i32 v_idx = -1;
+                i32 vt_idx = -1;
+                i32 vn_idx = -1;
+                if (!parse_obj_index(tok, positions.size(), texcoords.size(), normals.size(), v_idx, vt_idx, vn_idx)) {
+                    out_error = "Invalid face index '" + tok + "' on OBJ line " + std::to_string(line_num);
+                    out_scene = ObjScene{};
+                    return false;
+                }
+                face_refs.push_back(FaceRef{v_idx, vt_idx, vn_idx});
+            }
+            if (face_refs.size() < 3u) {
+                out_error = "Face has fewer than 3 vertices on OBJ line " + std::to_string(line_num);
+                out_scene = ObjScene{};
+                return false;
+            }
+
+            ensure_submesh();
+
+            // Fan-triangulate (handles triangles, quads, and convex n-gons).
+            for (usize k = 1u; k + 1u < face_refs.size(); ++k) {
+                if (out_scene.verts.size() + 3u > kMaxObjVertices) {
+                    out_error = "OBJ scene exceeds maximum vertex count (2000000).";
+                    out_scene = ObjScene{};
+                    return false;
+                }
+                const FaceRef& r0 = face_refs[0u];
+                const FaceRef& r1 = face_refs[k];
+                const FaceRef& r2 = face_refs[k + 1u];
+
+                const Vec3 p0 = positions[static_cast<usize>(r0.v)];
+                const Vec3 p1 = positions[static_cast<usize>(r1.v)];
+                const Vec3 p2 = positions[static_cast<usize>(r2.v)];
+
+                const Vec3 flat_n = vec3_normalize(vec3_cross(vec3_sub(p1, p0), vec3_sub(p2, p0)));
+                const Vec3 n0 = (r0.vn >= 0) ? normals[static_cast<usize>(r0.vn)] : flat_n;
+                const Vec3 n1 = (r1.vn >= 0) ? normals[static_cast<usize>(r1.vn)] : flat_n;
+                const Vec3 n2 = (r2.vn >= 0) ? normals[static_cast<usize>(r2.vn)] : flat_n;
+
+                const auto uv0 = (r0.vt >= 0) ? texcoords[static_cast<usize>(r0.vt)] : std::pair<f32, f32>{0.0f, 0.0f};
+                const auto uv1 = (r1.vt >= 0) ? texcoords[static_cast<usize>(r1.vt)] : std::pair<f32, f32>{0.0f, 0.0f};
+                const auto uv2 = (r2.vt >= 0) ? texcoords[static_cast<usize>(r2.vt)] : std::pair<f32, f32>{0.0f, 0.0f};
+
+                const u32 base = static_cast<u32>(out_scene.verts.size());
+                out_scene.verts.push_back(MeshVertex3D{p0.x, p0.y, p0.z, n0.x, n0.y, n0.z, cur_r, cur_g, cur_b, 1.0f, uv0.first, uv0.second});
+                out_scene.verts.push_back(MeshVertex3D{p1.x, p1.y, p1.z, n1.x, n1.y, n1.z, cur_r, cur_g, cur_b, 1.0f, uv1.first, uv1.second});
+                out_scene.verts.push_back(MeshVertex3D{p2.x, p2.y, p2.z, n2.x, n2.y, n2.z, cur_r, cur_g, cur_b, 1.0f, uv2.first, uv2.second});
+                out_scene.indices.push_back(base + 0u);
+                out_scene.indices.push_back(base + 1u);
+                out_scene.indices.push_back(base + 2u);
+            }
+        }
+    }
+
+    flush_submesh();
+
+    if (out_scene.indices.empty()) {
+        out_error = "OBJ scene contains no valid faces.";
+        out_scene = ObjScene{};
         return false;
     }
     return true;

@@ -379,6 +379,8 @@ void test_module_host_and_orchestrator() {
     CHECK(host.reload_count() == 0u);
     CHECK(host.manifests().empty());
     CHECK(host.shadow_path().empty());
+    CHECK(!host.last_crash().crashed);
+    CHECK(host.last_crash().exception_code == 0u);
 
     std::string err;
     CHECK(!host.load("", err));
@@ -406,12 +408,16 @@ void test_module_host_and_orchestrator() {
     ctx.api_version = GEAI_MODULE_API_VERSION;
     ctx.dt = 1.0f / 60.0f;
     CHECK(orch.init_all(ctx) == 0);
+    CHECK(!orch.last_crash().crashed);
     CHECK(orch.tick_all(ctx) == 0);
+    CHECK(!orch.last_crash().crashed);
     CHECK(orch.check_and_reload_all(ctx, err) == 0u);
     CHECK(err.empty());
+    CHECK(!orch.last_crash().crashed);
     (void)orch.combined_state_hash(ctx);
     orch.unload_all(&ctx);
     CHECK(orch.module_count() == 0u);
+    CHECK(!orch.last_crash().crashed);
 
     // Confirm load_module rejects invalid path cleanly.
     CHECK(!orch.load_module("nonexistent_module_12345.dll", 1024u, err));
@@ -553,10 +559,12 @@ void test_two_dll_integration_snapshot_and_hot_reload() {
     ctx.api_version = GEAI_MODULE_API_VERSION;
     ctx.dt = 1.0f / 60.0f;
     CHECK(orch.init_all(ctx) == 0);
+    CHECK(!orch.last_crash().crashed);
 
     for (uint64_t t = 1u; t <= 20u; ++t) {
         ctx.tick = t;
         CHECK(orch.tick_all(ctx) == 0);
+        CHECK(!orch.last_crash().crashed);
         CHECK(orch.events().size() == 1u);
         CHECK(orch.events()[0].type_id == 1u);
         CHECK(orch.events()[0].payload == t);
@@ -660,6 +668,7 @@ void test_two_dll_integration_snapshot_and_hot_reload() {
     CHECK(host.check_and_reload(&hr_ctx, err));
     CHECK(err.empty());
     CHECK(host.reload_count() == 1u);
+    CHECK(!host.last_crash().crashed);
 
     // Verify persistent_state survived reload (tick_count == 2, reload_count == 1).
     ModAStateMirror preserved{};
@@ -668,6 +677,7 @@ void test_two_dll_integration_snapshot_and_hot_reload() {
     CHECK(preserved.reload_count == 1u);
 
     host.unload(&hr_ctx);
+    CHECK(!host.last_crash().crashed);
     std::filesystem::remove(tmp_dll, ec);
 }
 #endif

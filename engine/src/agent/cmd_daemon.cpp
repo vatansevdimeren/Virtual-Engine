@@ -1,7 +1,13 @@
 #include "agent/agent_common.hpp"
+#include "agent/host_bridge.hpp"
 
+#include "geai/gpu_renderer.hpp"
 #include "geai/json.hpp"
+#include "geai/module_host.hpp"
 
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <iostream>
 #include <string>
 #include <string_view>
@@ -10,6 +16,162 @@
 namespace geai::agent {
 
 namespace {
+
+constexpr u32 kMaxSessionStepTicks = 3600u;
+
+struct DaemonSession {
+    bool active = false;
+    geai::module::MultiModuleOrchestrator orch;
+    FrameCaptureBuffer capture;
+    BuiltinMeshCache mesh_cache;
+    geai::gpu::Dx11Renderer renderer;
+    bool renderer_ready = false;
+    u64 tick = 0u;
+    std::string dll_path;
+    u32 width = 640u;
+    u32 height = 360u;
+
+    GeaiHostContext ctx{};
+    geai::module::MultiModuleSnapshot snapshot;
+    u64 snapshot_tick = 0u;
+    u32 snapshot_buttons = 0u;
+    bool has_snapshot = false;
+
+    ~DaemonSession() noexcept {
+        try {
+            close();
+        } catch (...) {
+        }
+    }
+
+    void reset_capture() noexcept {
+        capture.clear_frame();
+        capture.textures.clear();
+        capture.free_texture_slots.clear();
+        capture.pending_destroy_gpu_textures.clear();
+        capture.custom_meshes.clear();
+        capture.skinned_meshes.clear();
+        capture.glb_scenes.clear();
+        capture.mounted_paks.clear();
+        capture.master_volume.store(1.0f, std::memory_order_relaxed);
+        capture.camera = geai::gpu::Camera2D{};
+        capture.camera_3d = geai::gpu::Camera3D{};
+        capture.target_aspect = 16.0f / 9.0f;
+        capture.ambient_intensity = 0.18f;
+        capture.clear_r = 0.03f;
+        capture.clear_g = 0.04f;
+        capture.clear_b = 0.07f;
+        capture.has_post_process_override = false;
+        capture.post_process_override = geai::gpu::PostProcessConfig{};
+        capture.has_shadow_config_override = false;
+        capture.shadow_config_override = geai::gpu::ShadowConfig3D{};
+        capture.has_fog_3d_override = false;
+        capture.fog_3d_override = geai::gpu::Fog3D{};
+        capture.has_skybox_3d_override = false;
+        capture.skybox_3d_override = geai::gpu::Skybox3D{};
+        capture.art_style = GeaiArtStyle{};
+        capture.has_art_style = false;
+        capture.music_track_id = geai::audio::Mixer::kNoMusic;
+        capture.music_intensity = 0.0f;
+        capture.sfx_events = 0u;
+        capture.anomalies = 0u;
+        capture.mixer = nullptr;
+        capture.input_state = GeaiInputState{};
+        capture.window_info = GeaiWindowInfo{};
+        capture.want_cursor_lock_change = false;
+        capture.req_cursor_locked = false;
+        capture.want_fullscreen_change = false;
+        capture.req_fullscreen = false;
+        capture.want_title_change = false;
+        capture.req_window_title.clear();
+        capture.req_vsync = true;
+        capture.req_quit = false;
+    }
+
+    void close() {
+        if (active) {
+            orch.unload_all(&ctx);
+            active = false;
+        } else if (orch.module_count() > 0u) {
+            orch.unload_all(nullptr);
+        }
+        if (renderer_ready) {
+            renderer.shutdown();
+            renderer_ready = false;
+        }
+        reset_capture();
+        ctx = GeaiHostContext{};
+        snapshot = geai::module::MultiModuleSnapshot{};
+        snapshot_tick = 0u;
+        snapshot_buttons = 0u;
+        has_snapshot = false;
+        tick = 0u;
+        dll_path.clear();
+        width = 640u;
+        height = 360u;
+    }
+};
+
+std::string format_req_id(const geai::json::Value& req) {
+    if (const geai::json::Value* id_val = req.find("id"); id_val != nullptr) {
+        return geai::json::dump(*id_val);
+    }
+    return "null";
+}
+
+void emit_session_error(const std::string& id_json, std::string_view cmd, std::string_view message) {
+    std::cout << "{\"id\":" << id_json
+              << ",\"ok\":false,\"cmd\":\"" << json_escape(cmd)
+              << "\",\"error\":\"" << json_escape(message) << "\"}\n"
+              << std::flush;
+}
+
+bool read_opt_u32(const geai::json::Value& obj, std::string_view key, u32 default_val, u32& out_val) noexcept {
+    const geai::json::Value* v = obj.find(key);
+    if (v == nullptr) {
+        out_val = default_val;
+        return true;
+    }
+    if (!v->is_number()) {
+        return false;
+    }
+    const f64 n = v->as_number();
+    if (!std::isfinite(n) || n < 0.0 || n > static_cast<f64>(UINT32_MAX)) {
+        return false;
+    }
+    out_val = static_cast<u32>(n);
+    return true;
+}
+
+bool read_opt_f32(const geai::json::Value& obj, std::string_view key, f32 default_val, f32& out_val) noexcept {
+    const geai::json::Value* v = obj.find(key);
+    if (v == nullptr) {
+        out_val = default_val;
+        return true;
+    }
+    if (!v->is_number()) {
+        return false;
+    }
+    const f64 n = v->as_number();
+    if (!std::isfinite(n)) {
+        return false;
+    }
+    out_val = static_cast<f32>(n);
+    return true;
+}
+
+bool read_opt_bool(const geai::json::Value& obj, std::string_view key, bool default_val, bool& out_val) noexcept {
+    const geai::json::Value* v = obj.find(key);
+    if (v == nullptr) {
+        out_val = default_val;
+        return true;
+    }
+    if (!v->is_bool()) {
+        return false;
+    }
+    out_val = v->as_bool();
+    return true;
+}
 
 int dispatch_daemon_subcommand(int argc, char** argv) {
     if (argc < 2) {
@@ -55,6 +217,7 @@ int dispatch_daemon_subcommand(int argc, char** argv) {
 int cmd_daemon(int /*argc*/, char** argv) {
     std::string line;
     const std::string prog_name = (argv != nullptr && argv[0] != nullptr) ? std::string(argv[0]) : "geai_agent";
+    DaemonSession session;
 
     while (std::getline(std::cin, line)) {
         // Trim whitespace
@@ -86,16 +249,315 @@ int cmd_daemon(int /*argc*/, char** argv) {
         }
         const std::string_view cmd = cmd_val->as_string();
         if (cmd == "ping") {
-            std::cout << "{\"ok\":true,\"pong\":true,\"version\":\"6.0.0\"}\n" << std::flush;
+            std::cout << "{\"ok\":true,\"pong\":true,\"version\":\"7.0.0\"}\n" << std::flush;
             continue;
         }
         if (cmd == "quit" || cmd == "exit") {
+            session.close();
             std::cout << "{\"ok\":true,\"bye\":true}\n" << std::flush;
             return 0;
         }
         if (cmd == "capabilities") {
             (void)cmd_capabilities();
             std::cout << std::flush;
+            continue;
+        }
+
+        // Stateful Interactive Session REPL commands
+        if (cmd == "session_open") {
+            const std::string id_json = format_req_id(req);
+            const geai::json::Value* dll_val = req.find("dll");
+            if (dll_val == nullptr || !dll_val->is_string() || dll_val->as_string().empty()) {
+                emit_session_error(id_json, cmd, "Missing or invalid required 'dll' string");
+                continue;
+            }
+            u32 w = 640u;
+            u32 h = 360u;
+            if (!read_opt_u32(req, "width", 640u, w) || w == 0u || w > kMaxDimension) {
+                emit_session_error(id_json, cmd, "Invalid 'width' (must be 1..8192)");
+                continue;
+            }
+            if (!read_opt_u32(req, "height", 360u, h) || h == 0u || h > kMaxDimension) {
+                emit_session_error(id_json, cmd, "Invalid 'height' (must be 1..8192)");
+                continue;
+            }
+            std::string pak_path;
+            if (const geai::json::Value* pak_val = req.find("pak"); pak_val != nullptr && !pak_val->is_null()) {
+                if (!pak_val->is_string()) {
+                    emit_session_error(id_json, cmd, "Invalid 'pak' (must be a string)");
+                    continue;
+                }
+                pak_path = pak_val->as_string();
+            }
+
+            session.close();
+
+            std::string err;
+            if (!session.orch.load_module(dll_val->as_string(), kModulePersistentBytes, err)) {
+                session.close();
+                emit_session_error(id_json, cmd, "Failed to load DLL: " + err);
+                continue;
+            }
+            if (!session.orch.finalize_schedule(err)) {
+                session.close();
+                emit_session_error(id_json, cmd, "Failed to finalize schedule: " + err);
+                continue;
+            }
+
+            session.width = w;
+            session.height = h;
+            session.dll_path = dll_val->as_string();
+            session.capture.target_aspect = static_cast<f32>(w) / static_cast<f32>(h);
+            session.capture.window_info.framebuffer_w = w;
+            session.capture.window_info.framebuffer_h = h;
+
+            if (!pak_path.empty()) {
+                if (cb_mount_pak(&session.capture, pak_path.c_str()) != 0) {
+                    session.close();
+                    emit_session_error(id_json, cmd, "Failed to mount pak: " + pak_path);
+                    continue;
+                }
+            }
+
+            geai::gpu::GpuConfig cfg{};
+            cfg.width = w;
+            cfg.height = h;
+            cfg.headless = true;
+            cfg.native_hwnd = nullptr;
+            cfg.prefer_warp = false;
+            if (!session.renderer.init(cfg, err)) {
+                session.close();
+                emit_session_error(id_json, cmd, "Failed to initialize headless renderer: " + err);
+                continue;
+            }
+            session.renderer_ready = true;
+
+            init_host_context(session.ctx, session.capture);
+            const int init_rc = session.orch.init_all(session.ctx);
+            if (init_rc != 0) {
+                session.close();
+                emit_session_error(id_json, cmd, "Module init_all returned non-zero status: " + std::to_string(init_rc));
+                continue;
+            }
+
+            session.active = true;
+            session.tick = 0u;
+
+            std::cout << "{\"id\":" << id_json
+                      << ",\"ok\":true,\"cmd\":\"session_open\""
+                      << ",\"systems\":" << session.orch.schedule().size()
+                      << ",\"width\":" << session.width
+                      << ",\"height\":" << session.height
+                      << "}\n" << std::flush;
+            continue;
+        }
+
+        if (cmd == "session_step") {
+            const std::string id_json = format_req_id(req);
+            if (!session.active) {
+                emit_session_error(id_json, cmd, "No active session");
+                continue;
+            }
+            u32 ticks = 1u;
+            u32 buttons = 0u;
+            u32 mouse_buttons = 0u;
+            f32 mouse_x = 0.0f;
+            f32 mouse_y = 0.0f;
+            if (!read_opt_u32(req, "ticks", 1u, ticks) || ticks == 0u) {
+                emit_session_error(id_json, cmd, "Invalid 'ticks' (must be >= 1)");
+                continue;
+            }
+            ticks = std::min<u32>(ticks, kMaxSessionStepTicks);
+            if (!read_opt_u32(req, "buttons", 0u, buttons)) {
+                emit_session_error(id_json, cmd, "Invalid 'buttons'");
+                continue;
+            }
+            if (!read_opt_u32(req, "mouse_buttons", 0u, mouse_buttons)) {
+                emit_session_error(id_json, cmd, "Invalid 'mouse_buttons'");
+                continue;
+            }
+            if (!read_opt_f32(req, "mouse_x", 0.0f, mouse_x)) {
+                emit_session_error(id_json, cmd, "Invalid 'mouse_x'");
+                continue;
+            }
+            if (!read_opt_f32(req, "mouse_y", 0.0f, mouse_y)) {
+                emit_session_error(id_json, cmd, "Invalid 'mouse_y'");
+                continue;
+            }
+
+            bool step_failed = false;
+            for (u32 i = 0u; i < ticks; ++i) {
+                session.ctx.prev_buttons = session.ctx.buttons;
+                session.ctx.buttons = buttons;
+                session.ctx.mouse_buttons = mouse_buttons;
+                session.ctx.mouse_x = mouse_x;
+                session.ctx.mouse_y = mouse_y;
+                session.ctx.mouse_world_x = mouse_x;
+                session.ctx.mouse_world_y = mouse_y;
+                session.ctx.tick = session.tick;
+                session.ctx.dt = 1.0f / 60.0f;
+                session.capture.clear_frame();
+
+                const int rc = session.orch.tick_all(session.ctx);
+                if (rc != 0) {
+                    emit_session_error(id_json, cmd, "Module tick_all returned non-zero status: " + std::to_string(rc));
+                    step_failed = true;
+                    break;
+                }
+                ++session.tick;
+            }
+            if (step_failed) {
+                continue;
+            }
+
+            const u64 state_hash = session.orch.combined_state_hash(session.ctx);
+            const usize quads = session.capture.quads.size() + session.capture.billboards_3d.size();
+            const usize meshes_3d = session.capture.meshes_3d.size() +
+                                    session.capture.meshes_3d_pbr.size() +
+                                    session.capture.skinned_meshes_3d.size();
+            const usize entities = session.capture.entities_meta.size();
+
+            std::cout << "{\"id\":" << id_json
+                      << ",\"ok\":true,\"cmd\":\"session_step\""
+                      << ",\"tick\":" << session.tick
+                      << ",\"state_hash\":\"" << format_hex_u64(state_hash) << "\""
+                      << ",\"anomalies\":" << session.capture.anomalies
+                      << ",\"quads\":" << quads
+                      << ",\"meshes_3d\":" << meshes_3d
+                      << ",\"entities\":" << entities
+                      << "}\n" << std::flush;
+            continue;
+        }
+
+        if (cmd == "session_inspect") {
+            const std::string id_json = format_req_id(req);
+            if (!session.active) {
+                emit_session_error(id_json, cmd, "No active session");
+                continue;
+            }
+            const u64 state_hash = session.orch.combined_state_hash(session.ctx);
+            const usize quads = session.capture.quads.size() + session.capture.billboards_3d.size();
+            const usize meshes_3d = session.capture.meshes_3d.size() +
+                                    session.capture.meshes_3d_pbr.size() +
+                                    session.capture.skinned_meshes_3d.size();
+
+            std::cout << "{\"id\":" << id_json
+                      << ",\"ok\":true,\"cmd\":\"session_inspect\""
+                      << ",\"tick\":" << session.tick
+                      << ",\"state_hash\":\"" << format_hex_u64(state_hash) << "\""
+                      << ",\"anomalies\":" << session.capture.anomalies
+                      << ",\"culled_3d\":" << session.capture.culled_3d_count
+                      << ",\"quads\":" << quads
+                      << ",\"meshes_3d\":" << meshes_3d
+                      << ",\"lights_3d\":" << session.capture.lights_3d.size()
+                      << ",\"sfx_events\":" << session.capture.sfx_events
+                      << ",\"entities\":" << serialize_entities_meta_json(session.capture)
+                      << "}\n" << std::flush;
+            continue;
+        }
+
+        if (cmd == "session_screenshot") {
+            const std::string id_json = format_req_id(req);
+            if (!session.active || !session.renderer_ready) {
+                emit_session_error(id_json, cmd, "No active session");
+                continue;
+            }
+            const geai::json::Value* out_val = req.find("out");
+            if (out_val == nullptr || !out_val->is_string() || out_val->as_string().empty()) {
+                emit_session_error(id_json, cmd, "Missing or invalid required 'out' string");
+                continue;
+            }
+            bool som = false;
+            bool debug = false;
+            if (!read_opt_bool(req, "som", false, som)) {
+                emit_session_error(id_json, cmd, "Invalid 'som' (must be boolean)");
+                continue;
+            }
+            if (!read_opt_bool(req, "debug", false, debug)) {
+                emit_session_error(id_json, cmd, "Invalid 'debug' (must be boolean)");
+                continue;
+            }
+
+            std::vector<SomMark> marks;
+            render_captured_frame(
+                session.renderer,
+                session.capture,
+                session.mesh_cache,
+                debug,
+                static_cast<f32>(session.tick) / 60.0f,
+                true,
+                true,
+                som,
+                &marks);
+
+            const std::string& out_path = out_val->as_string();
+            if (!session.renderer.save_png(out_path)) {
+                emit_session_error(id_json, cmd, "Failed to save PNG: " + out_path);
+                continue;
+            }
+
+            std::cout << "{\"id\":" << id_json
+                      << ",\"ok\":true,\"cmd\":\"session_screenshot\""
+                      << ",\"out\":\"" << json_escape(out_path) << "\""
+                      << ",\"som_marks\":" << serialize_som_marks_json(marks)
+                      << "}\n" << std::flush;
+            continue;
+        }
+
+        if (cmd == "session_snapshot_save") {
+            const std::string id_json = format_req_id(req);
+            if (!session.active) {
+                emit_session_error(id_json, cmd, "No active session");
+                continue;
+            }
+            if (!session.orch.save_all_snapshots(session.snapshot)) {
+                emit_session_error(id_json, cmd, "Failed to save module snapshots");
+                continue;
+            }
+            session.snapshot_tick = session.tick;
+            session.snapshot_buttons = session.ctx.buttons;
+            session.has_snapshot = true;
+
+            std::cout << "{\"id\":" << id_json
+                      << ",\"ok\":true,\"cmd\":\"session_snapshot_save\""
+                      << ",\"tick\":" << session.tick
+                      << "}\n" << std::flush;
+            continue;
+        }
+
+        if (cmd == "session_snapshot_restore") {
+            const std::string id_json = format_req_id(req);
+            if (!session.active) {
+                emit_session_error(id_json, cmd, "No active session");
+                continue;
+            }
+            if (!session.has_snapshot) {
+                emit_session_error(id_json, cmd, "No saved snapshot to restore");
+                continue;
+            }
+            if (!session.orch.restore_all_snapshots(session.snapshot)) {
+                emit_session_error(id_json, cmd, "Failed to restore module snapshots");
+                continue;
+            }
+            session.tick = session.snapshot_tick;
+            session.ctx.tick = session.tick;
+            session.ctx.buttons = session.snapshot_buttons;
+            session.ctx.prev_buttons = session.snapshot_buttons;
+
+            const u64 state_hash = session.orch.combined_state_hash(session.ctx);
+            std::cout << "{\"id\":" << id_json
+                      << ",\"ok\":true,\"cmd\":\"session_snapshot_restore\""
+                      << ",\"tick\":" << session.tick
+                      << ",\"state_hash\":\"" << format_hex_u64(state_hash) << "\""
+                      << "}\n" << std::flush;
+            continue;
+        }
+
+        if (cmd == "session_close") {
+            const std::string id_json = format_req_id(req);
+            session.close();
+            std::cout << "{\"id\":" << id_json
+                      << ",\"ok\":true,\"cmd\":\"session_close\"}\n" << std::flush;
             continue;
         }
 
@@ -143,6 +605,7 @@ int cmd_daemon(int /*argc*/, char** argv) {
         std::cout << std::flush;
     }
 
+    session.close();
     return 0;
 }
 

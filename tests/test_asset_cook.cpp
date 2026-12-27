@@ -1,6 +1,9 @@
 #include "geai/asset_cook.hpp"
+#include "geai/image.hpp"
 #include "test_support.hpp"
 
+#include <filesystem>
+#include <fstream>
 #include <vector>
 
 namespace {
@@ -214,6 +217,80 @@ void test_cook_pipeline() {
     CHECK(out_rgba.size() == static_cast<usize>(16u * 12u * 4u));
 }
 
+u32 read_be32(const std::vector<u8>& buf, usize offset) {
+    return (static_cast<u32>(buf[offset + 0u]) << 24u) |
+           (static_cast<u32>(buf[offset + 1u]) << 16u) |
+           (static_cast<u32>(buf[offset + 2u]) << 8u) |
+           static_cast<u32>(buf[offset + 3u]);
+}
+
+void test_encode_and_write_png_rgba() {
+    constexpr u32 kW = 4u;
+    constexpr u32 kH = 4u;
+    std::vector<u8> rgba(static_cast<usize>(kW) * kH * 4u, 0u);
+
+    // Row 0: fully transparent (alpha = 0).
+    // Row 1: semi-transparent orange gradient (alpha = 64..192).
+    // Row 2: opaque green/cyan pixels (alpha = 255).
+    // Row 3: mixed alpha checkerboard.
+    for (u32 x = 0u; x < kW; ++x) {
+        set_px(rgba, kW, x, 0u, 0u, 0u, 0u, 0u);
+        set_px(rgba, kW, x, 1u, static_cast<u8>(180u + x * 20u), 90u, 30u, static_cast<u8>(64u + x * 40u));
+        set_px(rgba, kW, x, 2u, 30u, static_cast<u8>(160u + x * 25u), 140u, 255u);
+        set_px(rgba, kW, x, 3u, 255u, 255u, 255u, (x % 2u == 0u) ? 0u : 128u);
+    }
+
+    const std::vector<u8> png = geai::observer::encode_png_rgba(rgba.data(), kW, kH);
+    CHECK(png.size() >= 45u);
+
+    // Verify 8-byte PNG signature.
+    const u8 expected_sig[8] = {0x89u, 'P', 'N', 'G', '\r', '\n', 0x1Au, '\n'};
+    for (usize i = 0u; i < 8u; ++i) {
+        CHECK(png[i] == expected_sig[i]);
+    }
+
+    // Verify IHDR chunk: length=13, type="IHDR", width=4, height=4, bit_depth=8, color_type=6 (RGBA).
+    CHECK(read_be32(png, 8u) == 13u);
+    CHECK(png[12] == 'I' && png[13] == 'H' && png[14] == 'D' && png[15] == 'R');
+    CHECK(read_be32(png, 16u) == kW);
+    CHECK(read_be32(png, 20u) == kH);
+    CHECK(png[24] == 8u);   // 8-bit per channel
+    CHECK(png[25] == 6u);   // Color type 6 = RGBA (truecolor with alpha)
+    CHECK(png[26] == 0u);   // Compression method 0
+    CHECK(png[27] == 0u);   // Filter method 0
+    CHECK(png[28] == 0u);   // No interlacing
+
+    // Verify trailing IEND chunk.
+    const usize iend_off = png.size() - 12u;
+    CHECK(read_be32(png, iend_off) == 0u);
+    CHECK(png[iend_off + 4u] == 'I' && png[iend_off + 5u] == 'E' &&
+          png[iend_off + 6u] == 'N' && png[iend_off + 7u] == 'D');
+
+    // Verify deterministic encoding.
+    const std::vector<u8> png2 = geai::observer::encode_png_rgba(rgba.data(), kW, kH);
+    CHECK(png == png2);
+
+    // Verify invalid inputs return empty.
+    CHECK(geai::observer::encode_png_rgba(nullptr, kW, kH).empty());
+    CHECK(geai::observer::encode_png_rgba(rgba.data(), 0u, kH).empty());
+    CHECK(geai::observer::encode_png_rgba(rgba.data(), kW, 0u).empty());
+
+    // Verify write_png_rgba round-trip to disk.
+    const std::filesystem::path tmp_path =
+        std::filesystem::temp_directory_path() / "geai_test_encode_write_rgba.png";
+    const std::string path_str = tmp_path.string();
+    CHECK(geai::observer::write_png_rgba(path_str.c_str(), rgba.data(), kW, kH));
+
+    std::ifstream ifs(tmp_path, std::ios::binary);
+    CHECK(ifs.good());
+    const std::vector<u8> disk_bytes((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    ifs.close();
+    std::error_code ec;
+    std::filesystem::remove(tmp_path, ec);
+
+    CHECK(disk_bytes == png);
+}
+
 }  // namespace
 
 int main() {
@@ -222,5 +299,6 @@ int main() {
     test_auto_crop();
     test_resize_nearest_and_bilinear();
     test_cook_pipeline();
+    test_encode_and_write_png_rgba();
     return ::test::finish("test_asset_cook");
 }
