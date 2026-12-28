@@ -19,6 +19,20 @@ int ah_tick_vehicle_sim(GeaiHostContext* ctx) {
     s->elapsed_sec += dt;
     ++s->tick_count;
 
+    // Build a lightweight 4-quad canyon corridor NavMesh on the first tick (ABI v4.9).
+    if (s->tick_count == 1u && ctx->nav_3d_clear && ctx->nav_3d_add_poly) {
+        ctx->nav_3d_clear(ctx->render_user);
+        constexpr float kHalf = 36.0f;
+        const float q0[12] = { -kHalf, 0.0f, -kHalf,  0.0f, 0.0f, -kHalf,  0.0f, 0.0f, 0.0f,   -kHalf, 0.0f, 0.0f };
+        const float q1[12] = {  0.0f,  0.0f, -kHalf,  kHalf, 0.0f, -kHalf, kHalf, 0.0f, 0.0f,    0.0f, 0.0f, 0.0f };
+        const float q2[12] = { -kHalf, 0.0f,  0.0f,   0.0f, 0.0f,  0.0f,   0.0f, 0.0f, kHalf,  -kHalf, 0.0f, kHalf };
+        const float q3[12] = {  0.0f,  0.0f,  0.0f,   kHalf, 0.0f,  0.0f,  kHalf, 0.0f, kHalf,   0.0f, 0.0f, kHalf };
+        (void)ctx->nav_3d_add_poly(ctx->render_user, q0, 4u);
+        (void)ctx->nav_3d_add_poly(ctx->render_user, q1, 4u);
+        (void)ctx->nav_3d_add_poly(ctx->render_user, q2, 4u);
+        (void)ctx->nav_3d_add_poly(ctx->render_user, q3, 4u);
+    }
+
     if (s->beacon_flash > 0.0f) {
         s->beacon_flash = (s->beacon_flash > dt) ? (s->beacon_flash - dt) : 0.0f;
     }
@@ -67,8 +81,23 @@ int ah_tick_vehicle_sim(GeaiHostContext* ctx) {
         }
         if (found) {
             s->target_beacon_idx = best_idx;
-            const float dx = s->beacons[best_idx].x - s->rover_x;
-            const float dz = s->beacons[best_idx].z - s->rover_z;
+            float goal_x = s->beacons[best_idx].x;
+            float goal_z = s->beacons[best_idx].z;
+            // Query deterministic 3D waypoint path toward the active target beacon (ABI v4.9).
+            if (ctx->nav_3d_find_path) {
+                float nav_pts[8 * 3]{};
+                const uint32_t n_pts = ctx->nav_3d_find_path(
+                    ctx->render_user,
+                    s->rover_x, 0.0f, s->rover_z,
+                    goal_x, 0.0f, goal_z,
+                    nav_pts, 8u);
+                if (n_pts >= 2u) {
+                    goal_x = nav_pts[3];
+                    goal_z = nav_pts[5];
+                }
+            }
+            const float dx = goal_x - s->rover_x;
+            const float dz = goal_z - s->rover_z;
             const float desired_yaw = std::atan2(dx, dz);
             const float err = wrap_angle(desired_yaw - s->rover_yaw);
             steer = clampf(err * 1.45f, -1.0f, 1.0f);

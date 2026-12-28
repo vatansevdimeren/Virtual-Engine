@@ -18,6 +18,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace geai::agent {
@@ -144,6 +145,8 @@ struct FrameCaptureBuffer {
     std::vector<DeferredTexture> textures;             // 1-based handles returned to DLLs
     std::vector<u32> free_texture_slots;
     std::vector<u32> pending_destroy_gpu_textures;
+    std::unordered_map<std::string, u32> texture_path_cache;
+    std::string last_error;
     std::vector<BuiltinMesh3D> custom_meshes;          // 100-based handles returned to DLLs
     std::vector<CustomSkinnedMesh3D> skinned_meshes;   // 1-based handles returned to DLLs
     std::vector<geai::gltf::GltfScene> glb_scenes;     // 1-based handles returned by load_glb_scene
@@ -353,6 +356,7 @@ uint32_t cb_nav_3d_find_path(void* user,
                              float sx, float sy, float sz,
                              float gx, float gy, float gz,
                              float* out_xyz_points, uint32_t max_points);
+const char* cb_get_last_error(void* user);
 
 void mix_wav_clips_into_pcm(FrameCaptureBuffer& capture, std::span<i16> stereo_pcm) noexcept;
 

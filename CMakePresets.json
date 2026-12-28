@@ -26,6 +26,14 @@
       }
     },
     {
+      "name": "debug-asan",
+      "displayName": "Debug ASan (Ninja, Strict C++20, AddressSanitizer)",
+      "inherits": "debug",
+      "cacheVariables": {
+        "GEAI_ENABLE_ASAN": "ON"
+      }
+    },
+    {
       "name": "release",
       "displayName": "Release (Ninja, Optimized, /fp:precise)",
       "inherits": "base-ninja",
@@ -62,6 +70,10 @@
     {
       "name": "debug",
       "configurePreset": "debug"
+    },
+    {
+      "name": "debug-asan",
+      "configurePreset": "debug-asan"
     },
     {
       "name": "release",

@@ -719,12 +719,140 @@ class AgentClient:
             args += ["--repo-root", str(repo_root)]
         return self.run(args)
 
-    def playtest_bot(self, dll_path, *, persona="explorer", ticks=None, seed=None):
+    def playtest_bot(
+        self,
+        dll_path,
+        *,
+        persona="explorer",
+        ticks=None,
+        seed=None,
+        visual_audit=False,
+        style=None,
+        out_heatmap=None,
+    ):
         args = ["playtest-bot", str(dll_path), "--persona", str(persona)]
         if ticks is not None:
             args += ["--ticks", str(ticks)]
         if seed is not None:
             args += ["--seed", str(seed)]
+        if visual_audit:
+            args.append("--visual-audit")
+        if style is not None:
+            args += ["--style", str(style)]
+        if out_heatmap is not None:
+            args += ["--out", str(out_heatmap)]
+        return self.run(args)
+
+    def new_game(self, game_dir, *, name, template=None, style=None, is_3d=False):
+        args = ["new-game", str(game_dir), "--name", str(name)]
+        if template is not None:
+            args += ["--template", str(template)]
+        if style is not None:
+            args += ["--style", str(style)]
+        if is_3d:
+            args.append("--3d")
+        return self.run(args)
+
+    def build_game(self, game_dir, *, config=None, engine_include=None):
+        args = ["build-game", str(game_dir)]
+        if config is not None:
+            args += ["--config", str(config)]
+        if engine_include is not None:
+            args += ["--engine-include", str(engine_include)]
+        return self.run(args)
+
+    def scaffold(
+        self,
+        game_dir,
+        system_name,
+        *,
+        phase,
+        owner,
+        is_3d=False,
+        with_shader=False,
+    ):
+        args = [
+            "scaffold",
+            str(game_dir),
+            str(system_name),
+            "--phase",
+            str(phase),
+            "--owner",
+            str(owner),
+        ]
+        if is_3d:
+            args.append("--3d")
+        if with_shader:
+            args.append("--with-shader")
+        return self.run(args)
+
+    def style_init(self, out_path, *, preset="tactical_clean"):
+        return self.run(["style-init", str(out_path), "--preset", str(preset)])
+
+    def asset_gen(
+        self,
+        out_path,
+        *,
+        kind="hd_hero",
+        vector_json=None,
+        size=None,
+        style=None,
+        seed=None,
+    ):
+        args = ["asset-gen", str(out_path), "--kind", str(kind)]
+        if vector_json is not None:
+            args += ["--vector-json", str(vector_json)]
+        if size is not None:
+            args += ["--size", str(size)]
+        if style is not None:
+            args += ["--style", str(style)]
+        if seed is not None:
+            args += ["--seed", str(seed)]
+        return self.run(args)
+
+    def asset_cook(
+        self,
+        in_path,
+        out_path,
+        *,
+        tolerance=None,
+        no_remove_bg=False,
+        no_crop=False,
+        width=None,
+        height=None,
+        pixel_art=False,
+    ):
+        args = ["asset-cook", str(in_path), str(out_path)]
+        if tolerance is not None:
+            args += ["--tolerance", str(tolerance)]
+        if no_remove_bg:
+            args.append("--no-remove-bg")
+        if no_crop:
+            args.append("--no-crop")
+        if width is not None:
+            args += ["--width", str(width)]
+        if height is not None:
+            args += ["--height", str(height)]
+        if pixel_art:
+            args.append("--pixel-art")
+        return self.run(args)
+
+    def verify_conflicts(self, manifest_dir, *, check_files=False, repo_root=None, mermaid=False):
+        args = ["verify-conflicts", str(manifest_dir)]
+        if check_files:
+            args.append("--check-files")
+        if repo_root is not None:
+            args += ["--repo-root", str(repo_root)]
+        if mermaid:
+            args.append("--mermaid")
+        return self.run(args)
+
+    def package(self, dll_path, out_dir, *, assets=None, name=None):
+        args = ["package", str(dll_path), "--out", str(out_dir)]
+        if assets is not None:
+            args += ["--assets", str(assets)]
+        if name is not None:
+            args += ["--name", str(name)]
         return self.run(args)
 
     def asset_cook_3d(self, in_glb, out_dir):

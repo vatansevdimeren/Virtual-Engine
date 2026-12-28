@@ -1,13 +1,15 @@
-# GameEngineForAI — TypeScript / Node.js / Bun Client (v6.1)
+# GameEngineForAI — TypeScript / Node.js / Bun Client (v9.0.0)
 
-Zero-dependency TypeScript bindings for GameEngineForAI (`examples/typescript/geai.ts`).
+Zero-dependency TypeScript bindings for **Virtual Engine v9.0.0** / ABI v4.9 (`examples/typescript/geai.ts`).
 
 ## Features
 
-- **`GeaiClient`**: Persistent `child_process` driver for `geai_cli.exe --repl` (JSON-lines protocol) and all 26 `geai_agent.exe` commands (`capabilities`, `verify-conflicts`, `module-run`, `qa-gate`, `playtest-bot`, `asset-cook-3d`, `package`, `render-3d-demo`, `check-shader`, etc.).
-- **`GeaiDaemonClient`**: Persistent newline-delimited JSON-RPC client for `geai_agent.exe daemon` (`ping`, `exec`, `quit`) with zero cold-start overhead.
+- **`GeaiClient`**: Persistent `child_process` driver for `geai_cli.exe --repl` (JSON-lines protocol) and all **29 `geai_agent.exe` commands** (`capabilities`, `daemon`, `new-game`, `build-game`, `scaffold`, `style-init`, `asset-gen`, `asset-gen-3d`, `asset-cook`, `asset-cook-3d`, `sfx-gen`, `verify-conflicts`, `module-run`, `qa-gate`, `playtest-bot`, `package`, `render-3d-demo`, `check-shader`, `diff-png`, `inspect-dll`, `benchmark`, etc.).
+- **`GeaiDaemonClient`**: Persistent newline-delimited JSON-RPC client for `geai_agent.exe daemon` (`ping`, `exec`, `session_open`, `session_step`, `session_inspect`, `session_screenshot`, `session_snapshot_save`, `session_snapshot_restore`, `session_close`, `quit`) with zero cold-start overhead.
 - **BigInt-safe JSON (`parseGeaiJson`)**: Preserves 64-bit `EntityId` and `tick` values as `bigint` so JavaScript `Number` precision loss never corrupts entity handles.
 - **Direct FFI Table (`GEAI_FFI_SYMBOLS`)**: Complete C ABI signature declarations matching `engine/include/geai/engine_api.h` (including `geai_api_version`, `geai_world_step_batch`, and `geai_game_step_batch`) for `bun:ffi` or Node FFI loaders (`geai.dll` / `libgeai.so`).
+
+> For Python vectorized RL training on top of `geai_game_step_batch()`, see `examples/python/geai_gym.py` (`GeaiVectorEnv`) alongside `AgentClient` and `DaemonClient` in `examples/python/geai.py`.
 
 ## Quick Start (REPL + Agent Gatekeeper)
 
@@ -33,8 +35,8 @@ try {
   console.log("Conflict check exit code:", conflicts.exitCode);
 
   const bot = await client.playtestBot("build/release/apex_horizon.dll", {
-    persona: "explorer",
-    ticks: 300,
+    persona: "combat",
+    ticks: 90,
   });
   console.log("Playtest bot result:", bot.json);
 
@@ -45,7 +47,7 @@ try {
 }
 ```
 
-## Quick Start (Persistent `geai_agent daemon` JSON-RPC)
+## Quick Start (Persistent `geai_agent daemon` JSON-RPC + Stateful `session_*`)
 
 ```ts
 import { GeaiDaemonClient } from "./geai.ts";
@@ -57,6 +59,13 @@ const daemon = new GeaiDaemonClient({
 try {
   const pong = await daemon.ping();
   console.log("Daemon health:", pong);
+
+  await daemon.sessionOpen("build/release/apex_horizon.dll", { width: 640, height: 360 });
+  await daemon.sessionStep({ ticks: 30, buttons: 4 });
+  const state = await daemon.sessionInspect();
+  console.log("Session state:", state);
+  await daemon.sessionScreenshot("frame.png", { debug: true });
+  await daemon.sessionClose();
 
   const report = await daemon.exec("verify-conflicts", ["games/apex_horizon/manifests"]);
   console.log("Conflicts:", report);
@@ -70,7 +79,7 @@ try {
 ## Quick Start (Bun Direct FFI via `geai.dll`)
 
 ```ts
-import { dlopen, ptr } from "bun:ffi";
+import { dlopen } from "bun:ffi";
 import { GEAI_FFI_SYMBOLS } from "./geai.ts";
 
 const lib = dlopen("build/debug/geai.dll", GEAI_FFI_SYMBOLS);

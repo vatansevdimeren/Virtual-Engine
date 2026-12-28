@@ -5,6 +5,7 @@
 #include "geai/types.hpp"
 #include "geai/ui.hpp"
 
+#include <string>
 #include <vector>
 
 namespace geai::agent {
@@ -21,6 +22,8 @@ struct ContextWindowParams {
     u32 events = 0u;
     u64 anomalies = 0u;
     u32 reloads = 0u;
+    u32 entity_count = 0u;
+    std::vector<std::string> entity_lines;
     const std::vector<geai::module::ScheduledSystem>* schedule = nullptr;
     bool interactive = false;
     geai::ui::UiInput ui_input{};

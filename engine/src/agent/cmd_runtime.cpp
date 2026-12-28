@@ -604,6 +604,60 @@ void append_transformed_mesh(std::vector<geai::gpu::MeshVertex3D>& dst_v,
 // Command 6: inspect-dll (ABI v4 Module Metadata & Conflict Inspector)
 // ============================================================================
 
+std::vector<std::string> build_context_entity_lines(const FrameCaptureBuffer& capture) {
+    std::vector<std::string> lines;
+    const usize count = std::min<usize>(capture.entities_meta.size(), 6u);
+    lines.reserve(count);
+    for (usize i = 0u; i < count; ++i) {
+        const auto& m = capture.entities_meta[i];
+        char buf[128]{};
+        if (!m.name.empty() && !m.tag.empty()) {
+            std::snprintf(buf, sizeof(buf), "[%u] %s (%s) %.1f,%.1f,%.1f",
+                          static_cast<unsigned int>(m.entity_id),
+                          m.name.c_str(), m.tag.c_str(),
+                          m.x, m.y, m.z);
+        } else if (!m.name.empty()) {
+            std::snprintf(buf, sizeof(buf), "[%u] %s %.1f,%.1f,%.1f",
+                          static_cast<unsigned int>(m.entity_id),
+                          m.name.c_str(),
+                          m.x, m.y, m.z);
+        } else if (!m.tag.empty()) {
+            std::snprintf(buf, sizeof(buf), "[%u] (%s) %.1f,%.1f,%.1f",
+                          static_cast<unsigned int>(m.entity_id),
+                          m.tag.c_str(),
+                          m.x, m.y, m.z);
+        } else {
+            std::snprintf(buf, sizeof(buf), "[%u] %.1f,%.1f,%.1f",
+                          static_cast<unsigned int>(m.entity_id),
+                          m.x, m.y, m.z);
+        }
+        lines.emplace_back(buf);
+    }
+    return lines;
+}
+
+void apply_style_profile_to_capture(const geai::style::StyleProfile& style_prof, FrameCaptureBuffer& capture) noexcept {
+    capture.art_style = geai::style::to_c_art_style(style_prof);
+    capture.has_art_style = true;
+    capture.ambient_intensity = style_prof.ambient;
+    capture.clear_r = style_prof.bg.r;
+    capture.clear_g = style_prof.bg.g;
+    capture.clear_b = style_prof.bg.b;
+    capture.has_post_process_override = true;
+    capture.post_process_override.enable_bloom = style_prof.enable_bloom;
+    capture.post_process_override.bloom_threshold = style_prof.bloom_threshold;
+    capture.post_process_override.bloom_intensity = style_prof.bloom_intensity;
+    capture.post_process_override.exposure = style_prof.exposure;
+    capture.post_process_override.vignette = style_prof.vignette;
+    capture.has_fog_3d_override = style_prof.fog_enabled;
+    capture.fog_3d_override.enabled = style_prof.fog_enabled;
+    capture.fog_3d_override.start = style_prof.fog_start;
+    capture.fog_3d_override.end = style_prof.fog_end;
+    capture.fog_3d_override.r = style_prof.bg.r;
+    capture.fog_3d_override.g = style_prof.bg.g;
+    capture.fog_3d_override.b = style_prof.bg.b;
+}
+
 void write_csv_json_array(std::ostream& os, const char* csv) {
     os << '[';
     if (csv && csv[0] != '\0') {
@@ -808,6 +862,8 @@ int cmd_module_run(int argc, char** argv) {
     capture.ambient_intensity = 0.18f;
 
     geai::style::StyleProfile loaded_style{};
+    std::string style_file_path;
+    fs::file_time_type style_mtime{};
     if (!style_spec.empty()) {
         std::string style_err;
         if (!load_style_arg(style_spec, loaded_style, style_err)) {
@@ -815,25 +871,30 @@ int cmd_module_run(int argc, char** argv) {
             print_json_error(style_err);
             return 1;
         }
-        capture.art_style = geai::style::to_c_art_style(loaded_style);
-        capture.has_art_style = true;
-        capture.ambient_intensity = loaded_style.ambient;
-        capture.clear_r = loaded_style.bg.r;
-        capture.clear_g = loaded_style.bg.g;
-        capture.clear_b = loaded_style.bg.b;
-        capture.has_post_process_override = true;
-        capture.post_process_override.enable_bloom = loaded_style.enable_bloom;
-        capture.post_process_override.bloom_threshold = loaded_style.bloom_threshold;
-        capture.post_process_override.bloom_intensity = loaded_style.bloom_intensity;
-        capture.post_process_override.exposure = loaded_style.exposure;
-        capture.post_process_override.vignette = loaded_style.vignette;
-        capture.has_fog_3d_override = loaded_style.fog_enabled;
-        capture.fog_3d_override.enabled = loaded_style.fog_enabled;
-        capture.fog_3d_override.start = loaded_style.fog_start;
-        capture.fog_3d_override.end = loaded_style.fog_end;
-        capture.fog_3d_override.r = loaded_style.bg.r;
-        capture.fog_3d_override.g = loaded_style.bg.g;
-        capture.fog_3d_override.b = loaded_style.bg.b;
+        apply_style_profile_to_capture(loaded_style, capture);
+        std::error_code ec;
+        if (fs::exists(style_spec, ec) && !ec && fs::is_regular_file(style_spec, ec) && !ec) {
+            style_file_path = style_spec;
+            style_mtime = fs::last_write_time(style_file_path, ec);
+        }
+    }
+
+    std::string input_map_path;
+    fs::file_time_type input_map_mtime{};
+    {
+        std::error_code ec;
+        const fs::path cwd_map = fs::path("input_map.json");
+        if (fs::exists(cwd_map, ec) && !ec && fs::is_regular_file(cwd_map, ec) && !ec) {
+            input_map_path = cwd_map.string();
+            input_map_mtime = fs::last_write_time(cwd_map, ec);
+        } else if (!dll_paths.empty()) {
+            const fs::path dll_map = fs::path(dll_paths.front()).parent_path() / "input_map.json";
+            ec.clear();
+            if (fs::exists(dll_map, ec) && !ec && fs::is_regular_file(dll_map, ec) && !ec) {
+                input_map_path = dll_map.string();
+                input_map_mtime = fs::last_write_time(dll_map, ec);
+            }
+        }
     }
 
     GeaiHostContext ctx{};
@@ -1123,6 +1184,36 @@ int cmd_module_run(int argc, char** argv) {
                         } else {
                             std::cerr << "[geai_agent] Shader reload failed: " << compile_err << '\n';
                         }
+                    }
+                }
+            }
+
+            if (!style_file_path.empty()) {
+                std::error_code ec;
+                const auto cur_mtime = fs::last_write_time(style_file_path, ec);
+                if (!ec && cur_mtime > style_mtime) {
+                    geai::style::StyleProfile reloaded_style{};
+                    std::string s_err;
+                    if (load_style_arg(style_file_path, reloaded_style, s_err)) {
+                        style_mtime = cur_mtime;
+                        loaded_style = std::move(reloaded_style);
+                        apply_style_profile_to_capture(loaded_style, capture);
+                        std::cerr << "[geai_agent] Hot-reloaded style: " << style_file_path << '\n';
+                    } else {
+                        std::cerr << "[geai_agent] Style reload failed: " << s_err << '\n';
+                    }
+                }
+            }
+
+            if (!input_map_path.empty()) {
+                std::error_code ec;
+                const auto cur_mtime = fs::last_write_time(input_map_path, ec);
+                if (!ec && cur_mtime > input_map_mtime) {
+                    if (cb_load_input_map(&capture, input_map_path.c_str()) == 0) {
+                        input_map_mtime = cur_mtime;
+                        std::cerr << "[geai_agent] Hot-reloaded input_map: " << input_map_path << '\n';
+                    } else {
+                        std::cerr << "[geai_agent] Input map reload failed: " << input_map_path << '\n';
                     }
                 }
             }
@@ -1466,6 +1557,8 @@ int cmd_module_run(int argc, char** argv) {
                     cwp.events = static_cast<u32>(orchestrator.events().size());
                     cwp.anomalies = capture.anomalies;
                     cwp.reloads = total_reloads;
+                    cwp.entity_count = static_cast<u32>(capture.entities_meta.size());
+                    cwp.entity_lines = build_context_entity_lines(capture);
                     cwp.schedule = &orchestrator.schedule();
                     cwp.interactive = true;
                     cwp.ui_input.mouse_x = static_cast<f32>(win_state.mouse_x);
@@ -1784,6 +1877,8 @@ int cmd_module_run(int argc, char** argv) {
                     cwp.events = static_cast<u32>(orchestrator.events().size());
                     cwp.anomalies = capture.anomalies;
                     cwp.reloads = 0u;
+                    cwp.entity_count = static_cast<u32>(capture.entities_meta.size());
+                    cwp.entity_lines = build_context_entity_lines(capture);
                     cwp.schedule = &orchestrator.schedule();
                     cwp.interactive = false;
                     bool dummy_paused = false;

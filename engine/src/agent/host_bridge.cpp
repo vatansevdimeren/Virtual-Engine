@@ -237,6 +237,13 @@ void cb_set_music_state(void* user, uint32_t track_id, float intensity) {
     }
     buf->music_track_id = track_id;
     buf->music_intensity = std::clamp(intensity, 0.0f, 1.0f);
+    {
+        std::scoped_lock lock(buf->audio_mutex);
+        const f32 music_gain = (track_id == geai::audio::Mixer::kNoMusic || buf->music_intensity <= 0.0f)
+                                   ? 0.0f
+                                   : (0.25f + 0.75f * buf->music_intensity);
+        buf->wav_mixer.set_bus_volume(1u, music_gain);
+    }
     if (buf->mixer) {
         const auto builtin = geai::audio::builtin_music();
         if (track_id == geai::audio::Mixer::kNoMusic || buf->music_intensity <= 0.0f || builtin.empty()) {
@@ -324,12 +331,17 @@ void cb_log_msg(void* /*user*/, const char* msg) {
 }
 
 uint32_t cb_create_texture_rgba8(void* user, uint32_t w, uint32_t h, const uint8_t* rgba, uint32_t pixel_art) {
-    if (!user || !rgba || w == 0u || h == 0u || w > 4096u || h > 4096u) {
+    if (!user) {
         return 0u;
     }
     auto* buf = static_cast<FrameCaptureBuffer*>(user);
-    if (buf->free_texture_slots.empty() && buf->textures.size() >= 256u) {
+    if (!rgba || w == 0u || h == 0u || w > 4096u || h > 4096u) {
+        buf->last_error = "create_texture_rgba8: invalid dimensions or null pixel data";
+        return 0u;
+    }
+    if (buf->free_texture_slots.empty() && buf->textures.size() >= 1024u) {
         ++buf->anomalies;
+        buf->last_error = "create_texture_rgba8: texture slot limit (1024) reached";
         return 0u;
     }
     const usize bytes = static_cast<usize>(w) * static_cast<usize>(h) * 4u;
@@ -349,25 +361,48 @@ uint32_t cb_create_texture_rgba8(void* user, uint32_t w, uint32_t h, const uint8
 }
 
 uint32_t cb_load_texture_png(void* user, const char* path_utf8, uint32_t pixel_art) {
-    if (!user || !path_utf8 || path_utf8[0] == '\0') {
+    if (!user) {
         return 0u;
     }
     auto* buf = static_cast<FrameCaptureBuffer*>(user);
-    if (buf->free_texture_slots.empty() && buf->textures.size() >= 256u) {
+    if (!path_utf8 || path_utf8[0] == '\0') {
+        buf->last_error = "load_texture_png: empty path";
+        return 0u;
+    }
+    const std::string norm_path = normalize_slashes(path_utf8);
+    if (auto it = buf->texture_path_cache.find(norm_path); it != buf->texture_path_cache.end()) {
+        const u32 cached_id = it->second;
+        if (cached_id > 0u && cached_id <= buf->textures.size()) {
+            const auto& slot = buf->textures[cached_id - 1u];
+            const bool is_freed = slot.attempted && slot.gpu_id == 0u &&
+                                  slot.png_path.empty() && slot.rgba.empty() &&
+                                  slot.w == 0u && slot.h == 0u;
+            if (!is_freed) {
+                return cached_id;
+            }
+        }
+        buf->texture_path_cache.erase(it);
+    }
+    if (buf->free_texture_slots.empty() && buf->textures.size() >= 1024u) {
         ++buf->anomalies;
+        buf->last_error = "load_texture_png: texture slot limit (1024) reached";
         return 0u;
     }
     DeferredTexture tex{};
-    tex.png_path = path_utf8;
+    tex.png_path = norm_path;
     tex.pixel_art = (pixel_art != 0u);
+    u32 handle = 0u;
     if (!buf->free_texture_slots.empty()) {
         const u32 idx = buf->free_texture_slots.back();
         buf->free_texture_slots.pop_back();
         buf->textures[idx] = std::move(tex);
-        return idx + 1u;  // 1-based handle
+        handle = idx + 1u;  // 1-based handle
+    } else {
+        buf->textures.push_back(std::move(tex));
+        handle = static_cast<uint32_t>(buf->textures.size());  // 1-based handle
     }
-    buf->textures.push_back(std::move(tex));
-    return static_cast<uint32_t>(buf->textures.size());  // 1-based handle
+    buf->texture_path_cache[norm_path] = handle;
+    return handle;
 }
 
 namespace {
@@ -387,12 +422,17 @@ bool has_glb_extension(std::string_view psv) noexcept {
 }
 
 uint32_t load_mesh_internal(void* user, const char* path_utf8, float r, float g, float b, bool force_glb) {
-    if (!user || !path_utf8 || path_utf8[0] == '\0') {
+    if (!user) {
         return 0u;
     }
     auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!path_utf8 || path_utf8[0] == '\0') {
+        buf->last_error = "load_mesh: empty path";
+        return 0u;
+    }
     if (buf->custom_meshes.size() >= 128u) {
         ++buf->anomalies;
+        buf->last_error = "load_mesh: custom mesh slot limit (128) reached";
         return 0u;
     }
     auto try_read_pak = [&](const char* vpath, std::vector<u8>& out_bytes) -> bool {
@@ -413,6 +453,7 @@ uint32_t load_mesh_internal(void* user, const char* path_utf8, float r, float g,
             std::vector<u8> pak_bytes;
             if (!try_read_pak(path_utf8, pak_bytes) ||
                 !geai::gltf::load_glb_memory(std::span<const u8>(pak_bytes.data(), pak_bytes.size()), mesh.verts, mesh.indices, parse_err)) {
+                buf->last_error = std::string("load_mesh_glb failed: ") + path_utf8 + (parse_err.empty() ? "" : (": " + parse_err));
                 return 0u;
             }
         }
@@ -422,11 +463,13 @@ uint32_t load_mesh_internal(void* user, const char* path_utf8, float r, float g,
         if (!read_text_file(path_utf8, obj_text, io_err)) {
             std::vector<u8> pak_bytes;
             if (!try_read_pak(path_utf8, pak_bytes)) {
+                buf->last_error = std::string("load_mesh_obj read failed: ") + path_utf8;
                 return 0u;
             }
             obj_text.assign(reinterpret_cast<const char*>(pak_bytes.data()), pak_bytes.size());
         }
         if (!geai::gpu::load_obj_mesh(obj_text, r, g, b, mesh.verts, mesh.indices, parse_err)) {
+            buf->last_error = std::string("load_mesh_obj parse failed: ") + path_utf8 + (parse_err.empty() ? "" : (": " + parse_err));
             return 0u;
         }
     }
@@ -588,18 +631,24 @@ uint32_t cb_create_mesh_3d(void* user,
                            uint32_t vert_count,
                            const uint32_t* indices,
                            uint32_t index_count) {
-    if (!user || !pos_xyz || !indices || vert_count == 0u || index_count < 3u ||
-        (index_count % 3u) != 0u || vert_count > 500000u || index_count > 3000000u) {
+    if (!user) {
         return 0u;
     }
     auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!pos_xyz || !indices || vert_count == 0u || index_count < 3u ||
+        (index_count % 3u) != 0u || vert_count > 500000u || index_count > 3000000u) {
+        buf->last_error = "create_mesh_3d: invalid vertex or index buffer parameters";
+        return 0u;
+    }
     if (buf->custom_meshes.size() >= 128u) {
         ++buf->anomalies;
+        buf->last_error = "create_mesh_3d: custom mesh slot limit (128) reached";
         return 0u;
     }
     for (uint32_t i = 0u; i < index_count; ++i) {
         if (indices[i] >= vert_count) {
             ++buf->anomalies;
+            buf->last_error = "create_mesh_3d: index out of range";
             return 0u;
         }
     }
@@ -958,6 +1007,13 @@ void cb_destroy_texture(void* user, uint32_t texture_id) {
         if (slot.gpu_id != 0u) {
             buf->pending_destroy_gpu_textures.push_back(slot.gpu_id);
         }
+        for (auto it = buf->texture_path_cache.begin(); it != buf->texture_path_cache.end(); ) {
+            if (it->second == texture_id) {
+                it = buf->texture_path_cache.erase(it);
+            } else {
+                ++it;
+            }
+        }
         slot = DeferredTexture{};
         slot.attempted = true;
         buf->free_texture_slots.push_back(static_cast<u32>(idx));
@@ -1096,8 +1152,9 @@ uint32_t register_deferred_encoded_texture(FrameCaptureBuffer* buf,
             return slot + 1u;
         }
     }
-    if (buf->textures.size() >= 256u) {
+    if (buf->textures.size() >= 1024u) {
         ++buf->anomalies;
+        buf->last_error = "register_deferred_encoded_texture: texture slot limit (1024) reached";
         return 0u;
     }
     buf->textures.push_back(std::move(dt));
@@ -1108,11 +1165,16 @@ uint32_t register_deferred_encoded_texture(FrameCaptureBuffer* buf,
 
 uint32_t cb_load_glb_scene(void* user, const char* path_utf8, GeaiGlbSceneInfo* out_info) {
     auto* buf = static_cast<FrameCaptureBuffer*>(user);
-    if (buf == nullptr || path_utf8 == nullptr || path_utf8[0] == '\0') {
+    if (buf == nullptr) {
+        return 0u;
+    }
+    if (path_utf8 == nullptr || path_utf8[0] == '\0') {
+        buf->last_error = "load_glb_scene: empty path";
         return 0u;
     }
     if (buf->glb_scenes.size() >= 64u || buf->custom_meshes.size() >= 128u) {
         ++buf->anomalies;
+        buf->last_error = "load_glb_scene: scene or custom mesh limit reached";
         return 0u;
     }
 
@@ -1133,6 +1195,7 @@ uint32_t cb_load_glb_scene(void* user, const char* path_utf8, GeaiGlbSceneInfo* 
     }
     if (!loaded || scene.verts.empty() || scene.indices.empty()) {
         ++buf->anomalies;
+        buf->last_error = std::string("load_glb_scene failed: ") + path_utf8 + (err.empty() ? "" : (": " + err));
         return 0u;
     }
 
@@ -1244,6 +1307,14 @@ uint32_t cb_sample_glb_animation(void* user,
         std::memcpy(out_bone_matrices_16 + static_cast<usize>(j) * 16u, bones[j].m, 16u * sizeof(f32));
     }
     return count;
+}
+
+const char* cb_get_last_error(void* user) {
+    if (!user) {
+        return "";
+    }
+    const auto* buf = static_cast<const FrameCaptureBuffer*>(user);
+    return !buf->last_error.empty() ? buf->last_error.c_str() : "";
 }
 
 namespace {
@@ -1398,13 +1469,18 @@ void cb_set_audio_bus_volume(void* user, uint32_t bus_id, float volume) {
 }
 
 int cb_save_write(void* user, const char* slot_name, const void* data, size_t size) {
-    if (!user || !is_valid_save_slot_name(slot_name)) {
-        return -1;
-    }
-    if (size > kMaxSaveBytes || (size > 0u && data == nullptr)) {
+    if (!user) {
         return -1;
     }
     auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!is_valid_save_slot_name(slot_name)) {
+        buf->last_error = "save_write: invalid slot name (path traversal or disallowed characters)";
+        return -1;
+    }
+    if (size > kMaxSaveBytes || (size > 0u && data == nullptr)) {
+        buf->last_error = "save_write: invalid payload size or null data";
+        return -1;
+    }
     const std::filesystem::path dir_path = buf->save_dir.empty()
                                                ? std::filesystem::path("saves")
                                                : std::filesystem::path(buf->save_dir);
@@ -1451,10 +1527,14 @@ int cb_save_read(void* user, const char* slot_name, void* out_buf, size_t capaci
     if (out_size) {
         *out_size = 0u;
     }
-    if (!user || !is_valid_save_slot_name(slot_name)) {
+    if (!user) {
         return -1;
     }
     auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!is_valid_save_slot_name(slot_name)) {
+        buf->last_error = "save_read: invalid slot name (path traversal or disallowed characters)";
+        return -1;
+    }
     const std::filesystem::path dir_path = buf->save_dir.empty()
                                                ? std::filesystem::path("saves")
                                                : std::filesystem::path(buf->save_dir);
@@ -1742,6 +1822,7 @@ uint32_t cb_physics_3d_add_dynamic_box(void* user,
         !finite_f32(mass) || hx <= 0.0f || hy <= 0.0f || hz <= 0.0f ||
         mass < 1e-6f || !finite_f32(1.0f / mass)) {
         ++buf->anomalies;
+        buf->last_error = "physics_3d_add_dynamic_box: invalid extents or mass";
         return geai::physics3d::kInvalidBody;
     }
     if (!ensure_physics_3d_initialized(buf)) {
@@ -1840,6 +1921,7 @@ uint32_t cb_physics_3d_add_sphere(void* user,
         !finite_f32(radius) || !finite_f32(mass) || radius <= 0.0f ||
         mass < 0.0f || (mass > 0.0f && (mass < 1e-6f || !finite_f32(1.0f / mass)))) {
         ++buf->anomalies;
+        buf->last_error = "physics_3d_add_sphere: invalid radius or mass";
         return geai::physics3d::kInvalidBody;
     }
     if (!ensure_physics_3d_initialized(buf)) {
@@ -1875,6 +1957,7 @@ int cb_physics_3d_remove_body(void* user, uint32_t body_id) {
     }
     auto* buf = static_cast<FrameCaptureBuffer*>(user);
     if (buf->physics_3d.capacity() == 0u || !buf->physics_3d.is_active(body_id)) {
+        buf->last_error = "physics_3d_remove_body: invalid or inactive body id";
         return 0;
     }
     buf->physics_3d.remove_body(body_id);
@@ -2423,6 +2506,7 @@ void init_host_context(GeaiHostContext& ctx, FrameCaptureBuffer& capture) noexce
     ctx.nav_3d_clear = &cb_nav_3d_clear;
     ctx.nav_3d_add_poly = &cb_nav_3d_add_poly;
     ctx.nav_3d_find_path = &cb_nav_3d_find_path;
+    ctx.get_last_error = &cb_get_last_error;
 }
 
 void draw_captured_ui(geai::gpu::Dx11Renderer& renderer,

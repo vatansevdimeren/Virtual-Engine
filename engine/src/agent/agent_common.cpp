@@ -311,7 +311,7 @@ std::string normalize_slashes(std::string path) {
 
 void print_usage() {
     std::cout
-        << "geai_agent - GameEngineForAI v7.0 (ABI v4.6) CLI-First Agent Processor & Live DX11 Host\n"
+        << "geai_agent - GameEngineForAI v9.0.0 (ABI v4.10) CLI-First Agent Processor & Live DX11 Host\n"
         << "\n"
         << "Usage:\n"
         << "  geai_agent capabilities\n"
@@ -325,13 +325,14 @@ void print_usage() {
         << "                                   [--duration S] [--seed N]\n"
         << "  geai_agent audit-visual <image.png> [--frames N] [--style <file.json|preset>]\n"
         << "  geai_agent new-game <game_dir> --name <game_name> [--template topdown|platformer|fps3d|racing3d] [--style <preset>]\n"
+        << "  geai_agent build-game <game_dir>\n"
         << "  geai_agent scene-validate <scene.json>\n"
         << "  geai_agent scene-patch <scene.json> <patch.json> [--out <out.json>]\n"
         << "  geai_agent asset-verify <assets.manifest.json> [--repo-root <dir>]\n"
         << "  geai_agent asset-cook <in.png> <out.png> [--tolerance N] [--no-remove-bg] [--no-crop] [--width W] [--height H] [--pixel-art]\n"
         << "  geai_agent asset-cook-3d <in.obj|in.glb> <out.glb> [--scale S] [--center] [--recompute-normals]\n"
         << "  geai_agent qa-gate <dll_path> --manifests <dir> --scenario <file.json> [--style <preset|file>] [--out strip.png]\n"
-        << "  geai_agent playtest-bot <dll_path> [--ticks N] [--seed S] [--out heatmap.json]\n"
+        << "  geai_agent playtest-bot <dll_path> [--persona explorer|combat|speedrunner] [--ticks N] [--seed S] [--visual-audit] [--style <file.json|preset>] [--out heatmap.json]\n"
         << "  geai_agent package <dll_path> --out <dir> [--assets <dir>] [--name <game_name>]\n"
         << "  geai_agent input-validate <input_map.json>\n"
         << "  geai_agent level-validate <level.json>\n"

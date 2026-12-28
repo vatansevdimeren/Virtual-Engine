@@ -11,7 +11,7 @@
 [![Zero MCP](https://img.shields.io/badge/MCP%20Servers-0%20Required-8b5cf6)](.agents/skills/virtual-engine/SKILL.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**Zero third-party libraries · Zero MCP servers · Hot-reloadable Multi-DLL ABI v4.9 · Headless DX11 Vision-QA · 15–40 Parallel Sub-Agent Swarm Protocol**
+**Zero third-party libraries · Zero MCP servers · Hot-reloadable Multi-DLL ABI v4.10 · Headless DX11 Vision-QA · 15–40 Parallel Sub-Agent Swarm Protocol**
 
 [Showcase](#-visual-showcase) · [Why AI-First?](#-why-virtual-engine) · [Quick Start](#-quick-start-windows--vs-2022) · [AI Agent Workflow](#-zero-to-playable-in-4-commands) · [Architecture](#-architecture--capabilities) · [SDKs & RL](#-polyglot-sdks--vectorized-rl)
 
@@ -39,7 +39,7 @@ Every screenshot below is rendered natively by Virtual Engine's **zero-dependenc
 
 Traditional engines (Unreal, Unity, Godot) are designed for humans clicking inside visual editors. Coding agents (Claude Code, Codex, Gemini CLI, Cursor, Antigravity) get stuck on opaque binary scenes, merge conflicts, and "AI slop" visuals. **Virtual Engine flips the design so AI agents are first-class citizens:**
 
-| Pain Point for AI Agents | Traditional GUI Engines | Virtual Engine (`v8.1.0` / `ABI v4.9`) |
+| Pain Point for AI Agents | Traditional GUI Engines | Virtual Engine (`v9.0.0` / `ABI v4.10`) |
 |---|---|---|
 | **Setup & Tooling** | Heavy SDKs, plugins, fragile MCP bridges | **1 local CLI (`geai_agent.exe`, 29 commands)** + persistent JSON-RPC `daemon`, **0 MCPs, 0 external deps** |
 | **Parallel Multi-Agent Coding** | Merge conflicts & silent ECS data races | **Hot-reloadable Multi-DLL ABI** + static DAG conflict checker (`verify-conflicts`) for **15–40 parallel agents** |
@@ -101,10 +101,10 @@ cmd /c '"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Bu
 ## Architecture & Capabilities
 
 - **Bare-Metal C++20 Core (`geai_core`)**: `VirtualAlloc`/`mmap` arenas (`LinearArena`, `FrameStackAllocator`, `PoolAllocator`), `MemoryTracker`, lock-free Vyukov `JobSystem`, SoA ECS with `memcpy` snapshots, deterministic 2D/3D physics, strict JSON + RFC 6902 patch, 44.1 kHz spatial synthesizer + WAV writer.
-- **Hot-Reloadable Multi-DLL Runtime (`geai_module`, ABI v4.9 — 74 Host Callbacks)**: Isolated persistent memory arenas, deterministic Event Bus, atomic shadow-copy hot-reload, SEH crash guard, full snapshot rollback, static **Multi-Agent Conflict Checker** (`verify-conflicts`), live 3D dynamic physics (`boxes`/`spheres`/`raycast`/`overlap`), live 3D **NavMesh pathfinding**, 3D **screen-to-ray picking**, full 256-key/raw-mouse/gamepad input, `input_map.json`, multi-bus WAV voices + `SchroederReverb`, sandboxed atomic `save_write`/`save_read`, `.gpak` VFS, and Set-of-Mark (`report_entity_meta`).
-- **Zero-Dependency DirectX 11 GPU Renderer (`geai_gpu` v8.1)**:
-  - **2D / 2.5D**: Instanced textured quads, 64 dynamic point lights, real-time 2D shadow occluders, 4× SSAA HD Vector/SDF sprites, UTF-8/TrueType Font Atlas, GPU FXAA, HDR Bloom + ACES + hot-reloadable HLSL.
-  - **3D**: **2048×2048 rotated Gaussian PCF soft shadows** (with slope-scaled bias + skinned shadows), **auto-mipmaps + 16× anisotropic filtering**, **Cook-Torrance GGX PBR v2** (albedo/normal/ORM/emissive, alpha mask/blend, double-sided, **back-to-front alpha sort**), **hardware GPU skinning (including Skinned PBR v2)**, glTF 2.0/GLB multi-mesh & animation loader, `.obj`/`.mtl`, depth-reconstructed **SSAO**, cinematic color grading, **Gerstner water**, projected **3D decals**, camera-prioritized **64 dynamic 3D lights**, **GPU timestamp timing**, and headless PNG / SoM / 2×2 multi-cam capture.
+- **Hot-Reloadable Multi-DLL Runtime (`geai_module`, ABI v4.10 — 75 Host Callbacks)**: Isolated persistent memory arenas, deterministic Event Bus, atomic shadow-copy hot-reload (DLL + HLSL + `style.json` + `input_map.json`), SEH crash guard, structured `get_last_error` diagnostics, path-deduplicated 1024-slot texture cache, live 3D dynamic physics (`boxes`/`spheres`/`raycast`/`overlap`), live 3D **NavMesh pathfinding**, 3D **screen-to-ray picking**, full 256-key/raw-mouse/gamepad input, multi-bus WAV voices + `SchroederReverb` + live `set_music_state`, sandboxed atomic `save_write`/`save_read`, `.gpak` VFS, and Set-of-Mark (`report_entity_meta`) + F2 Live **Entity Inspector**.
+- **Zero-Dependency DirectX 11 GPU Renderer (`geai_gpu` v9.0)**:
+  - **2D / 2.5D**: Instanced textured quads, 64 dynamic point lights, real-time 2D shadow occluders, 4× SSAA HD Vector/SDF sprites, UTF-8/TrueType Font Atlas, GPU FXAA, wide 9-tap HDR Bloom + ACES + hot-reloadable HLSL.
+  - **3D**: **2048×2048 rotated Gaussian PCF soft shadows** (with slope-scaled bias + skinned shadows), **auto-mipmaps + 16× anisotropic filtering**, **Cook-Torrance GGX PBR v2** (albedo/normal/ORM/emissive, alpha mask/blend, double-sided, **back-to-front alpha sort**), **hardware GPU skinning (including Skinned PBR v2)**, glTF 2.0/GLB multi-mesh & animation loader, `.obj`/`.mtl`, **normal-reconstructed depth SSAO**, **height + exponential atmospheric fog**, **true 3-wave Gerstner water**, projected **3D decals**, camera-prioritized **64 dynamic 3D lights**, **GPU timestamp timing**, and headless PNG / SoM / 2×2 multi-cam capture.
 - **CLI-First Agent Command Processor (`geai_agent.exe`, 29 Commands)** + **Persistent JSON-RPC `daemon`** + **Interactive Studio (`geai_studio.exe`)**.
 
 <details>
@@ -132,7 +132,7 @@ Virtual Engine exposes a pure C11 ABI (`geai.dll` / `engine_api.h`) and JSON-RPC
 
 - **Python (`examples/python/`)**: [`geai.py`](examples/python/geai.py) (`Game`, `AgentClient`, `DaemonClient`), [`geai_gym.py`](examples/python/geai_gym.py) (Gymnasium-style vectorized RL env backed by multi-threaded `geai_game_step_batch()`), and [`benchmark_rl.py`](examples/python/benchmark_rl.py) (**70,000+ ticks/sec**).
 - **TypeScript / Node / Bun (`examples/typescript/`)**: [`geai.ts`](examples/typescript/geai.ts) (`GeaiClient`, `GeaiDaemonClient`).
-- **C# / .NET (`examples/csharp/`)**: Native P/Invoke wrapper for `geai.dll`.
+- **C# / .NET (`examples/csharp/`)**: Native P/Invoke wrapper (`GeaiNative.cs`) + zero-dependency CLI/JSON-RPC client ([`GeaiAgentClient.cs`](examples/csharp/GeaiAgentClient.cs)).
 
 ---
 

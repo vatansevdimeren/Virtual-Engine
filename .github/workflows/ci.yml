@@ -30,3 +30,7 @@ jobs:
 
       - name: Test (${{ matrix.preset }})
         run: ctest --preset ${{ matrix.preset }} -j 4 --timeout 120 --output-on-failure
+
+      - name: Visual QA Smoke (apex_horizon combat bot)
+        if: matrix.preset == 'release'
+        run: .\build\release\geai_agent.exe playtest-bot build\release\apex_horizon.dll --persona combat --ticks 90 --visual-audit

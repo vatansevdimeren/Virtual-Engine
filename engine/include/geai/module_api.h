@@ -616,6 +616,8 @@ typedef struct GeaiHostContext {
                                  float sx, float sy, float sz,
                                  float gx, float gy, float gz,
                                  float* out_xyz_points, uint32_t max_points);
+    /* v4.10 Error Diagnostics (append-only, nullable). */
+    const char* (*get_last_error)(void* user);
 } GeaiHostContext;
 
 /* ============================================================================

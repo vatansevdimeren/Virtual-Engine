@@ -106,6 +106,18 @@ int main() {
         }
 
         CHECK(capture.anomalies == 0u);
+
+        // 4. Structured Error Diagnostics (ABI v4.10)
+        {
+            CHECK(ctx.get_last_error != nullptr);
+            capture.last_error.clear();
+            CHECK(std::string(ctx.get_last_error(ctx.render_user)).empty());
+            // Trigger invalid dynamic box (negative mass) and confirm diagnostic string is populated
+            const geai::u32 bad_id = ctx.physics_3d_add_dynamic_box(
+                ctx.render_user, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, -1.0f, 1u);
+            CHECK(bad_id == 0xFFFFFFFFu);
+            CHECK(!std::string(ctx.get_last_error(ctx.render_user)).empty());
+        }
     }
 
     fs::remove_all(tmp_dir, ec);

@@ -681,7 +681,11 @@ float4 main(PSIn input) : SV_TARGET {
     if (fog_color_enable.w > 0.5f) {
         float cam_dist = length(input.world_pos - point_meta.yzw);
         float fog_span = max(fog_range_pbr.y - fog_range_pbr.x, 0.001f);
-        float fog_t = saturate((cam_dist - fog_range_pbr.x) / fog_span);
+        float linear_fog = saturate((cam_dist - fog_range_pbr.x) / fog_span);
+        // Height-attenuated exponential atmospheric haze: valleys gather depth while ridges stay crisp.
+        float height_factor = saturate(exp(-max(input.world_pos.y, 0.0f) * 0.045f));
+        float exp_haze = 1.0f - exp(-max(cam_dist - fog_range_pbr.x * 0.5f, 0.0f) * (0.65f / fog_span));
+        float fog_t = saturate(lerp(linear_fog * 0.85f, max(linear_fog, exp_haze), height_factor));
         float sky_blend = saturate(n.y * 0.5f + 0.5f);
         float3 horizon_color = lerp(fog_color_enable.rgb,
                                     fog_color_enable.rgb * 1.15f + float3(0.01f, 0.02f, 0.03f),
@@ -855,20 +859,49 @@ PSIn main(VSIn input) {
     float t = cam_pos_time.w;
     float amp = wave_params.x;
     float freq = wave_params.y;
-    float p1 = input.pos.x * freq + t * 1.9f;
-    float p2 = (input.pos.x * 0.6f + input.pos.z * 0.8f) * (freq * 1.35f) - t * 2.3f;
-    float p3 = input.pos.z * (freq * 1.8f) + t * 1.4f;
 
-    float h = (sin(p1) * 0.5f + sin(p2) * 0.35f + cos(p3) * 0.15f) * amp;
-    float dhdx = (cos(p1) * 0.5f * freq + cos(p2) * 0.35f * freq * 1.35f * 0.6f) * amp;
-    float dhdz = (cos(p2) * 0.35f * freq * 1.35f * 0.8f - sin(p3) * 0.15f * freq * 1.8f) * amp;
+    // True 3-wave directional Gerstner displacement with analytical surface normal.
+    static const float2 kDirs[3] = {
+        float2( 0.98419f,  0.17715f),
+        float2( 0.58235f,  0.81294f),
+        float2(-0.34890f,  0.93716f),
+    };
+    static const float kFreqScale[3] = { 1.0f, 1.38f, 1.92f };
+    static const float kAmpScale[3]  = { 0.50f, 0.34f, 0.16f };
+    static const float kSpeed[3]     = { 1.90f, -2.35f, 1.55f };
+    static const float kSteepness[3] = { 0.52f, 0.44f, 0.36f };
 
-    float3 wpos = input.pos + float3(0.0f, h, 0.0f);
+    float3 disp = float3(0.0f, 0.0f, 0.0f);
+    float nx = 0.0f;
+    float nz = 0.0f;
+    float ny_sub = 0.0f;
+
+    [unroll]
+    for (int i = 0; i < 3; ++i) {
+        float2 dir = kDirs[i];
+        float wi = freq * kFreqScale[i];
+        float ai = amp * kAmpScale[i];
+        // Guard steepness so wave crests never self-intersect at extreme amp/freq settings.
+        float qi = kSteepness[i] / max(wi * ai * 2.2f, 1.0f);
+        float phase = wi * dot(dir, input.pos.xz) + kSpeed[i] * t;
+        float s = sin(phase);
+        float c = cos(phase);
+
+        disp.x += qi * ai * dir.x * c;
+        disp.y += ai * s;
+        disp.z += qi * ai * dir.y * c;
+
+        nx += dir.x * wi * ai * c;
+        nz += dir.y * wi * ai * c;
+        ny_sub += qi * wi * ai * s;
+    }
+
+    float3 wpos = input.pos + disp;
     PSIn o;
     o.sv_pos = mul(float4(wpos, 1.0f), view_proj);
     o.world_pos = wpos;
-    o.normal = normalize(float3(-dhdx, 1.0f, -dhdz));
-    o.crest = saturate((h / max(amp, 0.001f)) * 0.5f + 0.5f);
+    o.normal = normalize(float3(-nx, max(1.0f - ny_sub, 0.15f), -nz));
+    o.crest = saturate((disp.y / max(amp, 0.001f)) * 0.5f + 0.5f);
     return o;
 }
 )HLSL";
@@ -898,13 +931,23 @@ float4 main(PSIn input) : SV_TARGET {
     float fresnel = pow(1.0f - ndv, 4.0f);
 
     float3 base_col = lerp(deep_col.rgb, shallow_col.rgb, 0.35f + 0.65f * input.crest);
-    float3 sky_refl = float3(0.55f, 0.72f, 0.92f);
-    float3 h_vec = normalize(l + v);
-    float spec = pow(max(dot(n, h_vec), 0.0f), 96.0f) * 1.4f;
-    float foam = smoothstep(0.78f, 0.98f, input.crest) * 0.45f;
+    // Fresnel sky reflection: warm horizon blending to deep zenith sky by reflection elevation.
+    float3 refl = reflect(-v, n);
+    float sky_elev = saturate(refl.y * 1.35f);
+    float3 horizon_col = float3(0.84f, 0.78f, 0.72f);
+    float3 zenith_col  = float3(0.18f, 0.42f, 0.78f);
+    float3 sky_refl = lerp(horizon_col, zenith_col, pow(sky_elev, 0.55f));
 
-    float3 col = lerp(base_col, sky_refl, saturate(fresnel * 0.75f)) +
-                 float3(1.0f, 0.96f, 0.88f) * spec +
+    float3 h_vec = normalize(l + v);
+    float ndh = max(dot(n, h_vec), 0.0f);
+    float spec = pow(ndh, 128.0f) * 1.55f;
+    float sparkle_wave = sin(input.world_pos.x * 7.3f + cam_pos_time.w * 2.8f) *
+                         cos(input.world_pos.z * 6.9f - cam_pos_time.w * 2.1f);
+    float sparkle = pow(ndh, 220.0f) * (1.0f + 1.8f * saturate(sparkle_wave) * input.crest);
+    float foam = smoothstep(0.76f, 0.97f, input.crest) * 0.45f;
+
+    float3 col = lerp(base_col, sky_refl, saturate(fresnel * 0.78f)) +
+                 float3(1.0f, 0.96f, 0.88f) * (spec + sparkle) +
                  float3(0.92f, 0.96f, 1.0f) * foam;
     return float4(max(col, 0.0f), saturate(wave_params.z + fresnel * 0.14f + foam * 0.2f));
 }
@@ -968,19 +1011,20 @@ struct PSIn {
 };
 
 float4 main(PSIn input) : SV_TARGET {
+    // Wide 9-tap separable Gaussian kernel (center + +/-1, +/-2, +/-3, +/-4; sum = 1.0).
     static const float kWeights[5] = {
-        0.2270270270f,
-        0.1945945946f,
-        0.1216216216f,
-        0.0540540541f,
-        0.0162162162f,
+        0.2270270f,
+        0.1945946f,
+        0.1216216f,
+        0.0540540f,
+        0.0162160f,
     };
 
-    float2 step_uv = blur_params.xy * blur_params.zw;
+    float2 step_uv = blur_params.xy * blur_params.zw * 2.0f;
     float3 sum = g_src_tex.Sample(g_linear_clamp, input.uv).rgb * kWeights[0];
     [unroll]
     for (int i = 1; i < 5; ++i) {
-        float2 offs = step_uv * (float)i * 1.5f;
+        float2 offs = step_uv * (float)i;
         sum += g_src_tex.Sample(g_linear_clamp, input.uv + offs).rgb * kWeights[i];
         sum += g_src_tex.Sample(g_linear_clamp, input.uv - offs).rgb * kWeights[i];
     }
@@ -1016,25 +1060,33 @@ float3 tonemap_aces(float3 x) {
 }
 
 float compute_depth_ssao(float2 uv, float2 inv_res, float strength) {
-    if (strength <= 0.001f) {
-        return 1.0f;
-    }
     float d0 = g_depth_tex.SampleLevel(g_linear_clamp, uv, 0.0f).r;
-    if (d0 >= 0.9995f) {
-        return 1.0f; // Sky or 2D pass (depth cleared to 1.0)
+    // Compute depth-derived view-space normal outside non-uniform branches for ps_4_0 safety.
+    float3 view_pos = float3(uv * 2.0f - 1.0f, d0);
+    float3 dp_dx = ddx(view_pos);
+    float3 dp_dy = ddy(view_pos);
+    float3 view_n = normalize(cross(dp_dx, dp_dy) + float3(0.0f, 0.0f, 1e-6f));
+
+    if (strength <= 0.001f || d0 >= 0.9995f) {
+        return 1.0f; // Disabled, sky, or 2D pass (depth cleared to 1.0)
     }
+
     static const float2 kKernel[12] = {
         float2( 1.0f,  0.0f), float2(-1.0f,  0.0f), float2( 0.0f,  1.0f), float2( 0.0f, -1.0f),
         float2( 0.7f,  0.7f), float2(-0.7f,  0.7f), float2( 0.7f, -0.7f), float2(-0.7f, -0.7f),
         float2( 2.2f,  1.0f), float2(-2.2f, -1.0f), float2( 1.0f, -2.2f), float2(-1.0f,  2.2f),
     };
+    float bias = 0.00025f + (1.0f - abs(view_n.z)) * 0.0015f;
     float occ = 0.0f;
     [unroll]
     for (int i = 0; i < 12; ++i) {
-        float ds = g_depth_tex.SampleLevel(g_linear_clamp, uv + kKernel[i] * inv_res * 3.0f, 0.0f).r;
-        float diff = d0 - ds;
-        if (diff > 0.00025f && diff < 0.018f) {
-            occ += saturate(diff * 140.0f);
+        float2 tap_px = kKernel[i] * 3.0f;
+        float ds = g_depth_tex.SampleLevel(g_linear_clamp, uv + tap_px * inv_res, 0.0f).r;
+        // Project sample depth onto the local tangent plane so flat tilted slopes do not self-occlude.
+        float slope_d = clamp(dp_dx.z * tap_px.x + dp_dy.z * tap_px.y, -0.008f, 0.008f);
+        float diff = (d0 + slope_d) - ds;
+        if (diff > bias && diff < 0.018f) {
+            occ += saturate((diff - bias) * 140.0f);
         }
     }
     float ao = 1.0f - saturate((occ / 12.0f) * strength * 1.65f);

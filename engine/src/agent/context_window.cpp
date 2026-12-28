@@ -18,7 +18,7 @@ void compute_context_panel_rect(u32 screen_w,
     out_w = std::min(std::max(228.0f, sw * 0.24f), std::min(300.0f, sw * 0.42f));
     out_x = sw - out_w - 8.0f;
     out_y = (sh >= 480.0f) ? 88.0f : std::max(8.0f, sh * 0.11f);
-    const f32 desired_h = 336.0f;
+    const f32 desired_h = 440.0f;
     const f32 avail_h = (sh > out_y + 8.0f) ? (sh - out_y - 8.0f) : sh;
     out_h = std::min(desired_h, avail_h);
 }
@@ -160,6 +160,31 @@ ContextWindowActions draw_context_window(geai::gpu::Dx11Renderer& renderer,
     if (ui_ctx.slider(9u, "VOLUME", tmp_vol, 0.0f, 1.0f, 0.0f) && params.interactive) {
         master_volume = tmp_vol;
         actions.volume_changed = true;
+    }
+
+    const u32 shown_count = static_cast<u32>(std::min<usize>(params.entity_lines.size(), 6u));
+    const u32 total_entities = (params.entity_count > 0u) ? params.entity_count
+                                                          : static_cast<u32>(params.entity_lines.size());
+    std::snprintf(line, sizeof(line), "ENTITIES (%u):", static_cast<unsigned int>(total_entities));
+    ui_ctx.label(line);
+
+    if (shown_count == 0u) {
+        ui_ctx.label("  (none)");
+    } else {
+        for (u32 i = 0u; i < shown_count; ++i) {
+            const std::string& eline = params.entity_lines[i];
+            char ent_buf[64]{};
+            constexpr usize kMaxEntChars = 36u;
+            const usize copy_len = std::min<usize>(eline.size(), kMaxEntChars);
+            std::memcpy(ent_buf, eline.data(), copy_len);
+            if (eline.size() > kMaxEntChars && copy_len >= 3u) {
+                ent_buf[copy_len - 3u] = '.';
+                ent_buf[copy_len - 2u] = '.';
+                ent_buf[copy_len - 1u] = '.';
+            }
+            ent_buf[copy_len] = '\0';
+            ui_ctx.label(ent_buf);
+        }
     }
 
     ui_ctx.end_panel();

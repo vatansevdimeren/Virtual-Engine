@@ -880,6 +880,7 @@ int cmd_playtest_bot(int argc, char** argv) {
     std::string dll_path;
     std::string persona = "explorer";
     std::string style_spec;
+    std::string out_heatmap_path;
     bool visual_audit = false;
     u32 ticks = 600u;
     u64 seed = 0xB07C0DEULL;
@@ -902,6 +903,8 @@ int cmd_playtest_bot(int argc, char** argv) {
             visual_audit = true;
         } else if (a == "--style" && i + 1 < argc) {
             style_spec = argv[++i];
+        } else if (a == "--out" && i + 1 < argc) {
+            out_heatmap_path = argv[++i];
         } else if (a.size() >= 2u && a[0] == '-' && a[1] == '-') {
             print_json_error("Unknown or incomplete flag for playtest-bot: " + std::string(a));
             return 1;
@@ -914,7 +917,7 @@ int cmd_playtest_bot(int argc, char** argv) {
     }
 
     if (dll_path.empty()) {
-        print_json_error("Usage: geai_agent playtest-bot <dll_path> [--persona explorer|combat|speedrunner] [--ticks N] [--seed S] [--visual-audit] [--style <preset|file>]");
+        print_json_error("Usage: geai_agent playtest-bot <dll_path> [--persona explorer|combat|speedrunner] [--ticks N] [--seed S] [--visual-audit] [--style <preset|file>] [--out heatmap.json]");
         return 1;
     }
     if (persona != "explorer" && persona != "combat" && persona != "speedrunner") {
@@ -1043,6 +1046,29 @@ int cmd_playtest_bot(int argc, char** argv) {
     u32 closed_loop_ticks = 0u;
     f64 total_us = 0.0;
 
+    struct PosSample {
+        f32 x = 0.0f;
+        f32 y = 0.0f;
+    };
+    struct MilestoneSample {
+        u32 tick = 0u;
+        u32 draws = 0u;
+        u64 sfx_events = 0u;
+        u32 static_streak = 0u;
+    };
+    constexpr usize kMaxPosSamples = 4096u;
+    constexpr u32 kHeatmapGridSize = 16u;
+    const u32 pos_sample_stride = std::max<u32>(1u, ticks / static_cast<u32>(kMaxPosSamples));
+    const u32 milestone_stride = std::max<u32>(1u, ticks / 16u);
+    std::vector<PosSample> pos_samples;
+    std::vector<MilestoneSample> milestones;
+    bool has_bounds = false;
+    f32 min_x = 0.0f, max_x = 0.0f, min_y = 0.0f, max_y = 0.0f;
+    if (!out_heatmap_path.empty()) {
+        pos_samples.reserve(std::min<usize>(ticks, kMaxPosSamples));
+        milestones.reserve(16u);
+    }
+
     for (u32 t = 0u; t < ticks; ++t) {
         ctx.prev_buttons = ctx.buttons;
         u32 btns = 0u;
@@ -1169,6 +1195,41 @@ int cmd_playtest_bot(int argc, char** argv) {
             ++cur_static_streak;
             max_static_streak = std::max(max_static_streak, cur_static_streak);
         }
+
+        if (!out_heatmap_path.empty()) {
+            const CapturedEntityMeta* post_player = nullptr;
+            for (const auto& m : capture.entities_meta) {
+                if (is_player_tag(m)) {
+                    post_player = &m;
+                    break;
+                }
+            }
+            if (post_player) {
+                const bool use_xz = (std::fabs(post_player->z) > 1e-4f);
+                const f32 px = post_player->x;
+                const f32 py = use_xz ? post_player->z : post_player->y;
+                if (std::isfinite(px) && std::isfinite(py)) {
+                    if (!has_bounds) {
+                        min_x = max_x = px;
+                        min_y = max_y = py;
+                        has_bounds = true;
+                    } else {
+                        min_x = std::min(min_x, px);
+                        max_x = std::max(max_x, px);
+                        min_y = std::min(min_y, py);
+                        max_y = std::max(max_y, py);
+                    }
+                    if ((t % pos_sample_stride) == 0u && pos_samples.size() < kMaxPosSamples) {
+                        pos_samples.push_back(PosSample{px, py});
+                    }
+                }
+            }
+            if (((t + 1u) % milestone_stride) == 0u || (t + 1u) == ticks) {
+                if (milestones.size() < 16u) {
+                    milestones.push_back(MilestoneSample{t + 1u, draws, capture.sfx_events, cur_static_streak});
+                }
+            }
+        }
     }
 
     geai::qa::VisualAuditReport vrep{};
@@ -1217,6 +1278,74 @@ int cmd_playtest_bot(int argc, char** argv) {
     const f64 avg_us = total_us / static_cast<f64>(ticks);
     orch.unload_all(&ctx);
 
+    if (!out_heatmap_path.empty()) {
+        u32 grid[kHeatmapGridSize][kHeatmapGridSize]{};
+        const f32 span_x = (has_bounds && (max_x - min_x) > 1e-4f) ? (max_x - min_x) : 1.0f;
+        const f32 span_y = (has_bounds && (max_y - min_y) > 1e-4f) ? (max_y - min_y) : 1.0f;
+        if (has_bounds) {
+            for (const auto& s : pos_samples) {
+                const f32 nx = (s.x - min_x) / span_x;
+                const f32 ny = (s.y - min_y) / span_y;
+                const int gx = std::clamp(
+                    static_cast<int>(nx * static_cast<f32>(kHeatmapGridSize - 1u)),
+                    0,
+                    static_cast<int>(kHeatmapGridSize - 1u));
+                const int gy = std::clamp(
+                    static_cast<int>(ny * static_cast<f32>(kHeatmapGridSize - 1u)),
+                    0,
+                    static_cast<int>(kHeatmapGridSize - 1u));
+                grid[gy][gx] += 1u;
+            }
+        }
+        u32 visited_cells = 0u;
+        for (u32 gy = 0u; gy < kHeatmapGridSize; ++gy) {
+            for (u32 gx = 0u; gx < kHeatmapGridSize; ++gx) {
+                if (grid[gy][gx] > 0u) {
+                    ++visited_cells;
+                }
+            }
+        }
+        const double coverage_pct = (static_cast<double>(visited_cells) * 100.0) /
+                                    static_cast<double>(kHeatmapGridSize * kHeatmapGridSize);
+
+        std::ofstream hf(out_heatmap_path, std::ios::binary | std::ios::trunc);
+        if (!hf) {
+            print_json_error("Failed to write playtest-bot heatmap JSON: " + out_heatmap_path);
+            return 1;
+        }
+        hf << "{\"persona\":\"" << json_escape(persona) << "\""
+           << ",\"ticks\":" << ticks
+           << ",\"bounds\":{\"min_x\":" << format_double(static_cast<double>(min_x))
+           << ",\"max_x\":" << format_double(static_cast<double>(max_x))
+           << ",\"min_y\":" << format_double(static_cast<double>(min_y))
+           << ",\"max_y\":" << format_double(static_cast<double>(max_y)) << "}"
+           << ",\"grid_size\":" << kHeatmapGridSize
+           << ",\"heatmap\":[";
+        for (u32 gy = 0u; gy < kHeatmapGridSize; ++gy) {
+            if (gy > 0u) hf << ',';
+            hf << '[';
+            for (u32 gx = 0u; gx < kHeatmapGridSize; ++gx) {
+                if (gx > 0u) hf << ',';
+                hf << grid[gy][gx];
+            }
+            hf << ']';
+        }
+        hf << "]"
+           << ",\"coverage_pct\":" << format_double(coverage_pct)
+           << ",\"entities_seen\":" << entities_seen
+           << ",\"soft_lock_detected\":" << (soft_lock ? "true" : "false")
+           << ",\"samples\":" << pos_samples.size()
+           << ",\"milestones\":[";
+        for (usize i = 0u; i < milestones.size(); ++i) {
+            if (i > 0u) hf << ',';
+            hf << "{\"tick\":" << milestones[i].tick
+               << ",\"draws\":" << milestones[i].draws
+               << ",\"sfx_events\":" << milestones[i].sfx_events
+               << ",\"static_streak\":" << milestones[i].static_streak << "}";
+        }
+        hf << "]}\n";
+    }
+
     std::cout << "{\"ok\":" << (pass ? "true" : "false")
               << ",\"command\":\"playtest-bot\""
               << ",\"persona\":\"" << json_escape(persona) << "\""
@@ -1232,6 +1361,9 @@ int cmd_playtest_bot(int argc, char** argv) {
               << ",\"anomalies\":" << capture.anomalies
               << ",\"avg_tick_us\":" << avg_us
               << ",\"final_hash\":\"" << format_hex_u64(prev_hash) << "\"";
+    if (!out_heatmap_path.empty()) {
+        std::cout << ",\"heatmap_out\":\"" << json_escape(normalize_slashes(out_heatmap_path)) << "\"";
+    }
     if (has_visual_audit) {
         std::cout << ",\"visual_audit\":{\"passed\":" << (vrep.pass ? "true" : "false")
                   << ",\"score\":" << vrep.quality_score
