@@ -16,7 +16,7 @@
 | **Reflection & Tooling** | **Runtime Type Reflection** + Auto-JSON/Binary Serialization | Manual JSON code per struct | **`geai/reflection.hpp`** (`TypeRegistry`, field metadata, auto-serialize) |
 | **Destruction & Acoustics** | **Voronoi Fracture / Debris** + **Surface Material Acoustic Routing** | Static rigid bodies | **`geai/destruction_acoustics.hpp`** (Voronoi shards + surface footstep/reverb) |
 
-## 2. Iterative Brainstorm Ideas Log ("Şunu Eklesek Nasıl Olurdu?")
+## 2. Iterative Brainstorm Ideas Log (Next-Horizon Enhancements)
 
 - **Idea 1 — GPU Depth-Reconstructed SSAO without a G-Buffer:** By switching the main DX11 depth buffer from `D24_UNORM_S8_UINT` to `R24G8_TYPELESS` (binding `D24_UNORM_S8_UINT` for DSV and `R24_UNORM_X8_TYPELESS` for SRV), we get real Screen-Space Ambient Occlusion in `kPostCompositePS` with **zero extra geometry passes**!
 - **Idea 2 — GPU Skinning Sharing the Exact PBR + Shadow Pixel Shader:** If `kMesh3DSkinnedVS` outputs the exact same `PSIn` struct as `kMesh3DVS`, skinned characters automatically inherit **GGX PBR, Normal/ORM maps, 3×3 PCF Soft Shadows, Fog3D, and 8 Point Lights** for free!

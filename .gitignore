@@ -6,6 +6,14 @@
 *.ppm
 # May contain an API key
 geai.config.json
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.secret
+secrets.json
 __pycache__/
 # Saved values of games
 *.kayit.json

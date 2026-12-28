@@ -1,4 +1,4 @@
-# Virtual Engine (`GameEngineForAI` v7.0.0 — ABI v4.6)
+# Virtual Engine (`GameEngineForAI` v7.0.1 — ABI v4.6)
 
 [![CI](https://github.com/vatansevdimeren/Virtual-Engine/actions/workflows/ci.yml/badge.svg)](https://github.com/vatansevdimeren/Virtual-Engine/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -22,7 +22,7 @@ A **zero-dependency, bare-metal C++20 AI-First Game Engine** built for **15–40
   - **Assets, VFS & Live Audio (ABI v4.1–v4.4)**: Runtime RGBA8/PNG textures, `.obj`/`.glb` (full PBR/skin/keyframe animation via `load_glb_scene`/`sample_glb_animation`), procedural 3D meshes, `.gpak` VFS mounting (`--pak`), live 3D spatial WAV + WASAPI `SchroederReverb` DSP, and `GeaiArtStyle`.
 - **Zero-Dependency DirectX 11 GPU Renderer (`geai_gpu` v7.0)**:
   - **2D / 2.5D**: Instanced textured quads, 64 dynamic point lights, real-time 2D shadow occluders, **4× SSAA HD Vector/SDF Art** (`vector_art.hpp`, `--vector-json`), **HD Anti-Aliased TrueType `Consolas` Font Atlas**, **GPU FXAA**, and multi-pass `R16G16B16A16_FLOAT` HDR + 9-tap Gaussian Bloom + ACES tonemapping + hot-reloadable HLSL.
-  - **3D**: **1024×1024 `D32_FLOAT` Directional Shadow Mapping (3×3 PCF soft shadows + Skinned Mesh Shadows)**, **Procedural 3D Skybox**, **Cook-Torrance GGX PBR v2** (Normal, ORM, Emissive maps, Alpha Mask/Blend, Double-Sided), **Procedural IBL / Split-Sum Fresnel**, **Depth-Reconstructed SSAO + Cinematic Color Grading**, **Hardware GPU Skinning**, **Frustum Culling**, **Hardware GPU Instancing**, **Projected 3D Decals**, **Animated Gerstner Water**, **3D Camera-Facing Billboard Particles**, **64 dynamic 3D point lights**, `Fog3D`, and **Headless Offscreen PNG + Keyframe Contact Strip + Set-of-Mark (`--som`) + 2×2 Multi-Camera (`--multi-cam`)** capture (default **1280×720 HD** in `--window` mode).
+  - **3D**: **2048×2048 `D32_FLOAT` Directional Shadow Mapping (3×3 PCF soft shadows + Skinned Mesh Shadows)**, **Procedural 3D Skybox & Equirectangular HDRI**, **Cook-Torrance GGX PBR v2** (Normal, ORM, Emissive maps, Alpha Mask/Blend, Double-Sided), **Procedural IBL / Split-Sum Fresnel**, **Depth-Reconstructed SSAO + Cinematic Color Grading**, **Hardware GPU Skinning**, **Frustum Culling**, **Hardware GPU Instancing**, **Projected 3D Decals**, **Animated Gerstner Water**, **3D Camera-Facing Billboard Particles**, **64 dynamic 3D point lights**, `Fog3D`, and **Headless Offscreen PNG + Keyframe Contact Strip + Set-of-Mark (`--som`) + 2×2 Multi-Camera (`--multi-cam`)** capture (default **1280×720 HD** in `--window` mode).
 - **CLI-First Agent Command Processor (`geai_agent.exe`, 28 Commands, Zero MCP)**:
   - **Discovery, Authoring & Procedural Generators**: `capabilities` | `daemon` (persistent JSON-RPC) | `style-init` | `new-game --template topdown|platformer|fps3d|racing3d` | `scaffold` | `asset-gen` (HD vector & 2D procedural) | **`asset-gen-3d`** (procedural `.glb` 3D meshes) | **`sfx-gen`** (procedural `.wav` SFX) | `asset-cook` | `asset-cook-3d` | `asset-verify` | `package` (`.gpak` + standalone bundle)
   - **Scene, Level & Input Gates**: `scene-validate` | `scene-patch` (atomic RFC 6902) | `level-validate` (autotile + reachability) | `input-validate` | `verify-conflicts`
@@ -74,7 +74,7 @@ Controls in `geai_agent --window`: **WASD / Arrows** move, **Mouse + LMB / Space
 powershell -ExecutionPolicy Bypass -File tools\package_release.ps1
 ```
 
-See [AGENTS.md](AGENTS.md) for the **15–40 Sub-Agent Parallel Swarm Protocol** and [docs/VS2022_SETUP.md](docs/VS2022_SETUP.md) for Visual Studio 2022 F5 launch setup.
+See [AGENTS.md](AGENTS.md) for the **15–40 Sub-Agent Parallel Swarm Protocol**, [.agents/skills/virtual-engine/SKILL.md](.agents/skills/virtual-engine/SKILL.md) for the portable **AI Agent Skill** (Claude Code, Codex, Antigravity, Cursor, Gemini CLI), and [docs/VS2022_SETUP.md](docs/VS2022_SETUP.md) for Visual Studio 2022 F5 launch setup.
 
 ---
 

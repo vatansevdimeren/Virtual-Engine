@@ -46,7 +46,7 @@ Having a C++20 header with unit tests is **Phase 1**. Wiring it into the **Direc
 | **P1** | **Morph Targets / Facial Blendshapes** | Facial expressions, muscle flexing, and dialogue lip-sync. | Per-vertex delta arrays blended in VS/CPU (`blendshape_weights[8]`) + audio-amplitude viseme driver. |
 | **P1** | **Active Ragdoll & Joint Limits (Hinge / Cone-Twist)** | Realistic hit reactions, knockdowns, and physical-to-animation get-up recovery. | Extend `character_joints.hpp` with angular cone-twist/hinge constraints + PD joint motors. |
 
-### C. AAA AI-Agent Production Pipeline ("AAA Oyun Yaptıracak Düzey")
+### C. AAA AI-Agent Production Pipeline (Autonomous AAA Production)
 | Priority | Missing Capability | Why It Matters for Autonomous AI Agents | Implementation Path |
 |---|---|---|---|
 | **P0** | **ABI v4.3 "Full-Power" Host Bridge** | Lets AI-written gameplay DLLs invoke GPU skinning, SSAO/color grading, CSM, decals, 3D audio, DSP reverb, `.gpak` VFS, and `destroy_texture` cleanly. | Append-only ABI v4.3 callbacks in `module_api.h` + `host_bridge.cpp`. |
