@@ -196,6 +196,7 @@ struct FrameCaptureBuffer {
     std::vector<Line2DDraw> lines_2d;
     std::vector<GeaiMesh3DPbrV2Instance> meshes_3d_pbr_v2;
     u32 ui_prev_mouse_buttons = 0u;
+    u32 ui_active_button_id = 0u;
     u32 ui_active_slider_id = 0u;
     f32 ui_mouse_x = 0.0f;
     f32 ui_mouse_y = 0.0f;

@@ -774,6 +774,7 @@ class DaemonClient:
         self.agent_path = str(agent_path) if agent_path is not None else str(_find_agent_exe())
         self.cwd = str(cwd) if cwd is not None else None
         self._proc = None
+        self._next_id = 1
 
     def start(self):
         if self._proc is not None and self._proc.poll() is None:
@@ -795,7 +796,12 @@ class DaemonClient:
         if self._proc is None or self._proc.poll() is not None:
             self.start()
         assert self._proc is not None and self._proc.stdin is not None and self._proc.stdout is not None
-        line = json.dumps(request, separators=(",", ":"))
+        if "id" not in request or request["id"] is None:
+            payload = {**request, "id": self._next_id}
+            self._next_id += 1
+        else:
+            payload = request
+        line = json.dumps(payload, separators=(",", ":"))
         self._proc.stdin.write(line + "\n")
         self._proc.stdin.flush()
         raw = self._proc.stdout.readline()
@@ -806,13 +812,19 @@ class DaemonClient:
     def ping(self):
         return self.send({"cmd": "ping"})
 
-    def exec(self, subcommand, args=None):
-        payload_args = [str(subcommand)]
+    def exec(self, subcommand, args=None, *, unwrap=True):
+        if isinstance(subcommand, (list, tuple)):
+            payload_args = [str(a) for a in subcommand]
+        else:
+            payload_args = [str(subcommand)]
         if args:
             payload_args.extend(str(a) for a in args)
-        return self.send({"cmd": "exec", "args": payload_args})
+        resp = self.send({"cmd": "exec", "args": payload_args})
+        if unwrap and isinstance(resp, dict) and resp.get("ok") and isinstance(resp.get("result"), dict):
+            return resp["result"]
+        return resp
 
-    def session_open(self, dll, *, width=None, height=None, pak=None):
+    def session_open(self, dll, *, width=None, height=None, pak=None, style=None, shader=None):
         req = {"cmd": "session_open", "dll": str(dll)}
         if width is not None:
             req["width"] = int(width)
@@ -820,6 +832,10 @@ class DaemonClient:
             req["height"] = int(height)
         if pak is not None:
             req["pak"] = str(pak)
+        if style is not None:
+            req["style"] = str(style)
+        if shader is not None:
+            req["shader"] = str(shader)
         return self.send(req)
 
     def session_step(
@@ -830,6 +846,17 @@ class DaemonClient:
         mouse_buttons=None,
         mouse_x=None,
         mouse_y=None,
+        keys=None,
+        mouse_dx=None,
+        mouse_dy=None,
+        gamepad_buttons=None,
+        gamepad_lx=None,
+        gamepad_ly=None,
+        gamepad_rx=None,
+        gamepad_ry=None,
+        gamepad_lt=None,
+        gamepad_rt=None,
+        text=None,
     ):
         req = {"cmd": "session_step"}
         if ticks is not None:
@@ -842,17 +869,43 @@ class DaemonClient:
             req["mouse_x"] = float(mouse_x)
         if mouse_y is not None:
             req["mouse_y"] = float(mouse_y)
+        if keys is not None:
+            req["keys"] = [int(k) for k in keys]
+        if mouse_dx is not None:
+            req["mouse_dx"] = float(mouse_dx)
+        if mouse_dy is not None:
+            req["mouse_dy"] = float(mouse_dy)
+        if gamepad_buttons is not None:
+            req["gamepad_buttons"] = int(gamepad_buttons)
+        if gamepad_lx is not None:
+            req["gamepad_lx"] = float(gamepad_lx)
+        if gamepad_ly is not None:
+            req["gamepad_ly"] = float(gamepad_ly)
+        if gamepad_rx is not None:
+            req["gamepad_rx"] = float(gamepad_rx)
+        if gamepad_ry is not None:
+            req["gamepad_ry"] = float(gamepad_ry)
+        if gamepad_lt is not None:
+            req["gamepad_lt"] = float(gamepad_lt)
+        if gamepad_rt is not None:
+            req["gamepad_rt"] = float(gamepad_rt)
+        if text is not None:
+            req["text"] = str(text)
         return self.send(req)
 
     def session_inspect(self):
         return self.send({"cmd": "session_inspect"})
 
-    def session_screenshot(self, out_path, *, som=False, debug=False):
+    def session_screenshot(self, out_path, *, som=False, debug=False, multi_cam=False, debug_view=None):
         req = {"cmd": "session_screenshot", "out": str(out_path)}
         if som:
             req["som"] = True
         if debug:
             req["debug"] = True
+        if multi_cam:
+            req["multi_cam"] = True
+        if debug_view is not None:
+            req["debug_view"] = str(debug_view)
         return self.send(req)
 
     def session_snapshot_save(self):

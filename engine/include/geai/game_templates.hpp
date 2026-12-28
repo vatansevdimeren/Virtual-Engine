@@ -111,7 +111,10 @@ inline std::string make_state_hpp(std::string_view ident, GenreTemplate genre) {
     std::ostringstream os;
     os << "#pragma once\n"
        << "\n"
+       << "#include <cstddef>\n"
        << "#include <cstdint>\n"
+       << "#include <cstring>\n"
+       << "#include <new>\n"
        << "\n"
        << "namespace " << ident << "_game {\n"
        << "\n"
@@ -133,8 +136,8 @@ inline std::string make_state_hpp(std::string_view ident, GenreTemplate genre) {
        << "};\n"
        << "\n"
        << "struct State {\n"
-       << "    uint32_t initialized = 0u;\n"
        << "    uint64_t tick = 0u;\n"
+       << "    uint32_t initialized = 0u;\n"
        << "    uint32_t score = 0u;\n"
        << "    uint32_t health = 100u;\n"
        << "    float shake_timer = 0.0f;\n"
@@ -167,7 +170,8 @@ inline std::string make_state_hpp(std::string_view ident, GenreTemplate genre) {
            << "    float jump_buffer = 0.0f;\n"
            << "    uint32_t grounded = 0u;\n"
            << "    uint32_t facing = 1u;\n"
-           << "    uint32_t gem_collected = 0u;\n";
+           << "    uint32_t gem_collected = 0u;\n"
+           << "    uint32_t prev_jump = 0u;\n";
     } else if (genre == GenreTemplate::Fps3D) {
         os << "    float cam_x = 0.0f;\n"
            << "    float cam_y = 1.65f;\n"
@@ -297,7 +301,8 @@ inline void write_topdown_body(std::ostringstream& os, std::string_view game_nam
        << "int mod_init(GeaiHostContext* ctx) {\n"
        << "    State* s = get_state(ctx);\n"
        << "    if (!s) return -1;\n"
-       << "    *s = State{};\n"
+       << "    std::memset(s, 0, sizeof(*s));\n"
+       << "    new (s) State{};\n"
        << "    s->initialized = 1u;\n"
        << "    if (ctx->load_input_map) {\n"
        << "        ctx->load_input_map(ctx->render_user, \"input_map.json\");\n"
@@ -409,7 +414,7 @@ inline void write_topdown_body(std::ostringstream& os, std::string_view game_nam
        << "        ctx->emit_ui_rect(ctx->render_user, 18.0f, 18.0f, 1.24f * static_cast<float>(s->health), 6.0f, art.primary_r, art.primary_g, art.primary_b, 1.0f);\n"
        << "    }\n"
        << "    char hud[96];\n"
-       << "    std::snprintf(hud, sizeof(hud), \"" << escape_json(game_name) << "  SCORE %u  HP %u\", s->score, s->health);\n"
+       << "    std::snprintf(hud, sizeof(hud), \"%s  SCORE %u  HP %u\", \"" << escape_json(game_name) << "\", s->score, s->health);\n"
        << "    emit_text(ctx, 16.0f, 34.0f, 1.5f, art.secondary_r, art.secondary_g, art.secondary_b, hud);\n"
        << "    return 0;\n"
        << "}\n\n";
@@ -425,7 +430,8 @@ inline void write_platformer_body(std::ostringstream& os, std::string_view game_
        << "int mod_init(GeaiHostContext* ctx) {\n"
        << "    State* s = get_state(ctx);\n"
        << "    if (!s) return -1;\n"
-       << "    *s = State{};\n"
+       << "    std::memset(s, 0, sizeof(*s));\n"
+       << "    new (s) State{};\n"
        << "    s->initialized = 1u;\n"
        << "    if (ctx->load_input_map) {\n"
        << "        ctx->load_input_map(ctx->render_user, \"input_map.json\");\n"
@@ -455,10 +461,10 @@ inline void write_platformer_body(std::ostringstream& os, std::string_view game_
        << "    }\n"
        << "    s->player_vx += (target_vx - s->player_vx) * std::min(1.0f, dt * 14.0f);\n\n"
        << "    const bool jump_pressed = action_down(ctx, \"jump\", GEAI_BTN_JUMP | GEAI_BTN_UP | GEAI_BTN_ACTION);\n"
-       << "    const bool prev_jump = (ctx->prev_buttons & (GEAI_BTN_JUMP | GEAI_BTN_UP | GEAI_BTN_ACTION)) != 0u;\n"
-       << "    if (jump_pressed && !prev_jump) {\n"
+       << "    if (jump_pressed && s->prev_jump == 0u) {\n"
        << "        s->jump_buffer = 0.12f;\n"
        << "    }\n"
+       << "    s->prev_jump = jump_pressed ? 1u : 0u;\n"
        << "    if (s->jump_buffer > 0.0f && s->coyote_timer > 0.0f) {\n"
        << "        s->player_vy = -340.0f;\n"
        << "        s->grounded = 0u;\n"
@@ -524,7 +530,7 @@ inline void write_platformer_body(std::ostringstream& os, std::string_view game_
        << "        ctx->emit_ui_rect(ctx->render_user, 18.0f, 18.0f, 1.24f * static_cast<float>(s->health), 6.0f, art.primary_r, art.primary_g, art.primary_b, 1.0f);\n"
        << "    }\n"
        << "    char hud[96];\n"
-       << "    std::snprintf(hud, sizeof(hud), \"" << escape_json(game_name) << "  SCORE %u  %s\", s->score, s->grounded ? \"GROUND\" : \"AIR\");\n"
+       << "    std::snprintf(hud, sizeof(hud), \"%s  SCORE %u  %s\", \"" << escape_json(game_name) << "\", s->score, s->grounded ? \"GROUND\" : \"AIR\");\n"
        << "    emit_text(ctx, 16.0f, 34.0f, 1.5f, art.secondary_r, art.secondary_g, art.secondary_b, hud);\n"
        << "    return 0;\n"
        << "}\n\n";
@@ -578,7 +584,8 @@ inline void write_fps3d_body(std::ostringstream& os, std::string_view game_name)
        << "int mod_init(GeaiHostContext* ctx) {\n"
        << "    State* s = get_state(ctx);\n"
        << "    if (!s) return -1;\n"
-       << "    *s = State{};\n"
+       << "    std::memset(s, 0, sizeof(*s));\n"
+       << "    new (s) State{};\n"
        << "    s->initialized = 1u;\n"
        << "    if (ctx->load_input_map) {\n"
        << "        ctx->load_input_map(ctx->render_user, \"input_map.json\");\n"
@@ -702,7 +709,7 @@ inline void write_fps3d_body(std::ostringstream& os, std::string_view game_name)
        << "        ctx->emit_ui_rect(ctx->render_user, 314.0f, 178.0f, 12.0f, 4.0f, art.accent_r, art.accent_g, art.accent_b, 0.9f);\n"
        << "    }\n"
        << "    char hud[96];\n"
-       << "    std::snprintf(hud, sizeof(hud), \"" << escape_json(game_name) << "  SCORE %u  SHOTS %u\", s->score, s->shots_fired);\n"
+       << "    std::snprintf(hud, sizeof(hud), \"%s  SCORE %u  SHOTS %u\", \"" << escape_json(game_name) << "\", s->score, s->shots_fired);\n"
        << "    emit_text(ctx, 16.0f, 20.0f, 1.5f, art.secondary_r, art.secondary_g, art.secondary_b, hud);\n"
        << "    return 0;\n"
        << "}\n\n";
@@ -756,7 +763,8 @@ inline void write_racing3d_body(std::ostringstream& os, std::string_view game_na
        << "int mod_init(GeaiHostContext* ctx) {\n"
        << "    State* s = get_state(ctx);\n"
        << "    if (!s) return -1;\n"
-       << "    *s = State{};\n"
+       << "    std::memset(s, 0, sizeof(*s));\n"
+       << "    new (s) State{};\n"
        << "    s->initialized = 1u;\n"
        << "    if (ctx->load_input_map) {\n"
        << "        ctx->load_input_map(ctx->render_user, \"input_map.json\");\n"
@@ -874,7 +882,7 @@ inline void write_racing3d_body(std::ostringstream& os, std::string_view game_na
        << "        ctx->emit_ui_rect(ctx->render_user, 18.0f, 18.0f, 124.0f * s->boost_energy, 6.0f, art.accent_r, art.accent_g, art.accent_b, 1.0f);\n"
        << "    }\n"
        << "    char hud[96];\n"
-       << "    std::snprintf(hud, sizeof(hud), \"" << escape_json(game_name) << "  KMH %d  LAP %u\", static_cast<int>(s->car_speed * 3.6f), s->lap);\n"
+       << "    std::snprintf(hud, sizeof(hud), \"%s  KMH %d  LAP %u\", \"" << escape_json(game_name) << "\", static_cast<int>(s->car_speed * 3.6f), s->lap);\n"
        << "    emit_text(ctx, 16.0f, 34.0f, 1.5f, art.secondary_r, art.secondary_g, art.secondary_b, hud);\n"
        << "    return 0;\n"
        << "}\n\n";
@@ -993,7 +1001,7 @@ inline std::string make_scenario_json(std::string_view ident, GenreTemplate genr
     return os.str();
 }
 
-inline std::string make_cmake_lists(std::string_view ident, std::string_view game_name) {
+inline std::string make_cmake_lists(std::string_view ident, std::string_view /*game_name*/) {
     std::ostringstream os;
     os << "cmake_minimum_required(VERSION 3.20)\n"
        << "project(" << ident << " LANGUAGES CXX)\n"
@@ -1006,7 +1014,7 @@ inline std::string make_cmake_lists(std::string_view ident, std::string_view gam
        << "    set(GEAI_ENGINE_INCLUDE \"${CMAKE_CURRENT_SOURCE_DIR}/../../engine/include\")\n"
        << "endif()\n"
        << "\n"
-       << "add_library(" << ident << " SHARED " << game_name << "_module.cpp)\n"
+       << "add_library(" << ident << " SHARED " << ident << "_module.cpp)\n"
        << "target_include_directories(" << ident << " PRIVATE \"${CMAKE_CURRENT_SOURCE_DIR}\" \"${GEAI_ENGINE_INCLUDE}\")\n"
        << "\n"
        << "if(MSVC)\n"

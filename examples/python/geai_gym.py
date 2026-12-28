@@ -14,6 +14,7 @@ Example:
             obs, rewards, terminateds, truncateds, infos = env.step(actions)
 """
 
+import os
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
@@ -83,6 +84,7 @@ class GeaiVectorEnv:
         base_seed: int = 1000,
         observe_json: bool = False,
         reward_fn: Optional[RewardFn] = None,
+        dll_path: Optional[Union[str, os.PathLike]] = None,
     ) -> None:
         if num_envs < 1:
             raise ValueError(f"num_envs must be >= 1, got {num_envs}")
@@ -91,8 +93,20 @@ class GeaiVectorEnv:
         if max_episode_steps is not None and max_episode_steps < 1:
             raise ValueError(f"max_episode_steps must be >= 1, got {max_episode_steps}")
 
-        if isinstance(blueprint, Path):
-            blueprint = blueprint.read_text(encoding="utf-8")
+        if dll_path is not None:
+            geai.load(dll_path)
+
+        if isinstance(blueprint, os.PathLike):
+            blueprint = Path(blueprint).read_text(encoding="utf-8")
+        elif isinstance(blueprint, str):
+            stripped = blueprint.lstrip()
+            if stripped and stripped[0] not in "{[":
+                candidate = Path(blueprint)
+                try:
+                    if candidate.is_file():
+                        blueprint = candidate.read_text(encoding="utf-8")
+                except OSError:
+                    pass
 
         self.blueprint = blueprint
         self.num_envs = int(num_envs)

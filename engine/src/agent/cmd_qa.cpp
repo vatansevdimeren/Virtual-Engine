@@ -566,6 +566,7 @@ int cmd_qa_gate(int argc, char** argv) {
     if (max_quads < spec.assertions.min_quads) gate_failures.emplace_back("min_quads failed");
     if (max_meshes < spec.assertions.min_meshes_3d) gate_failures.emplace_back("min_meshes_3d failed");
     if (max_lights < spec.assertions.min_lights) gate_failures.emplace_back("min_lights failed");
+    if (capture.sfx_events < spec.assertions.min_sfx) gate_failures.emplace_back("min_sfx failed");
     if (capture.anomalies > spec.assertions.max_anomalies) gate_failures.emplace_back("anomalies exceeded");
     if (spec.assertions.require_state_change && final_hash == init_hash) gate_failures.emplace_back("state unchanged");
 
@@ -1022,8 +1023,13 @@ int cmd_playtest_bot(int argc, char** argv) {
         u32 btns = 0u;
         if (dx > kDeadzone) btns |= GEAI_BTN_RIGHT;
         else if (dx < -kDeadzone) btns |= GEAI_BTN_LEFT;
-        if (dy > kDeadzone) btns |= GEAI_BTN_UP;
-        else if (dy < -kDeadzone) btns |= GEAI_BTN_DOWN;
+        if (use_xz) {
+            if (dy > kDeadzone) btns |= GEAI_BTN_UP;
+            else if (dy < -kDeadzone) btns |= GEAI_BTN_DOWN;
+        } else {
+            if (dy > kDeadzone) btns |= GEAI_BTN_DOWN;
+            else if (dy < -kDeadzone) btns |= GEAI_BTN_UP;
+        }
         return btns;
     };
 
@@ -1124,6 +1130,7 @@ int cmd_playtest_bot(int argc, char** argv) {
         sync_key('S', (btns & GEAI_BTN_DOWN) != 0u);
         sync_key('A', (btns & GEAI_BTN_LEFT) != 0u);
         sync_key('D', (btns & GEAI_BTN_RIGHT) != 0u);
+        sync_key('E', (btns & GEAI_BTN_INTERACT) != 0u);
         sync_key(0x20u, (btns & (GEAI_BTN_JUMP | GEAI_BTN_ACTION)) != 0u);  // VK_SPACE
         sync_key(0x10u, (btns & GEAI_BTN_DASH) != 0u);                      // VK_SHIFT
 
@@ -1190,6 +1197,11 @@ int cmd_playtest_bot(int argc, char** argv) {
         renderer.shutdown();
 
         const usize px_count = static_cast<usize>(640u) * static_cast<usize>(360u);
+        if (rgb24.size() < px_count * 3u) {
+            orch.unload_all(&ctx);
+            print_json_error("playtest-bot visual audit readback buffer truncated");
+            return 1;
+        }
         std::vector<u8> rgba(px_count * 4u, 255u);
         for (usize i = 0u; i < px_count; ++i) {
             rgba[i * 4u + 0u] = rgb24[i * 3u + 0u];

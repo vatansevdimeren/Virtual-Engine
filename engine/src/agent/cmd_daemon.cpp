@@ -236,6 +236,9 @@ u32 decode_utf8_to_utf32(std::string_view text, u32 (&out_buf)[16]) noexcept {
             if ((c1 & 0xC0u) == 0x80u) {
                 cp = (static_cast<u32>(c0 & 0x1Fu) << 6u) | static_cast<u32>(c1 & 0x3Fu);
                 i += 2u;
+                if (cp < 0x80u) {
+                    continue;
+                }
             } else {
                 i += 1u;
                 continue;
@@ -248,6 +251,9 @@ u32 decode_utf8_to_utf32(std::string_view text, u32 (&out_buf)[16]) noexcept {
                      (static_cast<u32>(c1 & 0x3Fu) << 6u) |
                      static_cast<u32>(c2 & 0x3Fu);
                 i += 3u;
+                if (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu)) {
+                    continue;
+                }
             } else {
                 i += 1u;
                 continue;
@@ -262,6 +268,9 @@ u32 decode_utf8_to_utf32(std::string_view text, u32 (&out_buf)[16]) noexcept {
                      (static_cast<u32>(c2 & 0x3Fu) << 6u) |
                      static_cast<u32>(c3 & 0x3Fu);
                 i += 4u;
+                if (cp < 0x10000u || cp > 0x10FFFFu) {
+                    continue;
+                }
             } else {
                 i += 1u;
                 continue;
@@ -578,8 +587,8 @@ int cmd_daemon(int /*argc*/, char** argv) {
                         break;
                     }
                     const f64 kn = kv.as_number();
-                    if (!std::isfinite(kn) || kn < 0.0 || kn > 255.0) {
-                        emit_session_error(id_json, cmd, "Key code in 'keys' out of range (must be 0..255)");
+                    if (!std::isfinite(kn) || std::floor(kn) != kn || kn < 0.0 || kn > 255.0) {
+                        emit_session_error(id_json, cmd, "Key code in 'keys' must be an integer in range 0..255");
                         has_keys_field = false;
                         break;
                     }
@@ -968,7 +977,16 @@ int cmd_daemon(int /*argc*/, char** argv) {
                   << ",\"ok\":" << (rc == 0 ? "true" : "false")
                   << ",\"cmd\":\"exec\""
                   << ",\"exit_code\":" << rc;
-        if (captured.size() >= 2u && captured.front() == '{' && captured.back() == '}') {
+        geai::json::Value parsed_val;
+        geai::json::ParseError exec_perr{};
+        const bool is_single_line_json =
+            !captured.empty() &&
+            (captured.front() == '{' || captured.front() == '[') &&
+            captured.find('\n') == std::string::npos &&
+            captured.find('\r') == std::string::npos &&
+            geai::json::parse(captured, parsed_val, exec_perr) &&
+            (parsed_val.is_object() || parsed_val.is_array());
+        if (is_single_line_json) {
             std::cout << ",\"result\":" << captured;
         } else {
             std::cout << ",\"result\":null,\"output\":\"" << json_escape(captured) << "\"";

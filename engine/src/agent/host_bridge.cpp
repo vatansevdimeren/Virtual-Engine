@@ -450,6 +450,7 @@ void cb_emit_occluder_2d(void* user, float min_x, float min_y, float max_x, floa
         return;
     }
     if (buf->occluders.size() >= geai::gpu::kMaxOccluders2D) {
+        ++buf->anomalies;
         return;
     }
     buf->occluders.push_back(geai::gpu::Occluder2D{min_x, min_y, max_x, max_y});
@@ -884,7 +885,10 @@ void cb_emit_debug_box_3d(void* user, float min_x, float min_y, float min_z, flo
         ++buf->anomalies;
         return;
     }
-    if (buf->debug_boxes_3d.size() >= kMaxFrameDebugBoxes) return;
+    if (buf->debug_boxes_3d.size() >= kMaxFrameDebugBoxes) {
+        ++buf->anomalies;
+        return;
+    }
     buf->debug_boxes_3d.push_back(DebugBox3DDraw{{min_x, min_y, min_z}, {max_x, max_y, max_z}, r, g, b});
 }
 
@@ -990,7 +994,10 @@ void cb_emit_decal_3d(void* user, const GeaiDecal3D* d) {
         ++buf->anomalies;
         return;
     }
-    if (buf->decals_3d.size() >= 256u) return;
+    if (buf->decals_3d.size() >= 256u) {
+        ++buf->anomalies;
+        return;
+    }
     buf->decals_3d.push_back(geai::gpu::Decal3D{{d->x, d->y, d->z}, d->width, d->depth, d->rotation_y, d->r, d->g, d->b, d->a, d->texture_id});
 }
 
@@ -1005,7 +1012,10 @@ void cb_emit_water_3d(void* user, const GeaiWaterPlane3D* w) {
         ++buf->anomalies;
         return;
     }
-    if (buf->waters_3d.size() >= 8u) return;
+    if (buf->waters_3d.size() >= 8u) {
+        ++buf->anomalies;
+        return;
+    }
     geai::gpu::WaterPlane3D wp{};
     wp.center = {w->cx, w->cy, w->cz};
     wp.width = w->width; wp.depth = w->depth;
@@ -1438,6 +1448,7 @@ void cb_report_entity_meta(void* user, const GeaiEntityMeta* meta) {
         return;
     }
     if (buf->entities_meta.size() >= 512u) {
+        ++buf->anomalies;
         return;
     }
     CapturedEntityMeta out{};
@@ -1677,7 +1688,8 @@ uint32_t cb_physics_3d_add_dynamic_box(void* user,
     auto* buf = static_cast<FrameCaptureBuffer*>(user);
     if (!finite_f32(cx) || !finite_f32(cy) || !finite_f32(cz) ||
         !finite_f32(hx) || !finite_f32(hy) || !finite_f32(hz) ||
-        !finite_f32(mass) || hx <= 0.0f || hy <= 0.0f || hz <= 0.0f || mass <= 0.0f) {
+        !finite_f32(mass) || hx <= 0.0f || hy <= 0.0f || hz <= 0.0f ||
+        mass < 1e-6f || !finite_f32(1.0f / mass)) {
         ++buf->anomalies;
         return geai::physics3d::kInvalidBody;
     }
@@ -1779,23 +1791,20 @@ int cb_ui_button(void* user, uint32_t id,
         return 0;
     }
     const u32 button_key = (id != 0u) ? id : 1u;
-    thread_local const FrameCaptureBuffer* tl_active_btn_buf = nullptr;
-    thread_local u32 tl_active_btn_id = 0u;
 
     const bool hovered = (buf->ui_mouse_x >= x && buf->ui_mouse_x <= x + w &&
                           buf->ui_mouse_y >= y && buf->ui_mouse_y <= y + h);
     const bool lmb_down = (buf->ui_mouse_buttons & GEAI_MOUSE_LMB) != 0u;
     const bool lmb_prev = (buf->ui_prev_mouse_buttons & GEAI_MOUSE_LMB) != 0u;
-    if (!lmb_down && tl_active_btn_buf == buf) {
-        tl_active_btn_id = 0u;
+    if (!lmb_down) {
+        buf->ui_active_button_id = 0u;
     }
-    if (hovered && lmb_down && !lmb_prev) {
-        tl_active_btn_buf = buf;
-        tl_active_btn_id = button_key;
+    bool clicked = false;
+    if (hovered && lmb_down && !lmb_prev && buf->ui_active_button_id == 0u) {
+        buf->ui_active_button_id = button_key;
+        clicked = true;
     }
-    const bool active = hovered && lmb_down &&
-                        (tl_active_btn_buf == buf && tl_active_btn_id == button_key);
-    const bool clicked = hovered && lmb_down && !lmb_prev;
+    const bool active = hovered && lmb_down && (buf->ui_active_button_id == button_key);
 
     const f32 boost = active ? 1.35f : (hovered ? 1.18f : 1.0f);
     const f32 cr = std::clamp(r * boost, 0.0f, 1.0f);
@@ -1910,6 +1919,7 @@ void cb_emit_line_3d(void* user,
         return;
     }
     if (buf->lines_3d.size() >= kMaxFrameDebugBoxes) {
+        ++buf->anomalies;
         return;
     }
     buf->lines_3d.push_back(Line3DDraw{{ax, ay, az}, {bx, by, bz}, r, g, b});
@@ -1930,6 +1940,7 @@ void cb_emit_sphere_wire_3d(void* user,
         return;
     }
     if (buf->spheres_wire_3d.size() >= kMaxFrameDebugBoxes) {
+        ++buf->anomalies;
         return;
     }
     buf->spheres_wire_3d.push_back(SphereWire3DDraw{{cx, cy, cz}, radius, r, g, b});
@@ -1949,6 +1960,7 @@ void cb_emit_line_2d(void* user,
         return;
     }
     if (buf->lines_2d.size() >= kMaxFrameDebugBoxes) {
+        ++buf->anomalies;
         return;
     }
     buf->lines_2d.push_back(Line2DDraw{x0, y0, x1, y1, r, g, b});

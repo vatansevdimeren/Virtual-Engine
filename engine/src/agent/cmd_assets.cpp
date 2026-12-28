@@ -623,9 +623,10 @@ int cmd_new_game(int argc, char** argv) {
         return 1;
     }
 
+    const std::string ident = geai::templates::detail::sanitize_ident(game_name);
     const fs::path style_path = root / "style.json";
-    const fs::path state_path = root / (game_name + "_state.hpp");
-    const fs::path module_path = root / (game_name + "_module.cpp");
+    const fs::path state_path = root / (ident + "_state.hpp");
+    const fs::path module_path = root / (ident + "_module.cpp");
     const fs::path manifest_path = root / "manifests" / "core_loop.manifest.json";
     const fs::path scenario_path = root / "smoke.scenario.json";
     const fs::path cmake_path = root / "CMakeLists.txt";
@@ -697,6 +698,35 @@ int cmd_build_game(int argc, char** argv) {
         return 1;
     }
 
+    auto strip_trailing_seps = [](std::string& p) {
+        while (p.size() > 1u && (p.back() == '/' || p.back() == '\\')) {
+            if (p.size() == 3u && p[1] == ':') break;
+            p.pop_back();
+        }
+    };
+    auto has_shell_meta = [](std::string_view s) {
+        for (char c : s) {
+            if (c == '"' || c == '&' || c == '|' || c == ';' || c == '`' ||
+                c == '$' || c == '^' || c == '%' || c == '<' || c == '>' ||
+                c == '\n' || c == '\r') {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    strip_trailing_seps(game_dir);
+    strip_trailing_seps(engine_include);
+
+    if (has_shell_meta(game_dir)) {
+        print_json_error("Invalid characters in game directory path: " + game_dir);
+        return 1;
+    }
+    if (has_shell_meta(engine_include)) {
+        print_json_error("Invalid characters in --engine-include path: " + engine_include);
+        return 1;
+    }
+
     std::error_code ec;
     const fs::path root = fs::path(game_dir);
     const fs::path cmake_file = root / "CMakeLists.txt";
@@ -712,10 +742,12 @@ int cmd_build_game(int argc, char** argv) {
             fs::path("..") / ".." / "engine" / "include"
         };
         for (const fs::path& cand : candidates) {
+            ec.clear();
             if (fs::exists(cand / "geai" / "module_api.h", ec)) {
-                engine_include = fs::weakly_canonical(cand, ec).string();
+                ec.clear();
+                engine_include = fs::weakly_canonical(cand, ec).generic_string();
                 if (engine_include.empty()) {
-                    engine_include = cand.string();
+                    engine_include = cand.generic_string();
                 }
                 break;
             }
@@ -725,15 +757,23 @@ int cmd_build_game(int argc, char** argv) {
         print_json_error("Could not auto-detect engine/include; pass --engine-include <path>");
         return 1;
     }
+    strip_trailing_seps(engine_include);
+    if (has_shell_meta(engine_include)) {
+        print_json_error("Invalid characters in resolved engine include path: " + engine_include);
+        return 1;
+    }
 
+    const std::string root_gen = root.generic_string();
     const fs::path build_dir = root / "build";
+    const std::string build_gen = build_dir.generic_string();
+    const std::string inc_gen = fs::path(engine_include).generic_string();
     const auto t0 = std::chrono::steady_clock::now();
 
-    const std::string cfg_cmd = "cmake -S \"" + root.string() + "\" -B \"" + build_dir.string() +
-                                "\" -DGEAI_ENGINE_INCLUDE=\"" + engine_include + "\"";
+    const std::string cfg_cmd = "cmake -S \"" + root_gen + "\" -B \"" + build_gen +
+                                "\" -DGEAI_ENGINE_INCLUDE=\"" + inc_gen + "\" 1>&2";
     int rc = std::system(cfg_cmd.c_str());
     if (rc == 0) {
-        const std::string bld_cmd = "cmake --build \"" + build_dir.string() + "\" --config " + config;
+        const std::string bld_cmd = "cmake --build \"" + build_gen + "\" --config " + config + " 1>&2";
         rc = std::system(bld_cmd.c_str());
     }
 
@@ -741,16 +781,33 @@ int cmd_build_game(int argc, char** argv) {
     const double elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
     std::string dll_path;
+    ec.clear();
     if (rc == 0 && fs::exists(build_dir, ec)) {
         const fs::path cfg_dir = build_dir / config;
+        ec.clear();
         const fs::path scan_dir = fs::exists(cfg_dir, ec) ? cfg_dir : build_dir;
+        const std::string expected_stem = geai::templates::detail::sanitize_ident(root.filename().string());
+        std::vector<fs::path> found_dlls;
+        ec.clear();
         for (const auto& entry : fs::directory_iterator(scan_dir, ec)) {
-            if (!entry.is_regular_file(ec)) continue;
+            if (ec) break;
+            std::error_code file_ec;
+            if (!entry.is_regular_file(file_ec)) continue;
             const std::string ext = entry.path().extension().string();
             if (ext == ".dll" || ext == ".so" || ext == ".dylib") {
-                dll_path = normalize_slashes(entry.path().string());
+                found_dlls.push_back(entry.path());
+            }
+        }
+        std::sort(found_dlls.begin(), found_dlls.end());
+        for (const fs::path& p : found_dlls) {
+            const std::string stem = p.stem().string();
+            if (stem == expected_stem || stem == ("lib" + expected_stem)) {
+                dll_path = normalize_slashes(p.string());
                 break;
             }
+        }
+        if (dll_path.empty() && !found_dlls.empty()) {
+            dll_path = normalize_slashes(found_dlls.front().string());
         }
     }
 

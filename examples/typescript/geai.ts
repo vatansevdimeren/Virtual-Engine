@@ -502,6 +502,8 @@ export interface GeaiSessionOpenOptions {
   width?: number;
   height?: number;
   pak?: string;
+  style?: GeaiStylePreset | string;
+  shader?: string;
 }
 
 export interface GeaiSessionStepOptions {
@@ -510,11 +512,24 @@ export interface GeaiSessionStepOptions {
   mouseButtons?: number;
   mouseX?: number;
   mouseY?: number;
+  keys?: readonly number[];
+  mouseDx?: number;
+  mouseDy?: number;
+  gamepadButtons?: number;
+  gamepadLx?: number;
+  gamepadLy?: number;
+  gamepadRx?: number;
+  gamepadRy?: number;
+  gamepadLt?: number;
+  gamepadRt?: number;
+  text?: string;
 }
 
 export interface GeaiSessionScreenshotOptions {
   som?: boolean;
   debug?: boolean;
+  multiCam?: boolean;
+  debugView?: "lit" | "depth" | "normal" | "wireframe" | string;
 }
 
 export interface GeaiRender3dDemoOptions {
@@ -1407,7 +1422,7 @@ export class GeaiDaemonClient {
       throw new Error("Failed to start geai_agent daemon");
     }
     const payload: GeaiDaemonRequest =
-      req.id === undefined ? { id: this.nextId++, ...req } : req;
+      req.id === undefined ? { ...req, id: this.nextId++ } : req;
     const encoded = JSON.stringify(payload);
     assertSingleLineNoNull(encoded, "JSON-RPC daemon request");
 
@@ -1432,11 +1447,27 @@ export class GeaiDaemonClient {
   }
 
   /** Executes any `geai_agent` subcommand through the persistent daemon. */
-  exec<T = GeaiDaemonResponse>(
-    subcommand: string,
+  async exec<T = GeaiDaemonResponse>(
+    subcommand: string | readonly string[],
     args: readonly string[] = [],
+    unwrap = true,
   ): Promise<T> {
-    return this.send<T>({ cmd: "exec", args: [subcommand, ...args] });
+    const cmdArgs =
+      typeof subcommand === "string"
+        ? [subcommand, ...args]
+        : [...subcommand, ...args];
+    const resp = await this.send<GeaiDaemonResponse>({ cmd: "exec", args: cmdArgs });
+    if (
+      unwrap &&
+      resp &&
+      resp.ok === true &&
+      typeof resp.result === "object" &&
+      resp.result !== null &&
+      !Array.isArray(resp.result)
+    ) {
+      return resp.result as T;
+    }
+    return resp as T;
   }
 
   /** Opens an interactive gameplay DLL session in the daemon. */
@@ -1453,6 +1484,12 @@ export class GeaiDaemonClient {
     }
     if (options.pak !== undefined) {
       req.pak = options.pak;
+    }
+    if (options.style !== undefined) {
+      req.style = options.style;
+    }
+    if (options.shader !== undefined) {
+      req.shader = options.shader;
     }
     return this.send<GeaiDaemonResponse>(req);
   }
@@ -1475,6 +1512,39 @@ export class GeaiDaemonClient {
     if (options.mouseY !== undefined) {
       req.mouse_y = options.mouseY;
     }
+    if (options.keys !== undefined) {
+      req.keys = [...options.keys];
+    }
+    if (options.mouseDx !== undefined) {
+      req.mouse_dx = options.mouseDx;
+    }
+    if (options.mouseDy !== undefined) {
+      req.mouse_dy = options.mouseDy;
+    }
+    if (options.gamepadButtons !== undefined) {
+      req.gamepad_buttons = options.gamepadButtons;
+    }
+    if (options.gamepadLx !== undefined) {
+      req.gamepad_lx = options.gamepadLx;
+    }
+    if (options.gamepadLy !== undefined) {
+      req.gamepad_ly = options.gamepadLy;
+    }
+    if (options.gamepadRx !== undefined) {
+      req.gamepad_rx = options.gamepadRx;
+    }
+    if (options.gamepadRy !== undefined) {
+      req.gamepad_ry = options.gamepadRy;
+    }
+    if (options.gamepadLt !== undefined) {
+      req.gamepad_lt = options.gamepadLt;
+    }
+    if (options.gamepadRt !== undefined) {
+      req.gamepad_rt = options.gamepadRt;
+    }
+    if (options.text !== undefined) {
+      req.text = options.text;
+    }
     return this.send<GeaiDaemonResponse>(req);
   }
 
@@ -1494,6 +1564,12 @@ export class GeaiDaemonClient {
     }
     if (options.debug) {
       req.debug = true;
+    }
+    if (options.multiCam) {
+      req.multi_cam = true;
+    }
+    if (options.debugView !== undefined) {
+      req.debug_view = options.debugView;
     }
     return this.send<GeaiDaemonResponse>(req);
   }

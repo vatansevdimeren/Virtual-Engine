@@ -571,7 +571,7 @@ int ah_tick_world_render(GeaiHostContext* ctx) {
     for (uint32_t i = 0u; i < kMaxParticles; ++i) {
         const Particle3D& p = s->particles[i];
         if (!p.active) continue;
-        const float alpha = clampf(p.life / p.max_life, 0.0f, 1.0f);
+        const float alpha = (p.max_life > 1e-5f) ? clampf(p.life / p.max_life, 0.0f, 1.0f) : 0.0f;
         const float em = p.additive ? (1.8f * alpha) : 0.0f;
         emit_billboard(ctx,
                        p.x, p.y, p.z,
