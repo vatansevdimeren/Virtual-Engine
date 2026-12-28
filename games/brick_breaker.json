@@ -1,19 +1,19 @@
 {
   "format": "geai.blueprint/1",
-  "title": "Tuğla Kırmaca",
-  "description": "Klasik tuğla kırma oyunu, iki bölüm.",
+  "title": "Brick Breaker",
+  "description": "Classic brick-breaking game, two levels.",
   "seed": 5,
   "settings": {
     "view": "top",
     "view_size": [32, 18],
     "background": {"top": "#101828", "bottom": "#1c3040"},
     "lives": 4,
-    "win_text": "Bütün tuğlalar kırıldı! Puan: {score}",
-    "lose_text": "Puan: {score}",
+    "win_text": "All bricks broken! Score: {score}",
+    "lose_text": "Score: {score}",
     "music": "calm"
   },
-  "vars": {"score": 0, "rekor": 0},
-  "save": ["rekor"],
+  "vars": {"score": 0, "best_score": 0},
+  "save": ["best_score"],
   "prefabs": {
     "paddle": {
       "size": [4, 0.6],
@@ -40,8 +40,8 @@
   },
   "levels": [
     {
-      "name": "Isınma",
-      "message": "Ok tuşları ile topu karşıla",
+      "name": "Warm-Up",
+      "message": "Catch the ball with the arrow keys",
       "bounds": [0, 0, 32, 18],
       "entities": [
         {"prefab": "wall", "at": [0.5, 9], "size": [1, 18]},
@@ -54,8 +54,8 @@
       ]
     },
     {
-      "name": "Sert",
-      "message": "Gri tuğlalar iki vuruş ister",
+      "name": "Hard",
+      "message": "Gray bricks take two hits",
       "bounds": [0, 0, 32, 18],
       "entities": [
         {"prefab": "wall", "at": [0.5, 9], "size": [1, 18]},
@@ -112,13 +112,13 @@
     {
       "id": "record",
       "when": {"event": "condition"},
-      "if": [{"var": "score", "op": ">", "value": "rekor"}],
-      "do": [{"action": "set_var", "var": "rekor", "value": "score"}]
+      "if": [{"var": "score", "op": ">", "value": "best_score"}],
+      "do": [{"action": "set_var", "var": "best_score", "value": "score"}]
     }
   ],
   "hud": [
-    {"text": "Puan {score}", "anchor": "bottom_left"},
-    {"text": "Top {lives}", "anchor": "bottom_right"},
-    {"text": "Rekor {rekor}", "anchor": "bottom", "color": "#8898a8"}
+    {"text": "Score {score}", "anchor": "bottom_left"},
+    {"text": "Balls {lives}", "anchor": "bottom_right"},
+    {"text": "Best {best_score}", "anchor": "bottom", "color": "#8898a8"}
   ]
 }

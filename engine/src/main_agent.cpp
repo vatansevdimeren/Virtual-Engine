@@ -37,6 +37,9 @@ int main(int argc, char** argv) {
     if (cmd == "new-game") {
         return cmd_new_game(argc, argv);
     }
+    if (cmd == "build-game") {
+        return cmd_build_game(argc, argv);
+    }
     if (cmd == "scene-validate") {
         return cmd_scene_validate(argc, argv);
     }

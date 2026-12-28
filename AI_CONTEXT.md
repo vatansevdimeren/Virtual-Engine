@@ -5,7 +5,7 @@
 ---
 
 ## 1. What This Repo Is
-**Virtual Engine (`GameEngineForAI` v7.0.0 / ABI v4.6)** — Zero-dependency, bare-metal **C++20** AI-First Deterministic Game Engine (2D / 2.5D / 3D) built for **15–40 parallel AI coding agents** with **zero MCP servers** and **zero extra API keys** required.
+**Virtual Engine (`GameEngineForAI` v8.0.0 / ABI v4.6)** — Zero-dependency, bare-metal **C++20** AI-First Deterministic Game Engine (2D / 2.5D / 3D) built for **15–40 parallel AI coding agents** with **zero MCP servers** and **zero extra API keys** required.
 
 - **Build Standard:** C++20 & C11, MSVC `/W4 /WX /permissive- /fp:precise` (**0 warnings**, **0 memory leaks**, **0 third-party deps**).
 - **Determinism:** Fixed 60 Hz, `/fp:precise` (`-fno-fast-math -ffp-contract=off`), `PCG32`, FNV-1a 64-bit hashes, `LinearArena` `memcpy` snapshots.
@@ -154,4 +154,4 @@ Open **only** the row matching your task:
 1. Never edit files outside your assigned `owned_files` list.
 2. Never edit `CMakeLists.txt` or core headers unless explicitly assigned.
 3. For gameplay DLLs: store **all** state in `ctx->persistent_state` (trivially copyable POD, zero globals, zero heap in `on_tick`), null-check every `GeaiHostContext` callback, and declare `reads`/`writes`/`after`/`events_*`/`owned_files` in `manifests/<name>.manifest.json`.
-4. Full multi-agent protocol: see `AGENTS.md`. Architecture diagrams: see `docs/ARCHITECTURE.md`.
+4. Full multi-agent protocol: see `AGENTS.md`. Skill workflow: see `.agents/skills/virtual-engine/SKILL.md`. Architecture diagrams: see `docs/ARCHITECTURE.md`.

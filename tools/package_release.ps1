@@ -3,8 +3,10 @@
     Packages a portable, zero-dependency Windows x64 release bundle of GameEngineForAI.
 .DESCRIPTION
     Copies statically linked release binaries (geai_agent.exe, geai_studio.exe, geai_cli.exe),
-    showcase gameplay DLLs (neon_crypt.dll, cyber_arena.dll), games/, AGENTS.md, README.md,
-    and LICENSE into dist\GameEngineForAI-win64.zip. Strictly local (never uploads).
+    shared C ABI runtime (geai.dll), showcase gameplay DLLs (neon_crypt.dll, cyber_arena.dll,
+    apex_horizon.dll), games/ (blueprints, manifests, scenarios, shaders, assets), examples/ SDKs,
+    .agents/skills/virtual-engine/SKILL.md, AGENTS.md, README.md, and LICENSE into
+    dist\GameEngineForAI-win64.zip. Strictly local (never uploads).
 #>
 param(
     [string]$BuildDir = "build\release",
@@ -46,7 +48,15 @@ if ($AbsZip.Equals($RepoRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
     throw "OutZip cannot resolve to the repository root itself."
 }
 
-$Binaries = @("geai_agent.exe", "geai_studio.exe", "geai_cli.exe", "neon_crypt.dll", "cyber_arena.dll")
+$Binaries = @(
+    "geai_agent.exe",
+    "geai_studio.exe",
+    "geai_cli.exe",
+    "geai.dll",
+    "neon_crypt.dll",
+    "cyber_arena.dll",
+    "apex_horizon.dll"
+)
 $Missing = @()
 foreach ($bin in $Binaries) {
     $src = Join-Path $AbsBuild $bin
@@ -55,7 +65,7 @@ foreach ($bin in $Binaries) {
     }
 }
 if ($Missing.Count -gt 0) {
-    throw "Missing required release binaries in '$AbsBuild': $($Missing -join ', '). Build with: cmake --build --preset release"
+    throw "Missing required release binaries in '$AbsBuild': $($Missing -join ', '). Build with: cmake --preset release -DGEAI_BUILD_SHARED=ON; cmake --build --preset release"
 }
 
 if (Test-Path -LiteralPath $StageDir) { Remove-Item -LiteralPath $StageDir -Recurse -Force }
@@ -74,24 +84,59 @@ foreach ($doc in @("README.md", "AGENTS.md", "LICENSE")) {
     }
 }
 
-# Copy sample blueprint games (excluding config, secret, and local save files) and Neon Crypt shader
+# Copy sample blueprint games (excluding config, secret, and local save files)
 $GamesOut = Join-Path $StageDir "games"
 New-Item -ItemType Directory -Force -Path $GamesOut | Out-Null
 $GameFiles = Get-ChildItem -Path (Join-Path $RepoRoot "games") -Filter "*.json" -File |
     Where-Object {
         $_.Name -notlike "*config*.json" -and
         $_.Name -notlike "*secret*" -and
+        $_.Name -notlike "*.save.json" -and
         $_.Name -notlike "*.kayit.json"
     }
 foreach ($gf in $GameFiles) {
     Copy-Item -LiteralPath $gf.FullName -Destination (Join-Path $GamesOut $gf.Name) -Force
 }
 
-$ShaderSrc = Join-Path $RepoRoot "games\neon_crypt\shaders\neon_crypt.hlsl"
-if (Test-Path -LiteralPath $ShaderSrc -PathType Leaf) {
-    $ShaderOut = Join-Path $StageDir "games\neon_crypt\shaders"
-    New-Item -ItemType Directory -Force -Path $ShaderOut | Out-Null
-    Copy-Item -LiteralPath $ShaderSrc -Destination $ShaderOut -Force
+# Copy showcase game manifests, scenarios, shaders, and assets
+foreach ($showcase in @("neon_crypt", "cyber_arena", "apex_horizon")) {
+    $ShowcaseSrc = Join-Path $RepoRoot "games\$showcase"
+    if (-not (Test-Path -LiteralPath $ShowcaseSrc -PathType Container)) { continue }
+    $ShowcaseOut = Join-Path $GamesOut $showcase
+    New-Item -ItemType Directory -Force -Path $ShowcaseOut | Out-Null
+
+    foreach ($scenario in (Get-ChildItem -Path $ShowcaseSrc -Filter "*.scenario.json" -File -ErrorAction SilentlyContinue)) {
+        Copy-Item -LiteralPath $scenario.FullName -Destination (Join-Path $ShowcaseOut $scenario.Name) -Force
+    }
+
+    foreach ($sub in @("manifests", "shaders", "assets")) {
+        $SubSrc = Join-Path $ShowcaseSrc $sub
+        if (Test-Path -LiteralPath $SubSrc -PathType Container) {
+            Copy-Item -LiteralPath $SubSrc -Destination (Join-Path $ShowcaseOut $sub) -Recurse -Force
+        }
+    }
+}
+
+# Copy multi-language SDK bindings (python, typescript, csharp)
+foreach ($sdk in @("python", "typescript", "csharp")) {
+    $SdkSrc = Join-Path $RepoRoot "examples\$sdk"
+    if (Test-Path -LiteralPath $SdkSrc -PathType Container) {
+        $SdkOut = Join-Path $StageDir "examples\$sdk"
+        New-Item -ItemType Directory -Force -Path $SdkOut | Out-Null
+        Get-ChildItem -Path $SdkSrc -File |
+            Where-Object { $_.Extension -ne ".pyc" } |
+            ForEach-Object {
+                Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $SdkOut $_.Name) -Force
+            }
+    }
+}
+
+# Copy Virtual Engine agent skill definition
+$SkillSrc = Join-Path $RepoRoot ".agents\skills\virtual-engine\SKILL.md"
+if (Test-Path -LiteralPath $SkillSrc -PathType Leaf) {
+    $SkillOut = Join-Path $StageDir ".agents\skills\virtual-engine"
+    New-Item -ItemType Directory -Force -Path $SkillOut | Out-Null
+    Copy-Item -LiteralPath $SkillSrc -Destination (Join-Path $SkillOut "SKILL.md") -Force
 }
 
 if (Test-Path -LiteralPath $AbsZip) { Remove-Item -LiteralPath $AbsZip -Force }

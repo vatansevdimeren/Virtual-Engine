@@ -1,7 +1,7 @@
 {
   "format": "geai.blueprint/1",
-  "title": "Kasa Ustası",
-  "description": "Bulmaca: kasaları iterek işaretli yerlere yerleştir. Üç bölüm.",
+  "title": "Crate Master",
+  "description": "Puzzle: push crates onto the marked spots. Three levels.",
   "seed": 2,
   "settings": {
     "view": "top",
@@ -11,7 +11,7 @@
     "camera": {"mode": "fixed"},
     "lives": 1,
     "continue": true,
-    "win_text": "Depo tertemiz! Hamle: {moves}",
+    "win_text": "Warehouse cleared! Moves: {moves}",
     "default_effects": true
   },
   "vars": {"moves": 0},
@@ -94,8 +94,8 @@
   },
   "levels": [
     {
-      "name": "Isınma",
-      "message": "Kasaları yeşil işaretlere it. Çekemezsin! E: baştan",
+      "name": "Warm-Up",
+      "message": "Push crates onto the green spots. No pulling! E: restart",
       "bounds": [0, 0, 16, 9],
       "tiles": {
         "legend": {"#": "wall", "P": "worker", "o": "crate", "x": "spot"},
@@ -113,8 +113,8 @@
       }
     },
     {
-      "name": "Köşe",
-      "message": "Kasayı köşeye sıkıştırma",
+      "name": "Corner",
+      "message": "Don't trap a crate in a corner",
       "bounds": [0, 0, 16, 9],
       "tiles": {
         "legend": {"#": "wall", "P": "worker", "o": "crate", "x": "spot"},
@@ -132,8 +132,8 @@
       }
     },
     {
-      "name": "Depo",
-      "message": "Önce hangisini itmeli?",
+      "name": "Warehouse",
+      "message": "Which one should you push first?",
       "bounds": [0, 0, 16, 9],
       "tiles": {
         "legend": {"#": "wall", "P": "worker", "o": "crate", "x": "spot"},
@@ -190,5 +190,5 @@
       "do": [{"action": "add_var", "var": "moves", "value": 1}]
     }
   ],
-  "hud": [{"text": "Bölüm {level}/3", "anchor": "top_left"}, {"text": "Hamle {moves}", "anchor": "top_right"}]
+  "hud": [{"text": "Level {level}/3", "anchor": "top_left"}, {"text": "Moves {moves}", "anchor": "top_right"}]
 }

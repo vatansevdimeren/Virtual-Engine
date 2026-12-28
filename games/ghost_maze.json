@@ -1,7 +1,7 @@
 {
   "format": "geai.blueprint/1",
-  "title": "Hayalet Labirenti",
-  "description": "Kuş bakışı labirent: elmasları topla, anahtarı bul, hayaletlerden kaç.",
+  "title": "Ghost Maze",
+  "description": "Top-down maze: collect gems, find the key, evade the ghosts.",
   "seed": 3,
   "settings": {
     "view": "top",
@@ -9,8 +9,8 @@
     "background": {"top": "#14121f", "bottom": "#1d1830"},
     "lives": 4,
     "on_death": "respawn",
-    "win_text": "Labirentten kaçtın!",
-    "lose_text": "Hayaletler kazandı",
+    "win_text": "You escaped the maze!",
+    "lose_text": "The ghosts won",
     "music": "mystery"
   },
   "vars": {"gems": 0},
@@ -132,8 +132,8 @@
   },
   "levels": [
     {
-      "name": "Labirent",
-      "message": "4 elmas topla, sonra anahtarı al",
+      "name": "Maze",
+      "message": "Collect 4 gems, then grab the key",
       "bounds": [0, 0, 28, 15],
       "tiles": {
         "legend": {"#": "wall", "P": "hero", "g": "gem", "K": "key", "D": "door", "G": "ghost", "R": "guard", "E": "exit"},
@@ -170,7 +170,7 @@
       "do": [
         {"action": "destroy", "target": "b"},
         {"action": "destroy", "target": "door"},
-        {"action": "message", "text": "Kapı açıldı!"},
+        {"action": "message", "text": "Door unlocked!"},
         {"action": "sound", "sound": "door"},
         {"action": "shake", "strength": 0.2, "seconds": 0.3}
       ]
@@ -179,7 +179,7 @@
       "id": "key_early",
       "when": {"event": "touch", "a": "hero", "b": "key"},
       "if": [{"var": "gems", "op": "<", "value": 4}],
-      "do": [{"action": "message", "text": "Önce 4 elmas topla ({gems}/4)"}, {"action": "sound", "sound": "click"}]
+      "do": [{"action": "message", "text": "Collect 4 gems first ({gems}/4)"}, {"action": "sound", "sound": "click"}]
     },
     {
       "id": "caught",
@@ -189,7 +189,7 @@
     {"id": "escape", "when": {"event": "touch", "a": "hero", "b": "exit"}, "do": [{"action": "win"}]}
   ],
   "hud": [
-    {"text": "Elmas {gems}/4", "anchor": "top_left", "color": "#5ce0d0"},
-    {"text": "Can {lives}", "anchor": "top_right"}
+    {"text": "Gems {gems}/4", "anchor": "top_left", "color": "#5ce0d0"},
+    {"text": "Lives {lives}", "anchor": "top_right"}
   ]
 }

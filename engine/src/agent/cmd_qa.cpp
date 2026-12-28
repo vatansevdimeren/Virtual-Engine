@@ -878,6 +878,8 @@ int cmd_test_scenario(int argc, char** argv) {
 int cmd_playtest_bot(int argc, char** argv) {
     std::string dll_path;
     std::string persona = "explorer";
+    std::string style_spec;
+    bool visual_audit = false;
     u32 ticks = 600u;
     u64 seed = 0xB07C0DEULL;
 
@@ -895,6 +897,10 @@ int cmd_playtest_bot(int argc, char** argv) {
                 print_json_error("Invalid --seed for playtest-bot");
                 return 1;
             }
+        } else if (a == "--visual-audit") {
+            visual_audit = true;
+        } else if (a == "--style" && i + 1 < argc) {
+            style_spec = argv[++i];
         } else if (a.size() >= 2u && a[0] == '-' && a[1] == '-') {
             print_json_error("Unknown or incomplete flag for playtest-bot: " + std::string(a));
             return 1;
@@ -907,12 +913,23 @@ int cmd_playtest_bot(int argc, char** argv) {
     }
 
     if (dll_path.empty()) {
-        print_json_error("Usage: geai_agent playtest-bot <dll_path> [--persona explorer|combat|speedrunner] [--ticks N] [--seed S]");
+        print_json_error("Usage: geai_agent playtest-bot <dll_path> [--persona explorer|combat|speedrunner] [--ticks N] [--seed S] [--visual-audit] [--style <preset|file>]");
         return 1;
     }
     if (persona != "explorer" && persona != "combat" && persona != "speedrunner") {
         print_json_error("Invalid --persona for playtest-bot: " + persona + " (valid: explorer, combat, speedrunner)");
         return 1;
+    }
+
+    geai::style::StyleProfile style_prof{};
+    if (visual_audit || !style_spec.empty()) {
+        std::string serr;
+        if (!load_style_arg(style_spec.empty() ? std::string_view("tactical_clean") : std::string_view(style_spec),
+                            style_prof,
+                            serr)) {
+            print_json_error(serr);
+            return 1;
+        }
     }
 
     geai::module::MultiModuleOrchestrator orch;
@@ -924,6 +941,28 @@ int cmd_playtest_bot(int argc, char** argv) {
     }
 
     FrameCaptureBuffer capture;
+    if (visual_audit || !style_spec.empty()) {
+        capture.art_style = geai::style::to_c_art_style(style_prof);
+        capture.has_art_style = true;
+        capture.ambient_intensity = style_prof.ambient;
+        capture.clear_r = style_prof.bg.r;
+        capture.clear_g = style_prof.bg.g;
+        capture.clear_b = style_prof.bg.b;
+        capture.has_post_process_override = true;
+        capture.post_process_override.enable_bloom = style_prof.enable_bloom;
+        capture.post_process_override.bloom_threshold = style_prof.bloom_threshold;
+        capture.post_process_override.bloom_intensity = style_prof.bloom_intensity;
+        capture.post_process_override.exposure = style_prof.exposure;
+        capture.post_process_override.vignette = style_prof.vignette;
+        capture.has_fog_3d_override = style_prof.fog_enabled;
+        capture.fog_3d_override.enabled = style_prof.fog_enabled;
+        capture.fog_3d_override.start = style_prof.fog_start;
+        capture.fog_3d_override.end = style_prof.fog_end;
+        capture.fog_3d_override.r = style_prof.bg.r;
+        capture.fog_3d_override.g = style_prof.bg.g;
+        capture.fog_3d_override.b = style_prof.bg.b;
+    }
+
     GeaiHostContext ctx{};
     init_host_context(ctx, capture);
     if (orch.init_all(ctx) != 0) {
@@ -932,43 +971,169 @@ int cmd_playtest_bot(int argc, char** argv) {
         return 1;
     }
 
+    auto ieq = [](std::string_view a, std::string_view b) noexcept -> bool {
+        if (a.size() != b.size()) return false;
+        for (usize i = 0u; i < a.size(); ++i) {
+            unsigned char ca = static_cast<unsigned char>(a[i]);
+            unsigned char cb = static_cast<unsigned char>(b[i]);
+            if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca - 'A' + 'a');
+            if (cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb - 'A' + 'a');
+            if (ca != cb) return false;
+        }
+        return true;
+    };
+
+    auto is_player_tag = [&](const CapturedEntityMeta& m) noexcept -> bool {
+        return ieq(m.tag, "player") || ieq(m.tag, "hero") || ieq(m.tag, "rover");
+    };
+
+    auto find_nearest = [&](const CapturedEntityMeta& player,
+                            std::initializer_list<std::string_view> tags) noexcept -> const CapturedEntityMeta* {
+        const CapturedEntityMeta* best = nullptr;
+        f32 best_d2 = 1e30f;
+        for (const auto& m : capture.entities_meta) {
+            if (&m == &player) continue;
+            bool match = false;
+            for (const std::string_view t : tags) {
+                if (ieq(m.tag, t)) {
+                    match = true;
+                    break;
+                }
+            }
+            if (!match) continue;
+            const bool use_xz = (std::fabs(player.z) > 1e-4f || std::fabs(m.z) > 1e-4f);
+            const f32 dx = m.x - player.x;
+            const f32 dy = use_xz ? (m.z - player.z) : (m.y - player.y);
+            const f32 d2 = dx * dx + dy * dy;
+            if (d2 < best_d2) {
+                best_d2 = d2;
+                best = &m;
+            }
+        }
+        return best;
+    };
+
+    auto steer_toward = [](const CapturedEntityMeta& player,
+                           const CapturedEntityMeta& target) noexcept -> u32 {
+        const bool use_xz = (std::fabs(player.z) > 1e-4f || std::fabs(target.z) > 1e-4f);
+        const f32 dx = target.x - player.x;
+        const f32 dy = use_xz ? (target.z - player.z) : (target.y - player.y);
+        constexpr f32 kDeadzone = 0.15f;
+        u32 btns = 0u;
+        if (dx > kDeadzone) btns |= GEAI_BTN_RIGHT;
+        else if (dx < -kDeadzone) btns |= GEAI_BTN_LEFT;
+        if (dy > kDeadzone) btns |= GEAI_BTN_UP;
+        else if (dy < -kDeadzone) btns |= GEAI_BTN_DOWN;
+        return btns;
+    };
+
     geai::PCG32 rng(seed);
     u64 prev_hash = orch.combined_state_hash(ctx);
     u32 unique_transitions = 0u;
     u32 max_static_streak = 0u;
     u32 cur_static_streak = 0u;
     u32 max_draws = 0u;
+    u32 entities_seen = 0u;
+    u32 closed_loop_ticks = 0u;
     f64 total_us = 0.0;
 
     for (u32 t = 0u; t < ticks; ++t) {
         ctx.prev_buttons = ctx.buttons;
         u32 btns = 0u;
-        if (persona == "speedrunner") {
-            btns |= GEAI_BTN_UP | GEAI_BTN_RIGHT;
-            if ((t % 18u) < 4u) btns |= GEAI_BTN_DASH;
-            if ((t % 30u) == 0u) btns |= GEAI_BTN_JUMP;
-        } else if (persona == "combat") {
-            const u32 dir = (t / 25u) % 4u;
-            btns |= (1u << dir) | GEAI_BTN_ACTION;
-            if ((t % 12u) < 3u) btns |= GEAI_BTN_DASH;
-            ctx.mouse_buttons = GEAI_MOUSE_LMB;
-            ctx.mouse_world_x = static_cast<f32>(rng.next_f32() * 16.0f - 8.0f);
-            ctx.mouse_world_y = static_cast<f32>(rng.next_f32() * 10.0f - 5.0f);
-        } else {
-            // explorer: sweeps all directions, jumps, interacts, actions
-            const u32 phase = (t / 40u) % 6u;
-            if (phase == 0u) btns = GEAI_BTN_RIGHT;
-            else if (phase == 1u) btns = GEAI_BTN_UP;
-            else if (phase == 2u) btns = GEAI_BTN_LEFT;
-            else if (phase == 3u) btns = GEAI_BTN_DOWN;
-            else if (phase == 4u) btns = GEAI_BTN_RIGHT | GEAI_BTN_UP | GEAI_BTN_DASH;
-            else btns = GEAI_BTN_LEFT | GEAI_BTN_ACTION;
-            if ((t % 20u) == 0u) btns |= GEAI_BTN_INTERACT;
+        u32 mouse_btns = 0u;
+        bool guided = false;
+
+        const CapturedEntityMeta* player = nullptr;
+        for (const auto& m : capture.entities_meta) {
+            if (is_player_tag(m)) {
+                player = &m;
+                break;
+            }
         }
+
+        if (persona == "speedrunner") {
+            const CapturedEntityMeta* goal = player
+                ? find_nearest(*player, {"goal", "checkpoint"})
+                : nullptr;
+            if (player && goal) {
+                btns = steer_toward(*player, *goal) | GEAI_BTN_DASH;
+                if ((t % 30u) == 0u) btns |= GEAI_BTN_JUMP;
+                guided = true;
+            } else {
+                btns |= GEAI_BTN_UP | GEAI_BTN_RIGHT;
+                if ((t % 18u) < 4u) btns |= GEAI_BTN_DASH;
+                if ((t % 30u) == 0u) btns |= GEAI_BTN_JUMP;
+            }
+        } else if (persona == "combat") {
+            const CapturedEntityMeta* enemy = player
+                ? find_nearest(*player, {"enemy", "boss", "target"})
+                : nullptr;
+            if (player && enemy) {
+                const bool use_xz = (std::fabs(player->z) > 1e-4f || std::fabs(enemy->z) > 1e-4f);
+                btns = steer_toward(*player, *enemy) | GEAI_BTN_ACTION;
+                if ((t % 12u) < 3u) btns |= GEAI_BTN_DASH;
+                mouse_btns = GEAI_MOUSE_LMB;
+                ctx.mouse_world_x = enemy->x;
+                ctx.mouse_world_y = use_xz ? enemy->z : enemy->y;
+                guided = true;
+            } else {
+                const u32 dir = (t / 25u) % 4u;
+                btns |= (1u << dir) | GEAI_BTN_ACTION;
+                if ((t % 12u) < 3u) btns |= GEAI_BTN_DASH;
+                mouse_btns = GEAI_MOUSE_LMB;
+                ctx.mouse_world_x = static_cast<f32>(rng.next_f32() * 16.0f - 8.0f);
+                ctx.mouse_world_y = static_cast<f32>(rng.next_f32() * 10.0f - 5.0f);
+            }
+        } else {
+            // explorer: steer toward nearest pickup/item/goal/npc if present; otherwise sweep directions
+            const CapturedEntityMeta* poi = player
+                ? find_nearest(*player, {"pickup", "item", "goal", "npc"})
+                : nullptr;
+            if (player && poi) {
+                btns = steer_toward(*player, *poi);
+                if ((t % 20u) == 0u) btns |= GEAI_BTN_INTERACT;
+                guided = true;
+            } else {
+                const u32 phase = (t / 40u) % 6u;
+                if (phase == 0u) btns = GEAI_BTN_RIGHT;
+                else if (phase == 1u) btns = GEAI_BTN_UP;
+                else if (phase == 2u) btns = GEAI_BTN_LEFT;
+                else if (phase == 3u) btns = GEAI_BTN_DOWN;
+                else if (phase == 4u) btns = GEAI_BTN_RIGHT | GEAI_BTN_UP | GEAI_BTN_DASH;
+                else btns = GEAI_BTN_LEFT | GEAI_BTN_ACTION;
+                if ((t % 20u) == 0u) btns |= GEAI_BTN_INTERACT;
+            }
+        }
+
+        if (guided) {
+            ++closed_loop_ticks;
+        }
+
         ctx.buttons = btns;
+        ctx.mouse_buttons = mouse_btns;
         ctx.tick = t;
         ctx.dt = 1.0f / 60.0f;
+
+        // Sync ABI v4.5/v4.6 input_state keyboard + edge flags with ctx.buttons
+        auto sync_key = [&](u8 vk, bool down) noexcept {
+            const bool was_down = (capture.input_state.keys[vk] != 0u);
+            capture.input_state.keys[vk] = down ? 1u : 0u;
+            capture.input_state.keys_pressed[vk] = (down && !was_down) ? 1u : 0u;
+        };
+        sync_key('W', (btns & GEAI_BTN_UP) != 0u);
+        sync_key('S', (btns & GEAI_BTN_DOWN) != 0u);
+        sync_key('A', (btns & GEAI_BTN_LEFT) != 0u);
+        sync_key('D', (btns & GEAI_BTN_RIGHT) != 0u);
+        sync_key(0x20u, (btns & (GEAI_BTN_JUMP | GEAI_BTN_ACTION)) != 0u);  // VK_SPACE
+        sync_key(0x10u, (btns & GEAI_BTN_DASH) != 0u);                      // VK_SHIFT
+
         capture.clear_frame();
+        capture.ui_prev_mouse_buttons = capture.ui_mouse_buttons;
+        capture.ui_mouse_buttons = ctx.mouse_buttons;
+        capture.ui_buttons_mask = ctx.buttons;
+        if ((capture.ui_mouse_buttons & GEAI_MOUSE_LMB) == 0u) {
+            capture.ui_active_slider_id = 0u;
+        }
 
         const auto t0 = std::chrono::steady_clock::now();
         if (orch.tick_all(ctx) != 0) {
@@ -978,6 +1143,8 @@ int cmd_playtest_bot(int argc, char** argv) {
         }
         const auto t1 = std::chrono::steady_clock::now();
         total_us += std::chrono::duration<f64, std::micro>(t1 - t0).count();
+
+        entities_seen = std::max<u32>(entities_seen, static_cast<u32>(capture.entities_meta.size()));
 
         const u32 draws = static_cast<u32>(capture.quads.size() + capture.meshes_3d.size() +
                                            capture.meshes_3d_pbr.size() + capture.meshes_3d_pbr_v2.size() +
@@ -997,8 +1164,44 @@ int cmd_playtest_bot(int argc, char** argv) {
         }
     }
 
+    geai::qa::VisualAuditReport vrep{};
+    bool has_visual_audit = false;
+    if (visual_audit) {
+        geai::gpu::Dx11Renderer renderer;
+        geai::gpu::GpuConfig gcfg{};
+        gcfg.width = 640u;
+        gcfg.height = 360u;
+        gcfg.headless = true;
+        std::string rerr;
+        if (!renderer.init(gcfg, rerr)) {
+            orch.unload_all(&ctx);
+            print_json_error("playtest-bot visual audit DX11 init failed: " + rerr);
+            return 1;
+        }
+        BuiltinMeshCache mesh_cache;
+        render_captured_frame(renderer, capture, mesh_cache, false, static_cast<f32>(ticks) / 60.0f);
+        std::vector<u8> rgb24;
+        if (!renderer.readback_rgb24(rgb24)) {
+            renderer.shutdown();
+            orch.unload_all(&ctx);
+            print_json_error("playtest-bot visual audit readback failed");
+            return 1;
+        }
+        renderer.shutdown();
+
+        const usize px_count = static_cast<usize>(640u) * static_cast<usize>(360u);
+        std::vector<u8> rgba(px_count * 4u, 255u);
+        for (usize i = 0u; i < px_count; ++i) {
+            rgba[i * 4u + 0u] = rgb24[i * 3u + 0u];
+            rgba[i * 4u + 1u] = rgb24[i * 3u + 1u];
+            rgba[i * 4u + 2u] = rgb24[i * 3u + 2u];
+        }
+        vrep = geai::qa::audit_rgba8_strip(rgba.data(), 640u, 360u, 1u, style_prof.qa);
+        has_visual_audit = true;
+    }
+
     const bool soft_lock = (ticks >= 120u && (unique_transitions < 4u || max_static_streak > ticks / 2u));
-    const bool pass = !soft_lock && capture.anomalies == 0u && max_draws > 0u;
+    const bool pass = !soft_lock && capture.anomalies == 0u && max_draws > 0u && (!has_visual_audit || vrep.pass);
     const f64 avg_us = total_us / static_cast<f64>(ticks);
     orch.unload_all(&ctx);
 
@@ -1006,6 +1209,9 @@ int cmd_playtest_bot(int argc, char** argv) {
               << ",\"command\":\"playtest-bot\""
               << ",\"persona\":\"" << json_escape(persona) << "\""
               << ",\"ticks\":" << ticks
+              << ",\"closed_loop\":true"
+              << ",\"entities_seen\":" << entities_seen
+              << ",\"closed_loop_ticks\":" << closed_loop_ticks
               << ",\"unique_state_transitions\":" << unique_transitions
               << ",\"max_static_streak\":" << max_static_streak
               << ",\"soft_lock_detected\":" << (soft_lock ? "true" : "false")
@@ -1013,7 +1219,18 @@ int cmd_playtest_bot(int argc, char** argv) {
               << ",\"sfx_events\":" << capture.sfx_events
               << ",\"anomalies\":" << capture.anomalies
               << ",\"avg_tick_us\":" << avg_us
-              << ",\"final_hash\":\"" << format_hex_u64(prev_hash) << "\"}\n";
+              << ",\"final_hash\":\"" << format_hex_u64(prev_hash) << "\"";
+    if (has_visual_audit) {
+        std::cout << ",\"visual_audit\":{\"passed\":" << (vrep.pass ? "true" : "false")
+                  << ",\"score\":" << vrep.quality_score
+                  << ",\"flags\":[";
+        for (usize i = 0u; i < vrep.slop_flags.size(); ++i) {
+            if (i > 0u) std::cout << ',';
+            std::cout << '"' << json_escape(vrep.slop_flags[i]) << '"';
+        }
+        std::cout << "]}";
+    }
+    std::cout << "}\n";
     return pass ? 0 : 1;
 }
 

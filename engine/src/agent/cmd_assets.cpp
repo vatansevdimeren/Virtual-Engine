@@ -17,7 +17,9 @@
 #include "geai/vector_art.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -340,13 +342,13 @@ int cmd_capabilities() {
         << "{"
         << "\"ok\":true,"
         << "\"engine\":\"Virtual Engine (GameEngineForAI)\","
-        << "\"version\":\"7.0.0\","
-        << "\"abi_version\":\"4.6\","
+        << "\"version\":\"8.0.0\","
+        << "\"abi_version\":\"4.7\","
         << "\"module_abi_version\":" << GEAI_MODULE_API_VERSION << ","
         << "\"zero_mcp\":true,"
         << "\"zero_third_party_deps\":true,"
         << "\"cli_commands\":["
-        << "\"capabilities\",\"daemon\",\"style-init\",\"asset-gen\",\"asset-gen-3d\",\"sfx-gen\",\"asset-cook\",\"asset-cook-3d\",\"asset-verify\",\"audit-visual\",\"new-game\",\"qa-gate\",\"playtest-bot\",\"package\","
+        << "\"capabilities\",\"daemon\",\"style-init\",\"asset-gen\",\"asset-gen-3d\",\"sfx-gen\",\"asset-cook\",\"asset-cook-3d\",\"asset-verify\",\"audit-visual\",\"new-game\",\"build-game\",\"qa-gate\",\"playtest-bot\",\"package\","
         << "\"scene-validate\",\"scene-patch\",\"input-validate\",\"level-validate\",\"test-scenario\","
         << "\"verify-conflicts\",\"module-run\",\"context-dump\",\"render-3d-demo\","
         << "\"check-shader\",\"diff-png\",\"inspect-dll\",\"benchmark\",\"scaffold\""
@@ -626,6 +628,8 @@ int cmd_new_game(int argc, char** argv) {
     const fs::path module_path = root / (game_name + "_module.cpp");
     const fs::path manifest_path = root / "manifests" / "core_loop.manifest.json";
     const fs::path scenario_path = root / "smoke.scenario.json";
+    const fs::path cmake_path = root / "CMakeLists.txt";
+    const fs::path input_map_path = root / "input_map.json";
     const std::string module_rel = normalize_slashes(module_path.string());
 
     const geai::templates::GenreTemplate genre = geai::templates::parse_template_name(tmpl_name);
@@ -637,7 +641,9 @@ int cmd_new_game(int argc, char** argv) {
         !write_text_file_exclusive(state_path, gen.state_hpp, io_err) ||
         !write_text_file_exclusive(module_path, gen.module_cpp, io_err) ||
         !write_text_file_exclusive(manifest_path, gen.manifest_json, io_err) ||
-        !write_text_file_exclusive(scenario_path, gen.scenario_json, io_err)) {
+        !write_text_file_exclusive(scenario_path, gen.scenario_json, io_err) ||
+        !write_text_file_exclusive(cmake_path, gen.cmake_lists, io_err) ||
+        !write_text_file_exclusive(input_map_path, gen.input_map_json, io_err)) {
         print_json_error(io_err);
         return 1;
     }
@@ -650,8 +656,112 @@ int cmd_new_game(int argc, char** argv) {
               << ",\"style_file\":\"" << json_escape(normalize_slashes(style_path.string())) << "\""
               << ",\"module\":\"" << json_escape(module_rel) << "\""
               << ",\"manifest\":\"" << json_escape(normalize_slashes(manifest_path.string())) << "\""
-              << ",\"scenario\":\"" << json_escape(normalize_slashes(scenario_path.string())) << "\"}\n";
+              << ",\"scenario\":\"" << json_escape(normalize_slashes(scenario_path.string())) << "\""
+              << ",\"cmake\":\"" << json_escape(normalize_slashes(cmake_path.string())) << "\""
+              << ",\"input_map\":\"" << json_escape(normalize_slashes(input_map_path.string())) << "\"}\n";
     return 0;
+}
+
+// ============================================================================
+// Command: build-game (Standalone CMake Build Wrapper for Scaffolded Games)
+// ============================================================================
+
+int cmd_build_game(int argc, char** argv) {
+    std::string game_dir;
+    std::string config = "Debug";
+    std::string engine_include;
+
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--config" && i + 1 < argc) {
+            config = argv[++i];
+        } else if (arg == "--engine-include" && i + 1 < argc) {
+            engine_include = argv[++i];
+        } else if (arg.size() >= 2u && arg[0] == '-' && arg[1] == '-') {
+            print_json_error("Unknown or incomplete argument: " + std::string(arg));
+            return 1;
+        } else if (game_dir.empty()) {
+            game_dir = std::string(arg);
+        } else {
+            print_json_error("Unexpected positional argument: " + std::string(arg));
+            return 1;
+        }
+    }
+
+    if (game_dir.empty()) {
+        print_json_error("Usage: geai_agent build-game <game_dir> [--config Debug|Release] [--engine-include <path>]");
+        return 1;
+    }
+    if (config != "Debug" && config != "Release") {
+        print_json_error("Invalid --config value (expected Debug or Release): " + config);
+        return 1;
+    }
+
+    std::error_code ec;
+    const fs::path root = fs::path(game_dir);
+    const fs::path cmake_file = root / "CMakeLists.txt";
+    if (!fs::exists(cmake_file, ec) || !fs::is_regular_file(cmake_file, ec)) {
+        print_json_error("Missing CMakeLists.txt in game directory: " + normalize_slashes(cmake_file.string()));
+        return 1;
+    }
+
+    if (engine_include.empty()) {
+        const fs::path candidates[] = {
+            fs::path("engine") / "include",
+            fs::path("..") / "engine" / "include",
+            fs::path("..") / ".." / "engine" / "include"
+        };
+        for (const fs::path& cand : candidates) {
+            if (fs::exists(cand / "geai" / "module_api.h", ec)) {
+                engine_include = fs::weakly_canonical(cand, ec).string();
+                if (engine_include.empty()) {
+                    engine_include = cand.string();
+                }
+                break;
+            }
+        }
+    }
+    if (engine_include.empty()) {
+        print_json_error("Could not auto-detect engine/include; pass --engine-include <path>");
+        return 1;
+    }
+
+    const fs::path build_dir = root / "build";
+    const auto t0 = std::chrono::steady_clock::now();
+
+    const std::string cfg_cmd = "cmake -S \"" + root.string() + "\" -B \"" + build_dir.string() +
+                                "\" -DGEAI_ENGINE_INCLUDE=\"" + engine_include + "\"";
+    int rc = std::system(cfg_cmd.c_str());
+    if (rc == 0) {
+        const std::string bld_cmd = "cmake --build \"" + build_dir.string() + "\" --config " + config;
+        rc = std::system(bld_cmd.c_str());
+    }
+
+    const auto t1 = std::chrono::steady_clock::now();
+    const double elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+    std::string dll_path;
+    if (rc == 0 && fs::exists(build_dir, ec)) {
+        const fs::path cfg_dir = build_dir / config;
+        const fs::path scan_dir = fs::exists(cfg_dir, ec) ? cfg_dir : build_dir;
+        for (const auto& entry : fs::directory_iterator(scan_dir, ec)) {
+            if (!entry.is_regular_file(ec)) continue;
+            const std::string ext = entry.path().extension().string();
+            if (ext == ".dll" || ext == ".so" || ext == ".dylib") {
+                dll_path = normalize_slashes(entry.path().string());
+                break;
+            }
+        }
+    }
+
+    const bool ok = (rc == 0);
+    std::cout << "{\"ok\":" << (ok ? "true" : "false")
+              << ",\"game_dir\":\"" << json_escape(normalize_slashes(root.string())) << "\""
+              << ",\"config\":\"" << json_escape(config) << "\""
+              << ",\"build_dir\":\"" << json_escape(normalize_slashes(build_dir.string())) << "\""
+              << ",\"dll\":\"" << json_escape(dll_path) << "\""
+              << ",\"elapsed_ms\":" << format_double(elapsed_ms) << "}\n";
+    return ok ? 0 : 1;
 }
 
 // ============================================================================

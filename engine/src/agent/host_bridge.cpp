@@ -1666,10 +1666,108 @@ int cb_physics_3d_sphere_overlap(void* user,
     return 0;
 }
 
+uint32_t cb_physics_3d_add_dynamic_box(void* user,
+                                       float cx, float cy, float cz,
+                                       float hx, float hy, float hz,
+                                       float mass,
+                                       uint32_t layer_mask) {
+    if (!user) {
+        return geai::physics3d::kInvalidBody;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(cx) || !finite_f32(cy) || !finite_f32(cz) ||
+        !finite_f32(hx) || !finite_f32(hy) || !finite_f32(hz) ||
+        !finite_f32(mass) || hx <= 0.0f || hy <= 0.0f || hz <= 0.0f || mass <= 0.0f) {
+        ++buf->anomalies;
+        return geai::physics3d::kInvalidBody;
+    }
+    if (!ensure_physics_3d_initialized(buf)) {
+        return geai::physics3d::kInvalidBody;
+    }
+
+    geai::physics3d::BodyDesc3D desc{};
+    desc.pos = {cx, cy, cz};
+    desc.half_extents = {
+        std::max(hx, 0.001f),
+        std::max(hy, 0.001f),
+        std::max(hz, 0.001f),
+    };
+    desc.shape = geai::physics3d::ShapeType::AABB;
+    desc.is_static = 0u;
+    desc.inv_mass = 1.0f / mass;
+    desc.layer_mask = (layer_mask == 0u) ? 0xFFFFFFFFu : layer_mask;
+    desc.collide_mask = 0xFFFFFFFFu;
+
+    const u32 id = buf->physics_3d.add_body(desc);
+    if (id != geai::physics3d::kInvalidBody && id < buf->physics_3d_layers.size()) {
+        buf->physics_3d_layers[id] = desc.layer_mask;
+    }
+    return id;
+}
+
+void cb_physics_3d_step(void* user, float dt, float gravity_y) {
+    if (!user) {
+        return;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(dt) || !finite_f32(gravity_y) || dt < 0.0f) {
+        ++buf->anomalies;
+        return;
+    }
+    if (dt == 0.0f || buf->physics_3d.capacity() == 0u || buf->physics_3d.active_count() == 0u) {
+        return;
+    }
+    const f32 clamped_dt = std::clamp(dt, 0.0f, 0.1f);
+    alignas(64) thread_local geai::byte scratch_buf[256u * 1024u];
+    geai::memory::FrameStackAllocator scratch;
+    if (!scratch.init_external(scratch_buf, sizeof(scratch_buf))) {
+        return;
+    }
+    (void)buf->physics_3d.step(scratch, clamped_dt, {0.0f, gravity_y, 0.0f}, nullptr, 0u);
+}
+
+int cb_physics_3d_get_body_pos(void* user,
+                               uint32_t body_id,
+                               float* out_x, float* out_y, float* out_z) {
+    if (!user) {
+        return 0;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (buf->physics_3d.capacity() == 0u || !buf->physics_3d.is_active(body_id)) {
+        return 0;
+    }
+    const geai::physics3d::Vec3 pos = buf->physics_3d.position(body_id);
+    if (!finite_f32(pos.x) || !finite_f32(pos.y) || !finite_f32(pos.z)) {
+        ++buf->anomalies;
+        return 0;
+    }
+    if (out_x) *out_x = pos.x;
+    if (out_y) *out_y = pos.y;
+    if (out_z) *out_z = pos.z;
+    return 1;
+}
+
+int cb_physics_3d_set_body_vel(void* user,
+                               uint32_t body_id,
+                               float vx, float vy, float vz) {
+    if (!user) {
+        return 0;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(vx) || !finite_f32(vy) || !finite_f32(vz)) {
+        ++buf->anomalies;
+        return 0;
+    }
+    if (buf->physics_3d.capacity() == 0u || !buf->physics_3d.is_active(body_id)) {
+        return 0;
+    }
+    buf->physics_3d.set_velocity(body_id, {vx, vy, vz});
+    return 1;
+}
+
 int cb_ui_button(void* user, uint32_t id,
                  float x, float y, float w, float h,
                  const char* label, float r, float g, float b) {
-    (void)id;
     if (!user) {
         return 0;
     }
@@ -1680,12 +1778,24 @@ int cb_ui_button(void* user, uint32_t id,
         ++buf->anomalies;
         return 0;
     }
+    const u32 button_key = (id != 0u) ? id : 1u;
+    thread_local const FrameCaptureBuffer* tl_active_btn_buf = nullptr;
+    thread_local u32 tl_active_btn_id = 0u;
+
     const bool hovered = (buf->ui_mouse_x >= x && buf->ui_mouse_x <= x + w &&
                           buf->ui_mouse_y >= y && buf->ui_mouse_y <= y + h);
     const bool lmb_down = (buf->ui_mouse_buttons & GEAI_MOUSE_LMB) != 0u;
     const bool lmb_prev = (buf->ui_prev_mouse_buttons & GEAI_MOUSE_LMB) != 0u;
+    if (!lmb_down && tl_active_btn_buf == buf) {
+        tl_active_btn_id = 0u;
+    }
+    if (hovered && lmb_down && !lmb_prev) {
+        tl_active_btn_buf = buf;
+        tl_active_btn_id = button_key;
+    }
+    const bool active = hovered && lmb_down &&
+                        (tl_active_btn_buf == buf && tl_active_btn_id == button_key);
     const bool clicked = hovered && lmb_down && !lmb_prev;
-    const bool active = hovered && lmb_down;
 
     const f32 boost = active ? 1.35f : (hovered ? 1.18f : 1.0f);
     const f32 cr = std::clamp(r * boost, 0.0f, 1.0f);
@@ -2022,6 +2132,10 @@ void init_host_context(GeaiHostContext& ctx, FrameCaptureBuffer& capture) noexce
     ctx.emit_mesh_3d_pbr_v2 = &cb_emit_mesh_3d_pbr_v2;
     ctx.load_input_map = &cb_load_input_map;
     ctx.is_action_down = &cb_is_action_down;
+    ctx.physics_3d_add_dynamic_box = &cb_physics_3d_add_dynamic_box;
+    ctx.physics_3d_step = &cb_physics_3d_step;
+    ctx.physics_3d_get_body_pos = &cb_physics_3d_get_body_pos;
+    ctx.physics_3d_set_body_vel = &cb_physics_3d_set_body_vel;
 }
 
 void draw_captured_ui(geai::gpu::Dx11Renderer& renderer,

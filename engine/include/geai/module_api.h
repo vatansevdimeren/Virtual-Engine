@@ -574,6 +574,11 @@ typedef struct GeaiHostContext {
     void (*emit_mesh_3d_pbr_v2)(void* user, const GeaiMesh3DPbrV2Instance* mesh);
     int (*load_input_map)(void* user, const char* json_path_utf8);
     int (*is_action_down)(void* user, const char* action_name);
+    /* v4.7 Dynamic 3D Physics Body Management & Stepping (append-only, all nullable). */
+    uint32_t (*physics_3d_add_dynamic_box)(void* user, float cx, float cy, float cz, float hx, float hy, float hz, float mass, uint32_t layer_mask);
+    void (*physics_3d_step)(void* user, float dt, float gravity_y);
+    int (*physics_3d_get_body_pos)(void* user, uint32_t body_id, float* out_x, float* out_y, float* out_z);
+    int (*physics_3d_set_body_vel)(void* user, uint32_t body_id, float vx, float vy, float vz);
 } GeaiHostContext;
 
 /* ============================================================================

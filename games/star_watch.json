@@ -1,7 +1,7 @@
 {
   "format": "geai.blueprint/1",
-  "title": "Yıldız Nöbeti",
-  "description": "Uzay nişancısı: 25 düşman vur, vurulma.",
+  "title": "Star Watch",
+  "description": "Space shooter: defeat 25 enemies and stay alive.",
   "seed": 21,
   "settings": {
     "view": "top",
@@ -9,12 +9,12 @@
     "background": {"top": "#060814", "bottom": "#141838", "stars": 90},
     "lives": 3,
     "on_death": "respawn",
-    "win_text": "Gezegen kurtuldu!",
-    "lose_text": "Vurulan düşman: {kills}",
+    "win_text": "Planet saved!",
+    "lose_text": "Enemies defeated: {kills}",
     "music": "action"
   },
-  "vars": {"kills": 0, "rekor": 0},
-  "save": ["rekor"],
+  "vars": {"kills": 0, "best_score": 0},
+  "save": ["best_score"],
   "sprites": {
     "ship": {
       "colors": {"c": "#7fd8ff", "w": "#e8f8ff", "d": "#3070a8", "o": "#ffb050"},
@@ -131,8 +131,8 @@
   },
   "levels": [
     {
-      "name": "Yörünge",
-      "message": "X veya Ctrl ile ateş et",
+      "name": "Orbit",
+      "message": "Fire with X or Ctrl",
       "bounds": [0, 0, 24, 18],
       "entities": [
         {"prefab": "ship", "at": [12, 2]},
@@ -192,13 +192,13 @@
     {
       "id": "record",
       "when": {"event": "condition"},
-      "if": [{"var": "kills", "op": ">", "value": "rekor"}],
-      "do": [{"action": "set_var", "var": "rekor", "value": "kills"}]
+      "if": [{"var": "kills", "op": ">", "value": "best_score"}],
+      "do": [{"action": "set_var", "var": "best_score", "value": "kills"}]
     }
   ],
   "hud": [
-    {"text": "Vurulan {kills}/25", "anchor": "top_left"},
-    {"bar": "health", "max": 3, "text": "Zırh", "anchor": "top_right", "color": "#7fd8ff", "width": 90},
-    {"text": "Can {lives}", "anchor": "bottom_right"}
+    {"text": "Kills {kills}/25", "anchor": "top_left"},
+    {"bar": "health", "max": 3, "text": "Shield", "anchor": "top_right", "color": "#7fd8ff", "width": 90},
+    {"text": "Lives {lives}", "anchor": "bottom_right"}
   ]
 }

@@ -8,7 +8,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -196,6 +198,83 @@ bool read_opt_bool(const geai::json::Value& obj, std::string_view key, bool defa
     return true;
 }
 
+struct CoutCaptureGuard {
+    std::ostringstream buffer;
+    std::streambuf* prev = nullptr;
+
+    CoutCaptureGuard() : prev(std::cout.rdbuf(buffer.rdbuf())) {}
+    ~CoutCaptureGuard() noexcept {
+        if (prev != nullptr) {
+            std::cout.rdbuf(prev);
+            prev = nullptr;
+        }
+    }
+
+    CoutCaptureGuard(const CoutCaptureGuard&) = delete;
+    CoutCaptureGuard& operator=(const CoutCaptureGuard&) = delete;
+
+    std::string take_trimmed() const {
+        std::string s = buffer.str();
+        while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) {
+            s.pop_back();
+        }
+        return s;
+    }
+};
+
+u32 decode_utf8_to_utf32(std::string_view text, u32 (&out_buf)[16]) noexcept {
+    u32 count = 0u;
+    usize i = 0u;
+    while (i < text.size() && count < 16u) {
+        const u8 c0 = static_cast<u8>(text[i]);
+        u32 cp = 0u;
+        if ((c0 & 0x80u) == 0u) {
+            cp = c0;
+            i += 1u;
+        } else if ((c0 & 0xE0u) == 0xC0u && i + 1u < text.size()) {
+            const u8 c1 = static_cast<u8>(text[i + 1u]);
+            if ((c1 & 0xC0u) == 0x80u) {
+                cp = (static_cast<u32>(c0 & 0x1Fu) << 6u) | static_cast<u32>(c1 & 0x3Fu);
+                i += 2u;
+            } else {
+                i += 1u;
+                continue;
+            }
+        } else if ((c0 & 0xF0u) == 0xE0u && i + 2u < text.size()) {
+            const u8 c1 = static_cast<u8>(text[i + 1u]);
+            const u8 c2 = static_cast<u8>(text[i + 2u]);
+            if ((c1 & 0xC0u) == 0x80u && (c2 & 0xC0u) == 0x80u) {
+                cp = (static_cast<u32>(c0 & 0x0Fu) << 12u) |
+                     (static_cast<u32>(c1 & 0x3Fu) << 6u) |
+                     static_cast<u32>(c2 & 0x3Fu);
+                i += 3u;
+            } else {
+                i += 1u;
+                continue;
+            }
+        } else if ((c0 & 0xF8u) == 0xF0u && i + 3u < text.size()) {
+            const u8 c1 = static_cast<u8>(text[i + 1u]);
+            const u8 c2 = static_cast<u8>(text[i + 2u]);
+            const u8 c3 = static_cast<u8>(text[i + 3u]);
+            if ((c1 & 0xC0u) == 0x80u && (c2 & 0xC0u) == 0x80u && (c3 & 0xC0u) == 0x80u) {
+                cp = (static_cast<u32>(c0 & 0x07u) << 18u) |
+                     (static_cast<u32>(c1 & 0x3Fu) << 12u) |
+                     (static_cast<u32>(c2 & 0x3Fu) << 6u) |
+                     static_cast<u32>(c3 & 0x3Fu);
+                i += 4u;
+            } else {
+                i += 1u;
+                continue;
+            }
+        } else {
+            i += 1u;
+            continue;
+        }
+        out_buf[count++] = cp;
+    }
+    return count;
+}
+
 int dispatch_daemon_subcommand(int argc, char** argv) {
     if (argc < 2) {
         print_json_error("daemon exec requires at least one subcommand argument");
@@ -209,6 +288,7 @@ int dispatch_daemon_subcommand(int argc, char** argv) {
     if (sub == "sfx-gen") return cmd_sfx_gen(argc, argv);
     if (sub == "audit-visual") return cmd_audit_visual(argc, argv);
     if (sub == "new-game") return cmd_new_game(argc, argv);
+    if (sub == "build-game") return cmd_build_game(argc, argv);
     if (sub == "scene-validate") return cmd_scene_validate(argc, argv);
     if (sub == "scene-patch") return cmd_scene_patch(argc, argv);
     if (sub == "asset-verify") return cmd_asset_verify(argc, argv);
@@ -274,7 +354,7 @@ int cmd_daemon(int /*argc*/, char** argv) {
         }
         const std::string_view cmd = cmd_val->as_string();
         if (cmd == "ping") {
-            std::cout << "{\"ok\":true,\"pong\":true,\"version\":\"7.0.0\"}\n" << std::flush;
+            std::cout << "{\"ok\":true,\"pong\":true,\"version\":\"8.0.0\"}\n" << std::flush;
             continue;
         }
         if (cmd == "quit" || cmd == "exit") {
@@ -314,10 +394,37 @@ int cmd_daemon(int /*argc*/, char** argv) {
                 }
                 pak_path = pak_val->as_string();
             }
+            std::string style_spec;
+            if (const geai::json::Value* style_val = req.find("style"); style_val != nullptr && !style_val->is_null()) {
+                if (!style_val->is_string()) {
+                    emit_session_error(id_json, cmd, "Invalid 'style' (must be a string)");
+                    continue;
+                }
+                style_spec = style_val->as_string();
+            }
+            std::string shader_path;
+            if (const geai::json::Value* shader_val = req.find("shader"); shader_val != nullptr && !shader_val->is_null()) {
+                if (!shader_val->is_string()) {
+                    emit_session_error(id_json, cmd, "Invalid 'shader' (must be a string)");
+                    continue;
+                }
+                shader_path = shader_val->as_string();
+            }
 
             session.close();
 
             std::string err;
+            if (!style_spec.empty()) {
+                geai::style::StyleProfile loaded_style{};
+                if (!load_style_arg(style_spec, loaded_style, err)) {
+                    session.close();
+                    emit_session_error(id_json, cmd, "Failed to load style: " + err);
+                    continue;
+                }
+                session.capture.art_style = geai::style::to_c_art_style(loaded_style);
+                session.capture.has_art_style = true;
+            }
+
             if (!session.orch.load_module(dll_val->as_string(), kModulePersistentBytes, err)) {
                 session.close();
                 emit_session_error(id_json, cmd, "Failed to load DLL: " + err);
@@ -356,6 +463,20 @@ int cmd_daemon(int /*argc*/, char** argv) {
                 continue;
             }
             session.renderer_ready = true;
+
+            if (!shader_path.empty()) {
+                std::string shader_source;
+                if (!read_text_file(shader_path, shader_source, err)) {
+                    session.close();
+                    emit_session_error(id_json, cmd, "Failed to read shader: " + err);
+                    continue;
+                }
+                if (!session.renderer.compile_custom_post_shader(shader_source, err)) {
+                    session.close();
+                    emit_session_error(id_json, cmd, "Failed to compile custom post shader: " + err);
+                    continue;
+                }
+            }
 
             init_host_context(session.ctx, session.capture);
             const int init_rc = session.orch.init_all(session.ctx);
@@ -410,6 +531,75 @@ int cmd_daemon(int /*argc*/, char** argv) {
                 continue;
             }
 
+            f32 mouse_dx = 0.0f;
+            f32 mouse_dy = 0.0f;
+            u32 gamepad_buttons = 0u;
+            f32 gamepad_lx = 0.0f;
+            f32 gamepad_ly = 0.0f;
+            f32 gamepad_rx = 0.0f;
+            f32 gamepad_ry = 0.0f;
+            f32 gamepad_lt = 0.0f;
+            f32 gamepad_rt = 0.0f;
+            if (!read_opt_f32(req, "mouse_dx", 0.0f, mouse_dx)) {
+                emit_session_error(id_json, cmd, "Invalid 'mouse_dx'");
+                continue;
+            }
+            if (!read_opt_f32(req, "mouse_dy", 0.0f, mouse_dy)) {
+                emit_session_error(id_json, cmd, "Invalid 'mouse_dy'");
+                continue;
+            }
+            if (!read_opt_u32(req, "gamepad_buttons", 0u, gamepad_buttons)) {
+                emit_session_error(id_json, cmd, "Invalid 'gamepad_buttons'");
+                continue;
+            }
+            if (!read_opt_f32(req, "gamepad_lx", 0.0f, gamepad_lx) ||
+                !read_opt_f32(req, "gamepad_ly", 0.0f, gamepad_ly) ||
+                !read_opt_f32(req, "gamepad_rx", 0.0f, gamepad_rx) ||
+                !read_opt_f32(req, "gamepad_ry", 0.0f, gamepad_ry) ||
+                !read_opt_f32(req, "gamepad_lt", 0.0f, gamepad_lt) ||
+                !read_opt_f32(req, "gamepad_rt", 0.0f, gamepad_rt)) {
+                emit_session_error(id_json, cmd, "Invalid gamepad analog field");
+                continue;
+            }
+
+            bool has_keys_field = false;
+            u8 next_keys[256]{};
+            if (const geai::json::Value* keys_val = req.find("keys"); keys_val != nullptr && !keys_val->is_null()) {
+                if (!keys_val->is_array()) {
+                    emit_session_error(id_json, cmd, "Invalid 'keys' (must be an array of VK integers)");
+                    continue;
+                }
+                has_keys_field = true;
+                for (usize ki = 0u; ki < keys_val->size(); ++ki) {
+                    const geai::json::Value& kv = (*keys_val)[ki];
+                    if (!kv.is_number()) {
+                        emit_session_error(id_json, cmd, "Invalid entry in 'keys' (must be integer 0..255)");
+                        has_keys_field = false;
+                        break;
+                    }
+                    const f64 kn = kv.as_number();
+                    if (!std::isfinite(kn) || kn < 0.0 || kn > 255.0) {
+                        emit_session_error(id_json, cmd, "Key code in 'keys' out of range (must be 0..255)");
+                        has_keys_field = false;
+                        break;
+                    }
+                    next_keys[static_cast<usize>(kn)] = 1u;
+                }
+                if (!has_keys_field) {
+                    continue;
+                }
+            }
+
+            u32 text_utf32[16]{};
+            u32 text_len = 0u;
+            if (const geai::json::Value* text_val = req.find("text"); text_val != nullptr && !text_val->is_null()) {
+                if (!text_val->is_string()) {
+                    emit_session_error(id_json, cmd, "Invalid 'text' (must be a string)");
+                    continue;
+                }
+                text_len = decode_utf8_to_utf32(text_val->as_string(), text_utf32);
+            }
+
             bool step_failed = false;
             for (u32 i = 0u; i < ticks; ++i) {
                 session.ctx.prev_buttons = session.ctx.buttons;
@@ -421,6 +611,33 @@ int cmd_daemon(int /*argc*/, char** argv) {
                 session.ctx.mouse_world_y = mouse_y;
                 session.ctx.tick = session.tick;
                 session.ctx.dt = 1.0f / 60.0f;
+
+                if (has_keys_field && i == 0u) {
+                    for (usize vk = 0u; vk < 256u; ++vk) {
+                        const u8 prev = session.capture.input_state.keys[vk];
+                        const u8 now = next_keys[vk];
+                        session.capture.input_state.keys_pressed[vk] = (now != 0u && prev == 0u) ? 1u : 0u;
+                        session.capture.input_state.keys[vk] = now;
+                    }
+                } else {
+                    std::memset(session.capture.input_state.keys_pressed, 0, sizeof(session.capture.input_state.keys_pressed));
+                }
+                session.capture.input_state.mouse_dx = mouse_dx;
+                session.capture.input_state.mouse_dy = mouse_dy;
+                session.capture.input_state.gamepad_buttons = gamepad_buttons;
+                session.capture.input_state.gamepad_lx = gamepad_lx;
+                session.capture.input_state.gamepad_ly = gamepad_ly;
+                session.capture.input_state.gamepad_rx = gamepad_rx;
+                session.capture.input_state.gamepad_ry = gamepad_ry;
+                session.capture.input_state.gamepad_lt = gamepad_lt;
+                session.capture.input_state.gamepad_rt = gamepad_rt;
+                if (i == 0u && text_len > 0u) {
+                    std::memcpy(session.capture.input_state.text_utf32, text_utf32, sizeof(text_utf32));
+                    session.capture.input_state.text_len = text_len;
+                } else {
+                    session.capture.input_state.text_len = 0u;
+                }
+
                 session.capture.clear_frame();
                 session.capture.ui_prev_mouse_buttons = session.capture.ui_mouse_buttons;
                 session.capture.ui_mouse_x = (session.width > 0u)
@@ -508,6 +725,8 @@ int cmd_daemon(int /*argc*/, char** argv) {
             }
             bool som = false;
             bool debug = false;
+            bool multi_cam = false;
+            geai::gpu::DebugViewMode debug_view_mode = geai::gpu::DebugViewMode::Lit;
             if (!read_opt_bool(req, "som", false, som)) {
                 emit_session_error(id_json, cmd, "Invalid 'som' (must be boolean)");
                 continue;
@@ -516,23 +735,111 @@ int cmd_daemon(int /*argc*/, char** argv) {
                 emit_session_error(id_json, cmd, "Invalid 'debug' (must be boolean)");
                 continue;
             }
-
-            std::vector<SomMark> marks;
-            render_captured_frame(
-                session.renderer,
-                session.capture,
-                session.mesh_cache,
-                debug,
-                static_cast<f32>(session.tick) / 60.0f,
-                true,
-                true,
-                som,
-                &marks);
-
-            const std::string& out_path = out_val->as_string();
-            if (!session.renderer.save_png(out_path)) {
-                emit_session_error(id_json, cmd, "Failed to save PNG: " + out_path);
+            if (!read_opt_bool(req, "multi_cam", false, multi_cam)) {
+                emit_session_error(id_json, cmd, "Invalid 'multi_cam' (must be boolean)");
                 continue;
+            }
+            if (const geai::json::Value* dv_val = req.find("debug_view"); dv_val != nullptr && !dv_val->is_null()) {
+                if (!dv_val->is_string()) {
+                    emit_session_error(id_json, cmd, "Invalid 'debug_view' (must be string)");
+                    continue;
+                }
+                const std::string_view dv = dv_val->as_string();
+                if (dv == "lit") {
+                    debug_view_mode = geai::gpu::DebugViewMode::Lit;
+                } else if (dv == "depth") {
+                    debug_view_mode = geai::gpu::DebugViewMode::Depth;
+                } else if (dv == "normal") {
+                    debug_view_mode = geai::gpu::DebugViewMode::WorldNormal;
+                } else if (dv == "wireframe") {
+                    debug_view_mode = geai::gpu::DebugViewMode::Wireframe;
+                } else {
+                    emit_session_error(id_json, cmd, "Invalid 'debug_view' (expected lit|depth|normal|wireframe)");
+                    continue;
+                }
+            }
+
+            session.renderer.set_debug_view_mode(debug_view_mode);
+            std::vector<SomMark> marks;
+            const std::string& out_path = out_val->as_string();
+
+            if (multi_cam) {
+                geai::gpu::KeyframeStrip strip;
+                strip.init(session.width, session.height, 3u);
+
+                const geai::gpu::Camera3D orig_cam = session.capture.camera_3d;
+                const bool orig_has_3d = session.capture.has_camera_3d;
+                const geai::gpu::Camera3D base_cam = orig_has_3d ? orig_cam : geai::gpu::Camera3D{};
+
+                geai::gpu::Camera3D overhead_cam = base_cam;
+                overhead_cam.pos = {base_cam.target.x, base_cam.target.y + 28.0f, base_cam.target.z - 0.5f};
+                overhead_cam.up = {0.0f, 1.0f, 0.0f};
+
+                geai::gpu::Camera3D iso_cam = base_cam;
+                iso_cam.pos = {base_cam.target.x + 16.0f, base_cam.target.y + 16.0f, base_cam.target.z - 16.0f};
+                iso_cam.up = {0.0f, 1.0f, 0.0f};
+
+                const geai::gpu::Camera3D cams[3] = {base_cam, overhead_cam, iso_cam};
+                const bool has_any_3d_scene =
+                    orig_has_3d || !session.capture.meshes_3d.empty() || !session.capture.meshes_3d_pbr.empty() ||
+                    !session.capture.meshes_3d_pbr_v2.empty() || !session.capture.skinned_meshes_3d.empty() ||
+                    !session.capture.billboards_3d.empty() || !session.capture.decals_3d.empty() ||
+                    !session.capture.waters_3d.empty() || !session.capture.debug_boxes_3d.empty() ||
+                    !session.capture.lines_3d.empty() || !session.capture.spheres_wire_3d.empty();
+
+                std::vector<u8> rgb24;
+                bool readback_ok = true;
+                for (u32 cam_idx = 0u; cam_idx < 3u; ++cam_idx) {
+                    if (has_any_3d_scene) {
+                        session.capture.camera_3d = cams[cam_idx];
+                        session.capture.has_camera_3d = true;
+                    }
+                    render_captured_frame(
+                        session.renderer,
+                        session.capture,
+                        session.mesh_cache,
+                        debug,
+                        static_cast<f32>(session.tick) / 60.0f,
+                        true,
+                        true,
+                        som && (cam_idx == 0u),
+                        (cam_idx == 0u) ? &marks : nullptr);
+                    if (!session.renderer.readback_rgb24(rgb24)) {
+                        readback_ok = false;
+                        break;
+                    }
+                    strip.push_frame(rgb24.data());
+                }
+
+                session.capture.camera_3d = orig_cam;
+                session.capture.has_camera_3d = orig_has_3d;
+                session.renderer.set_debug_view_mode(geai::gpu::DebugViewMode::Lit);
+
+                if (!readback_ok) {
+                    emit_session_error(id_json, cmd, "Failed to read back GPU frame for multi_cam");
+                    continue;
+                }
+                if (!strip.save_png(out_path)) {
+                    emit_session_error(id_json, cmd, "Failed to save PNG: " + out_path);
+                    continue;
+                }
+            } else {
+                render_captured_frame(
+                    session.renderer,
+                    session.capture,
+                    session.mesh_cache,
+                    debug,
+                    static_cast<f32>(session.tick) / 60.0f,
+                    true,
+                    true,
+                    som,
+                    &marks);
+                session.renderer.set_debug_view_mode(geai::gpu::DebugViewMode::Lit);
+
+                if (!session.renderer.save_png(out_path)) {
+                    emit_session_error(id_json, cmd, "Failed to save PNG: " + out_path);
+                    continue;
+                }
             }
 
             std::cout << "{\"id\":" << id_json
@@ -607,6 +914,7 @@ int cmd_daemon(int /*argc*/, char** argv) {
         }
 
         // Support either {"cmd":"exec","args":["verify-conflicts",...]} or {"cmd":"verify-conflicts","args":[...]}
+        const std::string id_json = format_req_id(req);
         std::vector<std::string> storage;
         storage.push_back(prog_name);
         if (cmd != "exec") {
@@ -615,7 +923,7 @@ int cmd_daemon(int /*argc*/, char** argv) {
         bool args_ok = true;
         if (const geai::json::Value* args = req.find("args"); args != nullptr) {
             if (!args->is_array()) {
-                std::cout << "{\"ok\":false,\"error\":\"Field 'args' must be an array\"}\n" << std::flush;
+                emit_session_error(id_json, cmd, "Field 'args' must be an array");
                 continue;
             }
             for (usize i = 0u; i < args->size(); ++i) {
@@ -629,8 +937,9 @@ int cmd_daemon(int /*argc*/, char** argv) {
                 } else if (item.is_bool()) {
                     storage.emplace_back(item.as_bool() ? "true" : "false");
                 } else {
-                    std::cout << "{\"ok\":false,\"error\":\"Invalid argument type in 'args' at index "
-                              << i << " (must be string, number, or bool)\"}\n" << std::flush;
+                    emit_session_error(id_json, cmd,
+                                       "Invalid argument type in 'args' at index " +
+                                           std::to_string(i) + " (must be string, number, or bool)");
                     args_ok = false;
                     break;
                 }
@@ -646,8 +955,25 @@ int cmd_daemon(int /*argc*/, char** argv) {
             c_argv.push_back(s.data());
         }
         c_argv.push_back(nullptr);
-        (void)dispatch_daemon_subcommand(static_cast<int>(c_argv.size() - 1u), c_argv.data());
-        std::cout << std::flush;
+
+        int rc = 1;
+        std::string captured;
+        {
+            CoutCaptureGuard guard;
+            rc = dispatch_daemon_subcommand(static_cast<int>(c_argv.size() - 1u), c_argv.data());
+            captured = guard.take_trimmed();
+        }
+
+        std::cout << "{\"id\":" << id_json
+                  << ",\"ok\":" << (rc == 0 ? "true" : "false")
+                  << ",\"cmd\":\"exec\""
+                  << ",\"exit_code\":" << rc;
+        if (captured.size() >= 2u && captured.front() == '{' && captured.back() == '}') {
+            std::cout << ",\"result\":" << captured;
+        } else {
+            std::cout << ",\"result\":null,\"output\":\"" << json_escape(captured) << "\"";
+        }
+        std::cout << "}\n" << std::flush;
     }
 
     session.close();

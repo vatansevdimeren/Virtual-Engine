@@ -1,7 +1,7 @@
 {
   "format": "geai.blueprint/1",
-  "title": "Gece Yarışı",
-  "description": "Kuş bakışı araba yarışı: süre dolmadan üç tur at.",
+  "title": "Midnight Run",
+  "description": "Top-down car racing: finish three laps before time runs out.",
   "seed": 9,
   "settings": {
     "view": "top",
@@ -10,11 +10,11 @@
     "music": "action",
     "lives": 3,
     "time_limit": 75,
-    "win_text": "Bitirdin! Kalan süre: {time_left} sn, en iyi: {en_iyi}",
-    "lose_text": "Süre yetmedi"
+    "win_text": "Finished! Time left: {time_left} s, best: {best_time}",
+    "lose_text": "Out of time"
   },
-  "vars": {"lap": 0, "kalan": 0, "en_iyi": 0},
-  "save": ["en_iyi"],
+  "vars": {"lap": 0, "time_remaining": 0, "best_time": 0},
+  "save": ["best_time"],
   "sprites": {
     "car": {
       "colors": {"r": "#e84848", "d": "#902838", "w": "#c8e8ff", "k": "#181820", "y": "#fff0a0"},
@@ -48,8 +48,8 @@
   },
   "levels": [
     {
-      "name": "Pist",
-      "message": "Yukarı: gaz, sağ sol: direksiyon. 3 tur!",
+      "name": "Track",
+      "message": "Up: accelerate, Left/Right: steer. 3 laps!",
       "bounds": [0, 0, 48, 30],
       "entities": [
         {"prefab": "road", "at": [24, 5], "size": [44, 7]},
@@ -90,7 +90,7 @@
         {"action": "spawn", "prefab": "gate", "at": [42.5, 15]},
         {"action": "spawn", "prefab": "gate", "at": [24, 25]},
         {"action": "spawn", "prefab": "gate", "at": [5.5, 15]},
-        {"action": "message", "text": "Tur {lap}/3 bitti", "seconds": 1.5},
+        {"action": "message", "text": "Lap {lap}/3 complete", "seconds": 1.5},
         {"action": "sound", "sound": "levelup"}
       ]
     },
@@ -107,17 +107,17 @@
       "id": "done",
       "when": {"event": "condition"},
       "if": [{"var": "lap", "op": ">=", "value": 3}],
-      "do": [{"action": "set_var", "var": "kalan", "value": "time_left"}, {"action": "win"}]
+      "do": [{"action": "set_var", "var": "time_remaining", "value": "time_left"}, {"action": "win"}]
     },
     {
       "id": "record",
       "when": {"event": "condition"},
-      "if": [{"var": "kalan", "op": ">", "value": "en_iyi"}],
-      "do": [{"action": "set_var", "var": "en_iyi", "value": "kalan"}]
+      "if": [{"var": "time_remaining", "op": ">", "value": "best_time"}],
+      "do": [{"action": "set_var", "var": "best_time", "value": "time_remaining"}]
     }
   ],
   "hud": [
-    {"text": "Tur {lap}/3", "anchor": "top_left"},
-    {"text": "Süre {time_left}", "anchor": "top_right", "color": "#ffd84a"}
+    {"text": "Lap {lap}/3", "anchor": "top_left"},
+    {"text": "Time {time_left}", "anchor": "top_right", "color": "#ffd84a"}
   ]
 }

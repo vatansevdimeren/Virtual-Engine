@@ -1,7 +1,7 @@
 {
   "format": "geai.blueprint/1",
-  "title": "Altın Tepeler",
-  "description": "Üç bölümlük platform oyunu: altınları topla, düşmanların üstüne zıpla, bayrağa ulaş.",
+  "title": "Golden Hills",
+  "description": "Three-level platformer: collect gold, stomp enemies, reach the flag.",
   "seed": 11,
   "settings": {
     "view": "side",
@@ -19,12 +19,12 @@
     "lives": 5,
     "on_death": "respawn",
     "continue": true,
-    "win_text": "Bütün tepeleri aştın! Altın: {gold}",
-    "lose_text": "Toplanan altın: {gold}",
+    "win_text": "You crossed all the hills! Gold: {gold}",
+    "lose_text": "Gold collected: {gold}",
     "music": "adventure"
   },
-  "vars": {"gold": 0, "rekor": 0},
-  "save": ["rekor"],
+  "vars": {"gold": 0, "best_score": 0},
+  "save": ["best_score"],
   "sprites": {
     "hero": {
       "colors": {"h": "#5a3420", "s": "#f2c090", "k": "#1c1c28", "b": "#3aa8e8", "p": "#28508c", "o": "#402818"},
@@ -228,8 +228,8 @@
   },
   "levels": [
     {
-      "name": "Çayır",
-      "message": "Ok tuşları ve boşluk ile bayrağa ulaş",
+      "name": "Meadow",
+      "message": "Use arrow keys and Space to reach the flag",
       "bounds": [0, 0, 48, 14],
       "tiles": {
         "legend": {"#": "ground", "P": "hero", "o": "gold", "s": "slime", "^": "spike", "F": "flag"},
@@ -253,8 +253,8 @@
       "entities": [{"prefab": "ledge", "at": [18, 4.6]}]
     },
     {
-      "name": "Mağara",
-      "message": "Asansörü kullan, testereye dikkat",
+      "name": "Cavern",
+      "message": "Ride the lift, watch out for the saw",
       "bounds": [0, 0, 56, 18],
       "tiles": {
         "legend": {
@@ -292,8 +292,8 @@
       "entities": [{"prefab": "lift", "at": [26.5, 3.5]}, {"prefab": "saw", "at": [37, 2.6]}]
     },
     {
-      "name": "Uçurum",
-      "message": "Son bölüm: sal ile karşıya geç",
+      "name": "Chasm",
+      "message": "Final level: cross on the ferry",
       "bounds": [0, 0, 60, 16],
       "tiles": {
         "legend": {"#": "stone", "P": "hero", "o": "gold", "s": "slime", "^": "spike", "F": "flag", "|": "post"},
@@ -339,7 +339,7 @@
       "do": [
         {"action": "destroy", "target": "b"},
         {"action": "add_var", "var": "lives", "value": 1},
-        {"action": "message", "text": "Bir can kazandın"}
+        {"action": "message", "text": "You gained a life"}
       ]
     },
     {
@@ -360,19 +360,19 @@
     {
       "id": "checkpoint",
       "when": {"event": "touch", "a": "hero", "b": "post"},
-      "do": [{"action": "checkpoint"}, {"action": "message", "text": "Kayıt noktası", "seconds": 1}]
+      "do": [{"action": "checkpoint"}, {"action": "message", "text": "Checkpoint", "seconds": 1}]
     },
     {"id": "finish", "when": {"event": "touch", "a": "hero", "b": "flag"}, "do": [{"action": "next_level"}]},
     {
       "id": "record",
       "when": {"event": "condition"},
-      "if": [{"var": "gold", "op": ">", "value": "rekor"}],
-      "do": [{"action": "set_var", "var": "rekor", "value": "gold"}]
+      "if": [{"var": "gold", "op": ">", "value": "best_score"}],
+      "do": [{"action": "set_var", "var": "best_score", "value": "gold"}]
     }
   ],
   "hud": [
-    {"text": "Altın {gold}", "anchor": "top_left", "color": "#ffd84a"},
-    {"text": "Bölüm {level}", "anchor": "top"},
-    {"text": "Can {lives}", "anchor": "top_right", "color": "#ff8fa8"}
+    {"text": "Gold {gold}", "anchor": "top_left", "color": "#ffd84a"},
+    {"text": "Level {level}", "anchor": "top"},
+    {"text": "Lives {lives}", "anchor": "top_right", "color": "#ff8fa8"}
   ]
 }

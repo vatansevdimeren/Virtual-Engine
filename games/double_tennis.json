@@ -1,7 +1,7 @@
 {
   "format": "geai.blueprint/1",
-  "title": "Çift Tenis",
-  "description": "Aynı klavyede iki kişi: 7 sayıya ilk ulaşan kazanır.",
+  "title": "Double Tennis",
+  "description": "Two players on one keyboard: first to 7 points wins.",
   "seed": 4,
   "settings": {
     "view": "top",
@@ -10,8 +10,8 @@
     "background": {"top": "#0c2a24", "bottom": "#103830"},
     "music": "action",
     "lives": 1,
-    "win_text": "Mavi {left} - {right} Turuncu",
-    "lose_text": "Mavi {left} - {right} Turuncu"
+    "win_text": "Blue {left} - {right} Orange",
+    "lose_text": "Blue {left} - {right} Orange"
   },
   "vars": {"left": 0, "right": 0},
   "prefabs": {
@@ -48,8 +48,8 @@
   },
   "levels": [
     {
-      "name": "Kort",
-      "message": "Mavi: W S     Turuncu: yukarı aşağı",
+      "name": "Court",
+      "message": "Blue: W S     Orange: Up Down",
       "bounds": [0, 0, 28, 15.75],
       "entities": [
         {"prefab": "line", "at": [14, 1.4], "repeat": {"count": 10, "step": [0, 1.45]}},

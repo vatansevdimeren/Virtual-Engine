@@ -455,9 +455,66 @@ export interface GeaiModuleRunOptions {
   exportWav?: string;
   profile?: boolean;
   trace?: boolean;
+  som?: boolean;
+  somJson?: string;
+  multiCam?: boolean;
+  debugView?: "lit" | "depth" | "normal" | "wireframe";
   window?: boolean;
   contextWindow?: boolean;
   outPath?: string;
+}
+
+export type GeaiAsset3dKind =
+  | "pillar"
+  | "crate"
+  | "tree"
+  | "rock"
+  | "building"
+  | "vehicle"
+  | "sword"
+  | "character";
+
+export interface GeaiAssetGen3dOptions {
+  kind?: GeaiAsset3dKind;
+  color?: string;
+  scale?: number;
+  metallic?: number;
+  roughness?: number;
+}
+
+export type GeaiSfxKind =
+  | "laser"
+  | "explosion"
+  | "jump"
+  | "coin"
+  | "hit"
+  | "footstep"
+  | "engine"
+  | "ambient";
+
+export interface GeaiSfxGenOptions {
+  kind?: GeaiSfxKind;
+  duration?: number;
+  seed?: bigint | number;
+}
+
+export interface GeaiSessionOpenOptions {
+  width?: number;
+  height?: number;
+  pak?: string;
+}
+
+export interface GeaiSessionStepOptions {
+  ticks?: number;
+  buttons?: number;
+  mouseButtons?: number;
+  mouseX?: number;
+  mouseY?: number;
+}
+
+export interface GeaiSessionScreenshotOptions {
+  som?: boolean;
+  debug?: boolean;
 }
 
 export interface GeaiRender3dDemoOptions {
@@ -553,6 +610,8 @@ function normalizeDllList(dlls: string | readonly string[]): string[] {
 const SINGLE_PATH_COMMANDS = new Set([
   "style-init",
   "asset-gen",
+  "asset-gen-3d",
+  "sfx-gen",
   "asset-cook-3d",
   "asset-verify",
   "audit-visual",
@@ -590,6 +649,7 @@ const PATH_VALUE_FLAGS = new Set([
   "--record-inputs",
   "--replay-inputs",
   "--export-wav",
+  "--som-json",
   "--obj",
 ]);
 
@@ -1092,6 +1152,19 @@ export class GeaiClient {
     if (options.trace) {
       args.push("--trace");
     }
+    if (options.som) {
+      args.push("--som");
+    }
+    if (options.somJson !== undefined) {
+      assertSafePositionalPath(options.somJson, "somJson");
+      args.push("--som-json", options.somJson);
+    }
+    if (options.multiCam) {
+      args.push("--multi-cam");
+    }
+    if (options.debugView !== undefined) {
+      args.push("--debug-view", options.debugView);
+    }
     if (options.window) {
       args.push("--window");
     }
@@ -1203,6 +1276,48 @@ export class GeaiClient {
     assertSafePositionalPath(inGlbPath, "inGlbPath");
     assertSafePositionalPath(outPath, "outPath");
     return this.runAgent(["asset-cook-3d", inGlbPath, "--out", outPath]);
+  }
+
+  assetGen3d(
+    outPath: string,
+    options: GeaiAssetGen3dOptions = {},
+  ): Promise<GeaiAgentResult> {
+    assertSafePositionalPath(outPath, "outPath");
+    const args = ["asset-gen-3d", outPath];
+    if (options.kind !== undefined) {
+      args.push("--kind", options.kind);
+    }
+    if (options.color !== undefined) {
+      args.push("--color", options.color);
+    }
+    if (options.scale !== undefined) {
+      args.push("--scale", String(options.scale));
+    }
+    if (options.metallic !== undefined) {
+      args.push("--metallic", String(options.metallic));
+    }
+    if (options.roughness !== undefined) {
+      args.push("--roughness", String(options.roughness));
+    }
+    return this.runAgent(args);
+  }
+
+  sfxGen(
+    outPath: string,
+    options: GeaiSfxGenOptions = {},
+  ): Promise<GeaiAgentResult> {
+    assertSafePositionalPath(outPath, "outPath");
+    const args = ["sfx-gen", outPath];
+    if (options.kind !== undefined) {
+      args.push("--kind", options.kind);
+    }
+    if (options.duration !== undefined) {
+      args.push("--duration", String(options.duration));
+    }
+    if (options.seed !== undefined) {
+      args.push("--seed", String(options.seed));
+    }
+    return this.runAgent(args);
   }
 }
 
@@ -1322,6 +1437,80 @@ export class GeaiDaemonClient {
     args: readonly string[] = [],
   ): Promise<T> {
     return this.send<T>({ cmd: "exec", args: [subcommand, ...args] });
+  }
+
+  /** Opens an interactive gameplay DLL session in the daemon. */
+  sessionOpen(
+    dllPath: string,
+    options: GeaiSessionOpenOptions = {},
+  ): Promise<GeaiDaemonResponse> {
+    const req: GeaiDaemonRequest = { cmd: "session_open", dll: dllPath };
+    if (options.width !== undefined) {
+      req.width = options.width;
+    }
+    if (options.height !== undefined) {
+      req.height = options.height;
+    }
+    if (options.pak !== undefined) {
+      req.pak = options.pak;
+    }
+    return this.send<GeaiDaemonResponse>(req);
+  }
+
+  /** Advances the active daemon session by fixed ticks with optional inputs. */
+  sessionStep(options: GeaiSessionStepOptions = {}): Promise<GeaiDaemonResponse> {
+    const req: GeaiDaemonRequest = { cmd: "session_step" };
+    if (options.ticks !== undefined) {
+      req.ticks = options.ticks;
+    }
+    if (options.buttons !== undefined) {
+      req.buttons = options.buttons;
+    }
+    if (options.mouseButtons !== undefined) {
+      req.mouse_buttons = options.mouseButtons;
+    }
+    if (options.mouseX !== undefined) {
+      req.mouse_x = options.mouseX;
+    }
+    if (options.mouseY !== undefined) {
+      req.mouse_y = options.mouseY;
+    }
+    return this.send<GeaiDaemonResponse>(req);
+  }
+
+  /** Inspects the current state, metrics, and entity metadata of the active session. */
+  sessionInspect(): Promise<GeaiDaemonResponse> {
+    return this.send<GeaiDaemonResponse>({ cmd: "session_inspect" });
+  }
+
+  /** Captures a headless PNG screenshot of the active session with optional SoM/debug overlays. */
+  sessionScreenshot(
+    outPath: string,
+    options: GeaiSessionScreenshotOptions = {},
+  ): Promise<GeaiDaemonResponse> {
+    const req: GeaiDaemonRequest = { cmd: "session_screenshot", out: outPath };
+    if (options.som) {
+      req.som = true;
+    }
+    if (options.debug) {
+      req.debug = true;
+    }
+    return this.send<GeaiDaemonResponse>(req);
+  }
+
+  /** Saves a rollback snapshot of the active session. */
+  sessionSnapshotSave(): Promise<GeaiDaemonResponse> {
+    return this.send<GeaiDaemonResponse>({ cmd: "session_snapshot_save" });
+  }
+
+  /** Restores the previously saved snapshot of the active session. */
+  sessionSnapshotRestore(): Promise<GeaiDaemonResponse> {
+    return this.send<GeaiDaemonResponse>({ cmd: "session_snapshot_restore" });
+  }
+
+  /** Closes the active interactive session in the daemon. */
+  sessionClose(): Promise<GeaiDaemonResponse> {
+    return this.send<GeaiDaemonResponse>({ cmd: "session_close" });
   }
 
   /** Sends `{"cmd":"quit"}` and gracefully closes the daemon subprocess. */

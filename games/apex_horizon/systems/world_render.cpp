@@ -472,18 +472,97 @@ int ah_tick_world_render(GeaiHostContext* ctx) {
     }
 
     // ------------------------------------------------------------------------
-    // 9. Golden Energy Beacons (Emissive Rotating Crystals)
+    // 9. Golden Energy Beacons (Emissive Rotating Crystals, ABI v4.6 PBR v2)
     // ------------------------------------------------------------------------
     for (uint32_t i = 0u; i < kBeaconCount; ++i) {
         const Beacon3D& b = s->beacons[i];
         if (b.collected) continue;
         const float bob = std::sin(s->elapsed_sec * 3.2f + b.phase) * 0.28f;
         const float rot = s->elapsed_sec * 2.1f + b.phase;
-        emit_pbr(ctx, static_cast<uint32_t>(GEAI_MESH_CUBE),
-                 mat4_srt(0.58f, 0.58f, 0.58f, rot * 0.5f, rot, kPi * 0.25f,
-                          b.x, b.y + bob, b.z),
-                 1.0f, 0.80f, 0.22f,
-                 0.16f, 0.85f, 1.4f, 0u);
+        const bool is_target = (i == s->target_beacon_idx);
+        const Mat4 model = mat4_srt(0.58f, 0.58f, 0.58f, rot * 0.5f, rot, kPi * 0.25f,
+                                    b.x, b.y + bob, b.z);
+        if (ctx->emit_mesh_3d_pbr_v2) {
+            GeaiMesh3DPbrV2Instance inst{};
+            inst.mesh_id = static_cast<uint32_t>(GEAI_MESH_CUBE);
+            std::memcpy(inst.model_mat4, model.m, sizeof(inst.model_mat4));
+            inst.r = 1.0f;
+            inst.g = is_target ? 0.88f : 0.78f;
+            inst.b = is_target ? 0.28f : 0.20f;
+            inst.a = 1.0f;
+            inst.roughness = 0.14f;
+            inst.metallic = 0.88f;
+            inst.emissive = is_target ? (1.85f + 0.35f * std::sin(s->elapsed_sec * 5.0f)) : 1.35f;
+            inst.normal_scale = 1.0f;
+            inst.albedo_tex_id = 0u;
+            inst.normal_tex_id = 0u;
+            inst.orm_tex_id = 0u;
+            inst.emissive_tex_id = 0u;
+            inst.cast_shadow = 0u;
+            inst.alpha_mode = 0u;
+            inst.alpha_cutoff = 0.5f;
+            inst.double_sided = 0u;
+            ctx->emit_mesh_3d_pbr_v2(ctx->render_user, &inst);
+        } else {
+            emit_pbr(ctx, static_cast<uint32_t>(GEAI_MESH_CUBE),
+                     model,
+                     1.0f, 0.80f, 0.22f,
+                     0.16f, 0.85f, 1.4f, 0u);
+        }
+
+        if (is_target && ctx->emit_sphere_wire_3d) {
+            const float pulse_r = 1.05f + 0.12f * std::sin(s->elapsed_sec * 4.0f);
+            ctx->emit_sphere_wire_3d(ctx->render_user,
+                                     b.x, b.y + bob, b.z,
+                                     pulse_r,
+                                     1.0f, 0.86f, 0.30f);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 9b. Semantic Entity Telemetry (ABI v4.6 SoM & Playtest Bot Visibility)
+    // ------------------------------------------------------------------------
+    if (ctx->report_entity_meta) {
+        GeaiEntityMeta rover_meta{};
+        rover_meta.entity_id = 1u;
+        rover_meta.name = "Apex Rover";
+        rover_meta.tag = "player";
+        rover_meta.x = s->rover_x;
+        rover_meta.y = s->rover_y + 0.8f;
+        rover_meta.z = s->rover_z;
+        rover_meta.radius = kRoverRadius;
+        rover_meta.health = 100.0f;
+        rover_meta.flags = (s->nitro_active > 0.5f) ? 1u : 0u;
+        ctx->report_entity_meta(ctx->render_user, &rover_meta);
+
+        GeaiEntityMeta oasis_meta{};
+        oasis_meta.entity_id = 2u;
+        oasis_meta.name = "Desert Oasis";
+        oasis_meta.tag = "landmark";
+        oasis_meta.x = 0.0f;
+        oasis_meta.y = terrain_height(0.0f, -1.5f) + 0.2f;
+        oasis_meta.z = -1.5f;
+        oasis_meta.radius = 5.5f;
+        oasis_meta.health = 100.0f;
+        oasis_meta.flags = 0u;
+        ctx->report_entity_meta(ctx->render_user, &oasis_meta);
+
+        for (uint32_t i = 0u; i < kBeaconCount; ++i) {
+            const Beacon3D& b = s->beacons[i];
+            if (b.collected) continue;
+            const float bob = std::sin(s->elapsed_sec * 3.2f + b.phase) * 0.28f;
+            GeaiEntityMeta bmeta{};
+            bmeta.entity_id = 100u + i;
+            bmeta.name = (i == s->target_beacon_idx) ? "Target Beacon" : "Canyon Beacon";
+            bmeta.tag = "target";
+            bmeta.x = b.x;
+            bmeta.y = b.y + bob;
+            bmeta.z = b.z;
+            bmeta.radius = 0.9f;
+            bmeta.health = 100.0f;
+            bmeta.flags = (i == s->target_beacon_idx) ? 1u : 0u;
+            ctx->report_entity_meta(ctx->render_user, &bmeta);
+        }
     }
 
     // ------------------------------------------------------------------------

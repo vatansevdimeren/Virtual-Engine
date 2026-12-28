@@ -89,6 +89,7 @@ int cmd_asset_gen_3d(int argc, char** argv);
 int cmd_sfx_gen(int argc, char** argv);
 int cmd_audit_visual(int argc, char** argv);
 int cmd_new_game(int argc, char** argv);
+int cmd_build_game(int argc, char** argv);
 int cmd_scene_validate(int argc, char** argv);
 int cmd_scene_patch(int argc, char** argv);
 int cmd_asset_verify(int argc, char** argv);

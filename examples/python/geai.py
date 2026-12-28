@@ -652,6 +652,10 @@ class AgentClient:
         pak=None,
         profile=False,
         trace=False,
+        som=False,
+        som_json=None,
+        multi_cam=False,
+        debug_view=None,
         out=None,
     ):
         dll_list = [dlls] if isinstance(dlls, (str, os.PathLike)) else list(dlls)
@@ -686,6 +690,14 @@ class AgentClient:
             args.append("--profile")
         if trace:
             args.append("--trace")
+        if som:
+            args.append("--som")
+        if som_json is not None:
+            args += ["--som-json", str(som_json)]
+        if multi_cam:
+            args.append("--multi-cam")
+        if debug_view is not None:
+            args += ["--debug-view", str(debug_view)]
         if out is not None:
             args += ["--out", str(out)]
         return self.run(args)
@@ -717,6 +729,42 @@ class AgentClient:
 
     def asset_cook_3d(self, in_glb, out_dir):
         return self.run(["asset-cook-3d", str(in_glb), "--out", str(out_dir)])
+
+    def asset_gen_3d(
+        self,
+        out_path,
+        *,
+        kind="crate",
+        color=None,
+        scale=None,
+        metallic=None,
+        roughness=None,
+    ):
+        args = ["asset-gen-3d", str(out_path), "--kind", str(kind)]
+        if color is not None:
+            args += ["--color", str(color)]
+        if scale is not None:
+            args += ["--scale", str(scale)]
+        if metallic is not None:
+            args += ["--metallic", str(metallic)]
+        if roughness is not None:
+            args += ["--roughness", str(roughness)]
+        return self.run(args)
+
+    def sfx_gen(
+        self,
+        out_path,
+        *,
+        kind="laser",
+        duration=None,
+        seed=None,
+    ):
+        args = ["sfx-gen", str(out_path), "--kind", str(kind)]
+        if duration is not None:
+            args += ["--duration", str(duration)]
+        if seed is not None:
+            args += ["--seed", str(seed)]
+        return self.run(args)
 
 
 class DaemonClient:
@@ -763,6 +811,58 @@ class DaemonClient:
         if args:
             payload_args.extend(str(a) for a in args)
         return self.send({"cmd": "exec", "args": payload_args})
+
+    def session_open(self, dll, *, width=None, height=None, pak=None):
+        req = {"cmd": "session_open", "dll": str(dll)}
+        if width is not None:
+            req["width"] = int(width)
+        if height is not None:
+            req["height"] = int(height)
+        if pak is not None:
+            req["pak"] = str(pak)
+        return self.send(req)
+
+    def session_step(
+        self,
+        *,
+        ticks=None,
+        buttons=None,
+        mouse_buttons=None,
+        mouse_x=None,
+        mouse_y=None,
+    ):
+        req = {"cmd": "session_step"}
+        if ticks is not None:
+            req["ticks"] = int(ticks)
+        if buttons is not None:
+            req["buttons"] = int(buttons)
+        if mouse_buttons is not None:
+            req["mouse_buttons"] = int(mouse_buttons)
+        if mouse_x is not None:
+            req["mouse_x"] = float(mouse_x)
+        if mouse_y is not None:
+            req["mouse_y"] = float(mouse_y)
+        return self.send(req)
+
+    def session_inspect(self):
+        return self.send({"cmd": "session_inspect"})
+
+    def session_screenshot(self, out_path, *, som=False, debug=False):
+        req = {"cmd": "session_screenshot", "out": str(out_path)}
+        if som:
+            req["som"] = True
+        if debug:
+            req["debug"] = True
+        return self.send(req)
+
+    def session_snapshot_save(self):
+        return self.send({"cmd": "session_snapshot_save"})
+
+    def session_snapshot_restore(self):
+        return self.send({"cmd": "session_snapshot_restore"})
+
+    def session_close(self):
+        return self.send({"cmd": "session_close"})
 
     def quit(self):
         try:

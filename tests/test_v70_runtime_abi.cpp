@@ -206,6 +206,31 @@ int main() {
             CHECK(ctx.is_action_down(ctx.render_user, "fire") == 0);
         }
 
+        // 8. Dynamic 3D Physics Step & Velocity (ABI v4.7)
+        {
+            CHECK(ctx.physics_3d_add_dynamic_box != nullptr);
+            CHECK(ctx.physics_3d_step != nullptr);
+            CHECK(ctx.physics_3d_get_body_pos != nullptr);
+            CHECK(ctx.physics_3d_set_body_vel != nullptr);
+
+            ctx.physics_3d_clear(ctx.render_user);
+            // Static floor at y in [-1, 0]
+            (void)ctx.physics_3d_add_box(ctx.render_user, -10.0f, -1.0f, -10.0f, 10.0f, 0.0f, 10.0f, 1u);
+            // Dynamic box starting at y = 5.0
+            const geai::u32 dyn_id = ctx.physics_3d_add_dynamic_box(
+                ctx.render_user, 0.0f, 5.0f, 0.0f, 0.5f, 0.5f, 0.5f, 2.0f, 1u);
+            CHECK(dyn_id != 0xFFFFFFFFu);
+
+            CHECK(ctx.physics_3d_set_body_vel(ctx.render_user, dyn_id, 2.0f, 0.0f, 0.0f) == 1);
+            for (int step_i = 0; step_i < 30; ++step_i) {
+                ctx.physics_3d_step(ctx.render_user, 1.0f / 60.0f, -9.81f);
+            }
+            float px = 0.0f, py = 0.0f, pz = 0.0f;
+            CHECK(ctx.physics_3d_get_body_pos(ctx.render_user, dyn_id, &px, &py, &pz) == 1);
+            CHECK(px > 0.5f);   // moved right under +X velocity
+            CHECK(py < 4.5f);   // fell under gravity
+        }
+
         CHECK(capture.anomalies == 0u);
     }
 
