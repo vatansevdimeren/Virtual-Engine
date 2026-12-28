@@ -876,6 +876,57 @@ void cb_emit_mesh_3d_skinned(void* user, const GeaiSkinnedMesh3DInstance* inst) 
     buf->skinned_meshes_3d.push_back(std::move(draw));
 }
 
+void cb_emit_mesh_3d_skinned_pbr_v2(void* user, const GeaiSkinnedMesh3DPbrV2Instance* inst) {
+    if (!user || !inst || inst->skinned_mesh_id == 0u) {
+        return;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (inst->skinned_mesh_id > buf->skinned_meshes.size() || buf->skinned_meshes_3d.size() >= 256u) {
+        ++buf->anomalies;
+        return;
+    }
+    bool ok = finite_f32(inst->roughness) && finite_f32(inst->metallic) &&
+              finite_f32(inst->emissive) && finite_f32(inst->normal_scale) &&
+              finite_f32(inst->alpha_cutoff);
+    for (int i = 0; i < 16 && ok; ++i) {
+        if (!finite_f32(inst->model_mat4[i])) {
+            ok = false;
+        }
+    }
+    const u32 bc = (inst->bone_matrices_16 != nullptr) ? std::min(inst->bone_count, geai::gpu::kMaxBones) : 0u;
+    for (u32 b = 0u; b < bc && ok; ++b) {
+        for (u32 k = 0u; k < 16u; ++k) {
+            if (!finite_f32(inst->bone_matrices_16[b * 16u + k])) {
+                ok = false;
+                break;
+            }
+        }
+    }
+    if (!ok) {
+        ++buf->anomalies;
+        return;
+    }
+    CapturedSkinnedDraw3D draw{};
+    draw.skinned_mesh_id = inst->skinned_mesh_id;
+    std::memcpy(draw.model.m, inst->model_mat4, sizeof(draw.model.m));
+    draw.material.roughness = std::clamp(inst->roughness, 0.05f, 1.0f);
+    draw.material.metallic = std::clamp(inst->metallic, 0.0f, 1.0f);
+    draw.material.emissive = std::max(inst->emissive, 0.0f);
+    draw.material.normal_scale = std::clamp(inst->normal_scale, 0.0f, 4.0f);
+    draw.material.albedo_tex_id = inst->albedo_tex_id;
+    draw.material.normal_tex_id = inst->normal_tex_id;
+    draw.material.orm_tex_id = inst->orm_tex_id;
+    draw.emissive_tex_id = inst->emissive_tex_id;
+    draw.alpha_mode = inst->alpha_mode;
+    draw.alpha_cutoff = std::clamp(inst->alpha_cutoff, 0.0f, 1.0f);
+    draw.double_sided = inst->double_sided;
+    draw.bones.resize(bc);
+    for (u32 b = 0u; b < bc; ++b) {
+        std::memcpy(draw.bones[b].m, inst->bone_matrices_16 + b * 16u, sizeof(geai::gpu::Mat4::m));
+    }
+    buf->skinned_meshes_3d.push_back(std::move(draw));
+}
+
 void cb_emit_debug_box_3d(void* user, float min_x, float min_y, float min_z, float max_x, float max_y, float max_z, float r, float g, float b) {
     if (!user) return;
     auto* buf = static_cast<FrameCaptureBuffer*>(user);
@@ -2148,6 +2199,7 @@ void init_host_context(GeaiHostContext& ctx, FrameCaptureBuffer& capture) noexce
     ctx.physics_3d_step = &cb_physics_3d_step;
     ctx.physics_3d_get_body_pos = &cb_physics_3d_get_body_pos;
     ctx.physics_3d_set_body_vel = &cb_physics_3d_set_body_vel;
+    ctx.emit_mesh_3d_skinned_pbr_v2 = &cb_emit_mesh_3d_skinned_pbr_v2;
 }
 
 void draw_captured_ui(geai::gpu::Dx11Renderer& renderer,
@@ -2675,7 +2727,8 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
             renderer.draw_shadow_caster(base.verts.data(), static_cast<u32>(base.verts.size()),
                                         base.indices.data(), static_cast<u32>(base.indices.size()), &model);
         }
-        std::vector<geai::gpu::MeshInstance3D> sh_batch;
+        auto& sh_batch = capture.scratch_inst_batch;
+        sh_batch.clear();
         usize sh_i = 0u;
         while (sh_i < capture.meshes_3d_pbr.size()) {
             if (capture.meshes_3d_pbr[sh_i].cast_shadow == 0u) {
@@ -2837,10 +2890,32 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
             renderer.draw_skybox_3d(cam3d);
         }
 
-        const geai::gpu::PointLight3D* l3d =
-            capture.lights_3d.empty() ? nullptr : capture.lights_3d.data();
-        const u32 l3d_count = static_cast<u32>(
-            std::min<usize>(capture.lights_3d.size(), geai::gpu::kMaxPointLights3D));
+        // Camera-prioritized 3D point light selection when exceeding kMaxPointLights3D (64)
+        const geai::gpu::PointLight3D* l3d = nullptr;
+        u32 l3d_count = 0u;
+        if (capture.lights_3d.size() > geai::gpu::kMaxPointLights3D) {
+            auto& sorted_lights = capture.scratch_lights_3d;
+            sorted_lights.assign(capture.lights_3d.begin(), capture.lights_3d.end());
+            auto light_score = [&](const geai::gpu::PointLight3D& l) noexcept -> f32 {
+                const f32 dx = l.pos.x - cam3d.pos.x;
+                const f32 dy = l.pos.y - cam3d.pos.y;
+                const f32 dz = l.pos.z - cam3d.pos.z;
+                const f32 dist_sq = dx * dx + dy * dy + dz * dz;
+                return dist_sq / std::max(l.intensity, 0.01f);
+            };
+            std::nth_element(
+                sorted_lights.begin(),
+                sorted_lights.begin() + geai::gpu::kMaxPointLights3D,
+                sorted_lights.end(),
+                [&](const geai::gpu::PointLight3D& a, const geai::gpu::PointLight3D& b) noexcept {
+                    return light_score(a) < light_score(b);
+                });
+            l3d = sorted_lights.data();
+            l3d_count = geai::gpu::kMaxPointLights3D;
+        } else if (!capture.lights_3d.empty()) {
+            l3d = capture.lights_3d.data();
+            l3d_count = static_cast<u32>(capture.lights_3d.size());
+        }
 
         // 3. Legacy v4 3D meshes
         for (const auto& inst : capture.meshes_3d) {
@@ -2873,8 +2948,8 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
         }
 
         // 4. v4.2 PBR 3D meshes (frustum-culled, then auto-batched into GPU Instancing!)
-        std::vector<const GeaiMesh3DPbrInstance*> visible_pbr;
-        visible_pbr.reserve(capture.meshes_3d_pbr.size());
+        auto& visible_pbr = capture.scratch_visible_pbr;
+        visible_pbr.clear();
         for (const auto& inst : capture.meshes_3d_pbr) {
             if (is_model_visible(inst.model_mat4, inst.mesh_id)) {
                 visible_pbr.push_back(&inst);
@@ -2883,7 +2958,8 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
             }
         }
         usize pbr_i = 0u;
-        std::vector<geai::gpu::MeshInstance3D> inst_batch;
+        auto& inst_batch = capture.scratch_inst_batch;
+        inst_batch.clear();
         while (pbr_i < visible_pbr.size()) {
             const auto& first = *visible_pbr[pbr_i];
             usize pbr_end = pbr_i + 1u;
@@ -2947,9 +3023,10 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
         }
 
         // 4a. v4.6 PBR v2 3D meshes: separate Opaque/Mask before Blend
-        std::vector<const GeaiMesh3DPbrV2Instance*> visible_pbr_v2_opaque;
-        std::vector<const GeaiMesh3DPbrV2Instance*> visible_pbr_v2_blend;
-        visible_pbr_v2_opaque.reserve(capture.meshes_3d_pbr_v2.size());
+        auto& visible_pbr_v2_opaque = capture.scratch_visible_pbr_v2_opaque;
+        auto& visible_pbr_v2_blend = capture.scratch_visible_pbr_v2_blend;
+        visible_pbr_v2_opaque.clear();
+        visible_pbr_v2_blend.clear();
         for (const auto& inst : capture.meshes_3d_pbr_v2) {
             if (!is_model_visible(inst.model_mat4, inst.mesh_id)) {
                 ++capture.culled_3d_count;
@@ -3039,7 +3116,7 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
         };
         render_pbr_v2_list(visible_pbr_v2_opaque);
 
-        // 4b. v4.3 Hardware GPU-Skinned 3D Meshes
+        // 4b. v4.3 / v4.8 Hardware GPU-Skinned 3D Meshes
         for (const auto& sk : capture.skinned_meshes_3d) {
             if (sk.skinned_mesh_id == 0u || sk.skinned_mesh_id > capture.skinned_meshes.size()) continue;
             if (!is_model_visible(sk.model.m, 100u)) {
@@ -3051,6 +3128,13 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
             mat.albedo_tex_id = resolve_gpu_texture(renderer, capture, mat.albedo_tex_id);
             mat.normal_tex_id = resolve_gpu_texture(renderer, capture, mat.normal_tex_id);
             mat.orm_tex_id = resolve_gpu_texture(renderer, capture, mat.orm_tex_id);
+            mat.emissive_tex_id = resolve_gpu_texture(renderer, capture, sk.emissive_tex_id);
+            mat.alpha_mode = (sk.alpha_mode == 1u)
+                                 ? geai::gpu::AlphaMode3D::Mask
+                                 : ((sk.alpha_mode == 2u) ? geai::gpu::AlphaMode3D::Blend
+                                                          : geai::gpu::AlphaMode3D::Opaque);
+            mat.alpha_cutoff = std::clamp(sk.alpha_cutoff, 0.0f, 1.0f);
+            mat.double_sided = (sk.double_sided != 0u);
             renderer.draw_3d_mesh_skinned(
                 cam3d, base.verts.data(), static_cast<u32>(base.verts.size()),
                 base.indices.data(), static_cast<u32>(base.indices.size()),
@@ -3060,8 +3144,8 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
 
         // 5. 3D Decals, Animated Water, and Billboard Particles
         if (!capture.decals_3d.empty()) {
-            std::vector<geai::gpu::Decal3D> resolved_decals;
-            resolved_decals.reserve(capture.decals_3d.size());
+            auto& resolved_decals = capture.scratch_decals;
+            resolved_decals.clear();
             for (const auto& dc_in : capture.decals_3d) {
                 const f32 dc_r = std::max(dc_in.width, dc_in.depth) * 0.75f + 1.0f;
                 if (!geai::world_stream::test_sphere(frustum, dc_in.pos.x, dc_in.pos.y, dc_in.pos.z, dc_r)) {
@@ -3084,8 +3168,8 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
             renderer.draw_3d_water(cam3d, wp, sun_dir);
         }
         if (!capture.billboards_3d.empty()) {
-            std::vector<geai::gpu::Billboard3D> resolved_billboards;
-            resolved_billboards.reserve(capture.billboards_3d.size());
+            auto& resolved_billboards = capture.scratch_billboards;
+            resolved_billboards.clear();
             for (const auto& bb_in : capture.billboards_3d) {
                 const f32 bb_r = bb_in.size * 0.75f + 1.0f;
                 if (!geai::world_stream::test_sphere(frustum, bb_in.pos.x, bb_in.pos.y, bb_in.pos.z, bb_r)) {
@@ -3103,7 +3187,19 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
             }
         }
 
-        // 5a. v4.6 PBR v2 transparent/blended 3D meshes (rendered after opaque/water/billboards)
+        // 5a. v4.6 PBR v2 transparent/blended 3D meshes (sorted back-to-front after opaque/water/billboards)
+        if (visible_pbr_v2_blend.size() > 1u) {
+            std::sort(visible_pbr_v2_blend.begin(), visible_pbr_v2_blend.end(),
+                      [&](const GeaiMesh3DPbrV2Instance* a, const GeaiMesh3DPbrV2Instance* b) noexcept {
+                          const f32 dax = a->model_mat4[12] - cam3d.pos.x;
+                          const f32 day = a->model_mat4[13] - cam3d.pos.y;
+                          const f32 daz = a->model_mat4[14] - cam3d.pos.z;
+                          const f32 dbx = b->model_mat4[12] - cam3d.pos.x;
+                          const f32 dby = b->model_mat4[13] - cam3d.pos.y;
+                          const f32 dbz = b->model_mat4[14] - cam3d.pos.z;
+                          return (dax * dax + day * day + daz * daz) > (dbx * dbx + dby * dby + dbz * dbz);
+                      });
+        }
         render_pbr_v2_list(visible_pbr_v2_blend);
 
         // 5b. 3D Debug Wireframe Boxes & 3D Gizmos (lines, wireframe spheres)
@@ -3121,7 +3217,8 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
     }
 
     if (!capture.quads.empty() || !has_any_3d) {
-        std::vector<geai::gpu::Quad2D> resolved_quads = capture.quads;
+        auto& resolved_quads = capture.scratch_quads;
+        resolved_quads.assign(capture.quads.begin(), capture.quads.end());
         for (auto& q : resolved_quads) {
             if (q.texture_id != 0u) {
                 q.texture_id = resolve_gpu_texture(renderer, capture, q.texture_id);

@@ -456,6 +456,25 @@ typedef struct GeaiMesh3DPbrV2Instance {
     uint32_t double_sided; /* 0=back-face cull, 1=double-sided */
 } GeaiMesh3DPbrV2Instance;
 
+/* Hardware GPU-Skinned 3D PBR v2 Mesh Instance (ABI v4.8) */
+typedef struct GeaiSkinnedMesh3DPbrV2Instance {
+    uint32_t skinned_mesh_id;
+    float model_mat4[16];
+    const float* bone_matrices_16; /* bone_count * 16 floats (row-major Mat4), max 64 bones */
+    uint32_t bone_count;
+    float roughness;
+    float metallic;
+    float emissive;
+    float normal_scale;
+    uint32_t albedo_tex_id;
+    uint32_t normal_tex_id;
+    uint32_t orm_tex_id;
+    uint32_t emissive_tex_id;
+    uint32_t alpha_mode;   /* 0=Opaque, 1=Mask, 2=Blend */
+    float alpha_cutoff;    /* Default 0.5 */
+    uint32_t double_sided; /* 0=back-face cull, 1=double-sided */
+} GeaiSkinnedMesh3DPbrV2Instance;
+
 typedef struct GeaiHostContext {
     uint32_t api_version;
     uint64_t tick;
@@ -579,6 +598,8 @@ typedef struct GeaiHostContext {
     void (*physics_3d_step)(void* user, float dt, float gravity_y);
     int (*physics_3d_get_body_pos)(void* user, uint32_t body_id, float* out_x, float* out_y, float* out_z);
     int (*physics_3d_set_body_vel)(void* user, uint32_t body_id, float vx, float vy, float vz);
+    /* v4.8 Skinned 3D PBR v2 Mesh Emission (append-only, nullable). */
+    void (*emit_mesh_3d_skinned_pbr_v2)(void* user, const GeaiSkinnedMesh3DPbrV2Instance* inst);
 } GeaiHostContext;
 
 /* ============================================================================

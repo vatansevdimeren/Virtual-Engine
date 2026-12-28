@@ -398,6 +398,7 @@ public:
     u32 width() const noexcept;
     u32 height() const noexcept;
     const GpuFrameStats& stats() const noexcept;
+    f32 last_gpu_frame_ms() const noexcept;
 
     void set_post_process(const PostProcessConfig& cfg);
     const PostProcessConfig& post_process() const noexcept;

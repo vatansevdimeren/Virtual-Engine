@@ -581,6 +581,7 @@ struct Dx11Renderer::Impl {
     ComPtr<ID3D11SamplerState> sampler_linear_clamp;
     ComPtr<ID3D11SamplerState> sampler_point_wrap;
     ComPtr<ID3D11SamplerState> sampler_linear_wrap;
+    ComPtr<ID3D11SamplerState> sampler_aniso_wrap;
     std::vector<TextureEntry> textures;
 
     // 2D instanced quad pipeline
@@ -928,9 +929,9 @@ struct Dx11Renderer::Impl {
     ID3D11SamplerState* resolve_texture_sampler_wrap(u32 tex_id) const noexcept {
         if (is_texture_valid(tex_id)) {
             const usize idx = static_cast<usize>(tex_id - 1u);
-            return textures[idx].pixel_art ? sampler_point_wrap.Get() : sampler_linear_wrap.Get();
+            return textures[idx].pixel_art ? sampler_point_wrap.Get() : sampler_aniso_wrap.Get();
         }
-        return sampler_linear_wrap.Get();
+        return sampler_aniso_wrap.Get();
     }
 
     void bind_quad_texture(u32 texture_id) {
@@ -1258,7 +1259,7 @@ struct Dx11Renderer::Impl {
         ID3D11SamplerState* samps[3] = {
             resolve_texture_sampler_wrap(material.albedo_tex_id),
             sampler_shadow_pcf.Get(),
-            sampler_linear_wrap.Get(),
+            sampler_aniso_wrap.Get(),
         };
 
         context->IASetInputLayout(mesh_inst_layout.Get());
@@ -1378,6 +1379,7 @@ struct Dx11Renderer::Impl {
         quad_vb_cap = 0;
 
         textures.clear();
+        sampler_aniso_wrap.Reset();
         sampler_linear_wrap.Reset();
         sampler_point_wrap.Reset();
         sampler_linear_clamp.Reset();
@@ -1442,6 +1444,10 @@ u32 Dx11Renderer::height() const noexcept {
 const GpuFrameStats& Dx11Renderer::stats() const noexcept {
     static const GpuFrameStats kEmpty{};
     return impl_ ? impl_->stats : kEmpty;
+}
+
+f32 Dx11Renderer::last_gpu_frame_ms() const noexcept {
+    return impl_ ? impl_->stats.gpu_frame_ms : 0.0f;
 }
 
 void Dx11Renderer::set_post_process(const PostProcessConfig& cfg) {
@@ -1677,6 +1683,19 @@ bool Dx11Renderer::init(const GpuConfig& config, std::string& out_error) {
         sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
         if (FAILED(impl_->device->CreateSamplerState(&sd, impl_->sampler_point_wrap.GetAddressOf()))) {
             out_error = "Failed to create point wrap sampler.";
+            impl_->reset();
+            return false;
+        }
+        D3D11_SAMPLER_DESC asd{};
+        asd.Filter = D3D11_FILTER_ANISOTROPIC;
+        asd.MaxAnisotropy = 16u;
+        asd.AddressU = D3D11_TEXTURE_ADDRESS_WRAP;
+        asd.AddressV = D3D11_TEXTURE_ADDRESS_WRAP;
+        asd.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
+        asd.MinLOD = 0.0f;
+        asd.MaxLOD = D3D11_FLOAT32_MAX;
+        if (FAILED(impl_->device->CreateSamplerState(&asd, impl_->sampler_aniso_wrap.GetAddressOf()))) {
+            out_error = "Failed to create anisotropic wrap sampler.";
             impl_->reset();
             return false;
         }
@@ -2377,27 +2396,52 @@ u32 Dx11Renderer::create_texture_rgba8(u32 tex_w, u32 tex_h, const u8* rgba_pixe
         return 0u;
     }
 
+    const bool generate_mips = (!pixel_art && tex_w >= 4u && tex_h >= 4u);
+
     D3D11_TEXTURE2D_DESC td{};
     td.Width = tex_w;
     td.Height = tex_h;
-    td.MipLevels = 1u;
+    td.MipLevels = generate_mips ? 0u : 1u;
     td.ArraySize = 1u;
     td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     td.SampleDesc.Count = 1u;
-    td.Usage = D3D11_USAGE_IMMUTABLE;
-    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-
-    D3D11_SUBRESOURCE_DATA init_data{};
-    init_data.pSysMem = rgba_pixels;
-    init_data.SysMemPitch = static_cast<UINT>(pitch_64);
+    td.Usage = generate_mips ? D3D11_USAGE_DEFAULT : D3D11_USAGE_IMMUTABLE;
+    td.BindFlags = generate_mips
+        ? (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET)
+        : D3D11_BIND_SHADER_RESOURCE;
+    td.MiscFlags = generate_mips ? D3D11_RESOURCE_MISC_GENERATE_MIPS : 0u;
 
     TextureEntry entry{};
     entry.pixel_art = pixel_art;
-    if (FAILED(impl_->device->CreateTexture2D(&td, &init_data, entry.tex.GetAddressOf()))) {
-        return 0u;
-    }
-    if (FAILED(impl_->device->CreateShaderResourceView(entry.tex.Get(), nullptr, entry.srv.GetAddressOf()))) {
-        return 0u;
+    if (generate_mips) {
+        if (FAILED(impl_->device->CreateTexture2D(&td, nullptr, entry.tex.GetAddressOf()))) {
+            return 0u;
+        }
+        impl_->context->UpdateSubresource(entry.tex.Get(),
+                                          0u,
+                                          nullptr,
+                                          rgba_pixels,
+                                          static_cast<UINT>(pitch_64),
+                                          0u);
+        D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc{};
+        srv_desc.Format = td.Format;
+        srv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        srv_desc.Texture2D.MostDetailedMip = 0u;
+        srv_desc.Texture2D.MipLevels = ~0u;
+        if (FAILED(impl_->device->CreateShaderResourceView(entry.tex.Get(), &srv_desc, entry.srv.GetAddressOf()))) {
+            return 0u;
+        }
+        impl_->context->GenerateMips(entry.srv.Get());
+    } else {
+        D3D11_SUBRESOURCE_DATA init_data{};
+        init_data.pSysMem = rgba_pixels;
+        init_data.SysMemPitch = static_cast<UINT>(pitch_64);
+        if (FAILED(impl_->device->CreateTexture2D(&td, &init_data, entry.tex.GetAddressOf()))) {
+            return 0u;
+        }
+        if (FAILED(impl_->device->CreateShaderResourceView(entry.tex.Get(), nullptr, entry.srv.GetAddressOf()))) {
+            return 0u;
+        }
     }
     entry.alive = true;
 
@@ -3106,7 +3150,7 @@ void Dx11Renderer::draw_3d_mesh_pbr(const Camera3D& cam,
     ID3D11SamplerState* samps[3] = {
         impl_->resolve_texture_sampler_wrap(material.albedo_tex_id),
         impl_->sampler_shadow_pcf.Get(),
-        impl_->sampler_linear_wrap.Get(),
+        impl_->sampler_aniso_wrap.Get(),
     };
 
     impl_->context->IASetInputLayout(impl_->mesh_layout.Get());
@@ -3268,7 +3312,7 @@ void Dx11Renderer::draw_3d_mesh_skinned(const Camera3D& cam,
     ID3D11SamplerState* samps[3] = {
         impl_->resolve_texture_sampler_wrap(material.albedo_tex_id),
         impl_->sampler_shadow_pcf.Get(),
-        impl_->sampler_linear_wrap.Get(),
+        impl_->sampler_aniso_wrap.Get(),
     };
 
     impl_->context->IASetInputLayout(impl_->mesh_skinned_layout.Get());

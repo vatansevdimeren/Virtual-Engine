@@ -231,6 +231,30 @@ int main() {
             CHECK(py < 4.5f);   // fell under gravity
         }
 
+        // 9. Skinned PBR v2 Callback (ABI v4.8)
+        {
+            CHECK(ctx.emit_mesh_3d_skinned_pbr_v2 != nullptr);
+            capture.skinned_meshes.emplace_back();
+            float bone_id[16]{};
+            bone_id[0] = 1.0f; bone_id[5] = 1.0f; bone_id[10] = 1.0f; bone_id[15] = 1.0f;
+            GeaiSkinnedMesh3DPbrV2Instance sk{};
+            sk.skinned_mesh_id = 1u;
+            sk.model_mat4[0] = 1.0f; sk.model_mat4[5] = 1.0f; sk.model_mat4[10] = 1.0f; sk.model_mat4[15] = 1.0f;
+            sk.bone_matrices_16 = bone_id;
+            sk.bone_count = 1u;
+            sk.roughness = 0.4f; sk.metallic = 0.2f; sk.emissive = 0.5f; sk.normal_scale = 1.0f;
+            sk.emissive_tex_id = 0u;
+            sk.alpha_mode = 1u;
+            sk.alpha_cutoff = 0.45f;
+            sk.double_sided = 1u;
+            ctx.emit_mesh_3d_skinned_pbr_v2(ctx.render_user, &sk);
+            CHECK(capture.skinned_meshes_3d.size() == 1u);
+            if (capture.skinned_meshes_3d.size() == 1u) {
+                CHECK(capture.skinned_meshes_3d[0].alpha_mode == 1u);
+                CHECK(capture.skinned_meshes_3d[0].double_sided == 1u);
+            }
+        }
+
         CHECK(capture.anomalies == 0u);
     }
 

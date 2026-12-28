@@ -40,6 +40,10 @@ struct CapturedSkinnedDraw3D {
     geai::gpu::Mat4 model = geai::gpu::Mat4::identity();
     std::vector<geai::gpu::Mat4> bones;
     geai::gpu::Material3D material{};
+    u32 emissive_tex_id = 0u;
+    u32 alpha_mode = 0u;
+    f32 alpha_cutoff = 0.5f;
+    u32 double_sided = 0u;
 };
 
 struct DebugBox3DDraw {
@@ -202,6 +206,15 @@ struct FrameCaptureBuffer {
     f32 ui_mouse_y = 0.0f;
     u32 ui_mouse_buttons = 0u;
     u32 ui_buttons_mask = 0u;
+    // Persistent per-frame scratch buffers (zero per-frame heap allocations in render_captured_frame)
+    std::vector<geai::gpu::Quad2D> scratch_quads;
+    std::vector<geai::gpu::Decal3D> scratch_decals;
+    std::vector<geai::gpu::Billboard3D> scratch_billboards;
+    std::vector<geai::gpu::PointLight3D> scratch_lights_3d;
+    std::vector<const GeaiMesh3DPbrInstance*> scratch_visible_pbr;
+    std::vector<geai::gpu::MeshInstance3D> scratch_inst_batch;
+    std::vector<const GeaiMesh3DPbrV2Instance*> scratch_visible_pbr_v2_opaque;
+    std::vector<const GeaiMesh3DPbrV2Instance*> scratch_visible_pbr_v2_blend;
 
     void clear_frame() noexcept {
         quads.clear();
@@ -279,6 +292,7 @@ uint32_t cb_create_skinned_mesh_3d(void* user,
                                    const uint32_t* indices,
                                    uint32_t index_count);
 void cb_emit_mesh_3d_skinned(void* user, const GeaiSkinnedMesh3DInstance* inst);
+void cb_emit_mesh_3d_skinned_pbr_v2(void* user, const GeaiSkinnedMesh3DPbrV2Instance* inst);
 void cb_emit_debug_box_3d(void* user, float min_x, float min_y, float min_z, float max_x, float max_y, float max_z, float r, float g, float b);
 void cb_destroy_texture(void* user, uint32_t texture_id);
 int cb_mount_pak(void* user, const char* pak_path_utf8);
