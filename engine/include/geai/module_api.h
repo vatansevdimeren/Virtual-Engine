@@ -600,6 +600,22 @@ typedef struct GeaiHostContext {
     int (*physics_3d_set_body_vel)(void* user, uint32_t body_id, float vx, float vy, float vz);
     /* v4.8 Skinned 3D PBR v2 Mesh Emission (append-only, nullable). */
     void (*emit_mesh_3d_skinned_pbr_v2)(void* user, const GeaiSkinnedMesh3DPbrV2Instance* inst);
+    /* Dynamic 3D Physics Extensions, 3D Picking & 3D NavMesh (ABI v4.9) */
+    uint32_t (*physics_3d_add_sphere)(void* user,
+                                      float cx, float cy, float cz,
+                                      float radius, float mass,
+                                      uint32_t layer_mask);
+    int (*physics_3d_remove_body)(void* user, uint32_t body_id);
+    int (*camera_screen_to_ray_3d)(void* user,
+                                   float screen_x, float screen_y,
+                                   float* out_ox, float* out_oy, float* out_oz,
+                                   float* out_dx, float* out_dy, float* out_dz);
+    void (*nav_3d_clear)(void* user);
+    uint32_t (*nav_3d_add_poly)(void* user, const float* xyz_verts, uint32_t vert_count);
+    uint32_t (*nav_3d_find_path)(void* user,
+                                 float sx, float sy, float sz,
+                                 float gx, float gy, float gz,
+                                 float* out_xyz_points, uint32_t max_points);
 } GeaiHostContext;
 
 /* ============================================================================

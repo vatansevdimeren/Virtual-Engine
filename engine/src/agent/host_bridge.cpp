@@ -1828,6 +1828,223 @@ int cb_physics_3d_set_body_vel(void* user,
     return 1;
 }
 
+uint32_t cb_physics_3d_add_sphere(void* user,
+                                  float cx, float cy, float cz,
+                                  float radius, float mass,
+                                  uint32_t layer_mask) {
+    if (!user) {
+        return geai::physics3d::kInvalidBody;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(cx) || !finite_f32(cy) || !finite_f32(cz) ||
+        !finite_f32(radius) || !finite_f32(mass) || radius <= 0.0f ||
+        mass < 0.0f || (mass > 0.0f && (mass < 1e-6f || !finite_f32(1.0f / mass)))) {
+        ++buf->anomalies;
+        return geai::physics3d::kInvalidBody;
+    }
+    if (!ensure_physics_3d_initialized(buf)) {
+        return geai::physics3d::kInvalidBody;
+    }
+
+    geai::physics3d::BodyDesc3D desc{};
+    desc.pos = {cx, cy, cz};
+    const f32 r = std::max(radius, 0.001f);
+    desc.radius = r;
+    desc.half_extents = {r, r, r};
+    desc.shape = geai::physics3d::ShapeType::Sphere;
+    if (mass == 0.0f) {
+        desc.is_static = 1u;
+        desc.inv_mass = 0.0f;
+    } else {
+        desc.is_static = 0u;
+        desc.inv_mass = 1.0f / mass;
+    }
+    desc.layer_mask = (layer_mask == 0u) ? 0xFFFFFFFFu : layer_mask;
+    desc.collide_mask = 0xFFFFFFFFu;
+
+    const u32 id = buf->physics_3d.add_body(desc);
+    if (id != geai::physics3d::kInvalidBody && id < buf->physics_3d_layers.size()) {
+        buf->physics_3d_layers[id] = desc.layer_mask;
+    }
+    return id;
+}
+
+int cb_physics_3d_remove_body(void* user, uint32_t body_id) {
+    if (!user) {
+        return 0;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (buf->physics_3d.capacity() == 0u || !buf->physics_3d.is_active(body_id)) {
+        return 0;
+    }
+    buf->physics_3d.remove_body(body_id);
+    if (body_id < buf->physics_3d_layers.size()) {
+        buf->physics_3d_layers[body_id] = 0u;
+    }
+    return 1;
+}
+
+int cb_camera_screen_to_ray_3d(void* user,
+                               float screen_x, float screen_y,
+                               float* out_ox, float* out_oy, float* out_oz,
+                               float* out_dx, float* out_dy, float* out_dz) {
+    if (!user) {
+        return 0;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(screen_x) || !finite_f32(screen_y)) {
+        ++buf->anomalies;
+        return 0;
+    }
+    const auto& c = buf->camera_3d;
+    if (!finite_f32(c.pos.x) || !finite_f32(c.pos.y) || !finite_f32(c.pos.z) ||
+        !finite_f32(c.target.x) || !finite_f32(c.target.y) || !finite_f32(c.target.z) ||
+        !finite_f32(c.up.x) || !finite_f32(c.up.y) || !finite_f32(c.up.z) ||
+        !finite_f32(c.fov_deg)) {
+        ++buf->anomalies;
+        return 0;
+    }
+    const f32 fb_w = (buf->window_info.framebuffer_w > 0u && buf->window_info.framebuffer_h > 0u)
+                         ? static_cast<f32>(buf->window_info.framebuffer_w)
+                         : 640.0f;
+    const f32 fb_h = (buf->window_info.framebuffer_w > 0u && buf->window_info.framebuffer_h > 0u)
+                         ? static_cast<f32>(buf->window_info.framebuffer_h)
+                         : 360.0f;
+    const f32 aspect = (buf->target_aspect > 0.01f && finite_f32(buf->target_aspect))
+                           ? buf->target_aspect
+                           : (fb_w / fb_h);
+
+    const f32 ndc_x = (screen_x / fb_w) * 2.0f - 1.0f;
+    const f32 ndc_y = 1.0f - (screen_y / fb_h) * 2.0f;
+
+    const f32 fx = c.target.x - c.pos.x;
+    const f32 fy = c.target.y - c.pos.y;
+    const f32 fz = c.target.z - c.pos.z;
+    const f32 fl = std::sqrt(fx * fx + fy * fy + fz * fz);
+    const f32 zx = (fl > 1e-6f) ? (fx / fl) : 0.0f;
+    const f32 zy = (fl > 1e-6f) ? (fy / fl) : 0.0f;
+    const f32 zz = (fl > 1e-6f) ? (fz / fl) : 1.0f;
+
+    f32 ux = c.up.x;
+    f32 uy = c.up.y;
+    f32 uz = c.up.z;
+    f32 rx = uy * zz - uz * zy;
+    f32 ry = uz * zx - ux * zz;
+    f32 rz = ux * zy - uy * zx;
+    f32 rl = std::sqrt(rx * rx + ry * ry + rz * rz);
+    if (rl <= 1e-5f) {
+        ux = 0.0f;
+        uy = (std::fabs(zy) > 0.98f) ? 0.0f : 1.0f;
+        uz = (std::fabs(zy) > 0.98f) ? 1.0f : 0.0f;
+        rx = uy * zz - uz * zy;
+        ry = uz * zx - ux * zz;
+        rz = ux * zy - uy * zx;
+        rl = std::sqrt(rx * rx + ry * ry + rz * rz);
+    }
+    const f32 inv_rl = (rl > 1e-6f) ? (1.0f / rl) : 1.0f;
+    rx *= inv_rl;
+    ry *= inv_rl;
+    rz *= inv_rl;
+
+    const f32 yx = zy * rz - zz * ry;
+    const f32 yy = zz * rx - zx * rz;
+    const f32 yz = zx * ry - zy * rx;
+
+    const f32 fov_rad = std::clamp(c.fov_deg, 10.0f, 150.0f) * 3.1415926535f / 180.0f;
+    const f32 tan_half = std::tan(fov_rad * 0.5f);
+    const f32 vx = ndc_x * tan_half * aspect;
+    const f32 vy = ndc_y * tan_half;
+
+    f32 dx = rx * vx + yx * vy + zx;
+    f32 dy = ry * vx + yy * vy + zy;
+    f32 dz = rz * vx + yz * vy + zz;
+    const f32 dlen = std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (dlen <= 1e-6f || !finite_f32(dlen)) {
+        ++buf->anomalies;
+        return 0;
+    }
+    const f32 inv_dlen = 1.0f / dlen;
+    dx *= inv_dlen;
+    dy *= inv_dlen;
+    dz *= inv_dlen;
+
+    if (out_ox) *out_ox = c.pos.x;
+    if (out_oy) *out_oy = c.pos.y;
+    if (out_oz) *out_oz = c.pos.z;
+    if (out_dx) *out_dx = dx;
+    if (out_dy) *out_dy = dy;
+    if (out_dz) *out_dz = dz;
+    return 1;
+}
+
+void cb_nav_3d_clear(void* user) {
+    if (!user) {
+        return;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    buf->nav_3d.clear();
+    buf->nav_3d_dirty = false;
+}
+
+uint32_t cb_nav_3d_add_poly(void* user, const float* xyz_verts, uint32_t vert_count) {
+    if (!user) {
+        return 0xFFFFFFFFu;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!xyz_verts || vert_count < 3u || vert_count > 16u) {
+        ++buf->anomalies;
+        return 0xFFFFFFFFu;
+    }
+    std::vector<geai::nav3d::Vec3> verts;
+    verts.reserve(vert_count);
+    for (uint32_t i = 0u; i < vert_count; ++i) {
+        const f32 x = xyz_verts[i * 3u + 0u];
+        const f32 y = xyz_verts[i * 3u + 1u];
+        const f32 z = xyz_verts[i * 3u + 2u];
+        if (!finite_f32(x) || !finite_f32(y) || !finite_f32(z)) {
+            ++buf->anomalies;
+            return 0xFFFFFFFFu;
+        }
+        verts.emplace_back(x, y, z);
+    }
+    const u32 id = buf->nav_3d.add_polygon(std::move(verts));
+    buf->nav_3d_dirty = true;
+    return id;
+}
+
+uint32_t cb_nav_3d_find_path(void* user,
+                             float sx, float sy, float sz,
+                             float gx, float gy, float gz,
+                             float* out_xyz_points, uint32_t max_points) {
+    if (!user || !out_xyz_points || max_points == 0u) {
+        return 0u;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(sx) || !finite_f32(sy) || !finite_f32(sz) ||
+        !finite_f32(gx) || !finite_f32(gy) || !finite_f32(gz)) {
+        ++buf->anomalies;
+        return 0u;
+    }
+    if (buf->nav_3d.poly_count() == 0u) {
+        return 0u;
+    }
+    if (buf->nav_3d_dirty) {
+        buf->nav_3d.build_adjacency();
+        buf->nav_3d_dirty = false;
+    }
+    std::vector<geai::nav3d::Vec3> waypoints;
+    if (!buf->nav_3d.find_path({sx, sy, sz}, {gx, gy, gz}, waypoints)) {
+        return 0u;
+    }
+    const u32 count = static_cast<u32>(std::min<usize>(waypoints.size(), static_cast<usize>(max_points)));
+    for (u32 i = 0u; i < count; ++i) {
+        out_xyz_points[i * 3u + 0u] = waypoints[i].x;
+        out_xyz_points[i * 3u + 1u] = waypoints[i].y;
+        out_xyz_points[i * 3u + 2u] = waypoints[i].z;
+    }
+    return count;
+}
+
 int cb_ui_button(void* user, uint32_t id,
                  float x, float y, float w, float h,
                  const char* label, float r, float g, float b) {
@@ -2200,6 +2417,12 @@ void init_host_context(GeaiHostContext& ctx, FrameCaptureBuffer& capture) noexce
     ctx.physics_3d_get_body_pos = &cb_physics_3d_get_body_pos;
     ctx.physics_3d_set_body_vel = &cb_physics_3d_set_body_vel;
     ctx.emit_mesh_3d_skinned_pbr_v2 = &cb_emit_mesh_3d_skinned_pbr_v2;
+    ctx.physics_3d_add_sphere = &cb_physics_3d_add_sphere;
+    ctx.physics_3d_remove_body = &cb_physics_3d_remove_body;
+    ctx.camera_screen_to_ray_3d = &cb_camera_screen_to_ray_3d;
+    ctx.nav_3d_clear = &cb_nav_3d_clear;
+    ctx.nav_3d_add_poly = &cb_nav_3d_add_poly;
+    ctx.nav_3d_find_path = &cb_nav_3d_find_path;
 }
 
 void draw_captured_ui(geai::gpu::Dx11Renderer& renderer,

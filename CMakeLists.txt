@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 
 project(GameEngineForAI
-    VERSION 8.0.0
+    VERSION 8.1.0
     DESCRIPTION "Bare-Metal C++20 AI-First Deterministic Game Engine"
     LANGUAGES C CXX
 )
@@ -345,6 +345,17 @@ if(GEAI_BUILD_TESTS)
         set_tests_properties(test_v70_runtime_abi PROPERTIES FAIL_REGULAR_EXPRESSION "Detected memory leaks")
     endif()
 
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_v81_runtime.cpp")
+        add_executable(test_v81_runtime
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_v81_runtime.cpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/host_bridge.cpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/agent_common.cpp")
+        target_include_directories(test_v81_runtime PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/engine/src")
+        target_link_libraries(test_v81_runtime PRIVATE geai_core geai_gpu geai_platform geai_module geai_build_options)
+        add_test(NAME test_v81_runtime COMMAND test_v81_runtime)
+        set_tests_properties(test_v81_runtime PROPERTIES FAIL_REGULAR_EXPRESSION "Detected memory leaks")
+    endif()
+
     geai_add_test(test_physics3d_particles "tests/test_physics3d_particles.cpp")
     geai_add_test(test_nav_procgen "tests/test_nav_procgen.cpp")
     geai_add_test(test_anim_ui "tests/test_anim_ui.cpp")
@@ -485,6 +496,8 @@ if(GEAI_BUILD_TESTS)
                 COMMAND geai_agent package $<TARGET_FILE:apex_horizon> --out agent_pkg_apex_horizon --assets "${CMAKE_CURRENT_SOURCE_DIR}/games/apex_horizon/manifests" --name apex_horizon)
             add_test(NAME agent_playtest_bot_apex_horizon
                 COMMAND geai_agent playtest-bot $<TARGET_FILE:apex_horizon> --persona explorer --ticks 300)
+            add_test(NAME agent_playtest_bot_visual_audit
+                COMMAND geai_agent playtest-bot $<TARGET_FILE:apex_horizon> --persona combat --ticks 60 --visual-audit)
             add_test(NAME agent_som_apex_horizon
                 COMMAND geai_agent module-run $<TARGET_FILE:apex_horizon> --ticks 60 --frames 1 --som --som-json test_apex_som.json --out test_apex_som.png)
             add_test(NAME agent_multicam_apex_horizon

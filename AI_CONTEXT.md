@@ -5,13 +5,13 @@
 ---
 
 ## 1. What This Repo Is
-**Virtual Engine (`GameEngineForAI` v8.0.0 / ABI v4.6)** — Zero-dependency, bare-metal **C++20** AI-First Deterministic Game Engine (2D / 2.5D / 3D) built for **15–40 parallel AI coding agents** with **zero MCP servers** and **zero extra API keys** required.
+**Virtual Engine (`GameEngineForAI` v8.1.0 / ABI v4.9)** — Zero-dependency, bare-metal **C++20** AI-First Deterministic Game Engine (2D / 2.5D / 3D) built for **15–40 parallel AI coding agents** with **zero MCP servers** and **zero extra API keys** required.
 
 - **Build Standard:** C++20 & C11, MSVC `/W4 /WX /permissive- /fp:precise` (**0 warnings**, **0 memory leaks**, **0 third-party deps**).
 - **Determinism:** Fixed 60 Hz, `/fp:precise` (`-fno-fast-math -ffp-contract=off`), `PCG32`, FNV-1a 64-bit hashes, `LinearArena` `memcpy` snapshots.
 - **Namespace:** `geai::` (C ABIs in `engine_api.h` & `module_api.h` use `extern "C"`).
 - **Honest Architecture Boundary:**
-  - **Wired Runtime Systems** (executed by `geai_agent` + DX11 + WASAPI + ABI v4.6): Multi-DLL orchestrator, full input/window/audio-voice/sandboxed-save callbacks, live 3D physics raycast/overlap, immediate UI widgets (`ui_button`/`ui_slider`), `input_map.json` runtime, PBR v2 + 3D/2D gizmos, glTF 2.0 scene/animation loader, `.gpak` VFS, Set-of-Mark (`--som`), and 2×2 multi-camera (`--multi-cam`).
+  - **Wired Runtime Systems** (executed by `geai_agent` + DX11 + WASAPI + ABI v4.9): Multi-DLL orchestrator, full input/window/audio-voice/sandboxed-save callbacks, dynamic 3D physics (`physics_3d_add_dynamic_box`, `physics_3d_add_sphere`, `physics_3d_remove_body`, `physics_3d_step`), 3D screen-to-ray picking (`camera_screen_to_ray_3d`), live 3D NavMesh (`nav_3d_*`), Skinned PBR v2 (`emit_mesh_3d_skinned_pbr_v2`), DX11 mipmaps + 16× aniso + alpha sort + GPU timing, immediate UI widgets (`ui_button`/`ui_slider`), `input_map.json` runtime, `build-game`, glTF 2.0 scene/animation loader, `.gpak` VFS, Set-of-Mark (`--som`), and 2×2 multi-camera (`--multi-cam`).
   - **Header-Only C++20 Libraries** (`engine/include/geai/*.hpp`): Embeddable deterministic modules (OBB/CCD, vehicles, terrain, navmesh 3D, GOAP/EQS, behavior trees, IK, motion matching, rollback netcode, reflection, etc.) tested via CTest and `#include`d directly by gameplay DLLs as needed.
 
 ---
@@ -46,8 +46,11 @@ cmd /c '"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Bu
 .\build\release\geai_agent.exe asset-cook raw_sprite.png cooked_sprite.png --width 128 --height 128
 .\build\release\geai_agent.exe asset-cook-3d model.glb --out dist\cooked_model
 
-# Autonomous persona-driven QA bot (explorer | combat | speedrunner)
-.\build\release\geai_agent.exe playtest-bot build\release\apex_horizon.dll --persona explorer --ticks 300
+# Autonomous persona-driven QA bot (explorer | combat | speedrunner) + optional visual audit
+.\build\release\geai_agent.exe playtest-bot build\release\apex_horizon.dll --persona explorer --ticks 300 --visual-audit
+
+# One-command build wrapper for scaffolded game modules
+.\build\release\geai_agent.exe build-game games\my_game
 
 # All-in-one Master QA Gate (conflicts + determinism + scenario assertions + anti-slop visual audit)
 .\build\release\geai_agent.exe qa-gate build\release\apex_horizon.dll --manifests games\apex_horizon\manifests --scenario games\apex_horizon\smoke.scenario.json --repo-root . --style tactical_clean --out qa_strip.png
@@ -95,7 +98,7 @@ Open **only** the row matching your task:
 | **Rollback Netcode** | `net.hpp` | header-only | `test_save_net.cpp` |
 | **Spatial Audio & WAV** | `audio.hpp`, `audio_output.hpp` | `audio/*.cpp`, `platform/audio_output.cpp` | `test_audio.cpp` |
 | **DX11 2D/3D GPU** | `gpu_renderer.hpp`, `sprite_atlas.hpp` | `render/dx11_renderer.cpp` | `test_gpu_renderer.cpp` |
-| **ABI v4.6 Hot-Reload** | `module_api.h`, `module_host.hpp` | `module/module_host.cpp`, `agent/host_bridge.cpp` | `test_module_v2.cpp`, `test_v62_glb_vfs.cpp`, `test_v70_runtime_abi.cpp` |
+| **ABI v4.9 Hot-Reload** | `module_api.h`, `module_host.hpp` | `module/module_host.cpp`, `agent/host_bridge.cpp` | `test_module_v2.cpp`, `test_v62_glb_vfs.cpp`, `test_v70_runtime_abi.cpp`, `test_v81_runtime.cpp` |
 | **Style & Anti-Slop QA** | `style.hpp`, `anti_slop.hpp`, `vector_art.hpp` | header-only | `test_style_audit.cpp` |
 | **Scene/Assets/Input/Level/QA** | `scene.hpp`, `materials_assets.hpp`, `input_map.hpp`, `level_kit.hpp`, `sequencer_qa.hpp` | header-only | `test_agent_suite.cpp` |
 | **glTF 2.0 / GLB 3D Loader** | `gltf.hpp` | header-only | `test_gltf.cpp` |
@@ -146,7 +149,7 @@ Open **only** the row matching your task:
 - **3D Action Arena DLL:** `games/cyber_arena/` (3 modular `systems/*.cpp` + `manifests/*.manifest.json`).
 - **3D Open-Canyon Rover DLL:** `games/apex_horizon/` (procedural terrain + directional shadows + skybox + PBR + GPU instancing + water + decals + `manifests/*.manifest.json`).
 - **7 Declarative JSON Games:** `games/*.json` (playable via `geai_studio.exe play <file.json>`).
-- **Polyglot Wrappers:** `examples/python/` (`geai.py`, `benchmark_rl.py`), `examples/typescript/` (`geai.ts`), `examples/csharp/` (`GeaiNative.cs`).
+- **Polyglot Wrappers:** `examples/python/` (`geai.py`, `geai_gym.py`, `benchmark_rl.py`), `examples/typescript/` (`geai.ts`), `examples/csharp/` (`GeaiNative.cs`).
 
 ---
 

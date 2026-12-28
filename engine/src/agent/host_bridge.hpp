@@ -7,6 +7,7 @@
 #include "geai/gpu_renderer.hpp"
 #include "geai/input_map.hpp"
 #include "geai/module_api.h"
+#include "geai/navmesh_3d.hpp"
 #include "geai/pak_archive.hpp"
 #include "geai/physics3d.hpp"
 #include "geai/types.hpp"
@@ -193,6 +194,9 @@ struct FrameCaptureBuffer {
     geai::memory::LinearArena physics_3d_arena;
     geai::physics3d::PhysicsWorld3D physics_3d;
     std::vector<u32> physics_3d_layers;
+    // v4.9 Dynamic 3D NavMesh
+    geai::nav3d::NavMesh3D nav_3d;
+    bool nav_3d_dirty = false;
     geai::input::InputMap input_map;
     bool has_input_map = false;
     std::vector<Line3DDraw> lines_3d;
@@ -334,6 +338,21 @@ void cb_emit_line_2d(void* user, float x0, float y0, float x1, float y1, float r
 void cb_emit_mesh_3d_pbr_v2(void* user, const GeaiMesh3DPbrV2Instance* mesh);
 int cb_load_input_map(void* user, const char* json_path_utf8);
 int cb_is_action_down(void* user, const char* action_name);
+uint32_t cb_physics_3d_add_sphere(void* user,
+                                  float cx, float cy, float cz,
+                                  float radius, float mass,
+                                  uint32_t layer_mask);
+int cb_physics_3d_remove_body(void* user, uint32_t body_id);
+int cb_camera_screen_to_ray_3d(void* user,
+                               float screen_x, float screen_y,
+                               float* out_ox, float* out_oy, float* out_oz,
+                               float* out_dx, float* out_dy, float* out_dz);
+void cb_nav_3d_clear(void* user);
+uint32_t cb_nav_3d_add_poly(void* user, const float* xyz_verts, uint32_t vert_count);
+uint32_t cb_nav_3d_find_path(void* user,
+                             float sx, float sy, float sz,
+                             float gx, float gy, float gz,
+                             float* out_xyz_points, uint32_t max_points);
 
 void mix_wav_clips_into_pcm(FrameCaptureBuffer& capture, std::span<i16> stereo_pcm) noexcept;
 

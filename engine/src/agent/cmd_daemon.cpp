@@ -363,7 +363,7 @@ int cmd_daemon(int /*argc*/, char** argv) {
         }
         const std::string_view cmd = cmd_val->as_string();
         if (cmd == "ping") {
-            std::cout << "{\"ok\":true,\"pong\":true,\"version\":\"8.0.0\"}\n" << std::flush;
+            std::cout << "{\"ok\":true,\"pong\":true,\"version\":\"8.1.0\"}\n" << std::flush;
             continue;
         }
         if (cmd == "quit" || cmd == "exit") {

@@ -1425,12 +1425,11 @@ int cmd_module_run(int argc, char** argv) {
                 }
 
                 if (show_stats) {
-                    const auto& st = renderer.stats();
                     renderer.draw_ui_rect_screen(8.0f, 8.0f, 420.0f, 62.0f, 0.04f, 0.06f, 0.11f, 0.82f);
                     char line1[128];
                     std::snprintf(line1, sizeof(line1),
                                   "FPS: %.1f | TICK: %.2fms | GPU: %.2fms",
-                                  fps_smooth, last_tick_ms, static_cast<double>(st.gpu_frame_ms));
+                                  fps_smooth, last_tick_ms, static_cast<double>(renderer.last_gpu_frame_ms()));
                     char line2[128];
                     std::snprintf(line2, sizeof(line2),
                                   "QUADS:%u MESH3D:%u LIGHTS:%u RELOADS:%u",
@@ -1905,6 +1904,7 @@ int cmd_module_run(int argc, char** argv) {
     }
 
     const bool used_warp = renderer.stats().used_warp;
+    const f32 gpu_frame_ms = renderer.last_gpu_frame_ms();
     const u64 state_hash = orchestrator.combined_state_hash(ctx);
     const ProfileStats prof = compute_profile_stats(tick_times_us);
 
@@ -2031,7 +2031,8 @@ int cmd_module_run(int argc, char** argv) {
     (void)profile;
     std::cout << ",\"profile_us\":{\"min\":" << format_double(prof.min_us)
               << ",\"avg\":" << format_double(prof.avg_us)
-              << ",\"p99\":" << format_double(prof.p99_us) << "}";
+              << ",\"p99\":" << format_double(prof.p99_us) << "}"
+              << ",\"gpu_frame_ms\":" << format_double(static_cast<double>(gpu_frame_ms));
     std::cout << ",\"used_warp\":" << (used_warp ? "true" : "false")
               << ",\"out\":\"" << json_escape(out_path) << "\""
               << "}\n";

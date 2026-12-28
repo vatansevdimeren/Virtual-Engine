@@ -536,16 +536,27 @@ float sample_shadow_pcf(float4 shadow_pos, float bias, float strength, float inv
     if (uv.x < 0.0f || uv.x > 1.0f || uv.y < 0.0f || uv.y > 1.0f || proj.z < 0.0f || proj.z > 1.0f) {
         return 1.0f;
     }
+    // Rotated 9-tap Gaussian-weighted PCF kernel (~26.57 deg) for smooth penumbra edges under ps_4_0.
+    static const float2 kRotOffsets[9] = {
+        float2(-0.447214f, -1.341641f), float2( 0.447214f, -0.894427f), float2( 1.341641f, -0.447214f),
+        float2(-0.894427f, -0.447214f), float2( 0.0f,       0.0f     ), float2( 0.894427f,  0.447214f),
+        float2(-1.341641f,  0.447214f), float2(-0.447214f,  0.894427f), float2( 0.447214f,  1.341641f)
+    };
+    static const float kWeights[9] = {
+        1.0f / 16.0f, 2.0f / 16.0f, 1.0f / 16.0f,
+        2.0f / 16.0f, 4.0f / 16.0f, 2.0f / 16.0f,
+        1.0f / 16.0f, 2.0f / 16.0f, 1.0f / 16.0f
+    };
     float depth = proj.z - bias;
+    float spread = inv_res * 1.35f;
     float vis = 0.0f;
     [unroll]
-    for (int y = -1; y <= 1; ++y) {
-        [unroll]
-        for (int x = -1; x <= 1; ++x) {
-            vis += g_shadow_tex.SampleCmpLevelZero(g_shadow_samp, uv + float2(x, y) * inv_res, depth);
-        }
+    for (int i = 0; i < 9; ++i) {
+        vis += g_shadow_tex.SampleCmpLevelZero(g_shadow_samp, uv + kRotOffsets[i] * spread, depth) * kWeights[i];
     }
-    vis /= 9.0f;
+    float edge_dist = min(min(uv.x, 1.0f - uv.x), min(uv.y, 1.0f - uv.y));
+    float edge_fade = smoothstep(0.0f, 0.04f, edge_dist);
+    vis = lerp(1.0f, vis, edge_fade);
     return lerp(1.0f - strength, 1.0f, vis);
 }
 
@@ -611,7 +622,9 @@ float4 main(PSIn input) : SV_TARGET {
 
     float shadow = 1.0f;
     if (shadow_params.x > 0.5f) {
-        float slope_bias = shadow_params.y * (1.0f + (1.0f - ndl) * 2.0f);
+        float slope_tan = clamp(sqrt(max(1.0f - ndl * ndl, 0.0f)) / max(ndl, 0.18f), 0.0f, 3.5f);
+        float base_bias = max(shadow_params.y, shadow_params.w * 0.35f);
+        float slope_bias = base_bias * (1.0f + slope_tan * 1.25f);
         shadow = sample_shadow_pcf(input.shadow_pos, slope_bias, shadow_params.z, shadow_params.w);
     }
 
