@@ -501,16 +501,22 @@ bool shadow_load_dll(const std::filesystem::path& src_fs_path,
 
 #if GEAI_PLATFORM_WINDOWS
     const std::wstring shadow_w = shadow_fs_path.wstring();
+    DWORD prev_err_mode = 0u;
+    const BOOL changed_err_mode = SetThreadErrorMode(
+        SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, &prev_err_mode);
     HMODULE mod = LoadLibraryExW(
         shadow_w.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (mod == nullptr && GetLastError() == ERROR_INVALID_PARAMETER) {
         mod = LoadLibraryW(shadow_w.c_str());
     }
+    const DWORD load_err = (mod == nullptr) ? GetLastError() : ERROR_SUCCESS;
+    if (changed_err_mode != 0) {
+        (void)SetThreadErrorMode(prev_err_mode, nullptr);
+    }
     if (mod == nullptr) {
-        const DWORD err = GetLastError();
         std::error_code rm_ec;
         (void)std::filesystem::remove(shadow_fs_path, rm_ec);
-        out_error = "LoadLibraryExW failed for '" + wide_to_utf8(shadow_w) + "': " + format_win32_error(err);
+        out_error = "LoadLibraryExW failed for '" + wide_to_utf8(shadow_w) + "': " + format_win32_error(load_err);
         return false;
     }
 
