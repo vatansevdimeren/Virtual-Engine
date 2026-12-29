@@ -52,7 +52,7 @@ jobs:
             & $agent audit-visual $stripA --frames 4
             if ($LASTEXITCODE -ne 0) { throw "audit-visual failed for $name (exit $LASTEXITCODE)" }
 
-            if ($name -in @("neon_crypt", "apex_horizon")) {
+            if ($name -in @("neon_crypt", "cyber_arena", "apex_horizon")) {
               & $agent module-run $dll --ticks 120 --frames 4 --out $stripB
               if ($LASTEXITCODE -ne 0) { throw "second module-run failed for $name (exit $LASTEXITCODE)" }
 

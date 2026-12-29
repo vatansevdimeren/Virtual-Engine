@@ -267,12 +267,19 @@ struct PSIn {
     float4 shadow_pos : TEXCOORD2;
 };
 
+float3x3 adjugate_transpose_3x3(float3x3 m) {
+    float3 c0 = cross(m[1], m[2]);
+    float3 c1 = cross(m[2], m[0]);
+    float3 c2 = cross(m[0], m[1]);
+    return float3x3(c0, c1, c2);
+}
+
 PSIn main(VSIn input) {
     PSIn o;
     float4 world = mul(float4(input.pos, 1.0f), model);
     o.sv_pos = mul(world, view_proj);
     o.world_pos = world.xyz;
-    float3 wn = mul(float4(input.normal, 0.0f), model).xyz;
+    float3 wn = mul(input.normal, adjugate_transpose_3x3((float3x3)model));
     float wn_len = length(wn);
     o.normal = (wn_len > 1e-5f) ? (wn / wn_len) : float3(0.0f, 1.0f, 0.0f);
     o.color = input.color;
@@ -321,13 +328,20 @@ struct PSIn {
     float4 shadow_pos : TEXCOORD2;
 };
 
+float3x3 adjugate_transpose_3x3(float3x3 m) {
+    float3 c0 = cross(m[1], m[2]);
+    float3 c1 = cross(m[2], m[0]);
+    float3 c2 = cross(m[0], m[1]);
+    return float3x3(c0, c1, c2);
+}
+
 PSIn main(VSIn input) {
     PSIn o;
     float4x4 inst_mat = float4x4(input.inst_m0, input.inst_m1, input.inst_m2, input.inst_m3);
     float4 world = mul(float4(input.pos, 1.0f), inst_mat);
     o.sv_pos = mul(world, view_proj);
     o.world_pos = world.xyz;
-    float3 wn = mul(float4(input.normal, 0.0f), inst_mat).xyz;
+    float3 wn = mul(input.normal, adjugate_transpose_3x3((float3x3)inst_mat));
     float wn_len = length(wn);
     o.normal = (wn_len > 1e-5f) ? (wn / wn_len) : float3(0.0f, 1.0f, 0.0f);
     o.color = input.color * input.inst_color;
@@ -455,6 +469,13 @@ struct PSIn {
     float4 shadow_pos : TEXCOORD2;
 };
 
+float3x3 adjugate_transpose_3x3(float3x3 m) {
+    float3 c0 = cross(m[1], m[2]);
+    float3 c1 = cross(m[2], m[0]);
+    float3 c2 = cross(m[0], m[1]);
+    return float3x3(c0, c1, c2);
+}
+
 PSIn main(VSIn input) {
     uint4 bi = min(input.bone_idx, uint4(63u, 63u, 63u, 63u));
     float4x4 skin = bones[bi.x] * input.bone_w.x +
@@ -468,7 +489,7 @@ PSIn main(VSIn input) {
     float4 world = mul(skinned_pos, model);
     o.sv_pos = mul(world, view_proj);
     o.world_pos = world.xyz;
-    float3 wn = mul(float4(skinned_n, 0.0f), model).xyz;
+    float3 wn = mul(skinned_n, adjugate_transpose_3x3((float3x3)model));
     float wn_len = length(wn);
     o.normal = (wn_len > 1e-5f) ? (wn / wn_len) : float3(0.0f, 1.0f, 0.0f);
     o.color = input.color;
@@ -590,7 +611,9 @@ float3 ggx_spec(float3 n, float3 v, float3 l, float roughness, float3 f0) {
     float gl = ndl / (ndl * (1.0f - k) + k);
     float g = gv * gl;
 
-    float fres = pow(1.0f - vdh, 5.0f);
+    float omv = max(1.0f - vdh, 0.0f);
+    float omv2 = omv * omv;
+    float fres = omv2 * omv2 * omv;
     float3 f = f0 + (1.0f - f0) * fres;
     return (d * g * f) / max(4.0f * ndv * ndl, 0.001f);
 }
@@ -653,12 +676,15 @@ float4 main(PSIn input) : SV_TARGET {
     float ndv = saturate(dot(n, view_dir));
     float3 r_vec = reflect(-view_dir, n);
     float r_sky = saturate(r_vec.y * 0.5f + 0.5f);
-    float3 env_sharp = lerp(ground_amb * 1.4f, sky_amb * 1.9f, pow(r_sky, 0.65f));
-    float r_sun = pow(max(dot(r_vec, l), 0.0f), lerp(64.0f, 4.0f, roughness)) * (1.0f - roughness * 0.7f);
+    float3 env_sharp = lerp(ground_amb * 1.4f, sky_amb * 1.9f, pow(max(r_sky, 1e-5f), 0.65f));
+    float r_sun = pow(max(dot(r_vec, l), 1e-5f), lerp(64.0f, 4.0f, roughness)) * (1.0f - roughness * 0.7f);
     float3 env_refl = lerp(env_sharp + float3(r_sun, r_sun * 0.95f, r_sun * 0.85f) * 0.65f,
                            lerp(ground_amb, sky_amb, sky_t),
                            roughness * roughness);
-    float3 f_ibl = f0 + (max(float3(1.0f - roughness, 1.0f - roughness, 1.0f - roughness), f0) - f0) * pow(1.0f - ndv, 5.0f);
+    float omndv = max(1.0f - ndv, 0.0f);
+    float omndv2 = omndv * omndv;
+    float f_ibl_t = omndv2 * omndv2 * omndv;
+    float3 f_ibl = f0 + (max(float3(1.0f - roughness, 1.0f - roughness, 1.0f - roughness), f0) - f0) * f_ibl_t;
     float3 spec_accum = spec_key + env_refl * f_ibl * (0.55f + metallic * 0.65f);
 
     uint count = (uint)point_meta.x;
@@ -776,17 +802,17 @@ float4 main(PSIn input) : SV_TARGET {
     float h = ray.y;
     float3 sky;
     if (h >= 0.0f) {
-        float t = pow(saturate(h), 0.52f);
+        float t = pow(max(saturate(h), 1e-5f), 0.52f);
         sky = lerp(horizon_col.rgb, zenith_col.rgb, t);
     } else {
-        float t = pow(saturate(-h), 0.45f);
+        float t = pow(max(saturate(-h), 1e-5f), 0.45f);
         sky = lerp(horizon_col.rgb * 0.72f, ground_col.rgb, t);
     }
 
     float3 sdir = normalize(sun_dir_int.xyz);
     float sdot = max(dot(ray, sdir), 0.0f);
     float sun_disc = smoothstep(0.9965f, 0.9992f, sdot);
-    float sun_halo = pow(sdot, 24.0f) * 0.42f + pow(sdot, 5.0f) * 0.14f;
+    float sun_halo = pow(max(sdot, 1e-5f), 24.0f) * 0.42f + pow(max(sdot, 1e-5f), 5.0f) * 0.14f;
     sky += sun_col.rgb * (sun_disc * sun_dir_int.w + sun_halo * sun_dir_int.w * 0.45f);
 
     return float4(max(sky, 0.0f), 1.0f);
@@ -968,7 +994,9 @@ float4 main(PSIn input) : SV_TARGET {
     float3 v = normalize(cam_pos_time.xyz - input.world_pos);
     float3 l = normalize(sun_dir_pad.xyz);
     float ndv = saturate(dot(n, v));
-    float fresnel = pow(1.0f - ndv, 4.0f);
+    float omndv = max(1.0f - ndv, 0.0f);
+    float omndv2 = omndv * omndv;
+    float fresnel = omndv2 * omndv2;
 
     float3 base_col = lerp(deep_col.rgb, shallow_col.rgb, 0.35f + 0.65f * input.crest);
     // Fresnel sky reflection: warm horizon blending to deep zenith sky by reflection elevation.
@@ -976,14 +1004,14 @@ float4 main(PSIn input) : SV_TARGET {
     float sky_elev = saturate(refl.y * 1.35f);
     float3 horizon_col = float3(0.84f, 0.78f, 0.72f);
     float3 zenith_col  = float3(0.18f, 0.42f, 0.78f);
-    float3 sky_refl = lerp(horizon_col, zenith_col, pow(sky_elev, 0.55f));
+    float3 sky_refl = lerp(horizon_col, zenith_col, pow(max(sky_elev, 1e-5f), 0.55f));
 
     float3 h_vec = normalize(l + v);
     float ndh = max(dot(n, h_vec), 0.0f);
-    float spec = pow(ndh, 128.0f) * 1.55f;
+    float spec = pow(max(ndh, 1e-5f), 128.0f) * 1.55f;
     float sparkle_wave = sin(input.world_pos.x * 7.3f + cam_pos_time.w * 2.8f) *
                          cos(input.world_pos.z * 6.9f - cam_pos_time.w * 2.1f);
-    float sparkle = pow(ndh, 220.0f) * (1.0f + 1.8f * saturate(sparkle_wave) * input.crest);
+    float sparkle = pow(max(ndh, 1e-5f), 220.0f) * (1.0f + 1.8f * saturate(sparkle_wave) * input.crest);
     float foam = smoothstep(0.76f, 0.97f, input.crest) * 0.45f;
 
     float3 col = lerp(base_col, sky_refl, saturate(fresnel * 0.78f)) +
@@ -1220,7 +1248,7 @@ float4 main(PSIn input) : SV_TARGET {
         color += (n - 0.5f) * params3.y * 0.06f;
     }
 
-    color = pow(max(color, 0.0f), float3(1.0f / 2.2f, 1.0f / 2.2f, 1.0f / 2.2f));
+    color = step(1e-6f, color) * pow(max(color, 1e-6f), float3(1.0f / 2.2f, 1.0f / 2.2f, 1.0f / 2.2f));
     return float4(saturate(color), 1.0f);
 }
 )HLSL";

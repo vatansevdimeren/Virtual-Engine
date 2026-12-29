@@ -397,18 +397,24 @@ uint32_t cb_create_skinned_mesh_3d(void* user,
                                    uint32_t vert_count,
                                    const uint32_t* indices,
                                    uint32_t index_count) {
-    if (!user || !pos_xyz || !indices || vert_count == 0u || index_count < 3u ||
-        (index_count % 3u) != 0u || vert_count > 200000u || index_count > 1200000u) {
+    if (!user) {
         return 0u;
     }
     auto* buf = static_cast<FrameCaptureBuffer*>(user);
-    if (buf->skinned_meshes.size() >= 64u) {
+    if (!pos_xyz || !indices || vert_count == 0u || index_count < 3u ||
+        (index_count % 3u) != 0u || vert_count > 200000u || index_count > 1200000u) {
+        set_host_error(buf, "create_skinned_mesh_3d: invalid vertex or index buffer parameters");
+        return 0u;
+    }
+    if (buf->skinned_meshes.size() >= 128u) {
         ++buf->anomalies;
+        set_host_error(buf, "create_skinned_mesh_3d: skinned mesh slot limit (128) reached");
         return 0u;
     }
     for (uint32_t i = 0u; i < index_count; ++i) {
         if (indices[i] >= vert_count) {
             ++buf->anomalies;
+            set_host_error(buf, "create_skinned_mesh_3d: index out of range");
             return 0u;
         }
     }
@@ -437,6 +443,7 @@ uint32_t cb_create_skinned_mesh_3d(void* user,
             !finite_f32(v.bone_weight[0]) || !finite_f32(v.bone_weight[1]) ||
             !finite_f32(v.bone_weight[2]) || !finite_f32(v.bone_weight[3])) {
             ++buf->anomalies;
+            set_host_error(buf, "create_skinned_mesh_3d: non-finite vertex attribute");
             return 0u;
         }
     }
@@ -570,12 +577,20 @@ uint32_t cb_sample_glb_animation(void* user,
                                  float* out_bone_matrices_16,
                                  uint32_t max_bones) {
     auto* buf = static_cast<FrameCaptureBuffer*>(user);
-    if (buf == nullptr || out_bone_matrices_16 == nullptr || max_bones == 0u ||
-        scene_id == 0u || scene_id > buf->glb_scenes.size() || !finite_f32(time_sec)) {
+    if (buf == nullptr) {
+        return 0u;
+    }
+    if (out_bone_matrices_16 == nullptr || max_bones == 0u || !finite_f32(time_sec)) {
+        set_host_error(buf, "sample_glb_animation: invalid output buffer, max_bones, or non-finite time");
+        return 0u;
+    }
+    if (scene_id == 0u || scene_id > buf->glb_scenes.size()) {
+        set_host_error(buf, "sample_glb_animation: invalid scene_id");
         return 0u;
     }
     const auto& scene = buf->glb_scenes[scene_id - 1u];
     if (scene.skins.empty() || anim_index >= scene.animations.size()) {
+        set_host_error(buf, "sample_glb_animation: scene has no skin or animation index out of range");
         return 0u;
     }
 
@@ -626,56 +641,27 @@ uint32_t cb_blend_glb_animations(void* user,
     const u32 count = static_cast<u32>(
         std::min<usize>({mats_a.size(), mats_b.size(), static_cast<usize>(max_bones), 64u}));
 
-    auto dot3 = [](const f32* a, const f32* b) noexcept -> f32 {
-        return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-    };
-
     for (u32 j = 0u; j < count; ++j) {
-        f32 m[16]{};
-        for (u32 k = 0u; k < 16u; ++k) {
-            m[k] = inv_alpha * mats_a[j].m[k] + alpha * mats_b[j].m[k];
-        }
+        f32 ta[3]{}, qa[4]{}, sa[3]{};
+        f32 tb[3]{}, qb[4]{}, sb[3]{};
+        geai::gltf::detail::decompose_trs_row_major(mats_a[j], ta, qa, sa);
+        geai::gltf::detail::decompose_trs_row_major(mats_b[j], tb, qb, sb);
 
-        // Gram-Schmidt re-orthonormalization of upper-left 3x3 basis preserving scale
-        f32 r0[3] = {m[0], m[1], m[2]};
-        f32 r1[3] = {m[4], m[5], m[6]};
-        f32 r2[3] = {m[8], m[9], m[10]};
+        f32 t[3]{
+            inv_alpha * ta[0] + alpha * tb[0],
+            inv_alpha * ta[1] + alpha * tb[1],
+            inv_alpha * ta[2] + alpha * tb[2],
+        };
+        f32 s[3]{
+            inv_alpha * sa[0] + alpha * sb[0],
+            inv_alpha * sa[1] + alpha * sb[1],
+            inv_alpha * sa[2] + alpha * sb[2],
+        };
+        f32 q[4]{};
+        geai::gltf::detail::quat_slerp(qa, qb, alpha, q);
 
-        const f32 s0 = std::sqrt(dot3(r0, r0));
-        const f32 s1 = std::sqrt(dot3(r1, r1));
-        const f32 s2 = std::sqrt(dot3(r2, r2));
-
-        if (s0 > 1e-6f && s1 > 1e-6f && s2 > 1e-6f) {
-            const f32 inv0 = 1.0f / s0;
-            f32 u0[3] = {r0[0] * inv0, r0[1] * inv0, r0[2] * inv0};
-
-            const f32 d10 = dot3(r1, u0);
-            f32 u1[3] = {r1[0] - d10 * u0[0], r1[1] - d10 * u0[1], r1[2] - d10 * u0[2]};
-            const f32 l1 = std::sqrt(dot3(u1, u1));
-            if (l1 > 1e-6f) {
-                const f32 inv1 = 1.0f / l1;
-                u1[0] *= inv1; u1[1] *= inv1; u1[2] *= inv1;
-
-                const f32 d20 = dot3(r2, u0);
-                const f32 d21 = dot3(r2, u1);
-                f32 u2[3] = {
-                    r2[0] - d20 * u0[0] - d21 * u1[0],
-                    r2[1] - d20 * u0[1] - d21 * u1[1],
-                    r2[2] - d20 * u0[2] - d21 * u1[2],
-                };
-                const f32 l2 = std::sqrt(dot3(u2, u2));
-                if (l2 > 1e-6f) {
-                    const f32 inv2 = 1.0f / l2;
-                    u2[0] *= inv2; u2[1] *= inv2; u2[2] *= inv2;
-
-                    m[0] = u0[0] * s0; m[1] = u0[1] * s0; m[2] = u0[2] * s0;
-                    m[4] = u1[0] * s1; m[5] = u1[1] * s1; m[6] = u1[2] * s1;
-                    m[8] = u2[0] * s2; m[9] = u2[1] * s2; m[10] = u2[2] * s2;
-                }
-            }
-        }
-
-        std::memcpy(out_bone_matrices_16 + static_cast<usize>(j) * 16u, m, 16u * sizeof(f32));
+        const geai::gpu::Mat4 blended = geai::gltf::detail::make_trs_row_major(t, q, s);
+        std::memcpy(out_bone_matrices_16 + static_cast<usize>(j) * 16u, blended.m, 16u * sizeof(f32));
     }
     return count;
 }

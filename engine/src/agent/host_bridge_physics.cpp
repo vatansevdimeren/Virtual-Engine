@@ -464,7 +464,7 @@ int cb_character_3d_move_and_slide(void* user,
         geai::physics3d::AABB3 hit_box{};
         if (vx != 0.0f && find_first_overlap(next_x, py, pz, hit_id, hit_box)) {
             bool stepped = false;
-            if (step_height > 0.0f) {
+            if (step_height > 0.0f && vy <= 0.0f) {
                 const f32 foot_y = py - char_hy;
                 const f32 obs_top = hit_box.max.y;
                 if (obs_top > foot_y && obs_top <= foot_y + step_height) {
@@ -474,6 +474,7 @@ int cb_character_3d_move_and_slide(void* user,
                     if (!find_first_overlap(next_x, step_y, pz, blk_id, blk_box)) {
                         px = next_x;
                         py = step_y;
+                        vy = 0.0f;
                         out_res->grounded = 1u;
                         out_res->hit_body_id = hit_id;
                         stepped = true;
@@ -502,7 +503,7 @@ int cb_character_3d_move_and_slide(void* user,
         geai::physics3d::AABB3 hit_box{};
         if (vz != 0.0f && find_first_overlap(px, py, next_z, hit_id, hit_box)) {
             bool stepped = false;
-            if (step_height > 0.0f) {
+            if (step_height > 0.0f && vy <= 0.0f) {
                 const f32 foot_y = py - char_hy;
                 const f32 obs_top = hit_box.max.y;
                 if (obs_top > foot_y && obs_top <= foot_y + step_height) {
@@ -512,6 +513,7 @@ int cb_character_3d_move_and_slide(void* user,
                     if (!find_first_overlap(px, step_y, next_z, blk_id, blk_box)) {
                         pz = next_z;
                         py = step_y;
+                        vy = 0.0f;
                         out_res->grounded = 1u;
                         out_res->hit_body_id = hit_id;
                         stepped = true;

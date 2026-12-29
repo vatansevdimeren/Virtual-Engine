@@ -241,12 +241,10 @@ int ca_tick_player_3d(GeaiHostContext* ctx) {
         s->player_vz = move_z * kPlayerSpeed;
     }
 
-    // Jump impulse when grounded (GEAI_BTN_JUMP edge or VK_SPACE key press)
+    // Jump impulse when grounded (GEAI_BTN_JUMP edge; Space remains bound to GEAI_BTN_ACTION fire)
     const bool jump_btn_edge = ((btns & GEAI_BTN_JUMP) != 0u) &&
                                ((ctx->prev_buttons & GEAI_BTN_JUMP) == 0u);
-    const bool space_edge = (ctx->input_state != nullptr) &&
-                            (ctx->input_state->keys_pressed[0x20u] != 0u);
-    if ((jump_btn_edge || space_edge) && s->player_grounded != 0u) {
+    if (jump_btn_edge && s->player_grounded != 0u) {
         s->player_vy = kPlayerJumpSpeed;
         s->player_grounded = 0u;
         play_sfx_3d(ctx, GEAI_SFX_DASH, s->player_x, s->player_z, 0.45f, 1.35f);

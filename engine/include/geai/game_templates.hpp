@@ -10,7 +10,7 @@
 namespace geai::templates {
 
 // ============================================================================
-// Genre-Specific Zero-Slop Game Template Generator (ABI v4.6)
+// Genre-Specific Zero-Slop Game Template Generator (ABI v4.11)
 // ============================================================================
 
 enum class GenreTemplate : u8 {
@@ -940,7 +940,7 @@ inline std::string make_module_cpp(std::string_view game_name,
        << "};\n\n"
        << "}  // namespace\n\n"
        << "extern \"C\" GEAI_MODULE_EXPORT const GeaiModuleExports* geai_module_exports(void) {\n"
-       << "    // ABI v4.6 " << (is_3d ? "3D" : "2D") << " template: " << template_name(genre) << "\n"
+       << "    // ABI v4.11 " << (is_3d ? "3D" : "2D") << " template: " << template_name(genre) << "\n"
        << "    return &kExports;\n"
        << "}\n";
     return os.str();

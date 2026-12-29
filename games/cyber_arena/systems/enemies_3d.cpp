@@ -127,9 +127,11 @@ int ca_tick_enemies_3d(GeaiHostContext* ctx) {
             if (!d.active) continue;
 
             const float hit_r = d.radius + kBoltRadius;
+            const float hit_y = d.radius + kBoltRadius + 0.25f;
             const float dx = b.x - d.x;
+            const float dy = b.y - d.y;
             const float dz = b.z - d.z;
-            if (dx * dx + dz * dz <= hit_r * hit_r) {
+            if (dx * dx + dz * dz <= hit_r * hit_r && std::fabs(dy) <= hit_y) {
                 b.active = 0u;
                 d.hp -= 20.0f;
                 d.hurt_flash = 1.0f;
@@ -202,8 +204,10 @@ int ca_tick_enemies_3d(GeaiHostContext* ctx) {
         }
 
         const float dx = o.x - s->player_x;
+        const float dy = o.y - s->player_y;
         const float dz = o.z - s->player_z;
-        if (dx * dx + dz * dz <= player_orb_r2) {
+        const float player_orb_y = kPlayerCapsuleFeetOffset + kOrbRadius;
+        if (dx * dx + dz * dz <= player_orb_r2 && std::fabs(dy) <= player_orb_y) {
             o.active = 0u;
             if (s->player_invuln <= 0.0f) {
                 s->player_hp = clampf(s->player_hp - 12.0f, 0.0f, s->player_max_hp);

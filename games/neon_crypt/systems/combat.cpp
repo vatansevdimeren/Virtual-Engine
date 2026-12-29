@@ -107,29 +107,32 @@ int nc_tick_combat(GeaiHostContext* ctx) {
 
     // Boss orbs vs Player (dash grants brief i-frames)
     if (s->dash_timer <= 0.0f) {
-        for (uint32_t i = 0u; i < kMaxBossOrbs; ++i) {
-            BossOrb& o = s->orbs[i];
-            if (!o.active) continue;
-            if (circles_overlap(o.x, o.y, kOrbRadius, s->player_x, s->player_y, kPlayerRadius)) {
-                o.active = 0u;
-                s->player_hp -= 10.0f;
-                s->player_hurt_flash = 0.20f;
-                add_screen_shake(s, 0.48f);
-                emit_sfx_spatial(ctx, GEAI_SFX_HIT, s->player_x, s->player_y, 0.72f, 0.72f);
-                spawn_particle_burst(s, s->player_x, s->player_y, 12u, 1.8f, 5.8f, 0.15f,
-                                     1.0f, 0.22f, 0.32f, 0.18f, 0.42f);
+        // Boss orbs vs Player (post-hit hurt flash grants brief i-frames against stacked burst hits)
+        if (s->player_hurt_flash <= 0.0f) {
+            for (uint32_t i = 0u; i < kMaxBossOrbs; ++i) {
+                BossOrb& o = s->orbs[i];
+                if (!o.active) continue;
+                if (circles_overlap(o.x, o.y, kOrbRadius, s->player_x, s->player_y, kPlayerRadius)) {
+                    o.active = 0u;
+                    s->player_hp -= 10.0f;
+                    s->player_hurt_flash = 0.20f;
+                    add_screen_shake(s, 0.48f);
+                    emit_sfx_spatial(ctx, GEAI_SFX_HIT, s->player_x, s->player_y, 0.72f, 0.72f);
+                    spawn_particle_burst(s, s->player_x, s->player_y, 12u, 1.8f, 5.8f, 0.15f,
+                                         1.0f, 0.22f, 0.32f, 0.18f, 0.42f);
 
-                if (s->player_hp <= 0.0f) {
-                    s->player_hp = 0.0f;
-                    s->game_over = 1u;
-                    s->game_over_ticks = 0u;
-                    add_screen_shake(s, 1.0f);
-                    emit_sfx_spatial(ctx, GEAI_SFX_GAME_OVER, s->player_x, s->player_y, 0.95f, 1.0f);
-                    for (uint32_t oi = 0u; oi < kMaxBossOrbs; ++oi) {
-                        s->orbs[oi].active = 0u;
+                    if (s->player_hp <= 0.0f) {
+                        s->player_hp = 0.0f;
+                        s->game_over = 1u;
+                        s->game_over_ticks = 0u;
+                        add_screen_shake(s, 1.0f);
+                        emit_sfx_spatial(ctx, GEAI_SFX_GAME_OVER, s->player_x, s->player_y, 0.95f, 1.0f);
+                        for (uint32_t oi = 0u; oi < kMaxBossOrbs; ++oi) {
+                            s->orbs[oi].active = 0u;
+                        }
+                        spawn_particle_burst(s, s->player_x, s->player_y, 28u, 2.0f, 8.0f, 0.22f,
+                                             0.25f, 0.95f, 1.0f, 0.35f, 0.75f);
                     }
-                    spawn_particle_burst(s, s->player_x, s->player_y, 28u, 2.0f, 8.0f, 0.22f,
-                                         0.25f, 0.95f, 1.0f, 0.35f, 0.75f);
                     break;
                 }
             }

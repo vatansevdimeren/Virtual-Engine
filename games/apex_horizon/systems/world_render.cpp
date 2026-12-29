@@ -132,6 +132,27 @@ Mat4 make_rover_local_to_world(const ApexHorizonState& s,
     return m;
 }
 
+Mat4 make_rover_wheel_to_world(const ApexHorizonState& s,
+                               float sx, float sy, float sz,
+                               float wheel_spin, float steer,
+                               float lx, float ly, float lz) noexcept {
+    // Row-vector convention (v * M): apply S, then Rz(pi/2) to tip the Y-cylinder
+    // onto the X axle, then Rx(wheel_spin) to roll around its axle, then Ry(steer)
+    // around vertical Y, then T(lx, ly, lz) into rover local space.
+    Mat4 m = mat4_scale(sx, sy, sz);
+    m = mat4_mul(m, mat4_rotation_z(kPi * 0.5f));
+    m = mat4_mul(m, mat4_rotation_x(wheel_spin));
+    if (steer != 0.0f) {
+        m = mat4_mul(m, mat4_rotation_y(steer));
+    }
+    m = mat4_mul(m, mat4_translation(lx, ly, lz));
+    m = mat4_mul(m, mat4_rotation_z(s.rover_roll));
+    m = mat4_mul(m, mat4_rotation_x(s.rover_pitch));
+    m = mat4_mul(m, mat4_rotation_y(s.rover_yaw));
+    m = mat4_mul(m, mat4_translation(s.rover_x, s.rover_y, s.rover_z));
+    return m;
+}
+
 } // namespace
 
 int ah_tick_world_render(GeaiHostContext* ctx) {
@@ -429,10 +450,10 @@ int ah_tick_world_render(GeaiHostContext* ctx) {
     constexpr float wheel_z[4] = {  0.96f,  0.96f, -0.96f, -0.96f };
     for (uint32_t w = 0u; w < 4u; ++w) {
         const float steer = (w < 2u) ? s->steer_angle : 0.0f;
-        // Cylinder axis is Y -> rotate Z by 90 deg so axle aligns with X
+        // Cylinder axis is Y -> Rz(pi/2) aligns axle with X, then Rx(spin), then Ry(steer)
         emit_pbr(ctx, static_cast<uint32_t>(GEAI_MESH_CYLINDER),
-                 make_rover_local_to_world(*s, 0.84f, 0.42f, 0.84f,
-                                           s->wheel_spin, steer, kPi * 0.5f,
+                 make_rover_wheel_to_world(*s, 0.84f, 0.42f, 0.84f,
+                                           s->wheel_spin, steer,
                                            wheel_x[w], 0.42f, wheel_z[w]),
                  0.13f, 0.13f, 0.14f,
                  0.88f, 0.08f, 0.0f, 1u);
@@ -442,8 +463,8 @@ int ah_tick_world_render(GeaiHostContext* ctx) {
     for (uint32_t w = 0u; w < 4u; ++w) {
         const float steer = (w < 2u) ? s->steer_angle : 0.0f;
         emit_pbr(ctx, static_cast<uint32_t>(GEAI_MESH_CYLINDER),
-                 make_rover_local_to_world(*s, 0.44f, 0.48f, 0.44f,
-                                           s->wheel_spin, steer, kPi * 0.5f,
+                 make_rover_wheel_to_world(*s, 0.44f, 0.48f, 0.44f,
+                                           s->wheel_spin, steer,
                                            wheel_x[w], 0.42f, wheel_z[w]),
                  0.82f, 0.85f, 0.90f,
                  0.20f, 0.92f, 0.0f, 0u);

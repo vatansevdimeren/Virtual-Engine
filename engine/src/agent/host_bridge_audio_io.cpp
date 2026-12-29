@@ -121,6 +121,7 @@ void cb_emit_sfx(void* user, GeaiSfxId sfx, float volume, float /*pitch*/) {
         return;
     }
     ++buf->sfx_events;
+    std::scoped_lock lock(buf->audio_mutex);
     if (buf->mixer) {
         const u32 idx = static_cast<u32>(sfx);
         if (idx >= 1u && idx <= 8u) {
@@ -143,6 +144,7 @@ void cb_emit_sfx_spatial(void* user, GeaiSfxId sfx, float world_x, float world_y
         return;
     }
     ++buf->sfx_events;
+    std::scoped_lock lock(buf->audio_mutex);
     if (buf->mixer) {
         const u32 idx = static_cast<u32>(sfx);
         if (idx >= 1u && idx <= 8u) {
@@ -606,11 +608,12 @@ int cb_ui_button(void* user, uint32_t id,
                           buf->ui_mouse_y >= y && buf->ui_mouse_y <= y + h);
     const bool lmb_down = (buf->ui_mouse_buttons & GEAI_MOUSE_LMB) != 0u;
     const bool lmb_prev = (buf->ui_prev_mouse_buttons & GEAI_MOUSE_LMB) != 0u;
-    if (!lmb_down) {
+    if (!lmb_down || !lmb_prev) {
         buf->ui_active_button_id = 0u;
+        buf->ui_active_slider_id = 0u;
     }
     bool clicked = false;
-    if (hovered && lmb_down && !lmb_prev && buf->ui_active_button_id == 0u) {
+    if (hovered && lmb_down && !lmb_prev && buf->ui_active_button_id == 0u && buf->ui_active_slider_id == 0u) {
         buf->ui_active_button_id = button_key;
         clicked = true;
     }
@@ -667,10 +670,11 @@ int cb_ui_slider(void* user, uint32_t id,
     const bool lmb_down = (buf->ui_mouse_buttons & GEAI_MOUSE_LMB) != 0u;
     const bool lmb_prev = (buf->ui_prev_mouse_buttons & GEAI_MOUSE_LMB) != 0u;
 
-    if (!lmb_down) {
+    if (!lmb_down || !lmb_prev) {
         buf->ui_active_slider_id = 0u;
+        buf->ui_active_button_id = 0u;
     }
-    if (hovered && lmb_down && !lmb_prev) {
+    if (hovered && lmb_down && !lmb_prev && buf->ui_active_slider_id == 0u && buf->ui_active_button_id == 0u) {
         buf->ui_active_slider_id = slider_key;
     }
     const bool active = lmb_down && (buf->ui_active_slider_id == slider_key);

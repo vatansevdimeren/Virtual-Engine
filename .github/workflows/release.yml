@@ -19,6 +19,8 @@ jobs:
 
       - name: Set up MSVC developer environment
         uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
 
       - name: Configure release build
         run: cmake --preset release -DGEAI_BUILD_SHARED=ON

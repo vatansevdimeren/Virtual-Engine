@@ -1,4 +1,4 @@
-// Zero-dependency C# (.NET 8+) client for Virtual Engine v9.0.0 (`geai_agent`).
+// Zero-dependency C# (.NET 8+) client for Virtual Engine v10.0.0 (`geai_agent`).
 // Uses only System.Diagnostics.Process and System.Text.Json.
 
 #nullable enable
@@ -27,7 +27,7 @@ public sealed record GeaiCommandResult(
 }
 
 /// <summary>
-/// Zero-dependency subprocess wrapper for <c>geai_agent</c> CLI commands (Virtual Engine v9.0.0).
+/// Zero-dependency subprocess wrapper for <c>geai_agent</c> CLI commands (Virtual Engine v10.0.0).
 /// </summary>
 public sealed class GeaiAgentClient
 {
@@ -173,6 +173,18 @@ public sealed class GeaiAgentClient
         bool verifySnapshot = false,
         string? style = null,
         string? shader = null,
+        string? pak = null,
+        int? fuzzTicks = null,
+        uint? seed = null,
+        string? recordInputs = null,
+        string? replayInputs = null,
+        string? exportWav = null,
+        bool profile = false,
+        string? trace = null,
+        bool som = false,
+        string? somJson = null,
+        bool multiCam = false,
+        string? debugView = null,
         string? outPath = null,
         CancellationToken ct = default)
     {
@@ -186,6 +198,18 @@ public sealed class GeaiAgentClient
         if (verifySnapshot) { args.Add("--verify-snapshot"); }
         if (!string.IsNullOrEmpty(style)) { args.Add("--style"); args.Add(style); }
         if (!string.IsNullOrEmpty(shader)) { args.Add("--shader"); args.Add(shader); }
+        if (!string.IsNullOrEmpty(pak)) { args.Add("--pak"); args.Add(pak); }
+        if (fuzzTicks.HasValue) { args.Add("--fuzz-ticks"); args.Add(fuzzTicks.Value.ToString()); }
+        if (seed.HasValue) { args.Add("--seed"); args.Add(seed.Value.ToString()); }
+        if (!string.IsNullOrEmpty(recordInputs)) { args.Add("--record-inputs"); args.Add(recordInputs); }
+        if (!string.IsNullOrEmpty(replayInputs)) { args.Add("--replay-inputs"); args.Add(replayInputs); }
+        if (!string.IsNullOrEmpty(exportWav)) { args.Add("--export-wav"); args.Add(exportWav); }
+        if (profile) { args.Add("--profile"); }
+        if (!string.IsNullOrEmpty(trace)) { args.Add("--trace"); args.Add(trace); }
+        if (som) { args.Add("--som"); }
+        if (!string.IsNullOrEmpty(somJson)) { args.Add("--som-json"); args.Add(somJson); }
+        if (multiCam) { args.Add("--multi-cam"); }
+        if (!string.IsNullOrEmpty(debugView)) { args.Add("--debug-view"); args.Add(debugView); }
         if (!string.IsNullOrEmpty(outPath)) { args.Add("--out"); args.Add(outPath); }
         return RunAsync(args, cancellationToken: ct);
     }

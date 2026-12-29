@@ -460,7 +460,7 @@ export interface GeaiModuleRunOptions {
   replayInputs?: string;
   exportWav?: string;
   profile?: boolean;
-  trace?: boolean;
+  trace?: string;
   som?: boolean;
   somJson?: string;
   multiCam?: boolean;
@@ -1190,8 +1190,9 @@ export class GeaiClient {
     if (options.profile) {
       args.push("--profile");
     }
-    if (options.trace) {
-      args.push("--trace");
+    if (options.trace !== undefined) {
+      assertSafePositionalPath(options.trace, "trace");
+      args.push("--trace", options.trace);
     }
     if (options.som) {
       args.push("--som");

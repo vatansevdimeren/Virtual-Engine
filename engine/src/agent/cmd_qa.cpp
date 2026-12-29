@@ -76,6 +76,20 @@ void print_mermaid_dag(const std::vector<geai::conflict::AgentSystemSpec>& specs
     }
 }
 
+void sync_input_state_from_buttons(FrameCaptureBuffer& capture, uint32_t buttons, uint32_t prev_buttons) noexcept {
+    auto sync_key = [&](u8 vk, bool down, bool was_down) noexcept {
+        capture.input_state.keys[vk] = down ? 1u : 0u;
+        capture.input_state.keys_pressed[vk] = (down && !was_down) ? 1u : 0u;
+    };
+    sync_key('W', (buttons & GEAI_BTN_UP) != 0u, (prev_buttons & GEAI_BTN_UP) != 0u);
+    sync_key('S', (buttons & GEAI_BTN_DOWN) != 0u, (prev_buttons & GEAI_BTN_DOWN) != 0u);
+    sync_key('A', (buttons & GEAI_BTN_LEFT) != 0u, (prev_buttons & GEAI_BTN_LEFT) != 0u);
+    sync_key('D', (buttons & GEAI_BTN_RIGHT) != 0u, (prev_buttons & GEAI_BTN_RIGHT) != 0u);
+    sync_key('E', (buttons & GEAI_BTN_INTERACT) != 0u, (prev_buttons & GEAI_BTN_INTERACT) != 0u);
+    sync_key(0x20u, (buttons & (GEAI_BTN_JUMP | GEAI_BTN_ACTION)) != 0u,
+             (prev_buttons & (GEAI_BTN_JUMP | GEAI_BTN_ACTION)) != 0u);  // VK_SPACE
+    sync_key(0x10u, (buttons & GEAI_BTN_DASH) != 0u, (prev_buttons & GEAI_BTN_DASH) != 0u);  // VK_SHIFT
+}
 
 }  // namespace
 
@@ -408,6 +422,9 @@ int cmd_qa_gate(int argc, char** argv) {
             out_path = argv[++i];
         } else if (arg == "--repo-root" && i + 1 < argc) {
             repo_root = argv[++i];
+        } else if (arg.starts_with("--")) {
+            print_json_error("Unknown option: " + std::string(arg));
+            return 1;
         } else if (dll_path.empty()) {
             dll_path = std::string(arg);
         } else {
@@ -529,6 +546,7 @@ int cmd_qa_gate(int argc, char** argv) {
         ctx.mouse_world_y = inputs[t].mouse_world_y;
         ctx.tick = t;
         ctx.dt = 1.0f / 60.0f;
+        sync_input_state_from_buttons(capture, ctx.buttons, ctx.prev_buttons);
         capture.clear_frame();
         capture.ui_prev_mouse_buttons = capture.ui_mouse_buttons;
         capture.ui_mouse_buttons = ctx.mouse_buttons;
@@ -812,6 +830,7 @@ int cmd_test_scenario(int argc, char** argv) {
         ctx.mouse_world_y = inputs[t].mouse_world_y;
         ctx.tick = t;
         ctx.dt = 1.0f / 60.0f;
+        sync_input_state_from_buttons(capture, ctx.buttons, ctx.prev_buttons);
         capture.clear_frame();
         capture.ui_prev_mouse_buttons = capture.ui_mouse_buttons;
         capture.ui_mouse_buttons = ctx.mouse_buttons;

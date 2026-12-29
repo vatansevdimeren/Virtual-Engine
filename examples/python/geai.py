@@ -651,7 +651,7 @@ class AgentClient:
         seed=None,
         pak=None,
         profile=False,
-        trace=False,
+        trace=None,
         som=False,
         som_json=None,
         multi_cam=False,
@@ -688,8 +688,8 @@ class AgentClient:
             args += ["--pak", str(pak)]
         if profile:
             args.append("--profile")
-        if trace:
-            args.append("--trace")
+        if isinstance(trace, (str, os.PathLike)) and str(trace):
+            args += ["--trace", str(trace)]
         if som:
             args.append("--som")
         if som_json is not None:
