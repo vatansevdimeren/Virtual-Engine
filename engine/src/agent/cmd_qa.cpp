@@ -1049,6 +1049,7 @@ int cmd_playtest_bot(int argc, char** argv) {
     struct PosSample {
         f32 x = 0.0f;
         f32 y = 0.0f;
+        f32 z = 0.0f;
     };
     struct MilestoneSample {
         u32 tick = 0u;
@@ -1062,8 +1063,7 @@ int cmd_playtest_bot(int argc, char** argv) {
     const u32 milestone_stride = std::max<u32>(1u, ticks / 16u);
     std::vector<PosSample> pos_samples;
     std::vector<MilestoneSample> milestones;
-    bool has_bounds = false;
-    f32 min_x = 0.0f, max_x = 0.0f, min_y = 0.0f, max_y = 0.0f;
+    bool any_3d_sample = false;
     if (!out_heatmap_path.empty()) {
         pos_samples.reserve(std::min<usize>(ticks, kMaxPosSamples));
         milestones.reserve(16u);
@@ -1205,22 +1205,12 @@ int cmd_playtest_bot(int argc, char** argv) {
                 }
             }
             if (post_player) {
-                const bool use_xz = (std::fabs(post_player->z) > 1e-4f);
-                const f32 px = post_player->x;
-                const f32 py = use_xz ? post_player->z : post_player->y;
-                if (std::isfinite(px) && std::isfinite(py)) {
-                    if (!has_bounds) {
-                        min_x = max_x = px;
-                        min_y = max_y = py;
-                        has_bounds = true;
-                    } else {
-                        min_x = std::min(min_x, px);
-                        max_x = std::max(max_x, px);
-                        min_y = std::min(min_y, py);
-                        max_y = std::max(max_y, py);
+                if (std::isfinite(post_player->x) && std::isfinite(post_player->y) && std::isfinite(post_player->z)) {
+                    if (capture.has_camera_3d || std::fabs(post_player->z) > 1e-4f) {
+                        any_3d_sample = true;
                     }
                     if ((t % pos_sample_stride) == 0u && pos_samples.size() < kMaxPosSamples) {
-                        pos_samples.push_back(PosSample{px, py});
+                        pos_samples.push_back(PosSample{post_player->x, post_player->y, post_player->z});
                     }
                 }
             }
@@ -1279,13 +1269,32 @@ int cmd_playtest_bot(int argc, char** argv) {
     orch.unload_all(&ctx);
 
     if (!out_heatmap_path.empty()) {
+        const bool use_xz = any_3d_sample;
+        bool has_bounds = false;
+        f32 min_x = 0.0f, max_x = 0.0f, min_y = 0.0f, max_y = 0.0f;
+        for (const auto& s : pos_samples) {
+            const f32 px = s.x;
+            const f32 py = use_xz ? s.z : s.y;
+            if (!has_bounds) {
+                min_x = max_x = px;
+                min_y = max_y = py;
+                has_bounds = true;
+            } else {
+                min_x = std::min(min_x, px);
+                max_x = std::max(max_x, px);
+                min_y = std::min(min_y, py);
+                max_y = std::max(max_y, py);
+            }
+        }
         u32 grid[kHeatmapGridSize][kHeatmapGridSize]{};
         const f32 span_x = (has_bounds && (max_x - min_x) > 1e-4f) ? (max_x - min_x) : 1.0f;
         const f32 span_y = (has_bounds && (max_y - min_y) > 1e-4f) ? (max_y - min_y) : 1.0f;
         if (has_bounds) {
             for (const auto& s : pos_samples) {
-                const f32 nx = (s.x - min_x) / span_x;
-                const f32 ny = (s.y - min_y) / span_y;
+                const f32 px = s.x;
+                const f32 py = use_xz ? s.z : s.y;
+                const f32 nx = (px - min_x) / span_x;
+                const f32 ny = (py - min_y) / span_y;
                 const int gx = std::clamp(
                     static_cast<int>(nx * static_cast<f32>(kHeatmapGridSize - 1u)),
                     0,

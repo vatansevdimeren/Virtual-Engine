@@ -239,18 +239,14 @@ void cb_set_music_state(void* user, uint32_t track_id, float intensity) {
     buf->music_intensity = std::clamp(intensity, 0.0f, 1.0f);
     {
         std::scoped_lock lock(buf->audio_mutex);
-        const f32 music_gain = (track_id == geai::audio::Mixer::kNoMusic || buf->music_intensity <= 0.0f)
-                                   ? 0.0f
-                                   : (0.25f + 0.75f * buf->music_intensity);
-        buf->wav_mixer.set_bus_volume(1u, music_gain);
-    }
-    if (buf->mixer) {
-        const auto builtin = geai::audio::builtin_music();
-        if (track_id == geai::audio::Mixer::kNoMusic || buf->music_intensity <= 0.0f || builtin.empty()) {
-            buf->mixer->set_music(geai::audio::Mixer::kNoMusic);
-        } else {
-            const u32 resolved = track_id % static_cast<u32>(builtin.size());
-            buf->mixer->set_music(resolved);
+        if (buf->mixer) {
+            const auto builtin = geai::audio::builtin_music();
+            if (track_id == geai::audio::Mixer::kNoMusic || buf->music_intensity <= 0.0f || builtin.empty()) {
+                buf->mixer->set_music(geai::audio::Mixer::kNoMusic);
+            } else {
+                const u32 resolved = track_id % static_cast<u32>(builtin.size());
+                buf->mixer->set_music(resolved);
+            }
         }
     }
 }
@@ -370,14 +366,16 @@ uint32_t cb_load_texture_png(void* user, const char* path_utf8, uint32_t pixel_a
         return 0u;
     }
     const std::string norm_path = normalize_slashes(path_utf8);
-    if (auto it = buf->texture_path_cache.find(norm_path); it != buf->texture_path_cache.end()) {
+    const std::string cache_key = (pixel_art != 0u ? "1:" : "0:") + norm_path;
+    if (auto it = buf->texture_path_cache.find(cache_key); it != buf->texture_path_cache.end()) {
         const u32 cached_id = it->second;
         if (cached_id > 0u && cached_id <= buf->textures.size()) {
             const auto& slot = buf->textures[cached_id - 1u];
             const bool is_freed = slot.attempted && slot.gpu_id == 0u &&
                                   slot.png_path.empty() && slot.rgba.empty() &&
                                   slot.w == 0u && slot.h == 0u;
-            if (!is_freed) {
+            const bool is_failed = slot.attempted && slot.gpu_id == 0u;
+            if (!is_freed && !is_failed) {
                 return cached_id;
             }
         }
@@ -401,7 +399,7 @@ uint32_t cb_load_texture_png(void* user, const char* path_utf8, uint32_t pixel_a
         buf->textures.push_back(std::move(tex));
         handle = static_cast<uint32_t>(buf->textures.size());  // 1-based handle
     }
-    buf->texture_path_cache[norm_path] = handle;
+    buf->texture_path_cache[cache_key] = handle;
     return handle;
 }
 
@@ -2943,6 +2941,10 @@ u32 resolve_gpu_texture(geai::gpu::Dx11Renderer& renderer,
                 dt.encoded_image_bytes.data(), dt.encoded_image_bytes.size(), dt.pixel_art);
         } else if (!dt.rgba.empty() && dt.w > 0u && dt.h > 0u) {
             dt.gpu_id = renderer.create_texture_rgba8(dt.w, dt.h, dt.rgba.data(), dt.pixel_art);
+        }
+        if (dt.gpu_id == 0u && !dt.png_path.empty()) {
+            const std::string cache_key = (dt.pixel_art ? "1:" : "0:") + dt.png_path;
+            capture.texture_path_cache.erase(cache_key);
         }
     }
     return dt.gpu_id;

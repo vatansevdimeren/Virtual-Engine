@@ -342,7 +342,7 @@ int cmd_capabilities() {
         << "{"
         << "\"ok\":true,"
         << "\"engine\":\"Virtual Engine (GameEngineForAI)\","
-        << "\"version\":\"9.0.0\","
+        << "\"version\":\"9.1.0\","
         << "\"abi_version\":\"4.10\","
         << "\"module_abi_version\":" << GEAI_MODULE_API_VERSION << ","
         << "\"zero_mcp\":true,"
@@ -378,7 +378,7 @@ int cmd_capabilities() {
         << "\"publish_event\",\"poll_events\",\"art_style\",\"get_last_error\""
         << "],"
         << "\"render_features\":[\"dx11_2d\",\"dx11_3d\",\"fxaa\",\"hd_truetype_font\",\"cook_torrance_ggx_pbr\",\"directional_3d_shadow_map_pcf\",\"procedural_3d_skybox\",\"pbr_normal_orm_maps\",\"gpu_instancing_3d\",\"billboards_3d\",\"dynamic_2d_shadows\",\"hdr_bloom\",\"custom_hlsl\",\"hd_vector_sdf_4x_ssaa\",\"sprite_atlas\",\"obj_meshes\",\"gltf_2_0_glb\",\"skeletal_animation_lbs\",\"fog_3d\",\"headless_png_strip\",\"live_context_window\",\"ssao\",\"color_grading\",\"decals_3d\",\"water_3d\",\"gpu_skinning_3d\",\"skinned_shadows_3d\",\"frustum_culling_3d\",\"emissive_map\",\"mipmaps_aniso_16x\",\"alpha_sort_3d\",\"gpu_frame_timing\",\"gerstner_water\",\"height_fog\",\"normal_ssao\",\"bloom_9tap\"],"
-        << "\"wired_runtime_systems\":[\"dx11_2d_3d\",\"pbr_cutout_blend_double_sided\",\"shadows_2048_pcf\",\"hdri_equirectangular_skybox\",\"gpu_skinning_hierarchy_blending\",\"gltf_2_0_multi_mesh\",\"obj_mtl_loader\",\"physics_3d_raycast_overlap\",\"immediate_ui_widgets\",\"input_map_runtime\",\"full_keyboard_raw_mouse_lock_gamepad\",\"audio_voices_buses_3d_reverb\",\"sandboxed_save_load\",\"gpak_vfs\",\"utf8_ttf_font_atlas\",\"rgba_png_pipeline\",\"seh_crash_guard\",\"stateful_daemon_session\",\"set_of_mark_som\",\"multi_cam_and_debug_buffers\",\"proc_3d_and_sfx_cli\",\"mipmaps_aniso_16x\",\"alpha_sort_3d\",\"gpu_frame_timing\",\"navmesh_3d_runtime\",\"camera_picking_3d\"],"
+        << "\"wired_runtime_systems\":[\"dx11_2d_3d\",\"pbr_cutout_blend_double_sided\",\"shadows_2048_pcf\",\"hdri_equirectangular_skybox\",\"gpu_skinning_hierarchy_blending\",\"gltf_2_0_multi_mesh\",\"obj_mtl_loader\",\"physics_3d_raycast_overlap\",\"immediate_ui_widgets\",\"input_map_runtime\",\"full_keyboard_raw_mouse_lock_gamepad\",\"audio_voices_buses_3d_reverb\",\"sandboxed_save_load\",\"gpak_vfs\",\"utf8_ttf_font_atlas\",\"rgba_png_pipeline\",\"seh_crash_guard\",\"stateful_daemon_session\",\"set_of_mark_som\",\"multi_cam_and_debug_buffers\",\"proc_3d_and_sfx_cli\",\"mipmaps_aniso_16x\",\"alpha_sort_3d\",\"gpu_frame_timing\",\"navmesh_3d_runtime\",\"camera_picking_3d\",\"get_last_error\",\"heatmap\",\"entity_inspector\",\"texture_dedup\"],"
         << "\"header_only_libraries\":[\"behavior_tree_utility_ai\",\"navmesh_3d_rvo\",\"tactical_goap_eqs\",\"ik_two_bone_fabrik\",\"motion_matching_active_ragdoll\",\"heightmap_terrain\",\"vehicle_4wheel_physics\",\"character_controller_3d\",\"obb_mesh_ccd_physics\",\"rollback_netcode_udp\",\"rpg_dialogue_quest_crafting\",\"combat_frame_data\",\"world_streaming_frustum\",\"render_graph\",\"reflection\",\"destruction_acoustics\",\"splines_triggers\",\"atmosphere_weather\",\"cinemachine_i18n\"],"
         << "\"anti_slop_gates\":[\"BLACK_SCREEN\",\"LOW_COLOR_VARIETY\",\"MONOCHROME_SLOP\",\"LOW_CONTRAST\",\"LOW_DETAIL_PRIMITIVES\",\"FROZEN_FRAMES\"]"
         << "}\n";

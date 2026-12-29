@@ -197,6 +197,7 @@ public sealed class GeaiAgentClient
         ulong? seed = null,
         bool visualAudit = false,
         string? style = null,
+        string? outHeatmap = null,
         CancellationToken ct = default)
     {
         var args = new List<string> { "playtest-bot", dllPath, "--persona", persona };
@@ -204,6 +205,280 @@ public sealed class GeaiAgentClient
         if (seed.HasValue) { args.Add("--seed"); args.Add(seed.Value.ToString()); }
         if (visualAudit) { args.Add("--visual-audit"); }
         if (!string.IsNullOrEmpty(style)) { args.Add("--style"); args.Add(style); }
+        if (!string.IsNullOrEmpty(outHeatmap)) { args.Add("--out"); args.Add(outHeatmap); }
+        return RunAsync(args, cancellationToken: ct);
+    }
+
+    public Task<GeaiCommandResult> StyleInitAsync(
+        string outPath,
+        string preset = "tactical_clean",
+        CancellationToken ct = default) =>
+        RunAsync(["style-init", outPath, "--preset", preset], cancellationToken: ct);
+
+    public Task<GeaiCommandResult> ScaffoldAsync(
+        string gameDir,
+        string systemName,
+        string phase,
+        string owner,
+        bool is3d = false,
+        bool withShader = false,
+        CancellationToken ct = default)
+    {
+        var args = new List<string> { "scaffold", gameDir, systemName, "--phase", phase, "--owner", owner };
+        if (is3d) { args.Add("--3d"); }
+        if (withShader) { args.Add("--with-shader"); }
+        return RunAsync(args, cancellationToken: ct);
+    }
+
+    public Task<GeaiCommandResult> QaGateAsync(
+        string dllPath,
+        string manifestsDir,
+        string scenarioPath,
+        string? style = null,
+        string? outPath = null,
+        string? repoRoot = null,
+        CancellationToken ct = default)
+    {
+        var args = new List<string>
+        {
+            "qa-gate", dllPath,
+            "--manifests", manifestsDir,
+            "--scenario", scenarioPath,
+        };
+        if (!string.IsNullOrEmpty(style)) { args.Add("--style"); args.Add(style); }
+        if (!string.IsNullOrEmpty(outPath)) { args.Add("--out"); args.Add(outPath); }
+        if (!string.IsNullOrEmpty(repoRoot)) { args.Add("--repo-root"); args.Add(repoRoot); }
+        return RunAsync(args, cancellationToken: ct);
+    }
+
+    public Task<GeaiCommandResult> VerifyConflictsAsync(
+        string manifestDir,
+        bool checkFiles = false,
+        string? repoRoot = null,
+        bool mermaid = false,
+        CancellationToken ct = default)
+    {
+        var args = new List<string> { "verify-conflicts", manifestDir };
+        if (checkFiles) { args.Add("--check-files"); }
+        if (!string.IsNullOrEmpty(repoRoot)) { args.Add("--repo-root"); args.Add(repoRoot); }
+        if (mermaid) { args.Add("--mermaid"); }
+        return RunAsync(args, cancellationToken: ct);
+    }
+
+    public Task<GeaiCommandResult> AuditVisualAsync(
+        string imagePath,
+        int? frames = null,
+        string? style = null,
+        CancellationToken ct = default)
+    {
+        var args = new List<string> { "audit-visual", imagePath };
+        if (frames.HasValue) { args.Add("--frames"); args.Add(frames.Value.ToString()); }
+        if (!string.IsNullOrEmpty(style)) { args.Add("--style"); args.Add(style); }
+        return RunAsync(args, cancellationToken: ct);
+    }
+
+    public Task<GeaiCommandResult> DiffPngAsync(
+        string aPath,
+        string bPath,
+        string? outPath = null,
+        double? threshold = null,
+        CancellationToken ct = default)
+    {
+        var args = new List<string> { "diff-png", aPath, bPath };
+        if (!string.IsNullOrEmpty(outPath)) { args.Add("--out"); args.Add(outPath); }
+        if (threshold.HasValue) { args.Add("--threshold"); args.Add(threshold.Value.ToString(System.Globalization.CultureInfo.InvariantCulture)); }
+        return RunAsync(args, cancellationToken: ct);
+    }
+
+    public Task<GeaiCommandResult> BenchmarkAsync(
+        string dllPath,
+        int? ticks = null,
+        CancellationToken ct = default)
+    {
+        var args = new List<string> { "benchmark", dllPath };
+        if (ticks.HasValue) { args.Add("--ticks"); args.Add(ticks.Value.ToString()); }
+        return RunAsync(args, cancellationToken: ct);
+    }
+
+    public Task<GeaiCommandResult> BenchmarkAsync(
+        IReadOnlyList<string> dllPaths,
+        int? ticks = null,
+        CancellationToken ct = default)
+    {
+        var args = new List<string> { "benchmark" };
+        args.AddRange(dllPaths);
+        if (ticks.HasValue) { args.Add("--ticks"); args.Add(ticks.Value.ToString()); }
+        return RunAsync(args, cancellationToken: ct);
+    }
+
+    public Task<GeaiCommandResult> ContextDumpAsync(
+        string dllPath,
+        int? ticks = null,
+        CancellationToken ct = default)
+    {
+        var args = new List<string> { "context-dump", dllPath };
+        if (ticks.HasValue) { args.Add("--ticks"); args.Add(ticks.Value.ToString()); }
+        return RunAsync(args, cancellationToken: ct);
+    }
+
+    public Task<GeaiCommandResult> InspectDllAsync(
+        string dllPath,
+        CancellationToken ct = default) =>
+        RunAsync(["inspect-dll", dllPath], cancellationToken: ct);
+
+    public Task<GeaiCommandResult> AssetGenAsync(
+        string outPath,
+        string kind = "hd_hero",
+        string? vectorJson = null,
+        int? size = null,
+        string? style = null,
+        ulong? seed = null,
+        CancellationToken ct = default)
+    {
+        var args = new List<string> { "asset-gen", outPath, "--kind", kind };
+        if (!string.IsNullOrEmpty(vectorJson)) { args.Add("--vector-json"); args.Add(vectorJson); }
+        if (size.HasValue) { args.Add("--size"); args.Add(size.Value.ToString()); }
+        if (!string.IsNullOrEmpty(style)) { args.Add("--style"); args.Add(style); }
+        if (seed.HasValue) { args.Add("--seed"); args.Add(seed.Value.ToString()); }
+        return RunAsync(args, cancellationToken: ct);
+    }
+
+    public Task<GeaiCommandResult> AssetGen3dAsync(
+        string outPath,
+        string kind = "crate",
+        string? color = null,
+        double? scale = null,
+        double? metallic = null,
+        double? roughness = null,
+        CancellationToken ct = default)
+    {
+        var args = new List<string> { "asset-gen-3d", outPath, "--kind", kind };
+        if (!string.IsNullOrEmpty(color)) { args.Add("--color"); args.Add(color); }
+        if (scale.HasValue) { args.Add("--scale"); args.Add(scale.Value.ToString(System.Globalization.CultureInfo.InvariantCulture)); }
+        if (metallic.HasValue) { args.Add("--metallic"); args.Add(metallic.Value.ToString(System.Globalization.CultureInfo.InvariantCulture)); }
+        if (roughness.HasValue) { args.Add("--roughness"); args.Add(roughness.Value.ToString(System.Globalization.CultureInfo.InvariantCulture)); }
+        return RunAsync(args, cancellationToken: ct);
+    }
+
+    public Task<GeaiCommandResult> SfxGenAsync(
+        string outPath,
+        string kind = "laser",
+        double? duration = null,
+        ulong? seed = null,
+        CancellationToken ct = default)
+    {
+        var args = new List<string> { "sfx-gen", outPath, "--kind", kind };
+        if (duration.HasValue) { args.Add("--duration"); args.Add(duration.Value.ToString(System.Globalization.CultureInfo.InvariantCulture)); }
+        if (seed.HasValue) { args.Add("--seed"); args.Add(seed.Value.ToString()); }
+        return RunAsync(args, cancellationToken: ct);
+    }
+
+    public Task<GeaiCommandResult> AssetCookAsync(
+        string inPath,
+        string outPath,
+        int? tolerance = null,
+        bool noRemoveBg = false,
+        bool noCrop = false,
+        int? width = null,
+        int? height = null,
+        bool pixelArt = false,
+        CancellationToken ct = default)
+    {
+        var args = new List<string> { "asset-cook", inPath, outPath };
+        if (tolerance.HasValue) { args.Add("--tolerance"); args.Add(tolerance.Value.ToString()); }
+        if (noRemoveBg) { args.Add("--no-remove-bg"); }
+        if (noCrop) { args.Add("--no-crop"); }
+        if (width.HasValue) { args.Add("--width"); args.Add(width.Value.ToString()); }
+        if (height.HasValue) { args.Add("--height"); args.Add(height.Value.ToString()); }
+        if (pixelArt) { args.Add("--pixel-art"); }
+        return RunAsync(args, cancellationToken: ct);
+    }
+
+    public Task<GeaiCommandResult> AssetCook3dAsync(
+        string inGlbPath,
+        string outDir,
+        CancellationToken ct = default) =>
+        RunAsync(["asset-cook-3d", inGlbPath, "--out", outDir], cancellationToken: ct);
+
+    public Task<GeaiCommandResult> AssetVerifyAsync(
+        string manifestPath,
+        string? repoRoot = null,
+        CancellationToken ct = default)
+    {
+        var args = new List<string> { "asset-verify", manifestPath };
+        if (!string.IsNullOrEmpty(repoRoot)) { args.Add("--repo-root"); args.Add(repoRoot); }
+        return RunAsync(args, cancellationToken: ct);
+    }
+
+    public Task<GeaiCommandResult> PackageAsync(
+        string dllPath,
+        string outDir,
+        string? assetsDir = null,
+        string? name = null,
+        CancellationToken ct = default)
+    {
+        var args = new List<string> { "package", dllPath, "--out", outDir };
+        if (!string.IsNullOrEmpty(assetsDir)) { args.Add("--assets"); args.Add(assetsDir); }
+        if (!string.IsNullOrEmpty(name)) { args.Add("--name"); args.Add(name); }
+        return RunAsync(args, cancellationToken: ct);
+    }
+
+    public Task<GeaiCommandResult> CheckShaderAsync(
+        string hlslPath,
+        string? entry = null,
+        string? profile = null,
+        CancellationToken ct = default)
+    {
+        var args = new List<string> { "check-shader", hlslPath };
+        if (!string.IsNullOrEmpty(entry)) { args.Add("--entry"); args.Add(entry); }
+        if (!string.IsNullOrEmpty(profile)) { args.Add("--profile"); args.Add(profile); }
+        return RunAsync(args, cancellationToken: ct);
+    }
+
+    public Task<GeaiCommandResult> TestScenarioAsync(
+        string dllPath,
+        string scenarioPath,
+        CancellationToken ct = default) =>
+        RunAsync(["test-scenario", dllPath, scenarioPath], cancellationToken: ct);
+
+    public Task<GeaiCommandResult> SceneValidateAsync(
+        string scenePath,
+        CancellationToken ct = default) =>
+        RunAsync(["scene-validate", scenePath], cancellationToken: ct);
+
+    public Task<GeaiCommandResult> ScenePatchAsync(
+        string scenePath,
+        string patchPath,
+        string? outPath = null,
+        CancellationToken ct = default)
+    {
+        var args = new List<string> { "scene-patch", scenePath, patchPath };
+        if (!string.IsNullOrEmpty(outPath)) { args.Add("--out"); args.Add(outPath); }
+        return RunAsync(args, cancellationToken: ct);
+    }
+
+    public Task<GeaiCommandResult> InputValidateAsync(
+        string inputMapPath,
+        CancellationToken ct = default) =>
+        RunAsync(["input-validate", inputMapPath], cancellationToken: ct);
+
+    public Task<GeaiCommandResult> LevelValidateAsync(
+        string levelPath,
+        CancellationToken ct = default) =>
+        RunAsync(["level-validate", levelPath], cancellationToken: ct);
+
+    public Task<GeaiCommandResult> Render3dDemoAsync(
+        string? outPath = null,
+        int? width = null,
+        int? height = null,
+        string? objPath = null,
+        CancellationToken ct = default)
+    {
+        var args = new List<string> { "render-3d-demo" };
+        if (!string.IsNullOrEmpty(outPath)) { args.Add("--out"); args.Add(outPath); }
+        if (width.HasValue) { args.Add("--width"); args.Add(width.Value.ToString()); }
+        if (height.HasValue) { args.Add("--height"); args.Add(height.Value.ToString()); }
+        if (!string.IsNullOrEmpty(objPath)) { args.Add("--obj"); args.Add(objPath); }
         return RunAsync(args, cancellationToken: ct);
     }
 
@@ -304,6 +579,35 @@ public sealed class GeaiDaemonClient : IAsyncDisposable, IDisposable
     public Task<JsonDocument> PingAsync(CancellationToken ct = default) =>
         SendAsync(new Dictionary<string, object?> { ["cmd"] = "ping" }, ct);
 
+    public Task<JsonDocument> ExecAsync(
+        string subcommand,
+        IReadOnlyList<string>? args = null,
+        CancellationToken ct = default)
+    {
+        var cmdArgs = new List<string> { subcommand };
+        if (args is not null)
+        {
+            cmdArgs.AddRange(args);
+        }
+        return SendAsync(new Dictionary<string, object?>
+        {
+            ["cmd"] = "exec",
+            ["args"] = cmdArgs,
+        }, ct);
+    }
+
+    public Task<JsonDocument> ExecAsync(
+        IReadOnlyList<string> args,
+        CancellationToken ct = default) =>
+        SendAsync(new Dictionary<string, object?>
+        {
+            ["cmd"] = "exec",
+            ["args"] = args,
+        }, ct);
+
+    public Task<JsonDocument> CapabilitiesAsync(CancellationToken ct = default) =>
+        ExecAsync("capabilities", ct: ct);
+
     public Task<JsonDocument> SessionOpenAsync(
         string dllPath,
         int? width = null,
@@ -333,6 +637,16 @@ public sealed class GeaiDaemonClient : IAsyncDisposable, IDisposable
         float? mouseX = null,
         float? mouseY = null,
         IReadOnlyList<int>? keys = null,
+        float? mouseDx = null,
+        float? mouseDy = null,
+        uint? gamepadButtons = null,
+        float? gamepadLx = null,
+        float? gamepadLy = null,
+        float? gamepadRx = null,
+        float? gamepadRy = null,
+        float? gamepadLt = null,
+        float? gamepadRt = null,
+        string? text = null,
         CancellationToken ct = default)
     {
         var req = new Dictionary<string, object?> { ["cmd"] = "session_step" };
@@ -342,6 +656,16 @@ public sealed class GeaiDaemonClient : IAsyncDisposable, IDisposable
         if (mouseX.HasValue) req["mouse_x"] = mouseX.Value;
         if (mouseY.HasValue) req["mouse_y"] = mouseY.Value;
         if (keys is not null) req["keys"] = keys;
+        if (mouseDx.HasValue) req["mouse_dx"] = mouseDx.Value;
+        if (mouseDy.HasValue) req["mouse_dy"] = mouseDy.Value;
+        if (gamepadButtons.HasValue) req["gamepad_buttons"] = gamepadButtons.Value;
+        if (gamepadLx.HasValue) req["gamepad_lx"] = gamepadLx.Value;
+        if (gamepadLy.HasValue) req["gamepad_ly"] = gamepadLy.Value;
+        if (gamepadRx.HasValue) req["gamepad_rx"] = gamepadRx.Value;
+        if (gamepadRy.HasValue) req["gamepad_ry"] = gamepadRy.Value;
+        if (gamepadLt.HasValue) req["gamepad_lt"] = gamepadLt.Value;
+        if (gamepadRt.HasValue) req["gamepad_rt"] = gamepadRt.Value;
+        if (!string.IsNullOrEmpty(text)) req["text"] = text;
         return SendAsync(req, ct);
     }
 
@@ -367,6 +691,12 @@ public sealed class GeaiDaemonClient : IAsyncDisposable, IDisposable
         if (!string.IsNullOrEmpty(debugView)) req["debug_view"] = debugView;
         return SendAsync(req, ct);
     }
+
+    public Task<JsonDocument> SessionSnapshotSaveAsync(CancellationToken ct = default) =>
+        SendAsync(new Dictionary<string, object?> { ["cmd"] = "session_snapshot_save" }, ct);
+
+    public Task<JsonDocument> SessionSnapshotRestoreAsync(CancellationToken ct = default) =>
+        SendAsync(new Dictionary<string, object?> { ["cmd"] = "session_snapshot_restore" }, ct);
 
     public Task<JsonDocument> SessionCloseAsync(CancellationToken ct = default) =>
         SendAsync(new Dictionary<string, object?> { ["cmd"] = "session_close" }, ct);

@@ -138,7 +138,13 @@ bool Gamepad::read(u32 slot, GamepadState& out) const noexcept {
 
 Gamepad::~Gamepad() = default;
 void Gamepad::load() noexcept { loaded_ = true; }
-bool Gamepad::read(u32 slot, GamepadState& out) const noexcept { return reader_(slot, out); }
+bool Gamepad::read(u32 slot, GamepadState& out) const noexcept {
+    if (reader_ == nullptr) {
+        out = GamepadState{};
+        return false;
+    }
+    return reader_(slot, out);
+}
 
 #endif
 

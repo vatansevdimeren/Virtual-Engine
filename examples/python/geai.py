@@ -894,6 +894,87 @@ class AgentClient:
             args += ["--seed", str(seed)]
         return self.run(args)
 
+    def asset_verify(self, manifest_path, *, repo_root=None):
+        args = ["asset-verify", str(manifest_path)]
+        if repo_root is not None:
+            args += ["--repo-root", str(repo_root)]
+        return self.run(args)
+
+    def audit_visual(self, image_path, *, frames=None, style=None):
+        args = ["audit-visual", str(image_path)]
+        if frames is not None:
+            args += ["--frames", str(frames)]
+        if style is not None:
+            args += ["--style", str(style)]
+        return self.run(args)
+
+    def scene_validate(self, scene_path):
+        return self.run(["scene-validate", str(scene_path)])
+
+    def scene_patch(self, scene_path, patch_path, *, out=None):
+        args = ["scene-patch", str(scene_path), str(patch_path)]
+        if out is not None:
+            args += ["--out", str(out)]
+        return self.run(args)
+
+    def input_validate(self, input_map_path):
+        return self.run(["input-validate", str(input_map_path)])
+
+    def level_validate(self, level_path):
+        return self.run(["level-validate", str(level_path)])
+
+    def test_scenario(self, dll_path, scenario_path):
+        return self.run(["test-scenario", str(dll_path), str(scenario_path)])
+
+    def context_dump(self, dlls, *, ticks=None):
+        dll_list = [dlls] if isinstance(dlls, (str, os.PathLike)) else list(dlls)
+        if not dll_list:
+            raise ValueError("At least one DLL path is required")
+        args = ["context-dump", *(str(d) for d in dll_list)]
+        if ticks is not None:
+            args += ["--ticks", str(ticks)]
+        return self.run(args)
+
+    def diff_png(self, a_path, b_path, *, out=None, threshold=None):
+        args = ["diff-png", str(a_path), str(b_path)]
+        if out is not None:
+            args += ["--out", str(out)]
+        if threshold is not None:
+            args += ["--threshold", str(threshold)]
+        return self.run(args)
+
+    def inspect_dll(self, dll_path):
+        return self.run(["inspect-dll", str(dll_path)])
+
+    def benchmark(self, dlls, *, ticks=None):
+        dll_list = [dlls] if isinstance(dlls, (str, os.PathLike)) else list(dlls)
+        if not dll_list:
+            raise ValueError("At least one DLL path is required")
+        args = ["benchmark", *(str(d) for d in dll_list)]
+        if ticks is not None:
+            args += ["--ticks", str(ticks)]
+        return self.run(args)
+
+    def render_3d_demo(self, out_path=None, *, width=None, height=None, obj_path=None):
+        args = ["render-3d-demo"]
+        if out_path is not None:
+            args += ["--out", str(out_path)]
+        if width is not None:
+            args += ["--width", str(width)]
+        if height is not None:
+            args += ["--height", str(height)]
+        if obj_path is not None:
+            args += ["--obj", str(obj_path)]
+        return self.run(args)
+
+    def check_shader(self, hlsl_path, *, entry=None, profile=None):
+        args = ["check-shader", str(hlsl_path)]
+        if entry is not None:
+            args += ["--entry", str(entry)]
+        if profile is not None:
+            args += ["--profile", str(profile)]
+        return self.run(args)
+
 
 class DaemonClient:
     """Persistent newline-delimited JSON-RPC client for `geai_agent daemon` (stdlib only)."""

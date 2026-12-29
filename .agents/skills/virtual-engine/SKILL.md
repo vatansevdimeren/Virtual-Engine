@@ -3,11 +3,11 @@ name: virtual-engine
 description: >-
   Build, iterate, visually audit, and ship deterministic 2D/2.5D/3D C++20 games
   with Virtual Engine (GameEngineForAI) using its zero-MCP CLI (geai_agent),
-  hot-reloadable multi-DLL ABI v4.9 runtime, DirectX 11 headless vision QA,
+  hot-reloadable multi-DLL ABI v4.10 runtime, DirectX 11 headless vision QA,
   and conflict-free parallel sub-agent swarm protocol.
 metadata:
-  version: "8.1.0"
-  abi: "4.9"
+  version: "9.1.0"
+  abi: "4.10"
   repository: "https://github.com/vatansevdimeren/Virtual-Engine"
   license: "MIT"
 ---
@@ -32,7 +32,7 @@ Virtual Engine is a zero-dependency, bare-metal C++20 / DirectX 11 game engine e
    ```powershell
    .\build\release\geai_agent.exe capabilities
    ```
-2. **Scaffold a new non-slop game** with art direction contract (`style.json`), ABI v4.9 module, manifest, and smoke scenario:
+2. **Scaffold a new non-slop game** with art direction contract (`style.json`), ABI v4.10 module, manifest, and smoke scenario:
    ```powershell
    .\build\release\geai_agent.exe new-game games\my_game --name my_game --template topdown --style tactical_clean
    ```
@@ -89,11 +89,12 @@ Virtual Engine is a zero-dependency, bare-metal C++20 / DirectX 11 game engine e
   .\build\release\geai_agent.exe package build\release\my_game.dll --out dist\my_game
   ```
 
-## Runtime & RL Highlights (v8.1.0 / ABI v4.9)
+## Runtime & RL Highlights (v9.1.0 / ABI v4.10)
 
-- **ABI v4.7–v4.9 Callbacks**: Dynamic 3D rigid-body physics (`physics_3d_add_dynamic_box`, `physics_3d_add_sphere`, `physics_3d_remove_body`, `physics_3d_step`, `physics_3d_get_body_pos`, `physics_3d_set_body_vel`), GPU-skinned PBR v2 (`emit_mesh_3d_skinned_pbr_v2`), 3D screen-to-ray picking (`camera_screen_to_ray_3d`), and live 3D NavMesh pathfinding (`nav_3d_clear`, `nav_3d_add_poly`, `nav_3d_find_path`).
-- **DX11 Renderer**: Automatic mipmaps, 16× anisotropic filtering, back-to-front alpha sorting, and GPU timing queries.
-- **QA & RL Tooling**: `geai_agent playtest-bot --visual-audit`, `geai_agent build-game`, and Python Gym environment wrapper (`examples/python/geai_gym.py`).
+- **ABI v4.7–v4.10 Callbacks**: Structured `get_last_error` host callback (ABI v4.10), dynamic 3D rigid-body physics (`physics_3d_add_dynamic_box`, `physics_3d_add_sphere`, `physics_3d_remove_body`, `physics_3d_step`, `physics_3d_get_body_pos`, `physics_3d_set_body_vel`), GPU-skinned PBR v2 (`emit_mesh_3d_skinned_pbr_v2`), 3D screen-to-ray picking (`camera_screen_to_ray_3d`), and live 3D NavMesh pathfinding (`nav_3d_clear`, `nav_3d_add_poly`, `nav_3d_find_path`).
+- **DX11 Renderer (v9+)**: 1024-slot `pixel_art`-aware deduplicated texture cache, 3-wave horizontal Gerstner water, height+exponential atmospheric fog, `ddx`/`ddy` normal-reconstructed SSAO, 9-tap wide Gaussian Bloom, automatic mipmaps, 16× anisotropic filtering, back-to-front alpha sorting, and GPU timing queries.
+- **Live Window & Hot-Reload**: F2 **Entity Inspector** (`context_window.cpp`) plus live hot-reload for DLL, HLSL, `style.json`, and `input_map.json`.
+- **QA, Tooling & Polyglot SDKs**: `geai_agent playtest-bot --visual-audit --out heatmap.json`, `geai_agent build-game`, `tools/install.ps1` PATH installer, `debug-asan` CMake preset, and CLI/daemon parity across Python (`examples/python/geai.py`, `geai_gym.py`), TypeScript (`examples/typescript/geai.ts`), and C# (`examples/csharp/GeaiAgentClient.cs`).
 
 ## Common Mistakes
 

@@ -5,8 +5,9 @@
     Copies statically linked release binaries (geai_agent.exe, geai_studio.exe, geai_cli.exe),
     shared C ABI runtime (geai.dll), showcase gameplay DLLs (neon_crypt.dll, cyber_arena.dll,
     apex_horizon.dll), games/ (blueprints, manifests, scenarios, shaders, assets), examples/ SDKs,
-    .agents/skills/virtual-engine/SKILL.md, AGENTS.md, README.md, and LICENSE into
-    dist\GameEngineForAI-win64.zip. Strictly local (never uploads).
+    .agents/skills/virtual-engine/SKILL.md, tools/install.ps1, AI_CONTEXT.md, AGENTS.md,
+    key docs/*.md guides, README.md, and LICENSE into dist\GameEngineForAI-win64.zip.
+    Strictly local (never uploads).
 #>
 param(
     [string]$BuildDir = "build\release",
@@ -77,10 +78,28 @@ foreach ($bin in $Binaries) {
     Copy-Item -LiteralPath $src -Destination (Join-Path $StageDir $bin) -Force
 }
 
-foreach ($doc in @("README.md", "AGENTS.md", "LICENSE")) {
+foreach ($doc in @("README.md", "AGENTS.md", "AI_CONTEXT.md", "LICENSE")) {
     $src = Join-Path $RepoRoot $doc
     if (Test-Path -LiteralPath $src -PathType Leaf) {
         Copy-Item -LiteralPath $src -Destination (Join-Path $StageDir $doc) -Force
+    }
+}
+
+# Copy Windows CLI installer script
+$InstallerSrc = Join-Path $RepoRoot "tools\install.ps1"
+if (Test-Path -LiteralPath $InstallerSrc -PathType Leaf) {
+    $ToolsOut = Join-Path $StageDir "tools"
+    New-Item -ItemType Directory -Force -Path $ToolsOut | Out-Null
+    Copy-Item -LiteralPath $InstallerSrc -Destination (Join-Path $ToolsOut "install.ps1") -Force
+}
+
+# Copy key documentation markdown files
+$DocsOut = Join-Path $StageDir "docs"
+foreach ($docRel in @("ARCHITECTURE.md", "ENGINE_MASTER_BLUEPRINT.md", "VS2022_SETUP.md")) {
+    $src = Join-Path $RepoRoot "docs\$docRel"
+    if (Test-Path -LiteralPath $src -PathType Leaf) {
+        New-Item -ItemType Directory -Force -Path $DocsOut | Out-Null
+        Copy-Item -LiteralPath $src -Destination (Join-Path $DocsOut $docRel) -Force
     }
 }
 

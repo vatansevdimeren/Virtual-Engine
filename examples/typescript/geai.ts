@@ -387,6 +387,12 @@ export type GeaiAssetKind =
 export interface GeaiNewGameOptions {
   template?: GeaiGameTemplate;
   style?: GeaiStylePreset | string;
+  is3d?: boolean;
+}
+
+export interface GeaiBuildGameOptions {
+  config?: string;
+  engineInclude?: string;
 }
 
 export interface GeaiScaffoldOptions {
@@ -555,6 +561,9 @@ export interface GeaiPlaytestBotOptions {
   persona?: GeaiPlaytestPersona;
   ticks?: number;
   seed?: bigint | number;
+  visualAudit?: boolean;
+  style?: GeaiStylePreset | string;
+  outHeatmap?: string;
 }
 
 export interface GeaiAssetCook3dOptions {
@@ -631,6 +640,7 @@ const SINGLE_PATH_COMMANDS = new Set([
   "asset-verify",
   "audit-visual",
   "new-game",
+  "build-game",
   "scene-validate",
   "input-validate",
   "level-validate",
@@ -929,6 +939,22 @@ export class GeaiClient {
     }
     if (options.style !== undefined) {
       args.push("--style", options.style);
+    }
+    if (options.is3d) {
+      args.push("--3d");
+    }
+    return this.runAgent(args);
+  }
+
+  buildGame(dir: string, options: GeaiBuildGameOptions = {}): Promise<GeaiAgentResult> {
+    assertSafePositionalPath(dir, "dir");
+    const args = ["build-game", dir];
+    if (options.config !== undefined) {
+      args.push("--config", options.config);
+    }
+    if (options.engineInclude !== undefined) {
+      assertSafePositionalPath(options.engineInclude, "engineInclude");
+      args.push("--engine-include", options.engineInclude);
     }
     return this.runAgent(args);
   }
@@ -1279,6 +1305,16 @@ export class GeaiClient {
     }
     if (options.seed !== undefined) {
       args.push("--seed", String(options.seed));
+    }
+    if (options.visualAudit) {
+      args.push("--visual-audit");
+    }
+    if (options.style !== undefined) {
+      args.push("--style", options.style);
+    }
+    if (options.outHeatmap !== undefined) {
+      assertSafePositionalPath(options.outHeatmap, "outHeatmap");
+      args.push("--out", options.outHeatmap);
     }
     return this.runAgent(args);
   }

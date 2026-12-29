@@ -1172,13 +1172,13 @@ int cmd_module_run(int argc, char** argv) {
             if (!shader_path.empty()) {
                 std::error_code ec;
                 const auto cur_mtime = fs::last_write_time(shader_path, ec);
-                if (!ec && cur_mtime > shader_mtime) {
+                if (!ec && cur_mtime != shader_mtime) {
+                    shader_mtime = cur_mtime;
                     std::string new_src;
                     std::string io_err;
                     if (read_text_file(shader_path, new_src, io_err)) {
                         std::string compile_err;
                         if (renderer.compile_custom_post_shader(new_src, compile_err)) {
-                            shader_mtime = cur_mtime;
                             shader_source = std::move(new_src);
                             std::cerr << "[geai_agent] Hot-reloaded shader: " << shader_path << '\n';
                         } else {
@@ -1191,11 +1191,11 @@ int cmd_module_run(int argc, char** argv) {
             if (!style_file_path.empty()) {
                 std::error_code ec;
                 const auto cur_mtime = fs::last_write_time(style_file_path, ec);
-                if (!ec && cur_mtime > style_mtime) {
+                if (!ec && cur_mtime != style_mtime) {
+                    style_mtime = cur_mtime;
                     geai::style::StyleProfile reloaded_style{};
                     std::string s_err;
                     if (load_style_arg(style_file_path, reloaded_style, s_err)) {
-                        style_mtime = cur_mtime;
                         loaded_style = std::move(reloaded_style);
                         apply_style_profile_to_capture(loaded_style, capture);
                         std::cerr << "[geai_agent] Hot-reloaded style: " << style_file_path << '\n';
@@ -1208,9 +1208,9 @@ int cmd_module_run(int argc, char** argv) {
             if (!input_map_path.empty()) {
                 std::error_code ec;
                 const auto cur_mtime = fs::last_write_time(input_map_path, ec);
-                if (!ec && cur_mtime > input_map_mtime) {
+                if (!ec && cur_mtime != input_map_mtime) {
+                    input_map_mtime = cur_mtime;
                     if (cb_load_input_map(&capture, input_map_path.c_str()) == 0) {
-                        input_map_mtime = cur_mtime;
                         std::cerr << "[geai_agent] Hot-reloaded input_map: " << input_map_path << '\n';
                     } else {
                         std::cerr << "[geai_agent] Input map reload failed: " << input_map_path << '\n';

@@ -31,6 +31,32 @@ jobs:
       - name: Test (${{ matrix.preset }})
         run: ctest --preset ${{ matrix.preset }} -j 4 --timeout 120 --output-on-failure
 
-      - name: Visual QA Smoke (apex_horizon combat bot)
+      - name: Visual QA Smoke & Determinism Parity (neon_crypt, cyber_arena, apex_horizon)
         if: matrix.preset == 'release'
-        run: .\build\release\geai_agent.exe playtest-bot build\release\apex_horizon.dll --persona combat --ticks 90 --visual-audit
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $agent = ".\build\release\geai_agent.exe"
+          $outDir = "build\release\ci_visual_qa"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          foreach ($name in @("neon_crypt", "cyber_arena", "apex_horizon")) {
+            $dll = "build\release\$name.dll"
+            $stripA = Join-Path $outDir "${name}_strip.png"
+            $stripB = Join-Path $outDir "${name}_strip_b.png"
+
+            Write-Host "=== Visual QA: $name ==="
+            & $agent module-run $dll --ticks 120 --frames 4 --verify-determinism --verify-snapshot --out $stripA
+            if ($LASTEXITCODE -ne 0) { throw "module-run failed for $name (exit $LASTEXITCODE)" }
+
+            & $agent audit-visual $stripA --frames 4
+            if ($LASTEXITCODE -ne 0) { throw "audit-visual failed for $name (exit $LASTEXITCODE)" }
+
+            if ($name -in @("neon_crypt", "apex_horizon")) {
+              & $agent module-run $dll --ticks 120 --frames 4 --out $stripB
+              if ($LASTEXITCODE -ne 0) { throw "second module-run failed for $name (exit $LASTEXITCODE)" }
+
+              & $agent diff-png $stripA $stripB --threshold 0.0
+              if ($LASTEXITCODE -ne 0) { throw "diff-png golden parity failed for $name (exit $LASTEXITCODE)" }
+            }
+          }

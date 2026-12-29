@@ -118,6 +118,33 @@ int main() {
             CHECK(bad_id == 0xFFFFFFFFu);
             CHECK(!std::string(ctx.get_last_error(ctx.render_user)).empty());
         }
+
+        // 5. Texture Path Cache: separate pixel_art flag & do not cache failed GPU decodes (v9.1.0)
+        {
+            const geai::u32 id_linear = ctx.load_texture_png(ctx.render_user, "assets/hero.png", 0u);
+            const geai::u32 id_linear_dup = ctx.load_texture_png(ctx.render_user, "assets/hero.png", 0u);
+            const geai::u32 id_pixel = ctx.load_texture_png(ctx.render_user, "assets/hero.png", 1u);
+            CHECK(id_linear != 0u);
+            CHECK(id_linear_dup == id_linear);
+            CHECK(id_pixel != 0u);
+            CHECK(id_pixel != id_linear);
+
+            // Simulate a failed GPU decode for id_pixel; subsequent load must retry with a fresh slot
+            capture.textures[id_pixel - 1u].attempted = true;
+            capture.textures[id_pixel - 1u].gpu_id = 0u;
+            const geai::u32 id_pixel_retry = ctx.load_texture_png(ctx.render_user, "assets/hero.png", 1u);
+            CHECK(id_pixel_retry != 0u);
+            CHECK(id_pixel_retry != id_pixel);
+        }
+
+        // 6. cb_set_music_state preserves explicit music bus volume (v9.1.0)
+        {
+            ctx.set_audio_bus_volume(ctx.render_user, 1u, 0.35f);
+            ctx.set_music_state(ctx.render_user, 2u, 1.0f);
+            CHECK(std::fabs(capture.wav_mixer.bus_volume(1u) - 0.35f) < 1e-4f);
+            ctx.set_music_state(ctx.render_user, 0xFFFFFFFFu, 0.0f);
+            CHECK(std::fabs(capture.wav_mixer.bus_volume(1u) - 0.35f) < 1e-4f);
+        }
     }
 
     fs::remove_all(tmp_dir, ec);

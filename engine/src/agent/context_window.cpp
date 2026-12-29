@@ -176,13 +176,35 @@ ContextWindowActions draw_context_window(geai::gpu::Dx11Renderer& renderer,
             char ent_buf[64]{};
             constexpr usize kMaxEntChars = 36u;
             const usize copy_len = std::min<usize>(eline.size(), kMaxEntChars);
-            std::memcpy(ent_buf, eline.data(), copy_len);
             if (eline.size() > kMaxEntChars && copy_len >= 3u) {
-                ent_buf[copy_len - 3u] = '.';
-                ent_buf[copy_len - 2u] = '.';
-                ent_buf[copy_len - 1u] = '.';
+                usize trunc_len = copy_len - 3u;
+                while (trunc_len > 0u &&
+                       (static_cast<unsigned char>(eline[trunc_len]) & 0xC0u) == 0x80u) {
+                    --trunc_len;
+                }
+                if (trunc_len < eline.size()) {
+                    const unsigned char lead = static_cast<unsigned char>(eline[trunc_len]);
+                    usize seq_len = 1u;
+                    if ((lead & 0xE0u) == 0xC0u) {
+                        seq_len = 2u;
+                    } else if ((lead & 0xF0u) == 0xE0u) {
+                        seq_len = 3u;
+                    } else if ((lead & 0xF8u) == 0xF0u) {
+                        seq_len = 4u;
+                    }
+                    if (seq_len > 1u && trunc_len + seq_len <= copy_len - 3u) {
+                        trunc_len += seq_len;
+                    }
+                }
+                std::memcpy(ent_buf, eline.data(), trunc_len);
+                ent_buf[trunc_len] = '.';
+                ent_buf[trunc_len + 1u] = '.';
+                ent_buf[trunc_len + 2u] = '.';
+                ent_buf[trunc_len + 3u] = '\0';
+            } else {
+                std::memcpy(ent_buf, eline.data(), copy_len);
+                ent_buf[copy_len] = '\0';
             }
-            ent_buf[copy_len] = '\0';
             ui_ctx.label(ent_buf);
         }
     }
