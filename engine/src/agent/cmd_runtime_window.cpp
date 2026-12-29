@@ -813,7 +813,7 @@ int run_module_window(const ModuleRunOptions& opts,
     win_state.client_w = opts.width;
     win_state.client_h = opts.height;
 
-    const std::wstring title = utf8_to_wide("geai_agent v10.0 - " + opts.dll_paths.front());
+    const std::wstring title = utf8_to_wide("geai_agent v10.0.1 - " + opts.dll_paths.front());
     HWND hwnd = CreateWindowExW(
         0,
         kClassName,
