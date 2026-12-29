@@ -150,6 +150,13 @@ if(GEAI_BUILD_SHARED)
         CXX_VISIBILITY_PRESET hidden
         VISIBILITY_INLINES_HIDDEN ON
     )
+    if(MSVC)
+        # Release uses static CRT (/MT) for self-contained geai.dll distribution;
+        # Debug uses shared CRT (/MDd) so test_c_api's _CrtSetAllocHook and leak checks observe geai.dll.
+        set_target_properties(geai_capi PROPERTIES
+            MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:DebugDLL>"
+        )
+    endif()
 endif()
 
 # ============================================================================
@@ -559,7 +566,11 @@ if(GEAI_BUILD_TESTS)
     if(GEAI_BUILD_SHARED)
         add_executable(test_c_api "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_c_api.c")
         target_link_libraries(test_c_api PRIVATE geai_capi geai_build_options)
-        # Keep geai.dll and test_c_api on the project-wide static CRT (/MT or /MTd) regardless of GEAI_BUILD_TESTS.
+        if(MSVC)
+            set_target_properties(test_c_api PROPERTIES
+                MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:DebugDLL>"
+            )
+        endif()
         add_test(NAME test_c_api COMMAND test_c_api)
         set_tests_properties(test_c_api PROPERTIES FAIL_REGULAR_EXPRESSION "Detected memory leaks")
     endif()
