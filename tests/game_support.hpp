@@ -21,6 +21,7 @@ namespace {
 std::size_t g_allocations = 0;
 }
 
+#if !defined(__SANITIZE_ADDRESS__)
 void* operator new(std::size_t size) {
     ++g_allocations;
     if (void* p = std::malloc(size == 0u ? 1u : size)) {
@@ -30,6 +31,7 @@ void* operator new(std::size_t size) {
 }
 void operator delete(void* p) noexcept { std::free(p); }
 void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+#endif
 
 namespace {
 

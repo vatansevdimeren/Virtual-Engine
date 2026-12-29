@@ -103,6 +103,13 @@
       }
     },
     {
+      "name": "debug-asan",
+      "configurePreset": "debug-asan",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
       "name": "release",
       "configurePreset": "release",
       "output": {

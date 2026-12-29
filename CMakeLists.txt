@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 
 project(GameEngineForAI
-    VERSION 10.0.0
+    VERSION 10.0.1
     DESCRIPTION "Bare-Metal C++20 AI-First Deterministic Game Engine"
     LANGUAGES C CXX
 )
@@ -20,8 +20,8 @@ set(CMAKE_C_EXTENSIONS OFF)
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-# The programs carry the C++ runtime with them, so that exported games start on any PC. Only the DLL
-# and its test use the shared runtime (see below). A parent project decides for itself.
+# All top-level targets (including geai.dll) carry the static C++ runtime (/MT or /MTd) so binaries
+# start on any PC with consistent CRT linkage regardless of GEAI_BUILD_TESTS. A parent project decides for itself.
 if(PROJECT_IS_TOP_LEVEL AND NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 endif()
@@ -78,6 +78,11 @@ endif()
 add_library(geai_sanitizers INTERFACE)
 if(GEAI_ENABLE_ASAN)
     if(MSVC)
+        # /RTC1 is incompatible with /fsanitize=address (MSVC D8016).
+        foreach(flag_var CMAKE_CXX_FLAGS_DEBUG CMAKE_C_FLAGS_DEBUG)
+            string(REGEX REPLACE "(^| )/RTC[1csu]+( |$)" " " ${flag_var} "${${flag_var}}")
+            string(STRIP "${${flag_var}}" ${flag_var})
+        endforeach()
         target_compile_options(geai_sanitizers INTERFACE /fsanitize=address)
     else()
         target_compile_options(geai_sanitizers INTERFACE -fsanitize=address,undefined -fno-omit-frame-pointer)
@@ -101,6 +106,10 @@ add_library(geai_core STATIC ${GEAI_CORE_SOURCES})
 target_include_directories(geai_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/engine/include")
 target_compile_features(geai_core PUBLIC cxx_std_20)
 target_link_libraries(geai_core PUBLIC geai_sanitizers PRIVATE geai_build_options)
+if(NOT WIN32)
+    find_package(Threads REQUIRED)
+    target_link_libraries(geai_core PUBLIC Threads::Threads)
+endif()
 
 # ============================================================================
 # Windows Layer: geai_platform (window, gamepad, speakers; compiles to stubs elsewhere)
@@ -133,6 +142,9 @@ if(GEAI_BUILD_SHARED)
     target_include_directories(geai_capi PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/engine/include")
     target_compile_definitions(geai_capi PUBLIC GEAI_SHARED PRIVATE GEAI_BUILDING_SHARED)
     target_link_libraries(geai_capi PUBLIC geai_sanitizers PRIVATE geai_build_options)
+    if(NOT WIN32)
+        target_link_libraries(geai_capi PRIVATE Threads::Threads)
+    endif()
     set_target_properties(geai_capi PROPERTIES
         OUTPUT_NAME geai
         CXX_VISIBILITY_PRESET hidden
@@ -161,6 +173,9 @@ add_library(geai_module STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/module/conflict_checker.cpp"
 )
 target_link_libraries(geai_module PUBLIC geai_core PRIVATE geai_build_options)
+if(NOT WIN32)
+    target_link_libraries(geai_module PUBLIC ${CMAKE_DL_LIBS})
+endif()
 
 # ============================================================================
 # v2 DirectX 11 GPU Renderer: geai_gpu (2D/2.5D lights, 3D mesh, HLSL, PNG)
@@ -177,7 +192,7 @@ add_library(geai_gpu STATIC
 )
 target_link_libraries(geai_gpu PUBLIC geai_core PRIVATE geai_build_options)
 if(WIN32)
-    target_link_libraries(geai_gpu PRIVATE d3d11 d3dcompiler dxgi gdi32)
+    target_link_libraries(geai_gpu PRIVATE d3d11 d3dcompiler dxgi gdi32 ole32 windowscodecs)
 endif()
 
 # Shared ABI v4.11 host bridge sources (reused by geai_agent and runtime ABI tests)
@@ -224,21 +239,21 @@ endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/games/neon_crypt/neon_crypt_module.cpp")
     add_library(neon_crypt SHARED "${CMAKE_CURRENT_SOURCE_DIR}/games/neon_crypt/neon_crypt_module.cpp")
     target_include_directories(neon_crypt PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/engine/include")
-    target_link_libraries(neon_crypt PRIVATE geai_build_options)
+    target_link_libraries(neon_crypt PRIVATE geai_build_options geai_sanitizers)
     set_target_properties(neon_crypt PROPERTIES PREFIX "")
 endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/games/cyber_arena/cyber_arena_module.cpp")
     add_library(cyber_arena SHARED "${CMAKE_CURRENT_SOURCE_DIR}/games/cyber_arena/cyber_arena_module.cpp")
     target_include_directories(cyber_arena PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/engine/include")
-    target_link_libraries(cyber_arena PRIVATE geai_build_options)
+    target_link_libraries(cyber_arena PRIVATE geai_build_options geai_sanitizers)
     set_target_properties(cyber_arena PROPERTIES PREFIX "")
 endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/games/apex_horizon/apex_horizon_module.cpp")
     add_library(apex_horizon SHARED "${CMAKE_CURRENT_SOURCE_DIR}/games/apex_horizon/apex_horizon_module.cpp")
     target_include_directories(apex_horizon PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/engine/include")
-    target_link_libraries(apex_horizon PRIVATE geai_build_options)
+    target_link_libraries(apex_horizon PRIVATE geai_build_options geai_sanitizers)
     set_target_properties(apex_horizon PROPERTIES PREFIX "")
 endif()
 
@@ -321,12 +336,12 @@ if(GEAI_BUILD_TESTS)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mod_a.cpp" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mod_b.cpp")
         add_library(test_mod_a SHARED "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mod_a.cpp")
         target_include_directories(test_mod_a PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/engine/include")
-        target_link_libraries(test_mod_a PRIVATE geai_build_options)
+        target_link_libraries(test_mod_a PRIVATE geai_build_options geai_sanitizers)
         set_target_properties(test_mod_a PROPERTIES PREFIX "")
 
         add_library(test_mod_b SHARED "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mod_b.cpp")
         target_include_directories(test_mod_b PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/engine/include")
-        target_link_libraries(test_mod_b PRIVATE geai_build_options)
+        target_link_libraries(test_mod_b PRIVATE geai_build_options geai_sanitizers)
         set_target_properties(test_mod_b PROPERTIES PREFIX "")
 
         add_dependencies(test_module_v2 test_mod_a test_mod_b)
@@ -335,40 +350,42 @@ if(GEAI_BUILD_TESTS)
             GEAI_TEST_MOD_B_PATH="$<TARGET_FILE:test_mod_b>"
         )
     endif()
-    geai_add_test(test_gpu_renderer "tests/test_gpu_renderer.cpp")
-    target_link_libraries(test_gpu_renderer PRIVATE geai_gpu)
+    if(WIN32)
+        geai_add_test(test_gpu_renderer "tests/test_gpu_renderer.cpp")
+        target_link_libraries(test_gpu_renderer PRIVATE geai_gpu)
 
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_v62_glb_vfs.cpp")
-        add_executable(test_v62_glb_vfs
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_v62_glb_vfs.cpp"
-            ${GEAI_HOST_BRIDGE_SOURCES}
-            "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/agent_common.cpp")
-        target_include_directories(test_v62_glb_vfs PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/engine/src")
-        target_link_libraries(test_v62_glb_vfs PRIVATE geai_core geai_gpu geai_platform geai_module geai_build_options)
-        add_test(NAME test_v62_glb_vfs COMMAND test_v62_glb_vfs)
-        set_tests_properties(test_v62_glb_vfs PROPERTIES FAIL_REGULAR_EXPRESSION "Detected memory leaks")
-    endif()
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_v62_glb_vfs.cpp")
+            add_executable(test_v62_glb_vfs
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_v62_glb_vfs.cpp"
+                ${GEAI_HOST_BRIDGE_SOURCES}
+                "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/agent_common.cpp")
+            target_include_directories(test_v62_glb_vfs PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/engine/src")
+            target_link_libraries(test_v62_glb_vfs PRIVATE geai_core geai_gpu geai_platform geai_module geai_build_options)
+            add_test(NAME test_v62_glb_vfs COMMAND test_v62_glb_vfs)
+            set_tests_properties(test_v62_glb_vfs PROPERTIES FAIL_REGULAR_EXPRESSION "Detected memory leaks")
+        endif()
 
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_v70_runtime_abi.cpp")
-        add_executable(test_v70_runtime_abi
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_v70_runtime_abi.cpp"
-            ${GEAI_HOST_BRIDGE_SOURCES}
-            "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/agent_common.cpp")
-        target_include_directories(test_v70_runtime_abi PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/engine/src")
-        target_link_libraries(test_v70_runtime_abi PRIVATE geai_core geai_gpu geai_platform geai_module geai_build_options)
-        add_test(NAME test_v70_runtime_abi COMMAND test_v70_runtime_abi)
-        set_tests_properties(test_v70_runtime_abi PROPERTIES FAIL_REGULAR_EXPRESSION "Detected memory leaks")
-    endif()
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_v70_runtime_abi.cpp")
+            add_executable(test_v70_runtime_abi
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_v70_runtime_abi.cpp"
+                ${GEAI_HOST_BRIDGE_SOURCES}
+                "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/agent_common.cpp")
+            target_include_directories(test_v70_runtime_abi PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/engine/src")
+            target_link_libraries(test_v70_runtime_abi PRIVATE geai_core geai_gpu geai_platform geai_module geai_build_options)
+            add_test(NAME test_v70_runtime_abi COMMAND test_v70_runtime_abi)
+            set_tests_properties(test_v70_runtime_abi PROPERTIES FAIL_REGULAR_EXPRESSION "Detected memory leaks")
+        endif()
 
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_v81_runtime.cpp")
-        add_executable(test_v81_runtime
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_v81_runtime.cpp"
-            ${GEAI_HOST_BRIDGE_SOURCES}
-            "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/agent_common.cpp")
-        target_include_directories(test_v81_runtime PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/engine/src")
-        target_link_libraries(test_v81_runtime PRIVATE geai_core geai_gpu geai_platform geai_module geai_build_options)
-        add_test(NAME test_v81_runtime COMMAND test_v81_runtime)
-        set_tests_properties(test_v81_runtime PROPERTIES FAIL_REGULAR_EXPRESSION "Detected memory leaks")
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_v81_runtime.cpp")
+            add_executable(test_v81_runtime
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_v81_runtime.cpp"
+                ${GEAI_HOST_BRIDGE_SOURCES}
+                "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/agent_common.cpp")
+            target_include_directories(test_v81_runtime PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/engine/src")
+            target_link_libraries(test_v81_runtime PRIVATE geai_core geai_gpu geai_platform geai_module geai_build_options)
+            add_test(NAME test_v81_runtime COMMAND test_v81_runtime)
+            set_tests_properties(test_v81_runtime PROPERTIES FAIL_REGULAR_EXPRESSION "Detected memory leaks")
+        endif()
     endif()
 
     geai_add_test(test_physics3d_particles "tests/test_physics3d_particles.cpp")
@@ -447,76 +464,84 @@ if(GEAI_BUILD_TESTS)
             COMMAND geai_agent verify-conflicts "${CMAKE_CURRENT_SOURCE_DIR}/games/neon_crypt/manifests" --check-files --repo-root "${CMAKE_CURRENT_SOURCE_DIR}")
         add_test(NAME agent_verify_neon_crypt_mermaid
             COMMAND geai_agent verify-conflicts "${CMAKE_CURRENT_SOURCE_DIR}/games/neon_crypt/manifests" --mermaid)
-        add_test(NAME agent_render_3d_demo
-            COMMAND geai_agent render-3d-demo --out agent_demo_3d.png)
-        add_test(NAME agent_diff_png_self
-            COMMAND geai_agent diff-png agent_demo_3d.png agent_demo_3d.png)
-        set_tests_properties(agent_diff_png_self PROPERTIES DEPENDS agent_render_3d_demo)
-        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/games/neon_crypt/shaders/neon_crypt.hlsl")
-            add_test(NAME agent_check_neon_crypt_shader
-                COMMAND geai_agent check-shader "${CMAKE_CURRENT_SOURCE_DIR}/games/neon_crypt/shaders/neon_crypt.hlsl")
+        if(WIN32)
+            add_test(NAME agent_render_3d_demo
+                COMMAND geai_agent render-3d-demo --out agent_demo_3d.png)
+            add_test(NAME agent_diff_png_self
+                COMMAND geai_agent diff-png agent_demo_3d.png agent_demo_3d.png)
+            set_tests_properties(agent_diff_png_self PROPERTIES DEPENDS agent_render_3d_demo)
+            if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/games/neon_crypt/shaders/neon_crypt.hlsl")
+                add_test(NAME agent_check_neon_crypt_shader
+                    COMMAND geai_agent check-shader "${CMAKE_CURRENT_SOURCE_DIR}/games/neon_crypt/shaders/neon_crypt.hlsl")
+            endif()
         endif()
         if(TARGET neon_crypt)
-            add_test(NAME agent_run_neon_crypt
-                COMMAND geai_agent module-run $<TARGET_FILE:neon_crypt> --ticks 180 --frames 4 --debug --shader "${CMAKE_CURRENT_SOURCE_DIR}/games/neon_crypt/shaders/neon_crypt.hlsl" --verify-determinism --verify-snapshot --profile --out agent_neon_crypt_strip.png)
             add_test(NAME agent_inspect_neon_crypt
                 COMMAND geai_agent inspect-dll $<TARGET_FILE:neon_crypt>)
             add_test(NAME agent_benchmark_neon_crypt
                 COMMAND geai_agent benchmark $<TARGET_FILE:neon_crypt> --ticks 600)
-            add_test(NAME agent_fuzz_neon_crypt
-                COMMAND geai_agent module-run $<TARGET_FILE:neon_crypt> --fuzz-ticks 300 --seed 42 --out agent_neon_crypt_fuzz.png)
-            add_test(NAME agent_export_wav_neon_crypt
-                COMMAND geai_agent module-run $<TARGET_FILE:neon_crypt> --ticks 60 --frames 1 --export-wav agent_neon_crypt.wav --out agent_wav_strip.png)
-            add_test(NAME agent_record_inputs_neon_crypt
-                COMMAND geai_agent module-run $<TARGET_FILE:neon_crypt> --fuzz-ticks 90 --seed 13 --frames 1 --record-inputs agent_neon_rec.bin --out agent_rec_strip.png)
-            add_test(NAME agent_replay_inputs_neon_crypt
-                COMMAND geai_agent module-run $<TARGET_FILE:neon_crypt> --replay-inputs agent_neon_rec.bin --frames 1 --verify-determinism --out agent_replay_strip.png)
-            set_tests_properties(agent_replay_inputs_neon_crypt PROPERTIES DEPENDS agent_record_inputs_neon_crypt)
             add_test(NAME agent_context_dump_neon_crypt
                 COMMAND geai_agent context-dump $<TARGET_FILE:neon_crypt> --ticks 60)
-            add_test(NAME agent_context_window_neon_crypt
-                COMMAND geai_agent module-run $<TARGET_FILE:neon_crypt> --ticks 60 --frames 2 --context-window --out agent_neon_context.png)
-            add_test(NAME agent_run_neon_crypt_noir_style
-                COMMAND geai_agent module-run $<TARGET_FILE:neon_crypt> --ticks 120 --frames 4 --style noir --verify-determinism --out agent_neon_noir_strip.png)
-            add_test(NAME agent_audit_visual_neon_crypt
-                COMMAND geai_agent audit-visual agent_neon_crypt_strip.png --frames 4 --style tactical_clean)
-            set_tests_properties(agent_audit_visual_neon_crypt PROPERTIES DEPENDS agent_run_neon_crypt)
-            add_test(NAME agent_test_scenario_neon_crypt
-                COMMAND geai_agent test-scenario $<TARGET_FILE:neon_crypt> "${CMAKE_CURRENT_SOURCE_DIR}/games/neon_crypt/smoke.scenario.json")
-            add_test(NAME agent_qa_gate_neon_crypt
-                COMMAND geai_agent qa-gate $<TARGET_FILE:neon_crypt> --manifests "${CMAKE_CURRENT_SOURCE_DIR}/games/neon_crypt/manifests" --scenario "${CMAKE_CURRENT_SOURCE_DIR}/games/neon_crypt/smoke.scenario.json" --repo-root "${CMAKE_CURRENT_SOURCE_DIR}" --style tactical_clean --out agent_neon_qa_gate.png)
+            if(WIN32)
+                add_test(NAME agent_run_neon_crypt
+                    COMMAND geai_agent module-run $<TARGET_FILE:neon_crypt> --ticks 180 --frames 4 --debug --shader "${CMAKE_CURRENT_SOURCE_DIR}/games/neon_crypt/shaders/neon_crypt.hlsl" --verify-determinism --verify-snapshot --profile --out agent_neon_crypt_strip.png)
+                add_test(NAME agent_fuzz_neon_crypt
+                    COMMAND geai_agent module-run $<TARGET_FILE:neon_crypt> --fuzz-ticks 300 --seed 42 --out agent_neon_crypt_fuzz.png)
+                add_test(NAME agent_export_wav_neon_crypt
+                    COMMAND geai_agent module-run $<TARGET_FILE:neon_crypt> --ticks 60 --frames 1 --export-wav agent_neon_crypt.wav --out agent_wav_strip.png)
+                add_test(NAME agent_record_inputs_neon_crypt
+                    COMMAND geai_agent module-run $<TARGET_FILE:neon_crypt> --fuzz-ticks 90 --seed 13 --frames 1 --record-inputs agent_neon_rec.bin --out agent_rec_strip.png)
+                add_test(NAME agent_replay_inputs_neon_crypt
+                    COMMAND geai_agent module-run $<TARGET_FILE:neon_crypt> --replay-inputs agent_neon_rec.bin --frames 1 --verify-determinism --out agent_replay_strip.png)
+                set_tests_properties(agent_replay_inputs_neon_crypt PROPERTIES DEPENDS agent_record_inputs_neon_crypt)
+                add_test(NAME agent_context_window_neon_crypt
+                    COMMAND geai_agent module-run $<TARGET_FILE:neon_crypt> --ticks 60 --frames 2 --context-window --out agent_neon_context.png)
+                add_test(NAME agent_run_neon_crypt_noir_style
+                    COMMAND geai_agent module-run $<TARGET_FILE:neon_crypt> --ticks 120 --frames 4 --style noir --verify-determinism --out agent_neon_noir_strip.png)
+                add_test(NAME agent_audit_visual_neon_crypt
+                    COMMAND geai_agent audit-visual agent_neon_crypt_strip.png --frames 4 --style tactical_clean)
+                set_tests_properties(agent_audit_visual_neon_crypt PROPERTIES DEPENDS agent_run_neon_crypt)
+                add_test(NAME agent_test_scenario_neon_crypt
+                    COMMAND geai_agent test-scenario $<TARGET_FILE:neon_crypt> "${CMAKE_CURRENT_SOURCE_DIR}/games/neon_crypt/smoke.scenario.json")
+                add_test(NAME agent_qa_gate_neon_crypt
+                    COMMAND geai_agent qa-gate $<TARGET_FILE:neon_crypt> --manifests "${CMAKE_CURRENT_SOURCE_DIR}/games/neon_crypt/manifests" --scenario "${CMAKE_CURRENT_SOURCE_DIR}/games/neon_crypt/smoke.scenario.json" --repo-root "${CMAKE_CURRENT_SOURCE_DIR}" --style tactical_clean --out agent_neon_qa_gate.png)
+            endif()
         endif()
         if(TARGET cyber_arena)
             add_test(NAME agent_verify_cyber_arena_conflicts
                 COMMAND geai_agent verify-conflicts "${CMAKE_CURRENT_SOURCE_DIR}/games/cyber_arena/manifests" --check-files --repo-root "${CMAKE_CURRENT_SOURCE_DIR}")
-            add_test(NAME agent_run_cyber_arena
-                COMMAND geai_agent module-run $<TARGET_FILE:cyber_arena> --ticks 180 --frames 4 --verify-determinism --verify-snapshot --profile --out agent_cyber_arena_strip.png)
             add_test(NAME agent_inspect_cyber_arena
                 COMMAND geai_agent inspect-dll $<TARGET_FILE:cyber_arena>)
             add_test(NAME agent_benchmark_cyber_arena
                 COMMAND geai_agent benchmark $<TARGET_FILE:cyber_arena> --ticks 600)
-            add_test(NAME agent_fuzz_cyber_arena
-                COMMAND geai_agent module-run $<TARGET_FILE:cyber_arena> --fuzz-ticks 300 --seed 7 --out agent_cyber_arena_fuzz.png)
-            add_test(NAME agent_qa_gate_cyber_arena
-                COMMAND geai_agent qa-gate $<TARGET_FILE:cyber_arena> --manifests "${CMAKE_CURRENT_SOURCE_DIR}/games/cyber_arena/manifests" --scenario "${CMAKE_CURRENT_SOURCE_DIR}/games/cyber_arena/smoke.scenario.json" --repo-root "${CMAKE_CURRENT_SOURCE_DIR}" --style tactical_clean --out agent_cyber_qa_gate.png)
+            if(WIN32)
+                add_test(NAME agent_run_cyber_arena
+                    COMMAND geai_agent module-run $<TARGET_FILE:cyber_arena> --ticks 180 --frames 4 --verify-determinism --verify-snapshot --profile --out agent_cyber_arena_strip.png)
+                add_test(NAME agent_fuzz_cyber_arena
+                    COMMAND geai_agent module-run $<TARGET_FILE:cyber_arena> --fuzz-ticks 300 --seed 7 --out agent_cyber_arena_fuzz.png)
+                add_test(NAME agent_qa_gate_cyber_arena
+                    COMMAND geai_agent qa-gate $<TARGET_FILE:cyber_arena> --manifests "${CMAKE_CURRENT_SOURCE_DIR}/games/cyber_arena/manifests" --scenario "${CMAKE_CURRENT_SOURCE_DIR}/games/cyber_arena/smoke.scenario.json" --repo-root "${CMAKE_CURRENT_SOURCE_DIR}" --style tactical_clean --out agent_cyber_qa_gate.png)
+            endif()
         endif()
         if(TARGET apex_horizon)
             add_test(NAME agent_verify_apex_horizon_conflicts
                 COMMAND geai_agent verify-conflicts "${CMAKE_CURRENT_SOURCE_DIR}/games/apex_horizon/manifests" --check-files --repo-root "${CMAKE_CURRENT_SOURCE_DIR}")
-            add_test(NAME agent_run_apex_horizon
-                COMMAND geai_agent module-run $<TARGET_FILE:apex_horizon> --ticks 180 --frames 4 --width 1280 --height 720 --verify-determinism --verify-snapshot --profile --out agent_apex_horizon_strip.png)
-            add_test(NAME agent_qa_gate_apex_horizon
-                COMMAND geai_agent qa-gate $<TARGET_FILE:apex_horizon> --manifests "${CMAKE_CURRENT_SOURCE_DIR}/games/apex_horizon/manifests" --scenario "${CMAKE_CURRENT_SOURCE_DIR}/games/apex_horizon/smoke.scenario.json" --repo-root "${CMAKE_CURRENT_SOURCE_DIR}" --style tactical_clean --out agent_apex_qa_gate.png)
             add_test(NAME agent_package_apex_horizon
                 COMMAND geai_agent package $<TARGET_FILE:apex_horizon> --out agent_pkg_apex_horizon --assets "${CMAKE_CURRENT_SOURCE_DIR}/games/apex_horizon/manifests" --name apex_horizon)
-            add_test(NAME agent_playtest_bot_apex_horizon
-                COMMAND geai_agent playtest-bot $<TARGET_FILE:apex_horizon> --persona explorer --ticks 300)
-            add_test(NAME agent_playtest_bot_visual_audit
-                COMMAND geai_agent playtest-bot $<TARGET_FILE:apex_horizon> --persona combat --ticks 60 --visual-audit)
-            add_test(NAME agent_som_apex_horizon
-                COMMAND geai_agent module-run $<TARGET_FILE:apex_horizon> --ticks 60 --frames 1 --som --som-json test_apex_som.json --out test_apex_som.png)
-            add_test(NAME agent_multicam_apex_horizon
-                COMMAND geai_agent module-run $<TARGET_FILE:apex_horizon> --ticks 60 --multi-cam --out test_apex_multicam.png)
+            if(WIN32)
+                add_test(NAME agent_run_apex_horizon
+                    COMMAND geai_agent module-run $<TARGET_FILE:apex_horizon> --ticks 180 --frames 4 --width 1280 --height 720 --verify-determinism --verify-snapshot --profile --out agent_apex_horizon_strip.png)
+                add_test(NAME agent_qa_gate_apex_horizon
+                    COMMAND geai_agent qa-gate $<TARGET_FILE:apex_horizon> --manifests "${CMAKE_CURRENT_SOURCE_DIR}/games/apex_horizon/manifests" --scenario "${CMAKE_CURRENT_SOURCE_DIR}/games/apex_horizon/smoke.scenario.json" --repo-root "${CMAKE_CURRENT_SOURCE_DIR}" --style tactical_clean --out agent_apex_qa_gate.png)
+                add_test(NAME agent_playtest_bot_apex_horizon
+                    COMMAND geai_agent playtest-bot $<TARGET_FILE:apex_horizon> --persona explorer --ticks 300)
+                add_test(NAME agent_playtest_bot_visual_audit
+                    COMMAND geai_agent playtest-bot $<TARGET_FILE:apex_horizon> --persona combat --ticks 120 --visual-audit)
+                add_test(NAME agent_som_apex_horizon
+                    COMMAND geai_agent module-run $<TARGET_FILE:apex_horizon> --ticks 60 --frames 1 --som --som-json test_apex_som.json --out test_apex_som.png)
+                add_test(NAME agent_multicam_apex_horizon
+                    COMMAND geai_agent module-run $<TARGET_FILE:apex_horizon> --ticks 60 --multi-cam --out test_apex_multicam.png)
+            endif()
             if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_agent_cli_security.cpp")
                 add_executable(test_agent_cli_security "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_agent_cli_security.cpp")
                 target_link_libraries(test_agent_cli_security PRIVATE geai_core geai_build_options)
@@ -534,9 +559,7 @@ if(GEAI_BUILD_TESTS)
     if(GEAI_BUILD_SHARED)
         add_executable(test_c_api "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_c_api.c")
         target_link_libraries(test_c_api PRIVATE geai_capi geai_build_options)
-        # One heap for both, so that the leak check of the test covers the DLL.
-        set_target_properties(geai_capi test_c_api PROPERTIES
-            MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+        # Keep geai.dll and test_c_api on the project-wide static CRT (/MT or /MTd) regardless of GEAI_BUILD_TESTS.
         add_test(NAME test_c_api COMMAND test_c_api)
         set_tests_properties(test_c_api PROPERTIES FAIL_REGULAR_EXPRESSION "Detected memory leaks")
     endif()
