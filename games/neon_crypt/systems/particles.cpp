@@ -272,6 +272,66 @@ int nc_tick_particles(GeaiHostContext* ctx) {
         }
     }
 
+    // Report semantic entity metadata for SoM overlays, Entity Inspector, and playtest-bot.
+    if (ctx->report_entity_meta) {
+        if (s->game_over == 0u) {
+            GeaiEntityMeta pmeta{};
+            pmeta.entity_id = 1u;
+            pmeta.name = "player";
+            pmeta.tag = "player";
+            pmeta.x = s->player_x;
+            pmeta.y = s->player_y;
+            pmeta.z = 0.0f;
+            pmeta.radius = kPlayerRadius;
+            pmeta.health = s->player_hp;
+            pmeta.flags = (s->dash_timer > 0.0f) ? 1u : 0u;
+            ctx->report_entity_meta(ctx->render_user, &pmeta);
+        }
+        {
+            GeaiEntityMeta bmeta{};
+            bmeta.entity_id = 2u;
+            bmeta.name = "necromancer_boss";
+            bmeta.tag = "boss";
+            bmeta.x = s->boss_x;
+            bmeta.y = s->boss_y;
+            bmeta.z = 0.0f;
+            bmeta.radius = kBossRadius;
+            bmeta.health = s->boss_hp;
+            bmeta.flags = s->boss_phase;
+            ctx->report_entity_meta(ctx->render_user, &bmeta);
+        }
+        for (uint32_t i = 0u; i < kMaxMinions; ++i) {
+            const Minion& m = s->minions[i];
+            if (!m.active) continue;
+            GeaiEntityMeta mmeta{};
+            mmeta.entity_id = 10u + i;
+            mmeta.name = "minion";
+            mmeta.tag = "enemy";
+            mmeta.x = m.x;
+            mmeta.y = m.y;
+            mmeta.z = 0.0f;
+            mmeta.radius = kMinionRadius;
+            mmeta.health = m.hp;
+            mmeta.flags = 0u;
+            ctx->report_entity_meta(ctx->render_user, &mmeta);
+        }
+        for (uint32_t i = 0u; i < kMaxRelics; ++i) {
+            const Relic& r = s->relics[i];
+            if (!r.active) continue;
+            GeaiEntityMeta rmeta{};
+            rmeta.entity_id = 100u + i;
+            rmeta.name = (r.kind == 0u) ? "gold_relic" : "health_relic";
+            rmeta.tag = "pickup";
+            rmeta.x = r.x;
+            rmeta.y = r.y;
+            rmeta.z = 0.0f;
+            rmeta.radius = kRelicRadius;
+            rmeta.health = 1.0f;
+            rmeta.flags = r.kind;
+            ctx->report_entity_meta(ctx->render_user, &rmeta);
+        }
+    }
+
     nc_render_arena_and_entities(s, ctx);
     return 0;
 }

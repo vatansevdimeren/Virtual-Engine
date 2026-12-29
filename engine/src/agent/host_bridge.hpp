@@ -28,14 +28,29 @@ namespace geai::agent {
 // Built-in Procedural 3D Mesh Cache (cube, plane, sphere, cylinder)
 // ============================================================================
 
+struct LocalBounds3D {
+    f32 cx = 0.0f;
+    f32 cy = 0.0f;
+    f32 cz = 0.0f;
+    f32 radius = 2.5f;
+};
+
+struct HostBodyMeta {
+    geai::physics3d::ShapeType shape = geai::physics3d::ShapeType::AABB;
+    f32 radius = 0.0f;
+    f32 half_height = 0.0f;
+};
+
 struct BuiltinMesh3D {
     std::vector<geai::gpu::MeshVertex3D> verts;
     std::vector<u32> indices;
+    LocalBounds3D bounds{};
 };
 
 struct CustomSkinnedMesh3D {
     std::vector<geai::gpu::SkinnedVertex3D> verts;
     std::vector<u32> indices;
+    LocalBounds3D bounds{};
 };
 
 struct CapturedSkinnedDraw3D {
@@ -169,6 +184,8 @@ struct FrameCaptureBuffer {
     f32 clear_b = 0.07f;
     bool has_post_process_override = false;
     geai::gpu::PostProcessConfig post_process_override{};
+    bool has_bloom_user_override = false;
+    bool bloom_user_value = true;
     bool has_shadow_config_override = false;
     geai::gpu::ShadowConfig3D shadow_config_override{};
     bool has_fog_3d_override = false;
@@ -200,6 +217,7 @@ struct FrameCaptureBuffer {
     geai::memory::LinearArena physics_3d_arena;
     geai::physics3d::PhysicsWorld3D physics_3d;
     std::vector<u32> physics_3d_layers;
+    std::vector<HostBodyMeta> physics_3d_bodies;
     // v4.9 Dynamic 3D NavMesh
     geai::nav3d::NavMesh3D nav_3d;
     bool nav_3d_dirty = false;
@@ -260,6 +278,29 @@ inline void set_host_error(FrameCaptureBuffer* buf, std::string_view msg) {
     if (buf) {
         buf->last_error.assign(msg.data(), msg.size());
     }
+}
+
+inline void clear_host_error(FrameCaptureBuffer* buf) noexcept {
+    if (buf) {
+        buf->last_error.clear();
+    }
+}
+
+inline void sync_input_state_from_buttons(FrameCaptureBuffer& capture,
+                                          u32 buttons,
+                                          u32 prev_buttons) noexcept {
+    auto sync_key = [&](u8 vk, bool down, bool was_down) noexcept {
+        capture.input_state.keys[vk] = down ? 1u : 0u;
+        capture.input_state.keys_pressed[vk] = (down && !was_down) ? 1u : 0u;
+    };
+    sync_key('W', (buttons & GEAI_BTN_UP) != 0u, (prev_buttons & GEAI_BTN_UP) != 0u);
+    sync_key('S', (buttons & GEAI_BTN_DOWN) != 0u, (prev_buttons & GEAI_BTN_DOWN) != 0u);
+    sync_key('A', (buttons & GEAI_BTN_LEFT) != 0u, (prev_buttons & GEAI_BTN_LEFT) != 0u);
+    sync_key('D', (buttons & GEAI_BTN_RIGHT) != 0u, (prev_buttons & GEAI_BTN_RIGHT) != 0u);
+    sync_key('E', (buttons & GEAI_BTN_INTERACT) != 0u, (prev_buttons & GEAI_BTN_INTERACT) != 0u);
+    sync_key(0x20u, (buttons & (GEAI_BTN_JUMP | GEAI_BTN_ACTION)) != 0u,
+             (prev_buttons & (GEAI_BTN_JUMP | GEAI_BTN_ACTION)) != 0u);
+    sync_key(0x10u, (buttons & GEAI_BTN_DASH) != 0u, (prev_buttons & GEAI_BTN_DASH) != 0u);
 }
 
 bool resolve_sandboxed_asset_path(const FrameCaptureBuffer& buf,

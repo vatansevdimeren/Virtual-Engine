@@ -122,7 +122,9 @@ static void mod_on_shutdown(GeaiHostContext* ctx) {
 static uint64_t mod_state_hash(const GeaiHostContext* ctx) {
     const ApexHorizonState* s = get_const_state(ctx);
     if (!s) return 0ULL;
-    return fnv1a_64(s, sizeof(ApexHorizonState));
+    ApexHorizonState normalized = *s;
+    normalized.terrain_mesh_id = 0u;
+    return fnv1a_64(&normalized, sizeof(ApexHorizonState));
 }
 
 static const GeaiModuleExports kExports = {

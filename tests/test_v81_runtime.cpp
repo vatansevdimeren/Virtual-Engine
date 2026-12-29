@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -553,6 +554,71 @@ int main() {
             CHECK(std::fabs(capture.wav_mixer.bus_volume(1u) - 0.35f) < 1e-4f);
             ctx.set_music_state(ctx.render_user, 0xFFFFFFFFu, 0.0f);
             CHECK(std::fabs(capture.wav_mixer.bus_volume(1u) - 0.35f) < 1e-4f);
+        }
+
+        // 7. Regression tests: encoded texture slot free guard (#20), last_error clear (#21),
+        //    has_camera_3d ray guard + true sphere/capsule overlap + non-finite pitch (#23)
+        {
+            // #20: slot with only encoded_image_bytes must not be treated as already freed
+            geai::agent::DeferredTexture enc{};
+            enc.attempted = true;
+            enc.gpu_id = 0u;
+            enc.encoded_image_bytes = {0x89u, 0x50u, 0x4Eu, 0x47u};
+            capture.textures.push_back(std::move(enc));
+            const geai::u32 enc_id = static_cast<geai::u32>(capture.textures.size());
+            const geai::usize prev_free = capture.free_texture_slots.size();
+            ctx.destroy_texture(ctx.render_user, enc_id);
+            CHECK(capture.free_texture_slots.size() == prev_free + 1u);
+            CHECK(capture.textures[enc_id - 1u].encoded_image_bytes.empty());
+
+            // #21: valid physics call clears stale last_error
+            const geai::u32 bad_dyn = ctx.physics_3d_add_dynamic_box(
+                ctx.render_user, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, -1.0f, 1u);
+            CHECK(bad_dyn == 0xFFFFFFFFu);
+            CHECK(!capture.last_error.empty());
+            const geai::u32 ok_box = ctx.physics_3d_add_box(
+                ctx.render_user, -10.0f, -1.0f, -10.0f, 10.0f, 0.0f, 10.0f, 1u);
+            CHECK(ok_box != 0xFFFFFFFFu);
+            CHECK(capture.last_error.empty());
+
+            // #23: camera_screen_to_ray_3d requires has_camera_3d
+            capture.has_camera_3d = false;
+            float ox = 0.0f, oy = 0.0f, oz = 0.0f, dx = 0.0f, dy = 0.0f, dz = 0.0f;
+            CHECK(ctx.camera_screen_to_ray_3d(ctx.render_user, 320.0f, 180.0f, &ox, &oy, &oz, &dx, &dy, &dz) == 0);
+            CHECK(!capture.last_error.empty());
+            GeaiCamera3D cam{0.0f, 2.0f, -5.0f, 0.0f, 2.0f, 0.0f, 0.0f, 1.0f, 0.0f, 60.0f, 0.1f, 100.0f};
+            ctx.set_camera_3d(ctx.render_user, &cam);
+            CHECK(ctx.camera_screen_to_ray_3d(ctx.render_user, 320.0f, 180.0f, &ox, &oy, &oz, &dx, &dy, &dz) == 1);
+            CHECK(capture.last_error.empty());
+            CHECK(dz > 0.99f);
+
+            // #23: sphere overlap uses true sphere distance (reject AABB corner outside sphere)
+            ctx.physics_3d_clear(ctx.render_user);
+            const geai::u32 sph = ctx.physics_3d_add_sphere(ctx.render_user, 0.0f, 0.0f, 0.0f, 2.0f, 0.0f, 1u);
+            CHECK(sph != 0xFFFFFFFFu);
+            geai::u32 hit_id = 0xFFFFFFFFu;
+            // (1.8, 1.8, 1.8) lies inside [-2,2]^3 AABB, but dist = ~3.118 > 2.0 + 0.05
+            CHECK(ctx.physics_3d_sphere_overlap(ctx.render_user, 1.8f, 1.8f, 1.8f, 0.05f, 1u, &hit_id) == 0);
+            // (1.9, 0.0, 0.0) lies inside true sphere radius 2.0
+            CHECK(ctx.physics_3d_sphere_overlap(ctx.render_user, 1.9f, 0.0f, 0.0f, 0.2f, 1u, &hit_id) == 1);
+            CHECK(hit_id == sph);
+
+            // #23: emit_sfx rejects non-finite pitch
+            const geai::u64 anom_before = capture.anomalies;
+            ctx.emit_sfx(ctx.render_user, GEAI_SFX_SHOOT, 0.5f, std::numeric_limits<float>::quiet_NaN());
+            CHECK(capture.anomalies == anom_before + 1u);
+            CHECK(!capture.last_error.empty());
+            capture.last_error.clear();
+
+            // #23: sync_input_state_from_buttons updates keys & pressed edges
+            geai::agent::sync_input_state_from_buttons(capture, GEAI_BTN_UP | GEAI_BTN_ACTION, 0u);
+            CHECK(capture.input_state.keys['W'] == 1u);
+            CHECK(capture.input_state.keys_pressed['W'] == 1u);
+            CHECK(capture.input_state.keys[0x20u] == 1u);
+            geai::agent::sync_input_state_from_buttons(capture, GEAI_BTN_UP, GEAI_BTN_UP | GEAI_BTN_ACTION);
+            CHECK(capture.input_state.keys['W'] == 1u);
+            CHECK(capture.input_state.keys_pressed['W'] == 0u);
+            CHECK(capture.input_state.keys[0x20u] == 0u);
         }
     }
 

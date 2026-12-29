@@ -4,7 +4,7 @@
   "phase": "render",
   "reads": ["transform", "velocity", "health", "particles"],
   "writes": ["particles"],
-  "after": ["movement", "combat"],
+  "after": ["movement", "combat", "ai_boss", "inventory"],
   "owned_files": ["games/neon_crypt/systems/particles.cpp"],
   "events_subscribed": ["boss_hit"]
 }

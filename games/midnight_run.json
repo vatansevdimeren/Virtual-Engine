@@ -42,7 +42,7 @@
     },
     "wall": {"tag": "wall", "color": "#30503c"},
     "road": {"color": "#34363e", "body": "sensor"},
-    "gate": {"color": "#4a4c56", "body": "sensor"},
+    "gate": {"size": [7, 7], "color": "#4a4c56", "body": "sensor"},
     "finish": {"color": "#d8d8e0", "body": "sensor"},
     "oil": {"size": [1.6, 1.2], "shape": "circle", "color": "#1c1c24", "body": "sensor"}
   },

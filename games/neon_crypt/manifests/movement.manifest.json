@@ -3,7 +3,7 @@
   "owner_agent": "agent-movement",
   "phase": "simulation",
   "reads": ["transform", "velocity", "collider", "tag"],
-  "writes": ["transform", "velocity"],
+  "writes": ["transform", "velocity", "ai", "particles", "audio", "ui"],
   "after": ["ai_boss"],
   "owned_files": ["games/neon_crypt/systems/movement.cpp"]
 }

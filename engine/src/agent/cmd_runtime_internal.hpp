@@ -21,8 +21,11 @@ namespace geai::agent {
 
 struct ProfileStats {
     double min_us = 0.0;
+    double p50_us = 0.0;
     double avg_us = 0.0;
     double p99_us = 0.0;
+    double max_us = 0.0;
+    double total_ms = 0.0;
 };
 
 struct ModuleRunOptions {
