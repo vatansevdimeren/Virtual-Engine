@@ -503,7 +503,9 @@ bool load_obj_mesh(const std::string& obj_text,
                 out_i.clear();
                 return false;
             }
-            texcoords.emplace_back(u, v);
+            // Flip V for DirectX top-left UV origin; keep vertex positions and (0, 1, 2) winding verbatim
+            // because mapping RH CCW triangles directly to LH DX11 already yields CW front faces.
+            texcoords.emplace_back(u, 1.0f - v);
         } else if (tag == "vn") {
             Vec3 n{};
             if (!(ls >> n.x >> n.y >> n.z) ||
@@ -768,7 +770,9 @@ bool load_obj_scene(const std::string& obj_text,
                 out_scene = ObjScene{};
                 return false;
             }
-            texcoords.emplace_back(u, v);
+            // Flip V for DirectX top-left UV origin; keep vertex positions and (0, 1, 2) winding verbatim
+            // because mapping RH CCW triangles directly to LH DX11 already yields CW front faces.
+            texcoords.emplace_back(u, 1.0f - v);
         } else if (tag == "vn") {
             Vec3 n{};
             if (!(ls >> n.x >> n.y >> n.z) ||

@@ -145,7 +145,9 @@ bool Dx11Renderer::compile_custom_post_shader(const std::string& hlsl_source,
         return false;
     }
     ComPtr<ID3DBlob> ps_blob;
-    if (!compile_hlsl_blob(hlsl_source, "main", "ps_5_0", ps_blob, out_compiler_error)) {
+    const char* profile =
+        (impl_->device->GetFeatureLevel() >= D3D_FEATURE_LEVEL_11_0) ? "ps_5_0" : "ps_4_0";
+    if (!compile_hlsl_blob(hlsl_source, "main", profile, ps_blob, out_compiler_error)) {
         return false;
     }
     ComPtr<ID3D11PixelShader> new_ps;
@@ -154,7 +156,7 @@ bool Dx11Renderer::compile_custom_post_shader(const std::string& hlsl_source,
                                                         nullptr,
                                                         new_ps.GetAddressOf());
     if (FAILED(hr)) {
-        out_compiler_error = hr_message("CreatePixelShader (post ps_5_0) failed", hr);
+        out_compiler_error = hr_message(std::string("CreatePixelShader (post ").append(profile).append(") failed").c_str(), hr);
         return false;
     }
     impl_->custom_post_ps = std::move(new_ps);

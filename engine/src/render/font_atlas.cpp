@@ -6,6 +6,7 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <limits>
 
 #if GEAI_PLATFORM_WINDOWS
     #ifndef WIN32_LEAN_AND_MEAN
@@ -69,20 +70,25 @@ inline constexpr std::array<u32, 34u> kExtraUnicodeCodepoints = {{
     0x2014u,  // —
 }};
 
-f32 space_advance_px(const FontAtlas& atlas, f32 scale) noexcept {
-    const GlyphInfo* sp = atlas.find_glyph(static_cast<u32>(' '));
-    if (sp && sp->advance > 0.0f) {
-        return sp->advance * scale;
-    }
-    return static_cast<f32>(kGlyphW + 1u) * scale;
+f32 normalized_scale(const FontAtlas& atlas, f32 scale) noexcept {
+    const f32 atlas_lh = std::max(atlas.line_height, 1.0f);
+    return scale * (static_cast<f32>(kGlyphH) / atlas_lh);
 }
 
-f32 codepoint_advance_px(const FontAtlas& atlas, u32 cp, f32 scale) noexcept {
+f32 space_advance_px(const FontAtlas& atlas, f32 norm_scale) noexcept {
+    const GlyphInfo* sp = atlas.find_glyph(static_cast<u32>(' '));
+    if (sp && sp->advance > 0.0f) {
+        return sp->advance * norm_scale;
+    }
+    return static_cast<f32>(kGlyphW + 1u) * norm_scale;
+}
+
+f32 codepoint_advance_px(const FontAtlas& atlas, u32 cp, f32 norm_scale) noexcept {
     if (cp == static_cast<u32>('\t')) {
-        return 4.0f * space_advance_px(atlas, scale);
+        return 4.0f * space_advance_px(atlas, norm_scale);
     }
     const GlyphInfo* g = atlas.find_glyph(cp);
-    return g ? (g->advance * scale) : 0.0f;
+    return g ? (g->advance * norm_scale) : 0.0f;
 }
 
 void build_fallback_bitmap_atlas(FontAtlas& out, i32 pixel_height) {
@@ -251,6 +257,7 @@ void measure_text(const FontAtlas& atlas,
         return;
     }
 
+    const f32 norm_s = normalized_scale(atlas, scale);
     f32 cur_w = 0.0f;
     f32 max_w = 0.0f;
     u32 lines = 1u;
@@ -267,14 +274,11 @@ void measure_text(const FontAtlas& atlas,
             ++lines;
             continue;
         }
-        cur_w += codepoint_advance_px(atlas, cp, scale);
+        cur_w += codepoint_advance_px(atlas, cp, norm_s);
     }
 
     out_w = std::max(max_w, cur_w);
-    const f32 lh = (atlas.line_height > 0.0f)
-                       ? atlas.line_height
-                       : static_cast<f32>(kGlyphH + 2u);
-    out_h = static_cast<f32>(lines) * lh * scale;
+    out_h = static_cast<f32>(lines) * static_cast<f32>(kGlyphH + 2u) * scale;
 }
 
 std::vector<std::string> wrap_text(const FontAtlas& atlas,
@@ -307,7 +311,8 @@ std::vector<std::string> wrap_text(const FontAtlas& atlas,
         return lines;
     }
 
-    const f32 sp_w = space_advance_px(atlas, scale);
+    const f32 norm_s = normalized_scale(atlas, scale);
+    const f32 sp_w = space_advance_px(atlas, norm_s);
 
     auto append_broken_word = [&](std::string_view word,
                                   std::string& cur_line,
@@ -320,7 +325,7 @@ std::vector<std::string> wrap_text(const FontAtlas& atlas,
             if (cp == static_cast<u32>('\r')) {
                 continue;
             }
-            const f32 cw = codepoint_advance_px(atlas, cp, scale);
+            const f32 cw = codepoint_advance_px(atlas, cp, norm_s);
             if (!cur_line.empty() && (cur_w + cw > max_width_px)) {
                 lines.push_back(std::move(cur_line));
                 cur_line.clear();
@@ -364,7 +369,7 @@ std::vector<std::string> wrap_text(const FontAtlas& atlas,
                 f32 word_w = 0.0f;
                 while (off < para.size() && para[off] != ' ' && para[off] != '\r') {
                     const u32 cp = decode_utf8_next(para, off);
-                    word_w += codepoint_advance_px(atlas, cp, scale);
+                    word_w += codepoint_advance_px(atlas, cp, norm_s);
                 }
                 const std::string_view word = para.substr(word_start, off - word_start);
 
@@ -820,13 +825,22 @@ bool decode_image_file_wic_rgba8(const std::string& path_utf8,
     UINT w = 0u;
     UINT h = 0u;
 
-    constexpr UINT kMaxDim = 4096u;
+    constexpr UINT kMaxDim = 16384u;
+    constexpr u64 kMaxImageBytes = 256ULL * 1024ULL * 1024ULL;
     if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(factory.GetAddressOf()))) ||
         FAILED(factory->CreateDecoderFromFilename(wpath.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, decoder.GetAddressOf())) ||
         FAILED(decoder->GetFrame(0u, frame.GetAddressOf())) ||
         FAILED(frame->GetSize(&w, &h)) ||
-        w == 0u || h == 0u || w > kMaxDim || h > kMaxDim ||
-        FAILED(factory->CreateFormatConverter(converter.GetAddressOf())) ||
+        w == 0u || h == 0u || w > kMaxDim || h > kMaxDim) {
+        return false;
+    }
+
+    const u64 total_bytes_64 = static_cast<u64>(w) * static_cast<u64>(h) * 4ULL;
+    if (total_bytes_64 > kMaxImageBytes || total_bytes_64 > static_cast<u64>(std::numeric_limits<UINT>::max())) {
+        return false;
+    }
+
+    if (FAILED(factory->CreateFormatConverter(converter.GetAddressOf())) ||
         FAILED(converter->Initialize(frame.Get(),
                                      GUID_WICPixelFormat32bppRGBA,
                                      WICBitmapDitherTypeNone,
@@ -836,7 +850,7 @@ bool decode_image_file_wic_rgba8(const std::string& path_utf8,
         return false;
     }
 
-    const usize total_bytes = static_cast<usize>(w) * static_cast<usize>(h) * 4u;
+    const usize total_bytes = static_cast<usize>(total_bytes_64);
     out_rgba.resize(total_bytes);
     if (FAILED(converter->CopyPixels(nullptr, w * 4u, static_cast<UINT>(total_bytes), out_rgba.data()))) {
         out_rgba.clear();

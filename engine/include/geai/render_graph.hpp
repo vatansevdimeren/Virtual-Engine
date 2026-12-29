@@ -32,6 +32,7 @@ struct ResourceDesc {
     u32 height = 0u;
     u32 bytes = 0u;
     bool external = false;
+    u32 format = 0u;
 };
 
 struct PassNode {
@@ -129,17 +130,19 @@ public:
             }
         };
 
-        // Single-writer resources use writer -> reader edges regardless of submission order.
+        // Internal single-writer resources use writer -> reader edges regardless of submission order.
+        // External resources may carry temporal feedback across frames, so they use declaration-order
+        // RAW/WAR/WAW hazard tracking below to avoid false cycles.
         for (u32 reader = 0u; reader < num_passes; ++reader) {
             for (const ResourceId id : passes_[reader].reads) {
                 const u32 r_idx = id.index - 1u;
-                if (resource_writers[r_idx].size() == 1u) {
+                if (resource_writers[r_idx].size() == 1u && !resources_[r_idx].external) {
                     add_edge(resource_writers[r_idx][0], reader);
                 }
             }
         }
 
-        // Multi-writer resources use declaration-order per-resource hazard tracking (RAW, WAW, WAR).
+        // Multi-writer and external resources use declaration-order per-resource hazard tracking (RAW, WAW, WAR).
         constexpr u32 kNoWriter = std::numeric_limits<u32>::max();
         std::vector<u32> last_writer(num_resources, kNoWriter);
         std::vector<std::vector<u32>> readers_since_last_writer(num_resources);
@@ -147,7 +150,7 @@ public:
         for (u32 p = 0u; p < num_passes; ++p) {
             for (const ResourceId id : passes_[p].reads) {
                 const u32 r_idx = id.index - 1u;
-                if (resource_writers[r_idx].size() <= 1u) {
+                if (resource_writers[r_idx].size() <= 1u && !resources_[r_idx].external) {
                     continue;
                 }
                 if (last_writer[r_idx] != kNoWriter && last_writer[r_idx] != p) {
@@ -160,7 +163,7 @@ public:
             }
             for (const ResourceId id : passes_[p].writes) {
                 const u32 r_idx = id.index - 1u;
-                if (resource_writers[r_idx].size() <= 1u) {
+                if (resource_writers[r_idx].size() <= 1u && !resources_[r_idx].external) {
                     continue;
                 }
                 if (last_writer[r_idx] != kNoWriter && last_writer[r_idx] != p) {
@@ -300,6 +303,10 @@ public:
 
         struct PhysicalAliasSlot {
             u32 id = 0u;
+            ResourceKind kind = ResourceKind::Texture2D;
+            u32 width = 0u;
+            u32 height = 0u;
+            u32 format = 0u;
             u64 capacity = 0u;
             u32 last_end = 0u;
         };
@@ -309,12 +316,19 @@ public:
 
         for (const LifetimeEntry& entry : transients) {
             logical_total += entry.bytes;
+            const ResourceDesc& desc = resources_[entry.res_index];
 
-            // Choose the best reusable slot whose lifetime has strictly ended before entry.first.
+            // Choose the best reusable slot matching kind, dimensions, and format whose lifetime strictly ended.
             usize best_fit = slots.size();
             usize best_fallback = slots.size();
             for (usize i = 0u; i < slots.size(); ++i) {
                 if (slots[i].last_end >= entry.first) {
+                    continue;
+                }
+                if (slots[i].kind != desc.kind ||
+                    slots[i].width != desc.width ||
+                    slots[i].height != desc.height ||
+                    slots[i].format != desc.format) {
                     continue;
                 }
                 if (slots[i].capacity >= entry.bytes) {
@@ -336,7 +350,15 @@ public:
             } else {
                 const u32 new_id = static_cast<u32>(slots.size());
                 result.physical_alias_group[entry.res_index] = new_id;
-                slots.push_back(PhysicalAliasSlot{new_id, entry.bytes, entry.last});
+                slots.push_back(PhysicalAliasSlot{
+                    new_id,
+                    desc.kind,
+                    desc.width,
+                    desc.height,
+                    desc.format,
+                    entry.bytes,
+                    entry.last,
+                });
             }
         }
 
