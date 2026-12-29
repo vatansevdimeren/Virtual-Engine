@@ -90,9 +90,18 @@ public:
         }
         return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR, DWORD) override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR) override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR, DWORD) override {
+        SetEvent(changed_);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR) override {
+        SetEvent(changed_);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR) override {
+        SetEvent(changed_);
+        return S_OK;
+    }
     HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) override { return S_OK; }
 
 private:
@@ -116,9 +125,19 @@ struct AudioOutput::Impl {
     i64 silent_since = 0;        // Up to when the mixer was rendered without a device
     i16 scratch[kScratchFrames * kChannels]{};
 
-    void invoke_post_mix(i16* stereo_pcm, usize sample_count) noexcept {
+    void acquire_callback_lock() noexcept {
+        u32 spins = 0u;
         while (callback_lock.test_and_set(std::memory_order_acquire)) {
+            if (++spins < 64u) {
+                YieldProcessor();
+            } else {
+                std::this_thread::yield();
+            }
         }
+    }
+
+    void invoke_post_mix(i16* stereo_pcm, usize sample_count) noexcept {
+        acquire_callback_lock();
         const PostMixFn fn = post_mix;
         void* const user = post_mix_user;
         if (fn != nullptr) {
@@ -144,6 +163,9 @@ struct AudioOutput::Impl {
 
     void run() noexcept {
         const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        if (FAILED(com) && com != RPC_E_CHANGED_MODE) {
+            return;
+        }
         DWORD task_index = 0u;
         const HANDLE task = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task_index);
         if (task == nullptr) {
@@ -179,8 +201,13 @@ struct AudioOutput::Impl {
         const i64 frequency = clock_frequency();
         const i64 end = clock_now() + frequency * ms / 1000;
         for (;;) {
-            if (WaitForSingleObject(stop, kSilentStepMs) == WAIT_OBJECT_0) {
+            const HANDLE wait_events[2] = {stop, changed};
+            const DWORD which = WaitForMultipleObjects(2u, wait_events, FALSE, kSilentStepMs);
+            if (which == WAIT_OBJECT_0) {
                 return true;
+            }
+            if (which == WAIT_OBJECT_0 + 1u) {
+                return false;
             }
             const i64 now = clock_now();
             silent_since = std::max(silent_since, now - frequency);  // The computer slept
@@ -349,8 +376,7 @@ void AudioOutput::set_post_mix_callback(PostMixFn fn, void* user) noexcept {
     post_mix_ = fn;
     post_mix_user_ = user;
     if (impl_ != nullptr) {
-        while (impl_->callback_lock.test_and_set(std::memory_order_acquire)) {
-        }
+        impl_->acquire_callback_lock();
         impl_->post_mix = fn;
         impl_->post_mix_user = user;
         impl_->callback_lock.clear(std::memory_order_release);

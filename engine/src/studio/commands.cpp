@@ -686,13 +686,18 @@ private:
             line("Game file has errors.");
             return 1;
         }
-        const std::string beside_game = beside(path, "", ".exe");
+#if defined(_WIN32)
+        constexpr std::string_view kExeExt = ".exe";
+#else
+        constexpr std::string_view kExeExt = "";
+#endif
+        const std::string beside_game = beside(path, "", kExeExt);
         std::string target = free_path(beside_game);
         if (args_.values.size() == 2u) {
             const usize name = beside_game.find_last_of("/\\");
             target = is_folder(args_.values[1])
                          ? free_path(join_path(args_.values[1], beside_game.substr(name == std::string::npos ? 0u : name + 1u)))
-                         : with_ending(args_.values[1], ".exe");
+                         : (kExeExt.empty() ? args_.values[1] : with_ending(args_.values[1], kExeExt));
             if (!prepare_folder_of(target)) {
                 line("Could not write to: " + target);
                 return 1;
@@ -890,6 +895,26 @@ int run_studio(const std::vector<std::string>& args, const StudioIo& io) {
         io.print("Error: " + error + "\n");
         return 2;
     }
+    struct LangEnvGuard {
+        bool active = false;
+        bool had_prev = false;
+        std::string prev;
+
+        ~LangEnvGuard() {
+            if (!active) {
+                return;
+            }
+#if defined(_WIN32)
+            (void)_putenv_s("GEAI_LANG", had_prev ? prev.c_str() : "");
+#else
+            if (had_prev) {
+                (void)setenv("GEAI_LANG", prev.c_str(), 1);
+            } else {
+                (void)unsetenv("GEAI_LANG");
+            }
+#endif
+        }
+    } lang_guard;
     if (!parsed.lang.empty()) {
         const std::string clean = sanitize_lang(parsed.lang);
         if (clean.empty()) {
@@ -897,10 +922,22 @@ int run_studio(const std::vector<std::string>& args, const StudioIo& io) {
             return 2;
         }
 #if defined(_WIN32)
+        char* raw_prev = nullptr;
+        size_t raw_len = 0u;
+        if (_dupenv_s(&raw_prev, &raw_len, "GEAI_LANG") == 0 && raw_prev != nullptr) {
+            lang_guard.had_prev = true;
+            lang_guard.prev = raw_prev;
+            std::free(raw_prev);
+        }
         (void)_putenv_s("GEAI_LANG", clean.c_str());
 #else
+        if (const char* raw_prev = std::getenv("GEAI_LANG"); raw_prev != nullptr) {
+            lang_guard.had_prev = true;
+            lang_guard.prev = raw_prev;
+        }
         (void)setenv("GEAI_LANG", clean.c_str(), 1);
 #endif
+        lang_guard.active = true;
     }
     return Studio(parsed, io).run();
 }

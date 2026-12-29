@@ -19,6 +19,7 @@
 #define NOMINMAX
 #endif
 #include <winsock2.h>
+#include <mstcpip.h>
 #include <ws2tcpip.h>
 #if defined(_MSC_VER)
 #pragma comment(lib, "ws2_32.lib")
@@ -388,6 +389,21 @@ public:
             close();
             return false;
         }
+
+#if defined(SIO_UDP_CONNRESET)
+        // Prevent ICMP Port Unreachable from producing spurious WSAECONNRESET on recvfrom.
+        BOOL conn_reset = FALSE;
+        DWORD bytes_returned = 0u;
+        (void)::WSAIoctl(socket_,
+                         SIO_UDP_CONNRESET,
+                         &conn_reset,
+                         sizeof(conn_reset),
+                         nullptr,
+                         0u,
+                         &bytes_returned,
+                         nullptr,
+                         nullptr);
+#endif
 
         sockaddr_in addr{};
         addr.sin_family = AF_INET;

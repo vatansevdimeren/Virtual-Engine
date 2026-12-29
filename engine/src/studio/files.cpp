@@ -241,15 +241,30 @@ u64 read_u64(std::string_view bytes) noexcept {
 
 // Marks a Windows program as one without a console window.
 void hide_console(std::string& program) noexcept {
-    constexpr usize kSubsystem = 24u + 68u;  // Behind the PE signature, the same for 32 and 64 bit
-    const auto byte = [&](usize at) { return static_cast<usize>(static_cast<u8>(program[at])); };
+    constexpr usize kSizeOfOptionalHeader = 20u;
+    constexpr usize kOptionalHeader = 24u;
+    constexpr usize kSubsystem = kOptionalHeader + 68u;
+    const auto byte = [&](usize at) noexcept { return static_cast<usize>(static_cast<u8>(program[at])); };
+    const auto u16_le = [&](usize at) noexcept { return static_cast<u16>(byte(at) | (byte(at + 1u) << 8u)); };
     if (program.size() < 0x40u || program.compare(0u, 2u, "MZ") != 0) {
         return;
     }
-    const usize header = byte(0x3Cu) | byte(0x3Du) << 8u | byte(0x3Eu) << 16u | byte(0x3Fu) << 24u;
-    if (header < program.size() && program.size() - header > kSubsystem + 2u &&
-        program.compare(header, 4u, std::string_view("PE\0\0", 4u)) == 0 && byte(header + kSubsystem) == 3u) {
+    const usize header = byte(0x3Cu) | (byte(0x3Du) << 8u) | (byte(0x3Eu) << 16u) | (byte(0x3Fu) << 24u);
+    if (header >= program.size() || program.size() - header < kOptionalHeader + 2u ||
+        program.compare(header, 4u, std::string_view("PE\0\0", 4u)) != 0) {
+        return;
+    }
+    const usize opt_size = u16_le(header + kSizeOfOptionalHeader);
+    if (opt_size < 70u || program.size() - header - kOptionalHeader < opt_size) {
+        return;
+    }
+    const u16 magic = u16_le(header + kOptionalHeader);
+    if (magic != 0x010Bu && magic != 0x020Bu) {
+        return;
+    }
+    if (u16_le(header + kSubsystem) == 3u) {
         program[header + kSubsystem] = 2;
+        program[header + kSubsystem + 1u] = 0;
     }
 }
 

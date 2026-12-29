@@ -426,8 +426,9 @@ void PlayScreen::change_volume(i32 steps) {
 void PlayScreen::take_picture() {
     SoftwareRenderer canvas;
     const std::string path = free_path(beside(path_, "_shot", ".png"));
-    if (game::draw_game(canvas, session_.game(), kWidth, kHeight, &effects_) &&
-        observer::write_png(path.c_str(), canvas.data(), canvas.width(), canvas.height())) {
+    const bool drawn = editor_.is_open() ? editor_.draw(canvas, kWidth, kHeight)
+                                         : game::draw_game(canvas, session_.game(), kWidth, kHeight, &effects_);
+    if (drawn && observer::write_png(path.c_str(), canvas.data(), canvas.width(), canvas.height())) {
         show("Screenshot saved: " + path);
     } else {
         show("Could not save screenshot: " + path, true);
@@ -528,6 +529,11 @@ void PlayScreen::handle(const platform::WindowEvent& event, const std::function<
                     (void)save();
                 }
                 return;
+            case Key::F12:
+                if (!event.repeat) {
+                    take_picture();
+                }
+                return;
             default: editor_.handle(event); return;
         }
     }
@@ -561,17 +567,51 @@ void PlayScreen::handle(const platform::WindowEvent& event, const std::function<
                 return;
             case Key::Paste: {
                 const std::string text = clipboard ? clipboard() : std::string();
-                usize length = std::min(text.size(), kMaxPrompt - std::min(kMaxPrompt, prompt_.size()));
-                while (length > 0u && length < text.size() && is_continuation(text[length])) {
-                    --length;
-                }
-                for (const char c : std::string_view(text).substr(0, length)) {
-                    const u8 byte = static_cast<u8>(c);
-                    if (byte >= 0x80u) {
-                        prompt_.push_back(c);
-                    } else {
-                        type(byte);
+                usize i = 0u;
+                while (i < text.size()) {
+                    const u8 b0 = static_cast<u8>(text[i]);
+                    u32 cp = 0u;
+                    usize len = 0u;
+                    if (b0 < 0x80u) {
+                        cp = b0;
+                        len = 1u;
+                    } else if (b0 >= 0xC2u && b0 <= 0xDFu && i + 1u < text.size()) {
+                        const u8 b1 = static_cast<u8>(text[i + 1u]);
+                        if ((b1 & 0xC0u) == 0x80u) {
+                            cp = (static_cast<u32>(b0 & 0x1Fu) << 6u) | static_cast<u32>(b1 & 0x3Fu);
+                            len = 2u;
+                        }
+                    } else if (b0 >= 0xE0u && b0 <= 0xEFu && i + 2u < text.size()) {
+                        const u8 b1 = static_cast<u8>(text[i + 1u]);
+                        const u8 b2 = static_cast<u8>(text[i + 2u]);
+                        if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u) {
+                            cp = (static_cast<u32>(b0 & 0x0Fu) << 12u) |
+                                 (static_cast<u32>(b1 & 0x3Fu) << 6u) |
+                                 static_cast<u32>(b2 & 0x3Fu);
+                            if (cp >= 0x800u && !(cp >= 0xD800u && cp <= 0xDFFFu)) {
+                                len = 3u;
+                            }
+                        }
+                    } else if (b0 >= 0xF0u && b0 <= 0xF4u && i + 3u < text.size()) {
+                        const u8 b1 = static_cast<u8>(text[i + 1u]);
+                        const u8 b2 = static_cast<u8>(text[i + 2u]);
+                        const u8 b3 = static_cast<u8>(text[i + 3u]);
+                        if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u && (b3 & 0xC0u) == 0x80u) {
+                            cp = (static_cast<u32>(b0 & 0x07u) << 18u) |
+                                 (static_cast<u32>(b1 & 0x3Fu) << 12u) |
+                                 (static_cast<u32>(b2 & 0x3Fu) << 6u) |
+                                 static_cast<u32>(b3 & 0x3Fu);
+                            if (cp >= 0x10000u && cp <= 0x10FFFFu) {
+                                len = 4u;
+                            }
+                        }
                     }
+                    if (len == 0u) {
+                        ++i;
+                        continue;
+                    }
+                    type(cp);
+                    i += len;
                 }
                 return;
             }

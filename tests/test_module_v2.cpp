@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -406,7 +407,31 @@ void test_module_host_and_orchestrator() {
 
     GeaiHostContext ctx{};
     ctx.api_version = GEAI_MODULE_API_VERSION;
+    ctx.struct_size = static_cast<uint32_t>(sizeof(GeaiHostContext));
+    ctx.abi_minor = GEAI_MODULE_ABI_MINOR;
     ctx.dt = 1.0f / 60.0f;
+    static_assert(GEAI_MODULE_API_VERSION == 5u, "Expected ABI v5");
+    static_assert(GEAI_MODULE_ABI_MINOR == 0u, "Expected ABI minor 0");
+    CHECK(GEAI_HOST_HAS(&ctx, struct_size));
+    CHECK(GEAI_HOST_HAS(&ctx, abi_minor));
+    CHECK(GEAI_HOST_HAS(&ctx, get_last_error));
+    {
+        GeaiHostContext small_ctx = ctx;
+        small_ctx.struct_size = static_cast<uint32_t>(offsetof(GeaiHostContext, abi_minor));
+        CHECK(GEAI_HOST_HAS(&small_ctx, struct_size));
+        CHECK(!GEAI_HOST_HAS(&small_ctx, abi_minor));
+    }
+
+    // Unfinalized orchestrator must reject tick_all and tick_all_parallel.
+    {
+        geai::module::MultiModuleOrchestrator unfinalized;
+        geai::jobs::JobSystem jobs;
+        CHECK(jobs.init(2u));
+        CHECK(unfinalized.tick_all(ctx) == -1);
+        CHECK(unfinalized.tick_all_parallel(ctx, jobs) == -1);
+        jobs.shutdown();
+    }
+
     CHECK(orch.init_all(ctx) == 0);
     CHECK(!orch.last_crash().crashed);
     CHECK(orch.tick_all(ctx) == 0);
@@ -433,6 +458,9 @@ void test_module_host_and_orchestrator() {
     }
     CHECK(orch.events().size() == geai::module::MultiModuleOrchestrator::kMaxEventsPerTick);
     CHECK(orch.publish_event(ev) != 0);
+    // unload_all() above invalidated the schedule; re-finalize before tick_all().
+    CHECK(orch.tick_all(ctx) == -1);
+    CHECK(orch.finalize_schedule(err));
     CHECK(orch.tick_all(ctx) == 0);
     CHECK(orch.events().empty());
     CHECK(orch.compute_parallel_batches().empty());
@@ -557,6 +585,8 @@ void test_two_dll_integration_snapshot_and_hot_reload() {
     // 3. Init and step 20 ticks, verifying cross-DLL event bus delivery.
     GeaiHostContext ctx{};
     ctx.api_version = GEAI_MODULE_API_VERSION;
+    ctx.struct_size = static_cast<uint32_t>(sizeof(GeaiHostContext));
+    ctx.abi_minor = GEAI_MODULE_ABI_MINOR;
     ctx.dt = 1.0f / 60.0f;
     CHECK(orch.init_all(ctx) == 0);
     CHECK(!orch.last_crash().crashed);
@@ -679,6 +709,70 @@ void test_two_dll_integration_snapshot_and_hot_reload() {
     host.unload(&hr_ctx);
     CHECK(!host.last_crash().crashed);
     std::filesystem::remove(tmp_dll, ec);
+
+    // 7. Parallel execution parity & late-loaded module persistent_state slice.
+    {
+        geai::jobs::JobSystem jobs;
+        CHECK(jobs.init(2u));
+
+        geai::module::MultiModuleOrchestrator seq_orch;
+        geai::module::MultiModuleOrchestrator par_orch;
+        CHECK(seq_orch.load_module(GEAI_TEST_MOD_A_PATH, 256u, err));
+        CHECK(seq_orch.load_module(GEAI_TEST_MOD_B_PATH, 256u, err));
+        CHECK(seq_orch.finalize_schedule(err));
+        CHECK(par_orch.load_module(GEAI_TEST_MOD_A_PATH, 256u, err));
+        CHECK(par_orch.load_module(GEAI_TEST_MOD_B_PATH, 256u, err));
+        CHECK(par_orch.finalize_schedule(err));
+
+        // Verify no parallel batch mixes two systems from the same module_index.
+        for (const auto& batch : par_orch.compute_parallel_batches()) {
+            std::vector<geai::usize> seen_mods;
+            for (geai::usize idx : batch.schedule_indices) {
+                const geai::usize mi = par_orch.schedule()[idx].module_index;
+                CHECK(std::find(seen_mods.begin(), seen_mods.end(), mi) == seen_mods.end());
+                seen_mods.push_back(mi);
+            }
+        }
+
+        GeaiHostContext pctx{};
+        pctx.api_version = GEAI_MODULE_API_VERSION;
+        pctx.struct_size = static_cast<uint32_t>(sizeof(GeaiHostContext));
+        pctx.abi_minor = GEAI_MODULE_ABI_MINOR;
+        pctx.dt = 1.0f / 60.0f;
+        CHECK(seq_orch.init_all(pctx) == 0);
+        CHECK(par_orch.init_all(pctx) == 0);
+        for (uint64_t t = 1u; t <= 10u; ++t) {
+            pctx.tick = t;
+            CHECK(seq_orch.tick_all(pctx) == 0);
+            CHECK(par_orch.tick_all_parallel(pctx, jobs) == 0);
+            CHECK(seq_orch.events().size() == par_orch.events().size());
+        }
+        CHECK(seq_orch.combined_state_hash(pctx) == par_orch.combined_state_hash(pctx));
+        seq_orch.unload_all(&pctx);
+        par_orch.unload_all(&pctx);
+
+        // Late-loaded module gets its own valid persistent_state slice in init_all().
+        geai::module::MultiModuleOrchestrator late_orch;
+        CHECK(late_orch.load_module(GEAI_TEST_MOD_A_PATH, 256u, err));
+        CHECK(late_orch.finalize_schedule(err));
+        CHECK(late_orch.init_all(pctx) == 0);
+        CHECK(late_orch.load_module(GEAI_TEST_MOD_B_PATH, 256u, err));
+        CHECK(late_orch.finalize_schedule(err));
+        CHECK(late_orch.init_all(pctx) == 0);
+        pctx.tick = 1u;
+        CHECK(late_orch.tick_all(pctx) == 0);
+        geai::module::MultiModuleSnapshot late_snap;
+        CHECK(late_orch.save_all_snapshots(late_snap));
+        CHECK(late_snap.modules.size() == 2u);
+        CHECK(late_snap.modules[0].bytes.size() == 256u);
+        CHECK(late_snap.modules[1].bytes.size() == 256u);
+        ModBStateMirror late_b{};
+        std::memcpy(&late_b, late_snap.modules[1].bytes.data(), sizeof(ModBStateMirror));
+        CHECK(late_b.tick_count == 1u);
+        late_orch.unload_all(&pctx);
+
+        jobs.shutdown();
+    }
 }
 #endif
 

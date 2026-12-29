@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 #include <optional>
 #include <set>
 #include <unordered_set>
@@ -16,6 +17,34 @@ namespace {
 
 bool has_bit(u64 mask, u32 index) noexcept {
     return ((mask >> index) & 1ULL) != 0ULL;
+}
+
+i32 floor_to_i32_saturated(f32 v) noexcept {
+    if (!std::isfinite(v)) {
+        return v > 0.0f ? (std::numeric_limits<i32>::max)() : (std::numeric_limits<i32>::min)();
+    }
+    const f64 floored = std::floor(static_cast<f64>(v));
+    if (floored <= static_cast<f64>((std::numeric_limits<i32>::min)())) {
+        return (std::numeric_limits<i32>::min)();
+    }
+    if (floored >= static_cast<f64>((std::numeric_limits<i32>::max)())) {
+        return (std::numeric_limits<i32>::max)();
+    }
+    return static_cast<i32>(floored);
+}
+
+i32 ceil_to_i32_saturated(f32 v) noexcept {
+    if (!std::isfinite(v)) {
+        return v > 0.0f ? (std::numeric_limits<i32>::max)() : (std::numeric_limits<i32>::min)();
+    }
+    const f64 ceiled = std::ceil(static_cast<f64>(v));
+    if (ceiled <= static_cast<f64>((std::numeric_limits<i32>::min)())) {
+        return (std::numeric_limits<i32>::min)();
+    }
+    if (ceiled >= static_cast<f64>((std::numeric_limits<i32>::max)())) {
+        return (std::numeric_limits<i32>::max)();
+    }
+    return static_cast<i32>(ceiled);
 }
 
 std::string format_number(f32 v) {
@@ -198,8 +227,8 @@ public:
         const bool on_grid = game.prefab_at(player).controller.type == ControllerType::Grid;
         const auto first = [&](f32 lo, f32 p) { return on_grid ? p - std::floor((p - lo) / cell) * cell : lo; };
         origin_ = {first(bounds.min.x, at.x), first(bounds.min.y, at.y)};
-        width_ = std::clamp(static_cast<i32>((bounds.max.x - origin_.x) / cell) + 1, 1, 400);
-        height_ = std::clamp(static_cast<i32>((bounds.max.y - origin_.y) / cell) + 1, 1, 400);
+        width_ = std::clamp(floor_to_i32_saturated((bounds.max.x - origin_.x) / cell) + 1, 1, 400);
+        height_ = std::clamp(floor_to_i32_saturated((bounds.max.y - origin_.y) / cell) + 1, 1, 400);
         steps_.assign(static_cast<usize>(width_) * static_cast<usize>(height_), kFar);
         const u32 total = game.world().entity_count();
         for (u32 i = 0; i < total; ++i) {
@@ -210,10 +239,10 @@ public:
             }
             const Vec2 reach{col.half_w[i] + half.x, col.half_h[i] + half.y};
             const auto index = [&](f32 v, f32 origin) { return std::clamp((v - origin) / cell, -2.0f, 500.0f); };
-            const i32 x1 = std::min(static_cast<i32>(std::floor(index(tr.pos_x[i] + reach.x, origin_.x))), width_ - 1);
-            const i32 y1 = std::min(static_cast<i32>(std::floor(index(tr.pos_y[i] + reach.y, origin_.y))), height_ - 1);
-            for (i32 y = std::max(static_cast<i32>(std::ceil(index(tr.pos_y[i] - reach.y, origin_.y))), 0); y <= y1; ++y) {
-                for (i32 x = std::max(static_cast<i32>(std::ceil(index(tr.pos_x[i] - reach.x, origin_.x))), 0); x <= x1; ++x) {
+            const i32 x1 = std::min(floor_to_i32_saturated(index(tr.pos_x[i] + reach.x, origin_.x)), width_ - 1);
+            const i32 y1 = std::min(floor_to_i32_saturated(index(tr.pos_y[i] + reach.y, origin_.y)), height_ - 1);
+            for (i32 y = std::max(ceil_to_i32_saturated(index(tr.pos_y[i] - reach.y, origin_.y)), 0); y <= y1; ++y) {
+                for (i32 x = std::max(ceil_to_i32_saturated(index(tr.pos_x[i] - reach.x, origin_.x)), 0); x <= x1; ++x) {
                     steps_[index_of(x, y)] = kWall;
                 }
             }
@@ -259,7 +288,7 @@ private:
     static constexpr std::pair<i32, i32> kAround[] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
 
     i32 nearest(f32 v, f32 origin, i32 count) const {
-        return std::clamp(static_cast<i32>(std::clamp((v - origin) / cell_ + 0.5f, 0.0f, 1000.0f)), 0, count - 1);
+        return std::clamp(floor_to_i32_saturated(std::clamp((v - origin) / cell_ + 0.5f, 0.0f, 1000.0f)), 0, count - 1);
     }
     u32 index_of(i32 x, i32 y) const { return static_cast<u32>(y * width_ + x); }
     u32 step(i32 x, i32 y) const {
@@ -973,7 +1002,7 @@ private:
     u64 situation_key(u64 mode) const {
         const auto& tr = game_.world().transforms();
         const auto cell = [&](u32 i, f32 size) {
-            return std::pair{static_cast<i32>(std::floor(tr.pos_x[i] / size)), static_cast<i32>(std::floor(tr.pos_y[i] / size))};
+            return std::pair{floor_to_i32_saturated(tr.pos_x[i] / size), floor_to_i32_saturated(tr.pos_y[i] / size)};
         };
         const auto add = [](u64 hash, std::pair<i32, i32> c) { return fnv1a_64_value(fnv1a_64_value(hash, c.first), c.second); };
         u32 player = 0u;
@@ -1254,7 +1283,7 @@ private:
                 return std::nullopt;
             }
             const auto& tr = game_.world().transforms();
-            return std::pair{static_cast<i32>(std::floor(tr.pos_x[i])), static_cast<i32>(std::floor(tr.pos_y[i]))};
+            return std::pair{floor_to_i32_saturated(tr.pos_x[i]), floor_to_i32_saturated(tr.pos_y[i])};
         };
         std::vector<GameSnapshot> stops;
         std::set<std::pair<i32, i32>> route;

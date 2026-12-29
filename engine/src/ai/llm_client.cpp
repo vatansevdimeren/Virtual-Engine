@@ -40,6 +40,22 @@ bool starts_with(std::string_view text, std::string_view prefix) noexcept {
     return text.substr(0, prefix.size()) == prefix;
 }
 
+bool starts_with_ci(std::string_view text, std::string_view prefix) noexcept {
+    if (text.size() < prefix.size()) {
+        return false;
+    }
+    for (usize i = 0; i < prefix.size(); ++i) {
+        char a = text[i];
+        char b = prefix[i];
+        if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
+        if (a != b) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // Claude models of generation 5 take the effort parameter and long outputs.
 bool is_claude_5(std::string_view model) noexcept {
     for (const char* prefix : {"claude-opus-5", "claude-sonnet-5", "claude-haiku-5", "claude-fable-5", "claude-mythos-5"}) {
@@ -62,7 +78,7 @@ bool has_server_fallback(std::string_view model) noexcept {
 
 bool is_loopback(std::string_view url) noexcept {
     for (const char* prefix : {"http://localhost", "http://127.0.0.1", "http://[::1]"}) {
-        if (starts_with(url, prefix)) {
+        if (starts_with_ci(url, prefix)) {
             // Only a port may follow: in "http://localhost:80@example.com" the host is example.com.
             std::string_view rest = url.substr(std::string_view(prefix).size());
             if (!rest.empty() && rest[0] == ':') {
@@ -443,8 +459,9 @@ bool resolve_config(const ConfigOverrides& overrides, std::string_view file_text
     }
     const ProviderInfo& defaults = info(c.provider);
     Provider env_provider = c.provider;
-    if (!env("GEAI_PROVIDER").empty() && parse_provider(env("GEAI_PROVIDER"), env_provider)) {
-        use_environment = env_provider == c.provider;
+    const std::string raw_env_provider = env("GEAI_PROVIDER");
+    if (!raw_env_provider.empty()) {
+        use_environment = parse_provider(raw_env_provider, env_provider) && env_provider == c.provider;
     }
     // The file's model, address and key belong to the file's provider. If another one was chosen on
     // the command line they must not be mixed, above all not the key.
@@ -691,7 +708,7 @@ LlmResult check_config(const LlmConfig& config) {
             return failure(S::BadConfig, "invalid character in URL \"" + config.base_url + "\"");
         }
     }
-    if (!starts_with(config.base_url, "https://") && !starts_with(config.base_url, "http://")) {
+    if (!starts_with_ci(config.base_url, "https://") && !starts_with_ci(config.base_url, "http://")) {
         return failure(S::BadConfig, "URL \"" + config.base_url + "\" must start with https:// or http://");
     }
     const usize host = config.base_url.find("://") + 3u;
@@ -720,7 +737,7 @@ LlmResult check_config(const LlmConfig& config) {
             return failure(S::BadConfig, "API key (source: " + config.key_source + ") contains whitespace or an invalid character");
         }
     }
-    if (!config.api_key.empty() && !starts_with(config.base_url, "https://") && !is_loopback(config.base_url)) {
+    if (!config.api_key.empty() && !starts_with_ci(config.base_url, "https://") && !is_loopback(config.base_url)) {
         return failure(S::BadConfig, "API key can only be sent over https; \"" + config.base_url + "\" is not encrypted");
     }
     LlmResult ok{};
@@ -904,6 +921,10 @@ LlmResult LlmClient::complete(const LlmRequest& request, const CancelToken& canc
                                             "; install one first, e.g.: ollama pull MODEL");
         }
         config_.model = pick_model(models);
+        if (LlmResult bad = check_config(config_); !bad.ok()) {
+            bad.attempts = 1u;
+            return bad;
+        }
     }
 
     LlmProgress progress{};

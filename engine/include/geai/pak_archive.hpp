@@ -89,6 +89,36 @@ inline u64 read_u64_le(const u8* ptr) noexcept {
 inline bool write_and_hash(std::ofstream& out, const u8* data, size_t size, u32& running_crc,
                            std::string& out_error);
 
+inline std::filesystem::path path_from_utf8(std::string_view utf8) {
+    if (utf8.empty()) {
+        return {};
+    }
+    try {
+        return std::filesystem::path(
+            std::u8string_view(reinterpret_cast<const char8_t*>(utf8.data()), utf8.size()));
+    } catch (...) {
+        return {};
+    }
+}
+
+inline std::string path_to_utf8(const std::filesystem::path& path) {
+    try {
+        const std::u8string u8 = path.u8string();
+        return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+    } catch (...) {
+        return path.string();
+    }
+}
+
+inline std::string path_to_generic_utf8(const std::filesystem::path& path) {
+    try {
+        const std::u8string u8 = path.generic_u8string();
+        return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+    } catch (...) {
+        return path.generic_string();
+    }
+}
+
 }  // namespace detail
 
 constexpr u32 crc32_update(u32 state, const u8* data, size_t size) noexcept {
@@ -277,13 +307,14 @@ public:
         }
 
         std::error_code ec;
-        const auto file_status = std::filesystem::status(disk_path, ec);
+        const std::filesystem::path disk_fs_path = detail::path_from_utf8(disk_path);
+        const auto file_status = std::filesystem::status(disk_fs_path, ec);
         if (ec || !std::filesystem::is_regular_file(file_status)) {
             out_error = "Disk file does not exist or is not a regular file: " + disk_path;
             return false;
         }
 
-        std::ifstream in(disk_path, std::ios::binary | std::ios::ate);
+        std::ifstream in(disk_fs_path, std::ios::binary | std::ios::ate);
         if (!in) {
             out_error = "Failed to open disk file for reading: " + disk_path;
             return false;
@@ -324,7 +355,7 @@ public:
         }
 
         std::error_code ec;
-        const std::filesystem::path root_path(root_dir);
+        const std::filesystem::path root_path = detail::path_from_utf8(root_dir);
         if (!std::filesystem::exists(root_path, ec) || !std::filesystem::is_directory(root_path, ec)) {
             out_error = "Directory does not exist: " + root_dir;
             return false;
@@ -350,18 +381,18 @@ public:
 
             const std::filesystem::path rel = std::filesystem::relative(it->path(), root_path, ec);
             if (ec) {
-                out_error = "Failed to compute relative path for: " + it->path().string();
+                out_error = "Failed to compute relative path for: " + detail::path_to_utf8(it->path());
                 return false;
             }
 
-            std::string rel_generic = rel.generic_string();
+            std::string rel_generic = detail::path_to_generic_utf8(rel);
             std::string vpath = prefix.empty() ? rel_generic : (prefix + "/" + rel_generic);
             std::string normalized;
             if (!normalize_virtual_path(vpath, normalized)) {
                 out_error = "Invalid relative path in directory: " + rel_generic;
                 return false;
             }
-            files.emplace_back(std::move(normalized), it->path().string());
+            files.emplace_back(std::move(normalized), detail::path_to_utf8(it->path()));
         }
 
         std::sort(files.begin(), files.end(),
@@ -383,7 +414,7 @@ public:
             return false;
         }
 
-        const std::filesystem::path target_path(out_pak_path);
+        const std::filesystem::path target_path = detail::path_from_utf8(out_pak_path);
         if (target_path.has_parent_path()) {
             std::error_code ec;
             std::filesystem::create_directories(target_path.parent_path(), ec);
@@ -402,7 +433,7 @@ public:
         std::sort(sorted.begin(), sorted.end(),
                   [](const PendingEntry* a, const PendingEntry* b) { return a->path < b->path; });
 
-        std::ofstream out(out_pak_path, std::ios::binary | std::ios::trunc);
+        std::ofstream out(target_path, std::ios::binary | std::ios::trunc);
         if (!out) {
             out_error = "Failed to open output .gpak file for writing: " + out_pak_path;
             return false;
@@ -517,7 +548,7 @@ public:
         close();
         out_error.clear();
 
-        std::ifstream in(pak_path, std::ios::binary | std::ios::ate);
+        std::ifstream in(detail::path_from_utf8(pak_path), std::ios::binary | std::ios::ate);
         if (!in) {
             out_error = "Failed to open .gpak archive: " + pak_path;
             return false;
@@ -789,7 +820,7 @@ public:
             return false;
         }
 
-        std::ifstream in(pak_path_, std::ios::binary);
+        std::ifstream in(detail::path_from_utf8(pak_path_), std::ios::binary);
         if (!in) {
             out_error = "Failed to reopen GPAK archive: " + pak_path_;
             return false;
@@ -826,7 +857,7 @@ public:
         }
 
         namespace fs = std::filesystem;
-        const fs::path dest_root(dest_dir);
+        const fs::path dest_root = detail::path_from_utf8(dest_dir);
         std::error_code ec;
         fs::create_directories(dest_root, ec);
         if (ec) {
@@ -842,7 +873,7 @@ public:
         auto split_parts = [](const fs::path& p) {
             std::vector<std::string> parts;
             for (const fs::path& part : p) {
-                const std::string s = part.string();
+                const std::string s = detail::path_to_utf8(part);
                 if (!s.empty()) {
                     parts.push_back(s);
                 }
@@ -882,7 +913,7 @@ public:
                 return false;
             }
 
-            const fs::path rel_path(normalized);
+            const fs::path rel_path = detail::path_from_utf8(normalized);
             fs::path cur_dir = dest_root;
             const fs::path rel_parent = rel_path.parent_path();
             for (const fs::path& seg : rel_parent) {
@@ -893,21 +924,21 @@ public:
                 ec.clear();
                 const fs::file_status st = fs::symlink_status(cur_dir, ec);
                 if (!ec && fs::is_symlink(st)) {
-                    out_error = "Refusing to traverse symlink during extraction: " + cur_dir.string();
+                    out_error = "Refusing to traverse symlink during extraction: " + detail::path_to_utf8(cur_dir);
                     return false;
                 }
                 if (ec && st.type() != fs::file_type::not_found) {
-                    out_error = "Failed to inspect extraction directory: " + cur_dir.string();
+                    out_error = "Failed to inspect extraction directory: " + detail::path_to_utf8(cur_dir);
                     return false;
                 }
                 if (st.type() == fs::file_type::not_found) {
                     ec.clear();
                     if (!fs::create_directory(cur_dir, ec) && ec) {
-                        out_error = "Failed to create directory for: " + cur_dir.string();
+                        out_error = "Failed to create directory for: " + detail::path_to_utf8(cur_dir);
                         return false;
                     }
                 } else if (!fs::is_directory(st)) {
-                    out_error = "Extraction path component is not a directory: " + cur_dir.string();
+                    out_error = "Extraction path component is not a directory: " + detail::path_to_utf8(cur_dir);
                     return false;
                 }
             }
@@ -916,31 +947,31 @@ public:
             ec.clear();
             const fs::file_status out_st = fs::symlink_status(out_path, ec);
             if (!ec && fs::is_symlink(out_st)) {
-                out_error = "Refusing to overwrite symlink during extraction: " + out_path.string();
+                out_error = "Refusing to overwrite symlink during extraction: " + detail::path_to_utf8(out_path);
                 return false;
             }
 
             ec.clear();
             const fs::path canon_parent = fs::weakly_canonical(out_path.parent_path(), ec);
             if (ec) {
-                out_error = "Failed to canonicalize extraction directory: " + out_path.parent_path().string();
+                out_error = "Failed to canonicalize extraction directory: " + detail::path_to_utf8(out_path.parent_path());
                 return false;
             }
             const std::vector<std::string> parent_parts = split_parts(canon_parent);
             if (parent_parts.size() < root_parts.size()) {
-                out_error = "Refusing to extract outside destination root: " + out_path.string();
+                out_error = "Refusing to extract outside destination root: " + detail::path_to_utf8(out_path);
                 return false;
             }
             for (size_t i = 0u; i < root_parts.size(); ++i) {
                 if (!parts_equal(root_parts[i], parent_parts[i])) {
-                    out_error = "Refusing to extract outside destination root: " + out_path.string();
+                    out_error = "Refusing to extract outside destination root: " + detail::path_to_utf8(out_path);
                     return false;
                 }
             }
 
             std::ofstream out(out_path, std::ios::binary | std::ios::trunc);
             if (!out) {
-                out_error = "Failed to create output file: " + out_path.string();
+                out_error = "Failed to create output file: " + detail::path_to_utf8(out_path);
                 return false;
             }
 
@@ -950,7 +981,7 @@ public:
             }
             out.flush();
             if (!out) {
-                out_error = "Failed to write extracted file: " + out_path.string();
+                out_error = "Failed to write extracted file: " + detail::path_to_utf8(out_path);
                 return false;
             }
         }

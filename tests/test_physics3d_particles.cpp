@@ -573,6 +573,95 @@ void test_physics3d_regressions() {
     const MoveSlideResult down_res = slab_world.move_and_slide(lower_id, {0.0f, 0.1f, 0.0f}, 1.0f / 60.0f);
     CHECK(down_res.pos.y < -0.25f);
 
+    // (d) NaN/Inf rejection in step() and raycast(), interior ray_vs_aabb normal,
+    //     capsule-vs-AABB spanning Y outside XZ footprint, and BodyHandle3D generations.
+    memory::FrameStackAllocator scratch;
+    CHECK(scratch.init(128ULL * 1024ULL, memory::MEM_PHYSICS));
+    Contact3D contacts[16]{};
+    const u64 pre_nan_hash = slab_world.state_hash();
+    CHECK(slab_world.step(scratch, std::numeric_limits<f32>::quiet_NaN(), {0.0f, -9.81f, 0.0f}, contacts, 16u) == 0u);
+    CHECK(slab_world.step(scratch, 1.0f / 60.0f, {0.0f, std::numeric_limits<f32>::infinity(), 0.0f}, contacts, 16u) == 0u);
+    CHECK(slab_world.state_hash() == pre_nan_hash);
+
+    CHECK(!slab_world.raycast({std::numeric_limits<f32>::quiet_NaN(), 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, 10.0f).hit);
+    CHECK(!slab_world.raycast({0.0f, 0.0f, 0.0f}, {std::numeric_limits<f32>::infinity(), 0.0f, 0.0f}, 10.0f).hit);
+    CHECK(!slab_world.raycast({0.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, std::numeric_limits<f32>::quiet_NaN()).hit);
+
+    // Ray origin inside unit AABB [0..2, 0..2, 0..2] near +X face (1.8, 1.0, 1.0) -> normal (+1, 0, 0).
+    PhysicsWorld3D ray_world;
+    CHECK(ray_world.init(8u, arena));
+    BodyDesc3D box{};
+    box.pos = {1.0f, 1.0f, 1.0f};
+    box.half_extents = {1.0f, 1.0f, 1.0f};
+    box.shape = ShapeType::AABB;
+    box.is_static = 1u;
+    const BodyHandle3D box_h = ray_world.add_body_handle(box);
+    CHECK(ray_world.is_handle_active(box_h));
+    const RaycastHit3D interior_hit = ray_world.raycast({1.8f, 1.0f, 1.0f}, {-1.0f, 0.0f, 0.0f}, 10.0f);
+    CHECK(interior_hit.hit);
+    CHECK(interior_hit.body == box_h.index);
+    CHECK(approx_vec3(interior_hit.normal, {1.0f, 0.0f, 0.0f}, 1e-4f));
+
+    // Generational stale-handle rejection after slot reuse.
+    CHECK(ray_world.remove_body_handle(box_h));
+    CHECK(!ray_world.is_handle_active(box_h));
+    const BodyHandle3D box_h2 = ray_world.add_body_handle(box);
+    CHECK(box_h2.index == box_h.index);
+    CHECK(box_h2.generation != box_h.generation);
+    CHECK(ray_world.is_handle_active(box_h2));
+    CHECK(!ray_world.is_handle_active(box_h));
+    CHECK(!ray_world.remove_body_handle(box_h));
+    CHECK(ray_world.is_handle_active(box_h2));
+
+    // Capsule outside XZ footprint whose segment spans thin slab Y pushes outward in XZ.
+    PhysicsWorld3D side_world;
+    CHECK(side_world.init(8u, arena));
+    BodyDesc3D pillar{};
+    pillar.pos = {0.0f, 0.0f, 0.0f};
+    pillar.half_extents = {1.0f, 0.1f, 1.0f};
+    pillar.shape = ShapeType::AABB;
+    pillar.is_static = 1u;
+    (void)side_world.add_body(pillar);
+
+    BodyDesc3D side_cap{};
+    side_cap.pos = {1.2f, 0.0f, 0.0f};  // Outside x=1.0 by 0.2, radius=0.4 overlaps by 0.2
+    side_cap.radius = 0.4f;
+    side_cap.height = 1.8f;
+    side_cap.shape = ShapeType::Capsule;
+    side_cap.inv_mass = 1.0f;
+    const u32 side_id = side_world.add_body(side_cap);
+    const MoveSlideResult side_res = side_world.move_and_slide(side_id, {-0.05f, 0.0f, 0.0f}, 1.0f / 60.0f);
+    CHECK(side_res.pos.x > 1.35f);
+
+    // Restitution applied only on iteration 0 & friction clamped: bouncing ball stays bounded and deterministic.
+    PhysicsWorld3D bounce_world;
+    CHECK(bounce_world.init(8u, arena));
+    BodyDesc3D floor_b{};
+    floor_b.pos = {0.0f, -0.5f, 0.0f};
+    floor_b.half_extents = {10.0f, 0.5f, 10.0f};
+    floor_b.shape = ShapeType::AABB;
+    floor_b.is_static = 1u;
+    floor_b.restitution = 0.8f;
+    floor_b.friction = 0.5f;
+    (void)bounce_world.add_body(floor_b);
+    BodyDesc3D ball{};
+    ball.pos = {0.0f, 1.0f, 0.0f};
+    ball.vel = {2.0f, -5.0f, 0.0f};
+    ball.radius = 0.5f;
+    ball.shape = ShapeType::Sphere;
+    ball.inv_mass = 1.0f;
+    ball.restitution = 0.8f;
+    ball.friction = 0.5f;
+    const u32 ball_id = bounce_world.add_body(ball);
+    f32 max_vy = -100.0f;
+    for (u32 tick = 0u; tick < 30u; ++tick) {
+        (void)bounce_world.step(scratch, 1.0f / 60.0f, {0.0f, -9.81f, 0.0f}, contacts, 16u);
+        max_vy = std::max(max_vy, bounce_world.velocity(ball_id).y);
+    }
+    CHECK(max_vy > 1.0f && max_vy < 6.0f);
+    CHECK(std::fabs(bounce_world.velocity(ball_id).x) < 2.0f);
+
+    scratch.shutdown();
     arena.shutdown();
 }
 

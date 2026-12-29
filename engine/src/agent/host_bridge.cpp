@@ -722,6 +722,8 @@ void cb_emit_sphere_wire_3d(void* user,
 void init_host_context(GeaiHostContext& ctx, FrameCaptureBuffer& capture) noexcept {
     ctx = GeaiHostContext{};
     ctx.api_version = GEAI_MODULE_API_VERSION;
+    ctx.struct_size = sizeof(GeaiHostContext);
+    ctx.abi_minor = GEAI_MODULE_ABI_MINOR;
     ctx.tick = 0u;
     ctx.dt = 1.0f / 60.0f;
     ctx.buttons = 0u;

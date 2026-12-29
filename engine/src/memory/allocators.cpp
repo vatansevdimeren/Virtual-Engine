@@ -284,13 +284,21 @@ bool LinearArena::init(usize reserve_bytes,
     }
 
     const usize page = platform::page_size();
-    const usize aligned_reserve = align_up(reserve_bytes, page);
+    usize aligned_reserve = 0;
+    if (!checked_align_up(reserve_bytes, page, aligned_reserve)) {
+        return false;
+    }
     // Growing by more than the whole reservation is pointless, and clamping keeps align_up() safe.
     const usize wanted_granularity = commit_granularity > 0 ? commit_granularity : kDefaultCommitGranularity;
-    const usize aligned_granularity =
-        wanted_granularity < aligned_reserve ? align_up(wanted_granularity, page) : aligned_reserve;
+    usize aligned_granularity = aligned_reserve;
+    if (wanted_granularity < aligned_reserve && !checked_align_up(wanted_granularity, page, aligned_granularity)) {
+        return false;
+    }
 
-    usize aligned_initial = initial_commit_bytes > 0 ? align_up(initial_commit_bytes, page) : 0;
+    usize aligned_initial = 0;
+    if (initial_commit_bytes > 0 && !checked_align_up(initial_commit_bytes, page, aligned_initial)) {
+        return false;
+    }
     if (aligned_initial > aligned_reserve) {
         aligned_initial = aligned_reserve;
     }
@@ -776,7 +784,6 @@ bool PoolAllocator::free(void* ptr) noexcept {
     if (ptr == nullptr || slots_base_ == nullptr) {
         return false;
     }
-    assert(owns(ptr) && "PoolAllocator::free called with pointer not owned by this pool");
     if (!owns(ptr)) {
         return false;
     }

@@ -3577,7 +3577,7 @@ static void match_placements(const std::vector<Placement>& before, const std::ve
 
 // Changes the things in the running level to what the new blueprint says. The prefabs in before are
 // already those of the new blueprint; things of the prefabs in rebuilt have been removed.
-void GameRuntime::update_level(const Level& before, u64 rebuilt) noexcept {
+void GameRuntime::update_level(const Level& before, u64 rebuilt) {
     const Level& level = blueprint_.levels[header_->level];
     world_.set_bounds(AABB{level.bounds.min - Vec2{kWorldMargin, kWorldMargin}, level.bounds.max + Vec2{kWorldMargin, kWorldMargin}});
     std::vector<u32> old_of;
@@ -3657,7 +3657,7 @@ void GameRuntime::update_level(const Level& before, u64 rebuilt) noexcept {
 }
 
 // Can the level go on as it is with another blueprint?
-bool GameRuntime::can_stay(const Blueprint& next) const noexcept {
+bool GameRuntime::can_stay(const Blueprint& next) const {
     const u32 level = header_->level;
     if (level >= next.levels.size() || capacity_for(next) > capacity_ || next.side_view != blueprint_.side_view) {
         return false;

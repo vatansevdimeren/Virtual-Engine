@@ -109,11 +109,16 @@ void test_window() {
     PostMessageW(hwnd, WM_SYSKEYUP, 'D', 1);
     CHECK(window.pump() && window.buttons() == 0u);
     window.share_keyboard(true);
+    PostMessageW(hwnd, WM_KEYDOWN, VK_CONTROL, 1);
     PostMessageW(hwnd, WM_KEYDOWN, VK_CONTROL, 1 | 1 << 24);
     CHECK(window.pump() && window.buttons2() == game::BUTTON_FIRE);
     PostMessageW(hwnd, WM_SYSKEYUP, VK_CONTROL, 1 | 1 << 24);
     CHECK(window.pump() && window.buttons2() == 0u);
     window.share_keyboard(false);
+    // Left Ctrl is still held after Right Ctrl release -> fire remains down.
+    CHECK(window.buttons() == game::BUTTON_FIRE);
+    PostMessageW(hwnd, WM_KEYUP, VK_CONTROL, 1);
+    CHECK(window.pump() && window.buttons() == 0u);
 
     // Every key of the game, alone and with two people at the keyboard.
     struct Case {

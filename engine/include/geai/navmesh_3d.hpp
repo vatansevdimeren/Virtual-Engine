@@ -144,6 +144,9 @@ inline f32 tri_area_2_xz(Vec3 a, Vec3 b, Vec3 c) noexcept {
 }
 
 inline bool point_in_poly_xz(const NavPoly& poly, Vec3 p) noexcept {
+    if (!std::isfinite(p.x) || !std::isfinite(p.z)) {
+        return false;
+    }
     const usize n = poly.verts.size();
     if (n < 3u) {
         return false;
@@ -154,7 +157,13 @@ inline bool point_in_poly_xz(const NavPoly& poly, Vec3 p) noexcept {
     for (usize i = 0; i < n; ++i) {
         const Vec3& a = poly.verts[i];
         const Vec3& b = poly.verts[(i + 1u) % n];
+        if (!std::isfinite(a.x) || !std::isfinite(a.z) || !std::isfinite(b.x) || !std::isfinite(b.z)) {
+            return false;
+        }
         const f32 area = tri_area_2_xz(a, b, p);
+        if (!std::isfinite(area)) {
+            return false;
+        }
         if (area > kEps) {
             has_pos = true;
         } else if (area < -kEps) {
@@ -164,7 +173,7 @@ inline bool point_in_poly_xz(const NavPoly& poly, Vec3 p) noexcept {
             return false;
         }
     }
-    return true;
+    return has_pos || has_neg;
 }
 
 inline Vec3 closest_point_on_segment(Vec3 p, Vec3 a, Vec3 b) noexcept {
@@ -280,7 +289,7 @@ public:
         NavPoly poly{};
         poly.id = static_cast<u32>(polys_.size());
         poly.area_flags = area_flags;
-        poly.cost_mult = cost_mult > 0.0f ? cost_mult : 1.0f;
+        poly.cost_mult = (std::isfinite(cost_mult) && cost_mult > 0.0f) ? cost_mult : 1.0f;
 
         Vec3 sum{};
         for (const Vec3& v : verts) {
@@ -422,13 +431,26 @@ public:
             }
         };
 
+        f32 min_cost_mult = std::numeric_limits<f32>::max();
+        for (const NavPoly& p : polys_) {
+            if ((p.area_flags & area_mask) != 0u) {
+                const f32 cm = (std::isfinite(p.cost_mult) && p.cost_mult > 0.0f) ? std::max(0.001f, p.cost_mult) : 1.0f;
+                if (cm < min_cost_mult) {
+                    min_cost_mult = cm;
+                }
+            }
+        }
+        if (!std::isfinite(min_cost_mult)) {
+            min_cost_mult = 1.0f;
+        }
+
         std::priority_queue<Node, std::vector<Node>, NodeGreater> open;
         const u32 s_uid = static_cast<u32>(start_id);
         const u32 g_uid = static_cast<u32>(goal_id);
         const Vec3 goal_center = polys_[g_uid].center;
 
         g_score[s_uid] = 0.0f;
-        open.push(Node{Vec3::dist(polys_[s_uid].center, goal_center), 0.0f, s_uid});
+        open.push(Node{Vec3::dist(polys_[s_uid].center, goal_center) * min_cost_mult, 0.0f, s_uid});
 
         bool found = false;
         while (!open.empty()) {
@@ -464,7 +486,7 @@ public:
                 if (tentative_g < g_score[nb_id]) {
                     came_from[nb_id] = static_cast<i32>(cur.id);
                     g_score[nb_id] = tentative_g;
-                    const f32 h = Vec3::dist(poly_nb.center, goal_center);
+                    const f32 h = Vec3::dist(poly_nb.center, goal_center) * min_cost_mult;
                     open.push(Node{tentative_g + h, tentative_g, nb_id});
                 }
             }

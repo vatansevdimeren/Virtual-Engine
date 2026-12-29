@@ -97,6 +97,23 @@ void test_config() {
     CHECK(!resolve_config({"nope", "", ""}, "", Env{}, c, error) && error.find("nope") != std::string::npos);
     CHECK(!resolve_config({}, "{\"key\":1}", Env{}, c, error) && !resolve_config({}, "{", Env{}, c, error));
     CHECK(!resolve_config({}, "{\"max_output_tokens\":-1}", Env{}, c, error));
+
+    // Invalid GEAI_PROVIDER must not leak GEAI_API_KEY when CLI --provider overrides it.
+    const Env bad_env{{{"GEAI_PROVIDER", "invalid_provider"}, {"GEAI_API_KEY", "leak-secret"}}};
+    c = config_of(bad_env, "", {"openai", "gpt-test", ""});
+    CHECK(c.provider == Provider::OpenAI && c.api_key.empty());
+
+    // Case-insensitive HTTPS and loopback validation.
+    LlmConfig ci_cfg{};
+    ci_cfg.provider = Provider::OpenAI;
+    ci_cfg.api_key = "k";
+    ci_cfg.model = "m";
+    ci_cfg.base_url = "HTTPS://api.openai.com";
+    CHECK(check_config(ci_cfg).ok());
+    ci_cfg.base_url = "HTTP://LOCALHOST:11434";
+    CHECK(check_config(ci_cfg).ok());
+    ci_cfg.base_url = "HTTP://example.com";
+    CHECK(!check_config(ci_cfg).ok());
 }
 
 json::Value parsed(const std::string& text) {

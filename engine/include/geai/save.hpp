@@ -2,6 +2,7 @@
 
 #include "geai/types.hpp"
 
+#include <cstddef>
 #include <cstring>
 #include <type_traits>
 
@@ -451,7 +452,6 @@ inline bool finalize_save_buffer(byte* buf,
         return false;
     }
     const usize payload_bytes = total_bytes - sizeof(SaveHeader);
-    const u64 checksum = fnv1a_64(buf + sizeof(SaveHeader), payload_bytes);
 
     BinWriter hdr_writer(buf, sizeof(SaveHeader));
     hdr_writer.write_u32(kSaveMagic);
@@ -461,8 +461,14 @@ inline bool finalize_save_buffer(byte* buf,
     hdr_writer.write_u64(tick);
     hdr_writer.write_u64(state_hash);
     hdr_writer.write_u64(static_cast<u64>(payload_bytes));
-    hdr_writer.write_u64(checksum);
-    return hdr_writer.ok() && hdr_writer.pos() == sizeof(SaveHeader);
+    hdr_writer.write_u64(0u);  // checksum field zeroed while hashing header + payload
+    if (!hdr_writer.ok() || hdr_writer.pos() != sizeof(SaveHeader)) {
+        return false;
+    }
+
+    const u64 checksum = fnv1a_64(buf, total_bytes);
+    detail::encode_le64(buf + offsetof(SaveHeader, checksum_fnv1a), checksum);
+    return true;
 }
 
 inline bool validate_save_buffer(const byte* buf, usize total_bytes, SaveHeader& out_header) noexcept {
@@ -495,7 +501,11 @@ inline bool validate_save_buffer(const byte* buf, usize total_bytes, SaveHeader&
         return false;
     }
 
-    const u64 computed = fnv1a_64(buf + sizeof(SaveHeader), expected_payload);
+    byte hdr_copy[sizeof(SaveHeader)]{};
+    std::memcpy(hdr_copy, buf, sizeof(SaveHeader));
+    std::memset(hdr_copy + offsetof(SaveHeader, checksum_fnv1a), 0, sizeof(u64));
+    u64 computed = fnv1a_64(hdr_copy, sizeof(SaveHeader));
+    computed = fnv1a_64_update(computed, buf + sizeof(SaveHeader), expected_payload);
     return computed == out_header.checksum_fnv1a;
 }
 

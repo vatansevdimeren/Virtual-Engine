@@ -1216,6 +1216,135 @@ void test_amplification_dos_limits() {
     }
 }
 
+void test_core_fixes_pbr_v2_instancing_skin_and_keys() {
+    // 1. Decreasing animation keyframe times must be rejected.
+    {
+        std::vector<u8> bin;
+        const f32 pos[9] = {0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
+        for (f32 f : pos) geai::gltf::detail::append_f32_le(bin, f);
+        geai::gltf::detail::append_f32_le(bin, 1.0f);
+        geai::gltf::detail::append_f32_le(bin, 0.5f);  // Non-monotonic!
+        const f32 tr[6] = {0, 0, 0, 1, 2, 3};
+        for (f32 f : tr) geai::gltf::detail::append_f32_le(bin, f);
+
+        const std::string json_str = R"({
+            "asset": {"version": "2.0"},
+            "buffers": [{"byteLength": 68}],
+            "bufferViews": [
+                {"buffer": 0, "byteOffset": 0, "byteLength": 36},
+                {"buffer": 0, "byteOffset": 36, "byteLength": 8},
+                {"buffer": 0, "byteOffset": 44, "byteLength": 24}
+            ],
+            "accessors": [
+                {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"},
+                {"bufferView": 1, "componentType": 5126, "count": 2, "type": "SCALAR"},
+                {"bufferView": 2, "componentType": 5126, "count": 2, "type": "VEC3"}
+            ],
+            "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+            "nodes": [{"mesh": 0}],
+            "animations": [{
+                "name": "BadTimes",
+                "samplers": [{"input": 1, "output": 2, "interpolation": "LINEAR"}],
+                "channels": [{"sampler": 0, "target": {"node": 0, "path": "translation"}}]
+            }]
+        })";
+        const std::vector<u8> glb = pack_raw_glb_for_test(json_str, bin);
+        geai::gltf::GltfScene scene;
+        std::string err;
+        CHECK(!geai::gltf::load_glb_scene_memory(glb.data(), glb.size(), scene, err));
+        CHECK(!err.empty());
+    }
+
+    // 2. PBR v2 fields + multi-node instancing with static world transforms.
+    {
+        std::vector<u8> bin;
+        const f32 pos[9] = {0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
+        for (f32 f : pos) geai::gltf::detail::append_f32_le(bin, f);
+        // Minimal 4-byte placeholder image view for texture tests.
+        bin.push_back(0x89u); bin.push_back(0x50u); bin.push_back(0x4Eu); bin.push_back(0x47u);
+
+        const std::string json_str = R"({
+            "asset": {"version": "2.0"},
+            "buffers": [{"byteLength": 40}],
+            "bufferViews": [
+                {"buffer": 0, "byteOffset": 0, "byteLength": 36},
+                {"buffer": 0, "byteOffset": 36, "byteLength": 4}
+            ],
+            "accessors": [
+                {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}
+            ],
+            "images": [{"bufferView": 1, "mimeType": "image/png"}],
+            "textures": [{"source": 0}],
+            "materials": [{
+                "name": "PbrV2",
+                "alphaMode": "MASK",
+                "alphaCutoff": 0.35,
+                "doubleSided": true,
+                "normalTexture": {"index": 0, "scale": 1.75},
+                "occlusionTexture": {"index": 0},
+                "emissiveTexture": {"index": 0}
+            }],
+            "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "material": 0}]}],
+            "nodes": [
+                {"name": "InstA", "mesh": 0, "translation": [5, 0, 0]},
+                {"name": "InstB", "mesh": 0, "translation": [10, 2, 0]}
+            ]
+        })";
+        const std::vector<u8> glb = pack_raw_glb_for_test(json_str, bin);
+        geai::gltf::GltfScene scene;
+        std::string err;
+        CHECK(geai::gltf::load_glb_scene_memory(glb.data(), glb.size(), scene, err));
+        CHECK(scene.materials.size() == 1u);
+        if (scene.materials.size() == 1u) {
+            const auto& m = scene.materials[0u];
+            CHECK(m.emissive_image_idx == 0);
+            CHECK(m.occlusion_image_idx == 0);
+            CHECK(approx(m.normal_scale, 1.75f));
+            CHECK(m.alpha_mode == 1u);
+            CHECK(approx(m.alpha_cutoff, 0.35f));
+            CHECK(m.double_sided);
+        }
+        CHECK(scene.submeshes.size() == 2u);
+        CHECK(scene.verts.size() == 6u);
+        if (scene.verts.size() == 6u) {
+            CHECK(approx(scene.verts[0u].px, 5.0f));
+            CHECK(approx(scene.verts[3u].px, 10.0f));
+            CHECK(approx(scene.verts[3u].py, 2.0f));
+        }
+    }
+
+    // 3. inverse(meshNodeWorldTransform) applied in skin matrices when mesh node is translated.
+    {
+        geai::gltf::GltfScene scene;
+        geai::gltf::GltfNode mesh_node;
+        mesh_node.name = "SkinnedMesh";
+        mesh_node.mesh_idx = 0;
+        mesh_node.skin_idx = 0;
+        mesh_node.translation[0] = 5.0f;
+        scene.nodes.push_back(mesh_node);
+
+        geai::gltf::GltfNode joint;
+        joint.name = "Joint0";
+        joint.translation[0] = 10.0f;
+        scene.nodes.push_back(joint);
+
+        geai::gltf::GltfSkin skin;
+        skin.joint_nodes = {1u};
+        skin.inverse_bind_matrices = {geai::gltf::detail::mat4_identity()};
+        scene.skins.push_back(skin);
+
+        geai::gltf::GltfAnimClip clip;
+        clip.duration = 1.0f;
+        scene.animations.push_back(clip);
+
+        std::vector<geai::gpu::Mat4> bones;
+        CHECK(geai::gltf::evaluate_skin_matrices(scene, 0u, 0u, 0.0f, false, bones) == 1u);
+        if (bones.size() == 1u) {
+            CHECK(approx(bones[0u].m[12], 5.0f, 1e-4f));  // joint(10) * inv_mesh(-5) = +5
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1232,5 +1361,6 @@ int main() {
     test_multi_primitive_multi_material_glb();
     test_step_interpolation_missing_target_node_and_oob_indices();
     test_amplification_dos_limits();
+    test_core_fixes_pbr_v2_instancing_skin_and_keys();
     return ::test::finish("test_gltf");
 }
