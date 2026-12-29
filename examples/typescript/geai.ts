@@ -452,6 +452,7 @@ export interface GeaiModuleRunOptions {
   debug?: boolean;
   shaderPath?: string;
   style?: GeaiStylePreset | string;
+  pak?: string;
   verifyDeterminism?: boolean;
   verifySnapshot?: boolean;
   fuzzTicks?: number;
@@ -666,6 +667,8 @@ const TWO_PATH_COMMANDS = new Set([
 const PATH_VALUE_FLAGS = new Set([
   "--out",
   "--shader",
+  "--pak",
+  "--trace",
   "--manifests",
   "--scenario",
   "--repo-root",
@@ -1163,6 +1166,10 @@ export class GeaiClient {
     if (options.style !== undefined) {
       args.push("--style", options.style);
     }
+    if (options.pak !== undefined) {
+      assertSafePositionalPath(options.pak, "pak");
+      args.push("--pak", options.pak);
+    }
     if (options.verifyDeterminism) {
       args.push("--verify-determinism");
     }
@@ -1385,10 +1392,27 @@ export class GeaiDaemonClient {
   private rl: ReadlineInterface | null = null;
   private stderrBuffer = "";
   private nextId = 1;
-  private pending: Array<{
-    resolve: (line: string) => void;
+  private pendingById = new Map<
+    string,
+    {
+      resolve: (resp: unknown) => void;
+      reject: (err: Error) => void;
+    }
+  >();
+  private pendingUnkeyed: Array<{
+    resolve: (resp: unknown) => void;
     reject: (err: Error) => void;
   }> = [];
+
+  private rejectAllPending(err: Error): void {
+    for (const waiter of this.pendingById.values()) {
+      waiter.reject(err);
+    }
+    this.pendingById.clear();
+    while (this.pendingUnkeyed.length > 0) {
+      this.pendingUnkeyed.shift()?.reject(err);
+    }
+  }
 
   constructor(options: GeaiDaemonClientOptions = {}) {
     const ext = process.platform === "win32" ? ".exe" : "";
@@ -1422,25 +1446,58 @@ export class GeaiDaemonClient {
 
     const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
     rl.on("line", (line) => {
-      const waiter = this.pending.shift();
-      if (waiter) {
-        waiter.resolve(line);
+      let parsed: unknown;
+      try {
+        parsed = parseGeaiJson(line);
+      } catch (err) {
+        const parseErr = err instanceof Error ? err : new Error(String(err));
+        const unkeyed = this.pendingUnkeyed.shift();
+        if (unkeyed) {
+          unkeyed.reject(parseErr);
+        } else {
+          const first = this.pendingById.entries().next();
+          if (!first.done) {
+            this.pendingById.delete(first.value[0]);
+            first.value[1].reject(parseErr);
+          }
+        }
+        return;
+      }
+
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const idVal = (parsed as { id?: unknown }).id;
+        if (idVal !== undefined && idVal !== null) {
+          const key = String(idVal);
+          const waiter = this.pendingById.get(key);
+          if (waiter) {
+            this.pendingById.delete(key);
+            waiter.resolve(parsed);
+            return;
+          }
+        }
+      }
+
+      const unkeyed = this.pendingUnkeyed.shift();
+      if (unkeyed) {
+        unkeyed.resolve(parsed);
+        return;
+      }
+      const first = this.pendingById.entries().next();
+      if (!first.done) {
+        this.pendingById.delete(first.value[0]);
+        first.value[1].resolve(parsed);
       }
     });
 
     child.on("exit", (code, signal) => {
       const err = new Error(`geai_agent daemon exited (code=${code}, signal=${signal})`);
-      while (this.pending.length > 0) {
-        this.pending.shift()?.reject(err);
-      }
+      this.rejectAllPending(err);
       this.proc = null;
       this.rl = null;
     });
 
     child.on("error", (err) => {
-      while (this.pending.length > 0) {
-        this.pending.shift()?.reject(err);
-      }
+      this.rejectAllPending(err);
       this.proc = null;
       this.rl = null;
     });
@@ -1462,20 +1519,33 @@ export class GeaiDaemonClient {
       req.id === undefined ? { ...req, id: this.nextId++ } : req;
     const encoded = JSON.stringify(payload);
     assertSingleLineNoNull(encoded, "JSON-RPC daemon request");
+    const key = payload.id !== undefined && payload.id !== null ? String(payload.id) : null;
+    if (key !== null && this.pendingById.has(key)) {
+      throw new Error(`Duplicate in-flight daemon request id: ${key}`);
+    }
 
-    const raw = await new Promise<string>((resolve, reject) => {
-      this.pending.push({ resolve, reject });
+    const parsed = await new Promise<unknown>((resolve, reject) => {
+      const waiter = { resolve, reject };
+      if (key !== null) {
+        this.pendingById.set(key, waiter);
+      } else {
+        this.pendingUnkeyed.push(waiter);
+      }
       proc.stdin.write(`${encoded}\n`, (err) => {
         if (err) {
-          const idx = this.pending.findIndex((p) => p.resolve === resolve);
-          if (idx >= 0) {
-            this.pending.splice(idx, 1);
+          if (key !== null) {
+            this.pendingById.delete(key);
+          } else {
+            const idx = this.pendingUnkeyed.indexOf(waiter);
+            if (idx >= 0) {
+              this.pendingUnkeyed.splice(idx, 1);
+            }
           }
           reject(err);
         }
       });
     });
-    return parseGeaiJson<T>(raw);
+    return parsed as T;
   }
 
   /** Sends a `ping` health check to the daemon. */
@@ -1628,9 +1698,11 @@ export class GeaiDaemonClient {
 
   /** Sends `{"cmd":"quit"}` and gracefully closes the daemon subprocess. */
   async quit(): Promise<GeaiDaemonResponse> {
-    const res = await this.send<GeaiDaemonResponse>({ cmd: "quit" });
-    await this.close();
-    return res;
+    try {
+      return await this.send<GeaiDaemonResponse>({ cmd: "quit" });
+    } finally {
+      await this.close();
+    }
   }
 
   /** Closes stdin and terminates the daemon subprocess cleanly. */
@@ -1649,9 +1721,7 @@ export class GeaiDaemonClient {
     }
     proc.kill();
     const err = new Error("geai_agent daemon closed");
-    while (this.pending.length > 0) {
-      this.pending.shift()?.reject(err);
-    }
+    this.rejectAllPending(err);
   }
 }
 

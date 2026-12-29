@@ -18,6 +18,8 @@ import json
 import math
 import os
 import subprocess
+import threading
+from collections import deque
 from ctypes import POINTER, byref, c_char_p, c_float, c_int16, c_int32, c_size_t, c_uint8, c_uint32, c_uint64, c_void_p
 from pathlib import Path
 
@@ -72,6 +74,13 @@ class WorldConfig(_Struct):
 class EntityDesc(_Struct):
     _fields_ = [("pos_x", c_float), ("pos_y", c_float), ("vel_x", c_float), ("vel_y", c_float),
                 ("half_w", c_float), ("half_h", c_float), ("tag", c_uint32), ("is_static", c_uint8)]
+
+
+class RenderConfig(_Struct):
+    _fields_ = [("width", c_uint32), ("height", c_uint32),
+                ("view_min_x", c_float), ("view_min_y", c_float),
+                ("view_max_x", c_float), ("view_max_y", c_float),
+                ("draw_velocities", c_uint8), ("draw_collisions", c_uint8), ("draw_grid", c_uint8)]
 
 
 class EntityState(_Struct):
@@ -132,7 +141,7 @@ _RESULT_FUNCTIONS = {
     "geai_snapshot_save": [_World, c_uint32],
     "geai_snapshot_restore": [_World, c_uint32],
     "geai_observe_json": [_World, c_char_p, c_size_t, _Size],
-    "geai_render_ppm": [_World, c_void_p, c_char_p],
+    "geai_render_ppm": [_World, POINTER(RenderConfig), c_char_p],
     "geai_blueprint_validate": [c_char_p, c_size_t, _Count, c_char_p, c_size_t, _Size],
     "geai_blueprint_reference": [c_char_p, c_size_t, _Size],
     "geai_blueprint_example": [c_char_p, c_size_t, _Size],
@@ -381,8 +390,9 @@ class World(_Handle):
     def observe(self):
         return json.loads(self.observe_text())
 
-    def render_ppm(self, path):
-        _check(self._lib.geai_render_ppm(self._handle, None, os.fsencode(path)))
+    def render_ppm(self, path, config=None):
+        cfg_ptr = byref(config) if config is not None else None
+        _check(self._lib.geai_render_ppm(self._handle, cfg_ptr, os.fsencode(path)))
 
 
 # ============================================================================
@@ -984,10 +994,26 @@ class DaemonClient:
         self.cwd = str(cwd) if cwd is not None else None
         self._proc = None
         self._next_id = 1
+        self._stderr_lines = deque(maxlen=256)
+        self._stderr_thread = None
+
+    @property
+    def stderr(self):
+        return "".join(self._stderr_lines)
+
+    def _drain_stderr(self, pipe):
+        try:
+            for line in pipe:
+                self._stderr_lines.append(line)
+        except (OSError, ValueError):
+            pass
 
     def start(self):
         if self._proc is not None and self._proc.poll() is None:
             return self
+        if self._proc is not None:
+            self.close()
+        self._stderr_lines.clear()
         self._proc = subprocess.Popen(
             [self.agent_path, "daemon"],
             cwd=self.cwd,
@@ -999,12 +1025,18 @@ class DaemonClient:
             errors="replace",
             bufsize=1,
         )
+        if self._proc.stderr is not None:
+            self._stderr_thread = threading.Thread(
+                target=self._drain_stderr, args=(self._proc.stderr,), daemon=True
+            )
+            self._stderr_thread.start()
         return self
 
     def send(self, request):
         if self._proc is None or self._proc.poll() is not None:
             self.start()
-        assert self._proc is not None and self._proc.stdin is not None and self._proc.stdout is not None
+        if self._proc is None or self._proc.stdin is None or self._proc.stdout is None:
+            raise RuntimeError("geai_agent daemon failed to initialize stdio pipes")
         if "id" not in request or request["id"] is None:
             payload = {**request, "id": self._next_id}
             self._next_id += 1
@@ -1136,6 +1168,7 @@ class DaemonClient:
         if self._proc is None:
             return
         proc, self._proc = self._proc, None
+        stderr_thread, self._stderr_thread = self._stderr_thread, None
         try:
             if proc.stdin is not None and not proc.stdin.closed:
                 proc.stdin.close()
@@ -1146,6 +1179,14 @@ class DaemonClient:
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=2.0)
+        for pipe in (proc.stdout, proc.stderr):
+            try:
+                if pipe is not None and not pipe.closed:
+                    pipe.close()
+            except (OSError, ValueError):
+                pass
+        if stderr_thread is not None and stderr_thread is not threading.current_thread():
+            stderr_thread.join(timeout=1.0)
 
     def __enter__(self):
         return self.start()
