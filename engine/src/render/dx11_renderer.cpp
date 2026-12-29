@@ -296,6 +296,7 @@ void Dx11Renderer::Impl::reset() {
     gpu_timer_active_slot = 0u;
     query_frame_count = 0u;
 
+    rast_shadow.Reset();
     rast_wireframe.Reset();
     rast_cull_back.Reset();
     rast_no_cull.Reset();
@@ -314,6 +315,7 @@ void Dx11Renderer::Impl::reset() {
     hud_verts.clear();
     pending_texts.clear();
     pending_ui_rects.clear();
+    pending_hud_cmds.clear();
 
     blur_cb.Reset();
     post_cb.Reset();
@@ -398,6 +400,9 @@ void Dx11Renderer::Impl::reset() {
     white_srv.Reset();
     white_tex.Reset();
 
+    if (swap_chain) {
+        (void)swap_chain->SetFullscreenState(FALSE, nullptr);
+    }
     release_size_dependent_targets();
     swap_chain.Reset();
     if (context) {
@@ -419,6 +424,8 @@ void Dx11Renderer::Impl::reset() {
     bloom_height = 0;
     bloom_q_width = 0;
     bloom_q_height = 0;
+    last_cam_near_z = 0.1f;
+    last_cam_far_z = 200.0f;
     debug_view_mode = DebugViewMode::Lit;
     wireframe_3d = false;
     stats = {};
@@ -523,6 +530,19 @@ bool Dx11Renderer::init(const GpuConfig& config, std::string& out_error) {
         out_error = hr_message("Failed to create D3D11 device", hr);
         impl_->reset();
         return false;
+    }
+
+    if (use_window && impl_->swap_chain) {
+        ComPtr<IDXGIDevice> dxgi_device;
+        ComPtr<IDXGIAdapter> dxgi_adapter;
+        ComPtr<IDXGIFactory> dxgi_factory;
+        if (SUCCEEDED(impl_->device.As(&dxgi_device)) &&
+            SUCCEEDED(dxgi_device->GetAdapter(dxgi_adapter.GetAddressOf())) &&
+            SUCCEEDED(dxgi_adapter->GetParent(__uuidof(IDXGIFactory),
+                                              reinterpret_cast<void**>(dxgi_factory.GetAddressOf())))) {
+            (void)dxgi_factory->MakeWindowAssociation(static_cast<HWND>(config.native_hwnd),
+                                                      DXGI_MWA_NO_ALT_ENTER);
+        }
     }
 
     if (!impl_->create_size_dependent_targets(config.width, config.height, out_error)) {
@@ -1171,6 +1191,20 @@ bool Dx11Renderer::init(const GpuConfig& config, std::string& out_error) {
         return false;
     }
 
+    D3D11_RASTERIZER_DESC rast_shadow{};
+    rast_shadow.FillMode = D3D11_FILL_SOLID;
+    rast_shadow.CullMode = D3D11_CULL_BACK;
+    rast_shadow.FrontCounterClockwise = FALSE;
+    rast_shadow.DepthBias = 1000;
+    rast_shadow.DepthBiasClamp = 0.01f;
+    rast_shadow.SlopeScaledDepthBias = 1.5f;
+    rast_shadow.DepthClipEnable = TRUE;
+    if (FAILED(impl_->device->CreateRasterizerState(&rast_shadow, impl_->rast_shadow.GetAddressOf()))) {
+        out_error = "Failed to create shadow rasterizer state.";
+        impl_->reset();
+        return false;
+    }
+
     // Optional GPU timestamp queries (3-frame ring buffer, clean fallback if unsupported)
     {
         bool all_ok = true;
@@ -1216,6 +1250,40 @@ bool Dx11Renderer::resize(u32 new_width, u32 new_height, std::string& out_error)
         return false;
     }
 
+    if (impl_->gpu_timer_active && impl_->gpu_timer_supported) {
+        const u32 slot = impl_->gpu_timer_active_slot;
+        impl_->context->End(impl_->query_ts_end[slot].Get());
+        impl_->context->End(impl_->query_disjoint[slot].Get());
+        impl_->gpu_timer_active = false;
+        ++impl_->query_frame_count;
+    }
+
+    auto fail_resize = [&]() {
+        impl_->release_size_dependent_targets();
+        if (impl_->context) {
+            impl_->context->ClearState();
+            impl_->context->Flush();
+        }
+        impl_->pending_texts.clear();
+        impl_->pending_ui_rects.clear();
+        impl_->pending_hud_cmds.clear();
+        impl_->spot_lights_3d.clear();
+        impl_->shadow_map_valid = false;
+        impl_->gpu_timer_active = false;
+        impl_->initialized = false;
+        impl_->width = 0u;
+        impl_->height = 0u;
+        impl_->vp_x = 0u;
+        impl_->vp_y = 0u;
+        impl_->vp_width = 0u;
+        impl_->vp_height = 0u;
+        impl_->bloom_width = 0u;
+        impl_->bloom_height = 0u;
+        impl_->bloom_q_width = 0u;
+        impl_->bloom_q_height = 0u;
+        impl_->frame_finalized = true;
+    };
+
     impl_->unbind_ps_srvs();
     impl_->context->OMSetRenderTargets(0u, nullptr, nullptr);
     impl_->release_size_dependent_targets();
@@ -1228,30 +1296,14 @@ bool Dx11Renderer::resize(u32 new_width, u32 new_height, std::string& out_error)
                                                             DXGI_FORMAT_UNKNOWN,
                                                             0u);
         if (FAILED(hr)) {
-            impl_->release_size_dependent_targets();
-            impl_->initialized = false;
-            impl_->width = 0u;
-            impl_->height = 0u;
-            impl_->bloom_width = 0u;
-            impl_->bloom_height = 0u;
-            impl_->bloom_q_width = 0u;
-            impl_->bloom_q_height = 0u;
-            impl_->frame_finalized = true;
+            fail_resize();
             out_error = hr_message("IDXGISwapChain::ResizeBuffers failed", hr);
             return false;
         }
     }
 
     if (!impl_->create_size_dependent_targets(new_width, new_height, out_error)) {
-        impl_->release_size_dependent_targets();
-        impl_->initialized = false;
-        impl_->width = 0u;
-        impl_->height = 0u;
-        impl_->bloom_width = 0u;
-        impl_->bloom_height = 0u;
-        impl_->bloom_q_width = 0u;
-        impl_->bloom_q_height = 0u;
-        impl_->frame_finalized = true;
+        fail_resize();
         return false;
     }
 
@@ -1277,6 +1329,9 @@ void Dx11Renderer::begin_frame(f32 clear_r, f32 clear_g, f32 clear_b) {
     impl_->spot_lights_3d.clear();
     impl_->pending_texts.clear();
     impl_->pending_ui_rects.clear();
+    impl_->pending_hud_cmds.clear();
+    impl_->last_cam_near_z = 0.1f;
+    impl_->last_cam_far_z = 200.0f;
 
     if (impl_->gpu_timer_active && impl_->gpu_timer_supported) {
         const u32 prev_slot = impl_->gpu_timer_active_slot;
@@ -1381,6 +1436,8 @@ void Dx11Renderer::end_frame() {
     pcb.chromatic_aberration = impl_->post_cfg.chromatic_aberration;
     pcb.film_grain = impl_->post_cfg.film_grain;
     pcb.pad0 = debug_bypass ? 1.0f : 0.0f;
+    pcb.cam_near_z = impl_->last_cam_near_z;
+    pcb.cam_far_z = impl_->last_cam_far_z;
 
     D3D11_MAPPED_SUBRESOURCE mapped{};
     if (SUCCEEDED(ctx->Map(impl_->post_cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
@@ -1516,7 +1573,12 @@ void Dx11Renderer::end_frame() {
         impl_->depth_srv.Get(),
         impl_->bloom_q_a_srv.Get(),
     };
+    ID3D11SamplerState* comp_samps[2] = {
+        impl_->sampler_linear_clamp.Get(),
+        impl_->sampler_point_clamp.Get(),
+    };
     ctx->PSSetShaderResources(0u, 4u, comp_srvs);
+    ctx->PSSetSamplers(0u, 2u, comp_samps);
     ctx->PSSetShader(
         (impl_->custom_post_ps && !debug_bypass) ? impl_->custom_post_ps.Get() : impl_->default_post_ps.Get(),
         nullptr,
@@ -1524,9 +1586,8 @@ void Dx11Renderer::end_frame() {
     ctx->Draw(3u, 0u);
     impl_->unbind_ps_srvs();
 
-    // Pass 5: Crisp HUD UI rects + bitmap text overlay after tonemapping & bloom
-    impl_->draw_pending_ui_rects();
-    impl_->draw_pending_hud_text();
+    // Pass 5: Crisp HUD UI rects + bitmap text overlay in submission order after tonemapping & bloom
+    impl_->draw_pending_hud();
     impl_->unbind_ps_srvs();
 
     if (impl_->gpu_timer_active && impl_->gpu_timer_supported) {

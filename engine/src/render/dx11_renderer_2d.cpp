@@ -22,159 +22,22 @@ void Dx11Renderer::Impl::bind_quad_texture(u32 texture_id) {
     context->PSSetSamplers(0u, 1u, &samp);
 }
 
-void Dx11Renderer::Impl::draw_pending_ui_rects() {
-    if (pending_ui_rects.empty() || !white_srv || !hud_vs || !hud_ps) {
+void Dx11Renderer::Impl::draw_pending_hud() {
+    if (pending_hud_cmds.empty() || !hud_vs || !hud_ps) {
+        pending_hud_cmds.clear();
         pending_ui_rects.clear();
-        return;
-    }
-
-    hud_verts.clear();
-    hud_verts.reserve(pending_ui_rects.size() * 6u);
-    for (const UiRectDraw& rc : pending_ui_rects) {
-        const f32 x0 = rc.x;
-        const f32 y0 = rc.y;
-        const f32 x1 = rc.x + rc.w;
-        const f32 y1 = rc.y + rc.h;
-
-        hud_verts.push_back(TextVertex{x0, y0, 0.0f, 0.0f, rc.r, rc.g, rc.b, rc.a});
-        hud_verts.push_back(TextVertex{x1, y0, 1.0f, 0.0f, rc.r, rc.g, rc.b, rc.a});
-        hud_verts.push_back(TextVertex{x1, y1, 1.0f, 1.0f, rc.r, rc.g, rc.b, rc.a});
-
-        hud_verts.push_back(TextVertex{x0, y0, 0.0f, 0.0f, rc.r, rc.g, rc.b, rc.a});
-        hud_verts.push_back(TextVertex{x1, y1, 1.0f, 1.0f, rc.r, rc.g, rc.b, rc.a});
-        hud_verts.push_back(TextVertex{x0, y1, 0.0f, 1.0f, rc.r, rc.g, rc.b, rc.a});
-    }
-    pending_ui_rects.clear();
-
-    if (hud_verts.empty()) {
-        return;
-    }
-
-    const usize bytes = hud_verts.size() * sizeof(TextVertex);
-    if (!ensure_dynamic_buffer(device.Get(), hud_vb, hud_vb_cap, bytes, D3D11_BIND_VERTEX_BUFFER)) {
-        return;
-    }
-
-    D3D11_MAPPED_SUBRESOURCE mapped{};
-    if (FAILED(context->Map(hud_vb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
-        return;
-    }
-    std::memcpy(mapped.pData, hud_verts.data(), bytes);
-    context->Unmap(hud_vb.Get(), 0u);
-
-    HudCB hcb{};
-    hcb.inv_width = 1.0f / static_cast<f32>(std::max(width, 1u));
-    hcb.inv_height = 1.0f / static_cast<f32>(std::max(height, 1u));
-    if (FAILED(context->Map(hud_cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
-        return;
-    }
-    std::memcpy(mapped.pData, &hcb, sizeof(hcb));
-    context->Unmap(hud_cb.Get(), 0u);
-
-    const f32 blend_factor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    context->OMSetBlendState(alpha_blend_state.Get(), blend_factor, 0xFFFFFFFFu);
-    context->OMSetDepthStencilState(depth_disabled_state.Get(), 0u);
-    context->RSSetState(rast_no_cull.Get());
-
-    const UINT stride = sizeof(TextVertex);
-    const UINT offset = 0u;
-    ID3D11Buffer* vbs[1] = {hud_vb.Get()};
-    ID3D11Buffer* cbs[1] = {hud_cb.Get()};
-    ID3D11ShaderResourceView* srvs[1] = {white_srv.Get()};
-    ID3D11SamplerState* samps[1] = {sampler_point_clamp.Get()};
-
-    context->IASetInputLayout(hud_layout.Get());
-    context->IASetVertexBuffers(0u, 1u, vbs, &stride, &offset);
-    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    context->VSSetConstantBuffers(0u, 1u, cbs);
-    context->VSSetShader(hud_vs.Get(), nullptr, 0u);
-    context->PSSetShader(hud_ps.Get(), nullptr, 0u);
-    context->PSSetShaderResources(0u, 1u, srvs);
-    context->PSSetSamplers(0u, 1u, samps);
-    context->Draw(static_cast<UINT>(hud_verts.size()), 0u);
-}
-
-void Dx11Renderer::Impl::draw_pending_hud_text() {
-    if (pending_texts.empty() || !font_srv || !hud_vs || !hud_ps) {
         pending_texts.clear();
         return;
     }
 
-    hud_verts.clear();
-    const f32 atlas_lh = std::max(font_atlas.line_height, 1.0f);
-    const detail::GlyphInfo* space_glyph = font_atlas.find_glyph(static_cast<u32>(' '));
-
-    for (const TextDraw& td : pending_texts) {
-        const f32 s = std::max(td.scale, 0.25f);
-        const f32 norm_s = s * (static_cast<f32>(detail::kGlyphH) / atlas_lh);
-        const f32 line_h = static_cast<f32>(detail::kGlyphH + 2u) * s;
-        const f32 tab_adv = (space_glyph && space_glyph->advance > 0.0f)
-                                ? (space_glyph->advance * norm_s * 4.0f)
-                                : (static_cast<f32>(detail::kGlyphW + 1u) * s * 4.0f);
-
-        f32 cur_x = td.x;
-        f32 cur_y = td.y;
-        usize off = 0u;
-        while (off < td.text.size()) {
-            const u32 cp = detail::decode_utf8_next(td.text, off);
-            if (cp == 0u || cp == static_cast<u32>('\r')) {
-                continue;
-            }
-            if (cp == static_cast<u32>('\n')) {
-                cur_x = td.x;
-                cur_y += line_h;
-                continue;
-            }
-            if (cp == static_cast<u32>('\t')) {
-                cur_x += tab_adv;
-                continue;
-            }
-            if (cp < 32u) {
-                continue;
-            }
-            const detail::GlyphInfo* g = font_atlas.find_glyph(cp);
-            if (!g) {
-                continue;
-            }
-            if (g->width > 0.0f && g->height > 0.0f) {
-                const f32 x0 = cur_x + g->x_offset * norm_s;
-                const f32 y0 = cur_y + g->y_offset * norm_s;
-                const f32 x1 = x0 + g->width * norm_s;
-                const f32 y1 = y0 + g->height * norm_s;
-
-                hud_verts.push_back(TextVertex{x0, y0, g->u0, g->v0, td.r, td.g, td.b, td.a});
-                hud_verts.push_back(TextVertex{x1, y0, g->u1, g->v0, td.r, td.g, td.b, td.a});
-                hud_verts.push_back(TextVertex{x1, y1, g->u1, g->v1, td.r, td.g, td.b, td.a});
-
-                hud_verts.push_back(TextVertex{x0, y0, g->u0, g->v0, td.r, td.g, td.b, td.a});
-                hud_verts.push_back(TextVertex{x1, y1, g->u1, g->v1, td.r, td.g, td.b, td.a});
-                hud_verts.push_back(TextVertex{x0, y1, g->u0, g->v1, td.r, td.g, td.b, td.a});
-            }
-            cur_x += g->advance * norm_s;
-        }
-    }
-    pending_texts.clear();
-
-    if (hud_verts.empty()) {
-        return;
-    }
-
-    const usize bytes = hud_verts.size() * sizeof(TextVertex);
-    if (!ensure_dynamic_buffer(device.Get(), hud_vb, hud_vb_cap, bytes, D3D11_BIND_VERTEX_BUFFER)) {
-        return;
-    }
-
-    D3D11_MAPPED_SUBRESOURCE mapped{};
-    if (FAILED(context->Map(hud_vb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
-        return;
-    }
-    std::memcpy(mapped.pData, hud_verts.data(), bytes);
-    context->Unmap(hud_vb.Get(), 0u);
-
     HudCB hcb{};
     hcb.inv_width = 1.0f / static_cast<f32>(std::max(width, 1u));
     hcb.inv_height = 1.0f / static_cast<f32>(std::max(height, 1u));
+    D3D11_MAPPED_SUBRESOURCE mapped{};
     if (FAILED(context->Map(hud_cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
+        pending_hud_cmds.clear();
+        pending_ui_rects.clear();
+        pending_texts.clear();
         return;
     }
     std::memcpy(mapped.pData, &hcb, sizeof(hcb));
@@ -185,22 +48,134 @@ void Dx11Renderer::Impl::draw_pending_hud_text() {
     context->OMSetDepthStencilState(depth_disabled_state.Get(), 0u);
     context->RSSetState(rast_no_cull.Get());
 
-    const UINT stride = sizeof(TextVertex);
-    const UINT offset = 0u;
-    ID3D11Buffer* vbs[1] = {hud_vb.Get()};
     ID3D11Buffer* cbs[1] = {hud_cb.Get()};
-    ID3D11ShaderResourceView* srvs[1] = {font_srv.Get()};
-    ID3D11SamplerState* samps[1] = {sampler_linear_clamp.Get()};
-
     context->IASetInputLayout(hud_layout.Get());
-    context->IASetVertexBuffers(0u, 1u, vbs, &stride, &offset);
     context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     context->VSSetConstantBuffers(0u, 1u, cbs);
     context->VSSetShader(hud_vs.Get(), nullptr, 0u);
     context->PSSetShader(hud_ps.Get(), nullptr, 0u);
-    context->PSSetShaderResources(0u, 1u, srvs);
-    context->PSSetSamplers(0u, 1u, samps);
-    context->Draw(static_cast<UINT>(hud_verts.size()), 0u);
+
+    const f32 atlas_lh = std::max(font_atlas.line_height, 1.0f);
+    const detail::GlyphInfo* space_glyph = font_atlas.find_glyph(static_cast<u32>(' '));
+
+    auto flush_batch = [&](bool is_text) {
+        if (hud_verts.empty()) {
+            return;
+        }
+        ID3D11ShaderResourceView* srv = is_text ? font_srv.Get() : white_srv.Get();
+        ID3D11SamplerState* samp = is_text ? sampler_linear_clamp.Get() : sampler_point_clamp.Get();
+        if (!srv || !samp) {
+            hud_verts.clear();
+            return;
+        }
+        const usize bytes = hud_verts.size() * sizeof(TextVertex);
+        if (!ensure_dynamic_buffer(device.Get(), hud_vb, hud_vb_cap, bytes, D3D11_BIND_VERTEX_BUFFER)) {
+            hud_verts.clear();
+            return;
+        }
+        if (FAILED(context->Map(hud_vb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
+            hud_verts.clear();
+            return;
+        }
+        std::memcpy(mapped.pData, hud_verts.data(), bytes);
+        context->Unmap(hud_vb.Get(), 0u);
+
+        const UINT stride = sizeof(TextVertex);
+        const UINT offset = 0u;
+        ID3D11Buffer* vbs[1] = {hud_vb.Get()};
+        context->IASetVertexBuffers(0u, 1u, vbs, &stride, &offset);
+        context->PSSetShaderResources(0u, 1u, &srv);
+        context->PSSetSamplers(0u, 1u, &samp);
+        context->Draw(static_cast<UINT>(hud_verts.size()), 0u);
+        hud_verts.clear();
+    };
+
+    usize run_start = 0u;
+    while (run_start < pending_hud_cmds.size()) {
+        const bool is_text = pending_hud_cmds[run_start].is_text;
+        usize run_end = run_start + 1u;
+        while (run_end < pending_hud_cmds.size() && pending_hud_cmds[run_end].is_text == is_text) {
+            ++run_end;
+        }
+
+        hud_verts.clear();
+        if (!is_text) {
+            hud_verts.reserve((run_end - run_start) * 6u);
+            for (usize i = run_start; i < run_end; ++i) {
+                const UiRectDraw& rc = pending_ui_rects[pending_hud_cmds[i].index];
+                const f32 x0 = rc.x;
+                const f32 y0 = rc.y;
+                const f32 x1 = rc.x + rc.w;
+                const f32 y1 = rc.y + rc.h;
+
+                hud_verts.push_back(TextVertex{x0, y0, 0.0f, 0.0f, rc.r, rc.g, rc.b, rc.a});
+                hud_verts.push_back(TextVertex{x1, y0, 1.0f, 0.0f, rc.r, rc.g, rc.b, rc.a});
+                hud_verts.push_back(TextVertex{x1, y1, 1.0f, 1.0f, rc.r, rc.g, rc.b, rc.a});
+
+                hud_verts.push_back(TextVertex{x0, y0, 0.0f, 0.0f, rc.r, rc.g, rc.b, rc.a});
+                hud_verts.push_back(TextVertex{x1, y1, 1.0f, 1.0f, rc.r, rc.g, rc.b, rc.a});
+                hud_verts.push_back(TextVertex{x0, y1, 0.0f, 1.0f, rc.r, rc.g, rc.b, rc.a});
+            }
+        } else if (font_srv) {
+            for (usize i = run_start; i < run_end; ++i) {
+                const TextDraw& td = pending_texts[pending_hud_cmds[i].index];
+                const f32 s = std::max(td.scale, 0.25f);
+                const f32 norm_s = s * (static_cast<f32>(detail::kGlyphH) / atlas_lh);
+                const f32 line_h = static_cast<f32>(detail::kGlyphH + 2u) * s;
+                const f32 tab_adv = (space_glyph && space_glyph->advance > 0.0f)
+                                        ? (space_glyph->advance * norm_s * 4.0f)
+                                        : (static_cast<f32>(detail::kGlyphW + 1u) * s * 4.0f);
+
+                f32 cur_x = td.x;
+                f32 cur_y = td.y;
+                usize off = 0u;
+                while (off < td.text.size()) {
+                    const u32 cp = detail::decode_utf8_next(td.text, off);
+                    if (cp == 0u || cp == static_cast<u32>('\r')) {
+                        continue;
+                    }
+                    if (cp == static_cast<u32>('\n')) {
+                        cur_x = td.x;
+                        cur_y += line_h;
+                        continue;
+                    }
+                    if (cp == static_cast<u32>('\t')) {
+                        cur_x += tab_adv;
+                        continue;
+                    }
+                    if (cp < 32u) {
+                        continue;
+                    }
+                    const detail::GlyphInfo* g = font_atlas.find_glyph(cp);
+                    if (!g) {
+                        continue;
+                    }
+                    if (g->width > 0.0f && g->height > 0.0f) {
+                        const f32 x0 = cur_x + g->x_offset * norm_s;
+                        const f32 y0 = cur_y + g->y_offset * norm_s;
+                        const f32 x1 = x0 + g->width * norm_s;
+                        const f32 y1 = y0 + g->height * norm_s;
+
+                        hud_verts.push_back(TextVertex{x0, y0, g->u0, g->v0, td.r, td.g, td.b, td.a});
+                        hud_verts.push_back(TextVertex{x1, y0, g->u1, g->v0, td.r, td.g, td.b, td.a});
+                        hud_verts.push_back(TextVertex{x1, y1, g->u1, g->v1, td.r, td.g, td.b, td.a});
+
+                        hud_verts.push_back(TextVertex{x0, y0, g->u0, g->v0, td.r, td.g, td.b, td.a});
+                        hud_verts.push_back(TextVertex{x1, y1, g->u1, g->v1, td.r, td.g, td.b, td.a});
+                        hud_verts.push_back(TextVertex{x0, y1, g->u0, g->v1, td.r, td.g, td.b, td.a});
+                    }
+                    cur_x += g->advance * norm_s;
+                }
+            }
+        }
+
+        flush_batch(is_text);
+        run_start = run_end;
+    }
+
+    pending_hud_cmds.clear();
+    pending_ui_rects.clear();
+    pending_texts.clear();
 }
 
 // ============================================================================
@@ -457,6 +432,7 @@ void Dx11Renderer::draw_ui_rect_screen(f32 x_px,
         w_px <= 0.0f || h_px <= 0.0f) {
         return;
     }
+    impl_->pending_hud_cmds.push_back(HudCmd{false, impl_->pending_ui_rects.size()});
     impl_->pending_ui_rects.push_back(UiRectDraw{x_px, y_px, w_px, h_px, r, g, b, a});
     impl_->frame_finalized = false;
 }
@@ -483,6 +459,7 @@ void Dx11Renderer::draw_text_screen(f32 x_px,
     td.b = b;
     td.a = a;
     td.text.assign(text.data(), text.size());
+    impl_->pending_hud_cmds.push_back(HudCmd{true, impl_->pending_texts.size()});
     impl_->pending_texts.push_back(std::move(td));
     impl_->frame_finalized = false;
 }
