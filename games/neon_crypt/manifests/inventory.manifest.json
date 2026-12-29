@@ -3,7 +3,7 @@
   "owner_agent": "agent-inventory",
   "phase": "post_physics",
   "reads": ["transform", "collider", "tag", "inventory"],
-  "writes": ["inventory"],
-  "after": ["movement", "combat"],
+  "writes": ["inventory", "health", "particles", "audio", "ui"],
+  "after": ["movement", "combat", "ai_boss"],
   "owned_files": ["games/neon_crypt/systems/inventory.cpp"]
 }

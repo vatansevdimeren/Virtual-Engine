@@ -90,6 +90,35 @@ void test_visual_audit_catches_slop_and_passes_detailed_frames() {
     const qa::VisualAuditReport rep_hero = qa::audit_rgba8_strip(hero.data(), sw, sh, 4u, prof.qa);
     CHECK(rep_hero.inter_frame_motion_pct > 1.0f);
     CHECK(rep_hero.edge_density > 0.05f);
+
+    // 4. 2-frame KeyframeStrip with 2px RGB(16,18,24) divider must NOT misalign to d=0 (#32)
+    const u32 ks_w = 64u + 2u + 64u;
+    std::vector<u8> ks_frozen(static_cast<usize>(ks_w) * 64u * 4u, 255u);
+    for (u32 y = 0u; y < 64u; ++y) {
+        for (u32 x = 0u; x < 64u; ++x) {
+            const usize src = (static_cast<usize>(y) * 64u + x) * 4u;
+            const usize d0 = (static_cast<usize>(y) * ks_w + x) * 4u;
+            const usize d1 = (static_cast<usize>(y) * ks_w + (66u + x)) * 4u;
+            for (usize c = 0u; c < 4u; ++c) {
+                ks_frozen[d0 + c] = brick[src + c];
+                ks_frozen[d1 + c] = brick[src + c];
+            }
+        }
+        for (u32 dx = 0u; dx < 2u; ++dx) {
+            const usize sep = (static_cast<usize>(y) * ks_w + (64u + dx)) * 4u;
+            ks_frozen[sep + 0u] = 16u;
+            ks_frozen[sep + 1u] = 18u;
+            ks_frozen[sep + 2u] = 24u;
+            ks_frozen[sep + 3u] = 255u;
+        }
+    }
+    const qa::VisualAuditReport rep_ks_frozen = qa::audit_rgba8_strip(ks_frozen.data(), ks_w, 64u, 2u, prof.qa);
+    CHECK(rep_ks_frozen.inter_frame_motion_pct == 0.0f);
+    bool ks_has_frozen = false;
+    for (const auto& f : rep_ks_frozen.slop_flags) {
+        if (f == "FROZEN_FRAMES") ks_has_frozen = true;
+    }
+    CHECK(ks_has_frozen);
 }
 
 void test_all_procedural_asset_generators_deterministic() {

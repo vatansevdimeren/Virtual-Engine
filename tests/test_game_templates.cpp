@@ -106,6 +106,24 @@ int main() {
         } else {
             CHECK(scen.assertions.min_quads >= 4u);
         }
+
+        // #31: CMakeLists includes systems/*.cpp glob, empty PREFIX, static CRT, and strict FP flags
+        CHECK(files.cmake_lists.find("systems/*.cpp") != std::string::npos);
+        CHECK(files.cmake_lists.find("PREFIX \"\"") != std::string::npos);
+        CHECK(files.cmake_lists.find("CMAKE_MSVC_RUNTIME_LIBRARY") != std::string::npos);
+        CHECK(files.cmake_lists.find("-fno-fast-math -ffp-contract=off") != std::string::npos);
+
+        // #31: +Y UP coordinates & Racing3D car_z wrapping
+        if (c.genre == GenreTemplate::TopDown) {
+            CHECK(files.module_cpp.find("move_up\", GEAI_BTN_UP))       my += 1.0f;") != std::string::npos);
+            CHECK(files.module_cpp.find("move_down\", GEAI_BTN_DOWN))   my -= 1.0f;") != std::string::npos);
+        } else if (c.genre == GenreTemplate::Platformer) {
+            CHECK(files.state_hpp.find("float player_y = -40.0f;") != std::string::npos);
+            CHECK(files.module_cpp.find("s->player_vy = 340.0f;") != std::string::npos);
+            CHECK(files.module_cpp.find("s->player_y <= -100.0f") != std::string::npos);
+        } else if (c.genre == GenreTemplate::Racing3D) {
+            CHECK(files.module_cpp.find("s->car_z = s->track_progress;") != std::string::npos);
+        }
     }
 
     return ::test::finish("test_game_templates");

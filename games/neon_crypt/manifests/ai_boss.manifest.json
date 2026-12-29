@@ -3,7 +3,7 @@
   "owner_agent": "agent-ai-boss",
   "phase": "ai",
   "reads": ["transform", "health", "tag", "ai"],
-  "writes": ["ai", "velocity"],
+  "writes": ["ai", "velocity", "transform", "particles", "audio", "ui"],
   "after": [],
   "owned_files": ["games/neon_crypt/systems/ai_boss.cpp"]
 }

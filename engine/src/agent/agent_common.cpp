@@ -4,6 +4,7 @@
 #include "geai/module_host.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -20,7 +21,6 @@
 #endif
 #include <windows.h>
 #else
-#include <cerrno>
 #include <fcntl.h>
 #include <unistd.h>
 #endif
@@ -99,12 +99,13 @@ void print_json_error(std::string_view message) {
 }
 
 bool parse_u32_arg(const char* text, u32& out_value) {
-    if (!text || text[0] == '\0' || text[0] == '-') {
+    if (!text || text[0] == '\0' || text[0] < '0' || text[0] > '9') {
         return false;
     }
     char* end = nullptr;
+    errno = 0;
     const unsigned long long parsed = std::strtoull(text, &end, 10);
-    if (end == text || *end != '\0' || parsed > 0xFFFFFFFFULL) {
+    if (errno == ERANGE || end == text || *end != '\0' || parsed > 0xFFFFFFFFULL) {
         return false;
     }
     out_value = static_cast<u32>(parsed);
@@ -112,13 +113,14 @@ bool parse_u32_arg(const char* text, u32& out_value) {
 }
 
 bool parse_u64_arg(const char* text, u64& out_value) {
-    if (!text || text[0] == '\0' || text[0] == '-') {
+    if (!text || text[0] == '\0' || text[0] < '0' || text[0] > '9') {
         return false;
     }
     char* end = nullptr;
+    errno = 0;
     const int base = (text[0] == '0' && (text[1] == 'x' || text[1] == 'X')) ? 16 : 10;
     const unsigned long long parsed = std::strtoull(text, &end, base);
-    if (end == text || *end != '\0') {
+    if (errno == ERANGE || end == text || *end != '\0') {
         return false;
     }
     out_value = static_cast<u64>(parsed);
@@ -473,9 +475,9 @@ void print_usage() {
         << "  geai_agent style-init <out.style.json> [--preset tactical_clean|pixel_art|noir|cozy_pastel|retro_crt|cyberpunk|custom]\n"
         << "  geai_agent asset-gen <out.png> --kind <hd_hero|hd_enemy|hd_orb|hd_tile|hd_crate|brick|metal|wood|grass|water|grid|hero_sheet|enemy_sheet>\n"
         << "                                   [--vector-json <recipe.json>] [--size N] [--style <file.json|preset>] [--seed S]\n"
-        << "  geai_agent asset-gen-3d <out.glb> --kind <crate|barrel|pillar|tree|rock|arch|sword|shield|chest|tower|wall|stairs|car|spaceship|robot|humanoid>\n"
-        << "                                   [--scale S] [--color #RRGGBB] [--seed N]\n"
-        << "  geai_agent sfx-gen <out.wav> --kind <laser|explosion|hit|pickup|jump|footstep|ui_click|alarm|engine_loop|ambient_wind>\n"
+        << "  geai_agent asset-gen-3d <out.glb> --kind <pillar|crate|tree|rock|building|vehicle|sword|character>\n"
+        << "                                   [--color #RRGGBB] [--scale S] [--metallic M] [--roughness R]\n"
+        << "  geai_agent sfx-gen <out.wav> --kind <laser|explosion|jump|coin|hit|footstep|engine|ambient>\n"
         << "                                   [--duration S] [--seed N]\n"
         << "  geai_agent audit-visual <image.png> [--frames N] [--style <file.json|preset>]\n"
         << "  geai_agent new-game <game_dir> --name <game_name> [--template topdown|platformer|fps3d|racing3d] [--style <preset>]\n"
@@ -484,7 +486,7 @@ void print_usage() {
         << "  geai_agent scene-patch <scene.json> <patch.json> [--out <out.json>]\n"
         << "  geai_agent asset-verify <assets.manifest.json> [--repo-root <dir>]\n"
         << "  geai_agent asset-cook <in.png> <out.png> [--tolerance N] [--no-remove-bg] [--no-crop] [--width W] [--height H] [--pixel-art]\n"
-        << "  geai_agent asset-cook-3d <in.obj|in.glb> <out.glb> [--scale S] [--center] [--recompute-normals]\n"
+        << "  geai_agent asset-cook-3d <in.glb> --out <dir>\n"
         << "  geai_agent qa-gate <dll_path> --manifests <dir> --scenario <file.json> [--style <preset|file>] [--out strip.png]\n"
         << "  geai_agent playtest-bot <dll_path> [--persona explorer|combat|speedrunner] [--ticks N] [--seed S] [--visual-audit] [--style <file.json|preset>] [--out heatmap.json]\n"
         << "  geai_agent package <dll_path> --out <dir> [--assets <dir>] [--name <game_name>]\n"
@@ -648,6 +650,8 @@ bool run_determinism_check(const std::vector<std::string>& dll_paths,
         check_ctx.tick = t;
         check_ctx.dt = 1.0f / 60.0f;
         check_buf.clear_frame();
+        clear_host_error(&check_buf);
+        sync_input_state_from_buttons(check_buf, check_ctx.buttons, check_ctx.prev_buttons);
         check_buf.ui_prev_mouse_buttons = check_buf.ui_mouse_buttons;
         check_buf.ui_mouse_buttons = check_ctx.mouse_buttons;
         check_buf.ui_buttons_mask = check_ctx.buttons;

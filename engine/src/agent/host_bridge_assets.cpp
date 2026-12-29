@@ -6,12 +6,60 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace geai::agent {
+
+namespace {
+
+template <typename VertT>
+LocalBounds3D compute_local_bounds_impl(const std::vector<VertT>& verts) noexcept {
+    if (verts.empty()) {
+        return LocalBounds3D{};
+    }
+    f32 min_x = std::numeric_limits<f32>::max();
+    f32 min_y = std::numeric_limits<f32>::max();
+    f32 min_z = std::numeric_limits<f32>::max();
+    f32 max_x = -std::numeric_limits<f32>::max();
+    f32 max_y = -std::numeric_limits<f32>::max();
+    f32 max_z = -std::numeric_limits<f32>::max();
+    bool any_valid = false;
+    for (const auto& v : verts) {
+        if (!finite_f32(v.px) || !finite_f32(v.py) || !finite_f32(v.pz)) {
+            continue;
+        }
+        min_x = std::min(min_x, v.px);
+        min_y = std::min(min_y, v.py);
+        min_z = std::min(min_z, v.pz);
+        max_x = std::max(max_x, v.px);
+        max_y = std::max(max_y, v.py);
+        max_z = std::max(max_z, v.pz);
+        any_valid = true;
+    }
+    if (!any_valid) {
+        return LocalBounds3D{};
+    }
+    const f32 cx = (min_x + max_x) * 0.5f;
+    const f32 cy = (min_y + max_y) * 0.5f;
+    const f32 cz = (min_z + max_z) * 0.5f;
+    f32 max_r2 = 0.0f;
+    for (const auto& v : verts) {
+        if (!finite_f32(v.px) || !finite_f32(v.py) || !finite_f32(v.pz)) {
+            continue;
+        }
+        const f32 dx = v.px - cx;
+        const f32 dy = v.py - cy;
+        const f32 dz = v.pz - cz;
+        max_r2 = std::max(max_r2, dx * dx + dy * dy + dz * dz);
+    }
+    return LocalBounds3D{cx, cy, cz, std::max(std::sqrt(max_r2), 0.1f)};
+}
+
+}  // namespace
 
 // ============================================================================
 // Built-in Mesh Cache & Shared Asset Resolution Helpers
@@ -33,6 +81,9 @@ void BuiltinMeshCache::init() {
     geai::gpu::build_cylinder_mesh(
         0.5f, 1.0f, 16u, 1.0f, 1.0f, 1.0f,
         meshes[GEAI_MESH_CYLINDER].verts, meshes[GEAI_MESH_CYLINDER].indices);
+    for (auto& m : meshes) {
+        m.bounds = compute_local_bounds_impl(m.verts);
+    }
     initialized = true;
 }
 
@@ -217,11 +268,17 @@ u32 resolve_gpu_texture(geai::gpu::Dx11Renderer& renderer,
             if (try_read_mounted_pak(capture, dt.png_path.c_str(), pak_bytes) && !pak_bytes.empty()) {
                 dt.gpu_id = renderer.create_texture_from_png_memory(
                     pak_bytes.data(), pak_bytes.size(), dt.pixel_art);
+                if (dt.gpu_id == 0u) {
+                    set_host_error(&capture, "load_texture_png: failed to decode image from pak: " + dt.png_path);
+                }
             } else {
                 std::filesystem::path disk_path;
                 std::string path_err;
                 if (resolve_sandboxed_asset_path(capture, dt.png_path, disk_path, path_err)) {
                     dt.gpu_id = renderer.create_texture_from_png_file(disk_path.string(), dt.pixel_art);
+                    if (dt.gpu_id == 0u) {
+                        set_host_error(&capture, "load_texture_png: failed to decode image file: " + dt.png_path);
+                    }
                 } else {
                     set_host_error(&capture, "load_texture_png: " + path_err);
                 }
@@ -229,10 +286,21 @@ u32 resolve_gpu_texture(geai::gpu::Dx11Renderer& renderer,
         } else if (!dt.encoded_image_bytes.empty()) {
             dt.gpu_id = renderer.create_texture_from_png_memory(
                 dt.encoded_image_bytes.data(), dt.encoded_image_bytes.size(), dt.pixel_art);
+            if (dt.gpu_id == 0u) {
+                set_host_error(&capture, "load_texture: failed to decode embedded image bytes");
+            }
         } else if (!dt.rgba.empty() && dt.w > 0u && dt.h > 0u) {
             dt.gpu_id = renderer.create_texture_rgba8(dt.w, dt.h, dt.rgba.data(), dt.pixel_art);
+            if (dt.gpu_id == 0u) {
+                set_host_error(&capture, "create_texture_rgba8: GPU texture upload failed");
+            }
         }
-        if (dt.gpu_id == 0u && !dt.png_path.empty()) {
+        if (dt.gpu_id != 0u) {
+            dt.rgba.clear();
+            dt.rgba.shrink_to_fit();
+            dt.encoded_image_bytes.clear();
+            dt.encoded_image_bytes.shrink_to_fit();
+        } else if (!dt.png_path.empty()) {
             const std::string cache_key = (dt.pixel_art ? "1:" : "0:") + dt.png_path;
             capture.texture_path_cache.erase(cache_key);
         }
@@ -264,6 +332,7 @@ uint32_t cb_create_texture_rgba8(void* user, uint32_t w, uint32_t h, const uint8
     tex.h = h;
     tex.rgba.assign(rgba, rgba + bytes);
     tex.pixel_art = (pixel_art != 0u);
+    clear_host_error(buf);
     if (!buf->free_texture_slots.empty()) {
         const u32 idx = buf->free_texture_slots.back();
         buf->free_texture_slots.pop_back();
@@ -297,9 +366,11 @@ uint32_t cb_load_texture_png(void* user, const char* path_utf8, uint32_t pixel_a
             const auto& slot = buf->textures[cached_id - 1u];
             const bool is_freed = slot.attempted && slot.gpu_id == 0u &&
                                   slot.png_path.empty() && slot.rgba.empty() &&
+                                  slot.encoded_image_bytes.empty() &&
                                   slot.w == 0u && slot.h == 0u;
             const bool is_failed = slot.attempted && slot.gpu_id == 0u;
             if (!is_freed && !is_failed) {
+                clear_host_error(buf);
                 return cached_id;
             }
         }
@@ -324,6 +395,7 @@ uint32_t cb_load_texture_png(void* user, const char* path_utf8, uint32_t pixel_a
         handle = static_cast<uint32_t>(buf->textures.size());  // 1-based handle
     }
     buf->texture_path_cache[cache_key] = handle;
+    clear_host_error(buf);
     return handle;
 }
 
@@ -335,6 +407,7 @@ void cb_destroy_texture(void* user, uint32_t texture_id) {
         auto& slot = buf->textures[idx];
         const bool already_freed = slot.attempted && slot.gpu_id == 0u &&
                                    slot.png_path.empty() && slot.rgba.empty() &&
+                                   slot.encoded_image_bytes.empty() &&
                                    slot.w == 0u && slot.h == 0u;
         if (already_freed) {
             return;
@@ -371,6 +444,7 @@ int host_mount_pak(FrameCaptureBuffer& capture, const std::string& pak_path_utf8
         return -1;
     }
     capture.mounted_paks.push_back(std::move(reader));
+    clear_host_error(&capture);
     return 0;
 }
 
@@ -460,14 +534,20 @@ uint32_t load_mesh_internal(void* user, const char* path_utf8, float r, float g,
             return 0u;
         }
     }
+    mesh.bounds = compute_local_bounds_impl(mesh.verts);
     buf->custom_meshes.push_back(std::move(mesh));
+    clear_host_error(buf);
     return 100u + static_cast<uint32_t>(buf->custom_meshes.size() - 1u);
 }
 
 uint32_t register_deferred_encoded_texture(FrameCaptureBuffer* buf,
                                            const std::vector<u8>& bytes,
                                            bool pixel_art) {
-    if (buf == nullptr || bytes.empty()) {
+    if (buf == nullptr) {
+        return 0u;
+    }
+    if (bytes.empty()) {
+        set_host_error(buf, "register_deferred_encoded_texture: empty encoded image bytes");
         return 0u;
     }
     DeferredTexture dt{};
@@ -550,11 +630,14 @@ uint32_t cb_create_mesh_3d(void* user,
             !finite_f32(v.r) || !finite_f32(v.g) || !finite_f32(v.b) || !finite_f32(v.a) ||
             !finite_f32(v.u) || !finite_f32(v.v)) {
             ++buf->anomalies;
+            set_host_error(buf, "create_mesh_3d: non-finite vertex attribute");
             return 0u;
         }
     }
     mesh.indices.assign(indices, indices + index_count);
+    mesh.bounds = compute_local_bounds_impl(mesh.verts);
     buf->custom_meshes.push_back(std::move(mesh));
+    clear_host_error(buf);
     return 100u + static_cast<uint32_t>(buf->custom_meshes.size() - 1u);
 }
 
@@ -623,7 +706,9 @@ uint32_t cb_create_skinned_mesh_3d(void* user,
         }
     }
     mesh.indices.assign(indices, indices + index_count);
+    mesh.bounds = compute_local_bounds_impl(mesh.verts);
     buf->skinned_meshes.push_back(std::move(mesh));
+    clear_host_error(buf);
     return static_cast<uint32_t>(buf->skinned_meshes.size());  // 1-based handle
 }
 
@@ -668,6 +753,7 @@ uint32_t cb_load_glb_scene(void* user, const char* path_utf8, GeaiGlbSceneInfo* 
     BuiltinMesh3D static_mesh;
     static_mesh.verts = scene.verts;
     static_mesh.indices = scene.indices;
+    static_mesh.bounds = compute_local_bounds_impl(static_mesh.verts);
     buf->custom_meshes.push_back(std::move(static_mesh));
     const u32 mesh_id = 100u + static_cast<u32>(buf->custom_meshes.size() - 1u);
 
@@ -685,11 +771,12 @@ uint32_t cb_load_glb_scene(void* user, const char* path_utf8, GeaiGlbSceneInfo* 
             dst.r = v.r; dst.g = v.g; dst.b = v.b; dst.a = v.a;
             dst.u = v.u; dst.v = v.v;
             for (u32 k = 0u; k < 4u; ++k) {
-                dst.bone_idx[k] = sw.joints[k];
+                dst.bone_idx[k] = std::min(sw.joints[k], geai::gpu::kMaxBones - 1u);
                 dst.bone_weight[k] = sw.weights[k];
             }
         }
         sk_mesh.indices = scene.indices;
+        sk_mesh.bounds = compute_local_bounds_impl(sk_mesh.verts);
         buf->skinned_meshes.push_back(std::move(sk_mesh));
         skinned_mesh_id = static_cast<u32>(buf->skinned_meshes.size());
     }
@@ -745,6 +832,7 @@ uint32_t cb_load_glb_scene(void* user, const char* path_utf8, GeaiGlbSceneInfo* 
     }
 
     buf->glb_scenes.push_back(std::move(scene));
+    clear_host_error(buf);
     return static_cast<uint32_t>(buf->glb_scenes.size());
 }
 
@@ -780,6 +868,7 @@ uint32_t cb_sample_glb_animation(void* user,
     for (u32 j = 0u; j < count; ++j) {
         std::memcpy(out_bone_matrices_16 + static_cast<usize>(j) * 16u, bones[j].m, 16u * sizeof(f32));
     }
+    clear_host_error(buf);
     return count;
 }
 
@@ -842,6 +931,7 @@ uint32_t cb_blend_glb_animations(void* user,
         const geai::gpu::Mat4 blended = geai::gltf::detail::make_trs_row_major(t, q, s);
         std::memcpy(out_bone_matrices_16 + static_cast<usize>(j) * 16u, blended.m, 16u * sizeof(f32));
     }
+    clear_host_error(buf);
     return count;
 }
 

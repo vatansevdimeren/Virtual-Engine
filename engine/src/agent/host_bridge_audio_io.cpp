@@ -112,7 +112,7 @@ const char* cb_get_last_error(void* user) {
 // Procedural SFX, Music, WAV Clips, Voices, Buses & 3D Reverb
 // ============================================================================
 
-void cb_emit_sfx(void* user, GeaiSfxId sfx, float volume, float /*pitch*/) {
+void cb_emit_sfx(void* user, GeaiSfxId sfx, float volume, float pitch) {
     if (!user) {
         return;
     }
@@ -120,6 +120,14 @@ void cb_emit_sfx(void* user, GeaiSfxId sfx, float volume, float /*pitch*/) {
     if (sfx == GEAI_SFX_NONE) {
         return;
     }
+    if (!finite_f32(pitch)) {
+        ++buf->anomalies;
+        set_host_error(buf, "emit_sfx: non-finite pitch");
+        return;
+    }
+    // geai::audio::Mixer::play has no pitch parameter (owned outside this branch).
+    const f32 clamped_pitch = std::clamp(pitch, 0.25f, 4.0f);
+    (void)clamped_pitch;
     ++buf->sfx_events;
     std::scoped_lock lock(buf->audio_mutex);
     if (buf->mixer) {
@@ -141,8 +149,12 @@ void cb_emit_sfx_spatial(void* user, GeaiSfxId sfx, float world_x, float world_y
     }
     if (!finite_f32(world_x) || !finite_f32(world_y) || !finite_f32(volume) || !finite_f32(pitch)) {
         ++buf->anomalies;
+        set_host_error(buf, "emit_sfx_spatial: non-finite argument");
         return;
     }
+    // geai::audio::Mixer::play_panned has no pitch parameter (owned outside this branch).
+    const f32 clamped_pitch = std::clamp(pitch, 0.25f, 4.0f);
+    (void)clamped_pitch;
     ++buf->sfx_events;
     std::scoped_lock lock(buf->audio_mutex);
     if (buf->mixer) {
@@ -221,6 +233,7 @@ uint32_t cb_load_wav_clip(void* user, const char* path_utf8) {
         set_host_error(buf, "load_wav_clip: clip slot limit (128) reached");
         return 0u;
     }
+    clear_host_error(buf);
     return buf->wav_mixer.add_clip(std::move(clip)) + 1u;  // 1-based handle
 }
 
@@ -481,6 +494,7 @@ int cb_save_write(void* user, const char* slot_name, const void* data, size_t si
     std::error_code ec;
     std::filesystem::create_directories(dir_path, ec);
     if (ec) {
+        set_host_error(buf, "save_write: failed to create save directory: " + ec.message());
         return -1;
     }
     const std::string filename = std::string(slot_name) + ".sav";
@@ -490,6 +504,7 @@ int cb_save_write(void* user, const char* slot_name, const void* data, size_t si
     {
         std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
         if (!ofs) {
+            set_host_error(buf, "save_write: failed to open temp save file");
             return -1;
         }
         if (size > 0u) {
@@ -497,6 +512,7 @@ int cb_save_write(void* user, const char* slot_name, const void* data, size_t si
             if (!ofs) {
                 ofs.close();
                 std::filesystem::remove(tmp_path, ec);
+                set_host_error(buf, "save_write: failed writing payload to temp file");
                 return -1;
             }
         }
@@ -504,6 +520,7 @@ int cb_save_write(void* user, const char* slot_name, const void* data, size_t si
         if (!ofs) {
             ofs.close();
             std::filesystem::remove(tmp_path, ec);
+            set_host_error(buf, "save_write: failed flushing temp file");
             return -1;
         }
     }
@@ -512,8 +529,10 @@ int cb_save_write(void* user, const char* slot_name, const void* data, size_t si
     if (ec) {
         std::error_code rm_ec;
         std::filesystem::remove(tmp_path, rm_ec);
+        set_host_error(buf, "save_write: failed atomic rename: " + ec.message());
         return -1;
     }
+    clear_host_error(buf);
     return 0;
 }
 
@@ -535,10 +554,12 @@ int cb_save_read(void* user, const char* slot_name, void* out_buf, size_t capaci
     const std::filesystem::path src_path = dir_path / (std::string(slot_name) + ".sav");
     std::error_code ec;
     if (!std::filesystem::exists(src_path, ec) || ec || !std::filesystem::is_regular_file(src_path, ec) || ec) {
+        set_host_error(buf, "save_read: save slot not found");
         return -1;
     }
     const auto file_size_raw = std::filesystem::file_size(src_path, ec);
     if (ec || file_size_raw > static_cast<std::uintmax_t>(kMaxSaveBytes)) {
+        set_host_error(buf, "save_read: invalid save file size");
         return -1;
     }
     const size_t file_size = static_cast<size_t>(file_size_raw);
@@ -546,19 +567,24 @@ int cb_save_read(void* user, const char* slot_name, void* out_buf, size_t capaci
         *out_size = file_size;
     }
     if (file_size == 0u) {
+        clear_host_error(buf);
         return 0;
     }
     if (out_buf == nullptr || capacity < file_size) {
+        set_host_error(buf, "save_read: output buffer null or too small");
         return -1;
     }
     std::ifstream ifs(src_path, std::ios::binary);
     if (!ifs) {
+        set_host_error(buf, "save_read: failed to open save file");
         return -1;
     }
     ifs.read(static_cast<char*>(out_buf), static_cast<std::streamsize>(file_size));
     if (static_cast<size_t>(ifs.gcount()) != file_size) {
+        set_host_error(buf, "save_read: short read from save file");
         return -1;
     }
+    clear_host_error(buf);
     return 0;
 }
 
@@ -755,6 +781,7 @@ int host_load_input_map(FrameCaptureBuffer& capture, const std::string& json_pat
     }
     capture.input_map = std::move(parsed);
     capture.has_input_map = true;
+    clear_host_error(&capture);
     return 0;
 }
 
@@ -788,6 +815,7 @@ int cb_load_input_map(void* user, const char* json_path_utf8) {
         }
         buf->input_map = std::move(parsed);
         buf->has_input_map = true;
+        clear_host_error(buf);
         return 0;
     }
     return host_load_input_map(*buf, disk_path.string());

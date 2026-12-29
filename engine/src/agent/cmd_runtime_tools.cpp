@@ -394,6 +394,7 @@ int cmd_benchmark(int argc, char** argv) {
         ctx.tick = t;
         ctx.dt = 1.0f / 60.0f;
         capture.clear_frame();
+        clear_host_error(&capture);
 
         const auto t0 = std::chrono::steady_clock::now();
         const int rc = orchestrator.tick_all(ctx);
@@ -415,7 +416,8 @@ int cmd_benchmark(int argc, char** argv) {
 
     orchestrator.unload_all(&ctx);
 
-    std::cout << "{\"ok\":true"
+    const bool ok = (capture.anomalies == 0u);
+    std::cout << "{\"ok\":" << (ok ? "true" : "false")
               << ",\"command\":\"benchmark\""
               << ",\"ticks\":" << ticks
               << ",\"total_ms\":" << format_double(total_ms)
@@ -426,7 +428,7 @@ int cmd_benchmark(int argc, char** argv) {
               << ",\"state_hash\":\"" << format_hex_u64(state_hash) << "\""
               << ",\"memory_stats\":" << mem_json
               << "}\n";
-    return 0;
+    return ok ? 0 : 1;
 }
 
 // ============================================================================
@@ -494,6 +496,7 @@ int cmd_context_dump(int argc, char** argv) {
         ctx.tick = t;
         ctx.dt = 1.0f / 60.0f;
         capture.clear_frame();
+        clear_host_error(&capture);
 
         const int rc = orchestrator.tick_all(ctx);
         if (rc != 0) {

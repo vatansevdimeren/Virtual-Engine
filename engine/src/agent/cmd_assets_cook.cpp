@@ -102,6 +102,9 @@ int cmd_asset_verify(int argc, char** argv) {
         const std::string_view arg = argv[i];
         if (arg == "--repo-root" && i + 1 < argc) {
             repo_root = argv[++i];
+        } else if (arg.starts_with("--")) {
+            print_json_error("Unknown or incomplete argument: " + std::string(arg));
+            return 1;
         } else if (manifest_path.empty()) {
             manifest_path = std::string(arg);
         } else {
@@ -152,7 +155,8 @@ int cmd_asset_cook_3d(int argc, char** argv) {
             return 1;
         }
     }
-    if (out_dir.empty() || !std::filesystem::exists(in_path)) {
+    std::error_code exists_ec;
+    if (out_dir.empty() || !std::filesystem::exists(in_path, exists_ec) || exists_ec) {
         print_json_error("Missing --out <dir> or input .glb does not exist.");
         return 1;
     }

@@ -1264,6 +1264,9 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
     if (auto_3d_bloom && has_any_3d && !capture.has_post_process_override) {
         pp.enable_bloom = true;
     }
+    if (capture.has_bloom_user_override) {
+        pp.enable_bloom = capture.bloom_user_value;
+    }
     renderer.set_post_process(pp);
 
     if (capture.has_fog_3d_override) {
@@ -1388,6 +1391,7 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
             sh2_i = sh2_end;
         }
         for (const auto& sk : capture.skinned_meshes_3d) {
+            if (sk.alpha_mode == 2u) continue;
             const auto* base = resolve_gpu_skinned_mesh(capture, sk.skinned_mesh_id);
             if (!base) continue;
             renderer.draw_shadow_caster_skinned(
@@ -1464,16 +1468,22 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
         };
 
         const geai::world_stream::Frustum3D frustum = build_cam_frustum_lh(cam3d);
-        auto is_model_visible = [&](const f32 m[16], u32 mesh_id) -> bool {
-            // Custom meshes (e.g. large terrain chunks) get a generous radius so they are never falsely culled.
-            const f32 base_r = (mesh_id >= 100u) ? 96.0f : 2.5f;
+        auto is_bounds_visible = [&](const f32 m[16], const LocalBounds3D& bounds, f32 margin_scale) -> bool {
+            const f32 wx = bounds.cx * m[0] + bounds.cy * m[4] + bounds.cz * m[8] + m[12];
+            const f32 wy = bounds.cx * m[1] + bounds.cy * m[5] + bounds.cz * m[9] + m[13];
+            const f32 wz = bounds.cx * m[2] + bounds.cy * m[6] + bounds.cz * m[10] + m[14];
             const f32 sx = std::sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]);
             const f32 sy = std::sqrt(m[4] * m[4] + m[5] * m[5] + m[6] * m[6]);
             const f32 sz = std::sqrt(m[8] * m[8] + m[9] * m[9] + m[10] * m[10]);
-            const f32 max_scale = std::max({sx, sy, sz, 1.0f});
-            const f32 radius = base_r * max_scale;
-            if (!std::isfinite(radius)) return true;
-            return geai::world_stream::test_sphere(frustum, m[12], m[13], m[14], radius);
+            const f32 max_scale = std::max({sx, sy, sz, 1e-4f});
+            const f32 radius = bounds.radius * max_scale * margin_scale;
+            if (!std::isfinite(wx) || !std::isfinite(wy) || !std::isfinite(wz) || !std::isfinite(radius)) {
+                return true;
+            }
+            return geai::world_stream::test_sphere(frustum, wx, wy, wz, radius);
+        };
+        auto is_model_visible = [&](const f32 m[16], u32 mesh_id) -> bool {
+            return is_bounds_visible(m, resolve_mesh(mesh_id).bounds, 1.0f);
         };
         capture.culled_3d_count = 0u;
 
@@ -1529,10 +1539,10 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
             if (tinted) {
                 mesh_cache.tinted_scratch = base.verts;
                 for (auto& v : mesh_cache.tinted_scratch) {
-                    v.r = inst.r;
-                    v.g = inst.g;
-                    v.b = inst.b;
-                    v.a = inst.a;
+                    v.r *= inst.r;
+                    v.g *= inst.g;
+                    v.b *= inst.b;
+                    v.a *= inst.a;
                 }
                 vptr = mesh_cache.tinted_scratch.data();
             }
@@ -1568,17 +1578,18 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
                     cur.orm_tex_id != first.orm_tex_id ||
                     cur.roughness != first.roughness ||
                     cur.metallic != first.metallic ||
-                    cur.emissive != first.emissive) {
+                    cur.emissive != first.emissive ||
+                    cur.normal_scale != first.normal_scale) {
                     break;
                 }
                 ++pbr_end;
             }
             const auto& base = resolve_mesh(first.mesh_id);
             geai::gpu::Material3D mat{};
-            mat.roughness = first.roughness;
-            mat.metallic = first.metallic;
-            mat.emissive = first.emissive;
-            mat.normal_scale = first.normal_scale;
+            mat.roughness = std::clamp(first.roughness, 0.05f, 1.0f);
+            mat.metallic = std::clamp(first.metallic, 0.0f, 1.0f);
+            mat.emissive = std::max(first.emissive, 0.0f);
+            mat.normal_scale = std::clamp(first.normal_scale, 0.0f, 4.0f);
             mat.albedo_tex_id = resolve_gpu_texture(renderer, capture, first.albedo_tex_id);
             mat.normal_tex_id = resolve_gpu_texture(renderer, capture, first.normal_tex_id);
             mat.orm_tex_id = resolve_gpu_texture(renderer, capture, first.orm_tex_id);
@@ -1717,7 +1728,7 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
         for (const auto& sk : capture.skinned_meshes_3d) {
             const auto* base = resolve_gpu_skinned_mesh(capture, sk.skinned_mesh_id);
             if (!base) continue;
-            if (!is_model_visible(sk.model.m, 100u)) {
+            if (!is_bounds_visible(sk.model.m, base->bounds, 2.0f)) {
                 ++capture.culled_3d_count;
                 continue;
             }

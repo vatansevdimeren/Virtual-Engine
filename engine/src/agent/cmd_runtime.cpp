@@ -65,10 +65,13 @@ ProfileStats compute_profile_stats(std::vector<double>& samples_us) {
     }
     std::sort(samples_us.begin(), samples_us.end());
     s.min_us = samples_us.front();
+    s.max_us = samples_us.back();
+    s.p50_us = samples_us[samples_us.size() / 2u];
     double sum = 0.0;
     for (double v : samples_us) {
         sum += v;
     }
+    s.total_ms = sum * 0.001;
     s.avg_us = sum / static_cast<double>(samples_us.size());
     const usize p99_idx = std::min<usize>(
         samples_us.size() - 1u,
@@ -366,6 +369,8 @@ void apply_headless_tick_input(GeaiHostContext& ctx,
     ctx.tick = tick;
     ctx.dt = 1.0f / 60.0f;
     capture.clear_frame();
+    clear_host_error(&capture);
+    sync_input_state_from_buttons(capture, ctx.buttons, ctx.prev_buttons);
     capture.ui_prev_mouse_buttons = capture.ui_mouse_buttons;
     capture.ui_mouse_x = ctx.mouse_x * 640.0f / static_cast<f32>(width);
     capture.ui_mouse_y = ctx.mouse_y * 360.0f / static_cast<f32>(height);
@@ -482,11 +487,22 @@ void print_headless_result_json(const ModuleRunOptions& opts,
     if (opts.multi_cam) {
         std::cout << ",\"multi_cam\":true";
     }
-    (void)opts.profile;
     std::cout << ",\"profile_us\":{\"min\":" << format_double(prof.min_us)
               << ",\"avg\":" << format_double(prof.avg_us)
-              << ",\"p99\":" << format_double(prof.p99_us) << "}"
-              << ",\"gpu_frame_ms\":" << format_double(static_cast<double>(gpu_frame_ms))
+              << ",\"p99\":" << format_double(prof.p99_us) << "}";
+    if (opts.profile) {
+        std::cout << ",\"profile_enabled\":true"
+                  << ",\"profile_detail\":{\"ticks\":" << opts.ticks
+                  << ",\"total_ms\":" << format_double(prof.total_ms)
+                  << ",\"min_us\":" << format_double(prof.min_us)
+                  << ",\"p50_us\":" << format_double(prof.p50_us)
+                  << ",\"avg_us\":" << format_double(prof.avg_us)
+                  << ",\"p99_us\":" << format_double(prof.p99_us)
+                  << ",\"max_us\":" << format_double(prof.max_us)
+                  << ",\"gpu_frame_ms\":" << format_double(static_cast<double>(gpu_frame_ms))
+                  << "}";
+    }
+    std::cout << ",\"gpu_frame_ms\":" << format_double(static_cast<double>(gpu_frame_ms))
               << ",\"used_warp\":" << (used_warp ? "true" : "false")
               << ",\"out\":\"" << json_escape(opts.out_path) << "\""
               << "}\n";
@@ -864,6 +880,12 @@ int cmd_module_run(int argc, char** argv) {
     }
 
     discover_input_map(opts.dll_paths, reload_state.input_map_path, reload_state.input_map_mtime);
+    if (!reload_state.input_map_path.empty()) {
+        if (host_load_input_map(capture, reload_state.input_map_path) != 0) {
+            std::cerr << "[geai_agent] warning: failed to load discovered input map '"
+                      << reload_state.input_map_path << "': " << capture.last_error << '\n';
+        }
+    }
 
     GeaiHostContext ctx{};
     init_host_context(ctx, capture);

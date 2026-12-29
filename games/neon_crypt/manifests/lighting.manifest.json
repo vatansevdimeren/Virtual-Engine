@@ -3,7 +3,7 @@
   "owner_agent": "agent-lighting",
   "phase": "render",
   "reads": ["transform", "light", "particles", "camera"],
-  "writes": ["light"],
+  "writes": ["light", "camera"],
   "after": ["movement", "particles"],
   "owned_files": ["games/neon_crypt/systems/lighting.cpp", "games/neon_crypt/shaders/neon_crypt.hlsl"]
 }
