@@ -6,13 +6,16 @@ on:
   pull_request:
     branches: [ main ]
 
+permissions:
+  contents: read
+
 jobs:
   windows-msvc:
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     strategy:
       matrix:
-        preset: [ debug, release, release-avx2 ]
+        preset: [ debug, debug-asan, release, release-avx2 ]
 
     steps:
       - uses: actions/checkout@v4
@@ -60,3 +63,7 @@ jobs:
               if ($LASTEXITCODE -ne 0) { throw "diff-png golden parity failed for $name (exit $LASTEXITCODE)" }
             }
           }
+
+          Write-Host "=== Playtest Bot Visual QA Smoke (apex_horizon, 120 ticks) ==="
+          & $agent playtest-bot build\release\apex_horizon.dll --persona combat --ticks 120 --visual-audit
+          if ($LASTEXITCODE -ne 0) { throw "playtest-bot visual audit failed for apex_horizon (exit $LASTEXITCODE)" }
