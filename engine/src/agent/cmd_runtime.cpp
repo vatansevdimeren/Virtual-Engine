@@ -276,7 +276,7 @@ void discover_input_map(const std::vector<std::string>& dll_paths,
 bool mount_module_paks(const ModuleRunOptions& opts, FrameCaptureBuffer& capture) {
     if (!opts.pak_paths.empty()) {
         for (const auto& pak_path : opts.pak_paths) {
-            if (cb_mount_pak(&capture, pak_path.c_str()) != 0) {
+            if (host_mount_pak(capture, pak_path) != 0) {
                 print_json_error("Failed to mount .gpak archive: " + pak_path);
                 return false;
             }
@@ -288,7 +288,7 @@ bool mount_module_paks(const ModuleRunOptions& opts, FrameCaptureBuffer& capture
         const fs::path auto_pak = fs::path(opts.dll_paths.front()).parent_path() / "assets.gpak";
         std::error_code pak_ec;
         if (fs::exists(auto_pak, pak_ec) && !pak_ec) {
-            (void)cb_mount_pak(&capture, auto_pak.string().c_str());
+            (void)host_mount_pak(capture, auto_pak.string());
         }
     }
     return true;

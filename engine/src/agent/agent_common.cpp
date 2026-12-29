@@ -304,6 +304,160 @@ bool is_safe_relative_path(std::string_view path) noexcept {
     return true;
 }
 
+bool is_safe_launcher_filename(std::string_view name) noexcept {
+    if (name.empty() || name.size() > 128u) {
+        return false;
+    }
+    if (name == "." || name == ".." || name.find("..") != std::string_view::npos) {
+        return false;
+    }
+    if (name.front() == '.' || name.back() == '.' || name.front() == '-') {
+        return false;
+    }
+    for (unsigned char ch : name) {
+        const bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                        (ch >= '0' && ch <= '9') || ch == '.' || ch == '_' || ch == '-';
+        if (!ok) {
+            return false;
+        }
+    }
+    const usize dot = name.find('.');
+    const std::string_view stem = (dot == std::string_view::npos) ? name : name.substr(0u, dot);
+    if (stem.empty() || is_windows_reserved_name(stem)) {
+        return false;
+    }
+    return true;
+}
+
+bool is_safe_workspace_dir_path(std::string_view path, std::string& out_error) {
+    out_error.clear();
+    if (path.empty() || path.size() > 512u) {
+        out_error = "Invalid game directory path: must be non-empty and at most 512 bytes";
+        return false;
+    }
+    for (char ch : path) {
+        if (static_cast<unsigned char>(ch) < 0x20u || ch == '\0') {
+            out_error = "Invalid game directory path: control characters are not allowed";
+            return false;
+        }
+    }
+    if (path.size() >= 2u &&
+        ((path[0] == '\\' && path[1] == '\\') || (path[0] == '/' && path[1] == '/'))) {
+        out_error = "Invalid game directory path: UNC and device paths are not allowed";
+        return false;
+    }
+
+    auto has_invalid_segment_chars = [](std::string_view seg) noexcept {
+        for (char c : seg) {
+            if (c == ':' || c == '*' || c == '?' || c == '"' ||
+                c == '<' || c == '>' || c == '|') {
+                return true;
+            }
+        }
+        return false;
+    };
+    auto segment_is_reserved = [](std::string_view seg) noexcept {
+        const usize dot = seg.find('.');
+        const std::string_view stem = (dot == std::string_view::npos) ? seg : seg.substr(0u, dot);
+        return is_windows_reserved_name(stem);
+    };
+
+    const fs::path target{std::string(path)};
+    for (const fs::path& part : target.relative_path()) {
+        const std::string seg = part.string();
+        if (seg.empty() || seg == ".") {
+            continue;
+        }
+        if (seg == "..") {
+            out_error = "Invalid game directory path: '..' traversal is not allowed";
+            return false;
+        }
+        if (seg.back() == '.' || seg.back() == ' ') {
+            out_error = "Invalid game directory path: segments must not end with '.' or space";
+            return false;
+        }
+        if (has_invalid_segment_chars(seg)) {
+            out_error = "Invalid game directory path: segment contains invalid characters";
+            return false;
+        }
+        if (segment_is_reserved(seg)) {
+            out_error = "Invalid game directory path: Windows reserved device names are not allowed";
+            return false;
+        }
+    }
+
+    std::error_code ec;
+    const fs::path cwd = fs::current_path(ec);
+    if (ec) {
+        out_error = "Failed to determine current working directory: " + ec.message();
+        return false;
+    }
+    const fs::path canon_cwd = fs::weakly_canonical(cwd, ec);
+    if (ec) {
+        out_error = "Failed to canonicalize current working directory: " + ec.message();
+        return false;
+    }
+    const fs::path abs_target = target.is_absolute() ? target : (cwd / target);
+    const fs::path canon_target = fs::weakly_canonical(abs_target, ec);
+    if (ec) {
+        out_error = "Failed to canonicalize game directory path: " + ec.message();
+        return false;
+    }
+
+    auto split_parts = [](const fs::path& p) {
+        std::vector<std::string> parts;
+        for (const fs::path& part : p) {
+            const std::string s = part.string();
+            if (!s.empty()) {
+                parts.push_back(s);
+            }
+        }
+        return parts;
+    };
+    auto parts_equal = [](std::string_view a, std::string_view b) noexcept {
+#if defined(_WIN32)
+        if (a.size() != b.size()) {
+            return false;
+        }
+        for (usize i = 0u; i < a.size(); ++i) {
+            unsigned char ca = static_cast<unsigned char>(a[i]);
+            unsigned char cb = static_cast<unsigned char>(b[i]);
+            if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca + ('a' - 'A'));
+            if (cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb + ('a' - 'A'));
+            if (ca != cb) {
+                return false;
+            }
+        }
+        return true;
+#else
+        return a == b;
+#endif
+    };
+
+    const std::vector<std::string> cwd_parts = split_parts(canon_cwd);
+    const std::vector<std::string> target_parts = split_parts(canon_target);
+
+    if (target_parts.size() <= cwd_parts.size()) {
+        out_error = "Invalid game directory path: must be a subdirectory inside the current workspace";
+        return false;
+    }
+    for (usize i = 0u; i < cwd_parts.size(); ++i) {
+        if (!parts_equal(cwd_parts[i], target_parts[i])) {
+            out_error = "Invalid game directory path: escapes the current workspace directory";
+            return false;
+        }
+    }
+    for (usize i = cwd_parts.size(); i < target_parts.size(); ++i) {
+        const std::string_view seg = target_parts[i];
+        if (seg == ".." || seg.back() == '.' || seg.back() == ' ' || segment_is_reserved(seg)) {
+            out_error = "Invalid game directory path: resolved path contains a forbidden segment";
+            return false;
+        }
+    }
+
+    return true;
+}
+
 std::string normalize_slashes(std::string path) {
     std::replace(path.begin(), path.end(), '\\', '/');
     return path;

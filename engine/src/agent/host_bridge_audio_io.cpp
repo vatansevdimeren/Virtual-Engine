@@ -184,27 +184,41 @@ void cb_set_music_state(void* user, uint32_t track_id, float intensity) {
 }
 
 uint32_t cb_load_wav_clip(void* user, const char* path_utf8) {
-    if (!user || !path_utf8 || path_utf8[0] == '\0') {
+    if (!user) {
         return 0u;
     }
     auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!path_utf8 || path_utf8[0] == '\0') {
+        set_host_error(buf, "load_wav_clip: empty path");
+        return 0u;
+    }
+    std::filesystem::path disk_path;
+    std::string path_err;
+    if (!resolve_sandboxed_asset_path(*buf, path_utf8, disk_path, path_err)) {
+        set_host_error(buf, "load_wav_clip: " + path_err);
+        return 0u;
+    }
     {
         std::scoped_lock lock(buf->audio_mutex);
         if (buf->wav_mixer.clip_count() >= 128u) {
+            set_host_error(buf, "load_wav_clip: clip slot limit (128) reached");
             return 0u;
         }
     }
     geai::audio::wav::AudioClip clip{};
     std::string err;
-    if (!geai::audio::wav::load_wav_file(path_utf8, clip, err)) {
-        std::vector<u8> pak_bytes;
-        if (!try_read_mounted_pak(*buf, path_utf8, pak_bytes) ||
-            !geai::audio::wav::load_wav_memory(std::span<const u8>(pak_bytes.data(), pak_bytes.size()), clip, err)) {
-            return 0u;
-        }
+    std::vector<u8> pak_bytes;
+    const bool in_pak = try_read_mounted_pak(*buf, path_utf8, pak_bytes);
+    const bool ok = in_pak
+        ? geai::audio::wav::load_wav_memory(std::span<const u8>(pak_bytes.data(), pak_bytes.size()), clip, err)
+        : geai::audio::wav::load_wav_file(disk_path.string(), clip, err);
+    if (!ok) {
+        set_host_error(buf, std::string("load_wav_clip failed: ") + path_utf8 + (err.empty() ? "" : (": " + err)));
+        return 0u;
     }
     std::scoped_lock lock(buf->audio_mutex);
     if (buf->wav_mixer.clip_count() >= 128u) {
+        set_host_error(buf, "load_wav_clip: clip slot limit (128) reached");
         return 0u;
     }
     return buf->wav_mixer.add_clip(std::move(clip)) + 1u;  // 1-based handle
@@ -722,28 +736,61 @@ int cb_ui_slider(void* user, uint32_t id,
 // Declarative InputMap Runtime Callbacks
 // ============================================================================
 
-int cb_load_input_map(void* user, const char* json_path_utf8) {
-    if (!user || !json_path_utf8 || json_path_utf8[0] == '\0') {
+int host_load_input_map(FrameCaptureBuffer& capture, const std::string& json_path_utf8) {
+    if (json_path_utf8.empty()) {
+        set_host_error(&capture, "load_input_map: empty path");
         return -1;
     }
-    auto* buf = static_cast<FrameCaptureBuffer*>(user);
     std::string text;
     std::string io_err;
     if (!read_text_file(json_path_utf8, text, io_err)) {
-        std::vector<u8> pak_bytes;
-        if (!try_read_mounted_pak(*buf, json_path_utf8, pak_bytes) || pak_bytes.empty()) {
-            return -1;
-        }
-        text.assign(reinterpret_cast<const char*>(pak_bytes.data()), pak_bytes.size());
+        set_host_error(&capture, "load_input_map read failed: " + (io_err.empty() ? json_path_utf8 : io_err));
+        return -1;
     }
     geai::input::InputMap parsed{};
     std::string parse_err;
     if (!geai::input::parse_input_map_json(text, parsed, parse_err)) {
+        set_host_error(&capture, "load_input_map parse failed: " + (parse_err.empty() ? json_path_utf8 : parse_err));
         return -1;
     }
-    buf->input_map = std::move(parsed);
-    buf->has_input_map = true;
+    capture.input_map = std::move(parsed);
+    capture.has_input_map = true;
     return 0;
+}
+
+int cb_load_input_map(void* user, const char* json_path_utf8) {
+    if (!user) {
+        return -1;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!json_path_utf8 || json_path_utf8[0] == '\0') {
+        set_host_error(buf, "load_input_map: empty path");
+        return -1;
+    }
+    std::filesystem::path disk_path;
+    std::string path_err;
+    if (!resolve_sandboxed_asset_path(*buf, json_path_utf8, disk_path, path_err)) {
+        set_host_error(buf, "load_input_map: " + path_err);
+        return -1;
+    }
+    std::vector<u8> pak_bytes;
+    if (try_read_mounted_pak(*buf, json_path_utf8, pak_bytes)) {
+        if (pak_bytes.empty()) {
+            set_host_error(buf, std::string("load_input_map: empty archive entry: ") + json_path_utf8);
+            return -1;
+        }
+        std::string text(reinterpret_cast<const char*>(pak_bytes.data()), pak_bytes.size());
+        geai::input::InputMap parsed{};
+        std::string parse_err;
+        if (!geai::input::parse_input_map_json(text, parsed, parse_err)) {
+            set_host_error(buf, "load_input_map parse failed: " + (parse_err.empty() ? std::string(json_path_utf8) : parse_err));
+            return -1;
+        }
+        buf->input_map = std::move(parsed);
+        buf->has_input_map = true;
+        return 0;
+    }
+    return host_load_input_map(*buf, disk_path.string());
 }
 
 int cb_is_action_down(void* user, const char* action_name) {

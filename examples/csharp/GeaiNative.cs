@@ -4,6 +4,7 @@
 using System;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 
 namespace GameEngineForAI
 {
@@ -474,10 +475,16 @@ namespace GameEngineForAI
         // Managed UTF-8 Text Helpers
         // ====================================================================
 
+        internal const int MaxManagedArrayLength = 0x7FFFFFC7;
+
         public delegate GeaiResult TextQueryDelegate(byte[]? buffer, nuint size, out nuint written);
 
         public static string ReadUtf8(TextQueryDelegate query)
         {
+            if (query == null)
+            {
+                throw new ArgumentNullException(nameof(query));
+            }
             GeaiResult res = query(null, 0, out nuint needed);
             if (res == GeaiResult.Ok)
             {
@@ -487,11 +494,25 @@ namespace GameEngineForAI
             {
                 throw new InvalidOperationException($"GEAI call failed ({res}): {GetLastError()}");
             }
+            if (needed == 0)
+            {
+                return string.Empty;
+            }
+            if (needed > (nuint)MaxManagedArrayLength)
+            {
+                throw new OverflowException(
+                    $"UTF-8 buffer size ({needed} bytes) exceeds maximum managed array length.");
+            }
             byte[] buf = new byte[(int)needed];
             res = query(buf, (nuint)buf.Length, out nuint written);
             if (res != GeaiResult.Ok)
             {
                 throw new InvalidOperationException($"GEAI call failed ({res}): {GetLastError()}");
+            }
+            if (written > (nuint)buf.Length)
+            {
+                throw new InvalidOperationException(
+                    $"Native UTF-8 query reported written length ({written}) exceeding buffer length ({buf.Length}).");
             }
             return Encoding.UTF8.GetString(buf, 0, (int)written);
         }
@@ -511,12 +532,29 @@ namespace GameEngineForAI
             IntPtr[] ptrs = new IntPtr[worlds.Length];
             for (int i = 0; i < worlds.Length; i++)
             {
-                ptrs[i] = worlds[i].DangerousHandle;
+                GeaiWorldHandle? world = worlds[i];
+                if (world == null)
+                {
+                    throw new ArgumentNullException(nameof(worlds), $"worlds[{i}] is null.");
+                }
+                IntPtr handle = world.DangerousHandle;
+                if (handle == IntPtr.Zero)
+                {
+                    throw new ObjectDisposedException(nameof(GeaiWorldHandle));
+                }
+                ptrs[i] = handle;
             }
-            GeaiResult res = geai_world_step_batch(ptrs, (uint)ptrs.Length, dt, substeps);
-            if (res != GeaiResult.Ok)
+            try
             {
-                throw new InvalidOperationException($"geai_world_step_batch failed ({res}): {GetLastError()}");
+                GeaiResult res = geai_world_step_batch(ptrs, (uint)ptrs.Length, dt, substeps);
+                if (res != GeaiResult.Ok)
+                {
+                    throw new InvalidOperationException($"geai_world_step_batch failed ({res}): {GetLastError()}");
+                }
+            }
+            finally
+            {
+                GC.KeepAlive(worlds);
             }
         }
 
@@ -535,12 +573,29 @@ namespace GameEngineForAI
             IntPtr[] ptrs = new IntPtr[games.Length];
             for (int i = 0; i < games.Length; i++)
             {
-                ptrs[i] = games[i].DangerousHandle;
+                GeaiGameHandle? game = games[i];
+                if (game == null)
+                {
+                    throw new ArgumentNullException(nameof(games), $"games[{i}] is null.");
+                }
+                IntPtr handle = game.DangerousHandle;
+                if (handle == IntPtr.Zero)
+                {
+                    throw new ObjectDisposedException(nameof(GeaiGameHandle));
+                }
+                ptrs[i] = handle;
             }
-            GeaiResult res = geai_game_step_batch(ptrs, buttonsPerGame, (uint)ptrs.Length, ticks);
-            if (res != GeaiResult.Ok)
+            try
             {
-                throw new InvalidOperationException($"geai_game_step_batch failed ({res}): {GetLastError()}");
+                GeaiResult res = geai_game_step_batch(ptrs, buttonsPerGame, (uint)ptrs.Length, ticks);
+                if (res != GeaiResult.Ok)
+                {
+                    throw new InvalidOperationException($"geai_game_step_batch failed ({res}): {GetLastError()}");
+                }
+            }
+            finally
+            {
+                GC.KeepAlive(games);
             }
         }
     }
@@ -550,7 +605,17 @@ namespace GameEngineForAI
     {
         private IntPtr _handle;
 
-        public IntPtr DangerousHandle => _handle;
+        public IntPtr DangerousHandle => Volatile.Read(ref _handle);
+
+        private IntPtr GetValidHandle()
+        {
+            IntPtr h = Volatile.Read(ref _handle);
+            if (h == IntPtr.Zero)
+            {
+                throw new ObjectDisposedException(nameof(GeaiWorldHandle));
+            }
+            return h;
+        }
 
         public GeaiWorldHandle()
         {
@@ -572,40 +637,149 @@ namespace GameEngineForAI
 
         public void Step(uint numSteps = 1, float dt = 1f / 60f)
         {
-            Check(GeaiNative.geai_step(_handle, numSteps, dt));
+            IntPtr handle = GetValidHandle();
+            try
+            {
+                Check(GeaiNative.geai_step(handle, numSteps, dt));
+            }
+            finally
+            {
+                GC.KeepAlive(this);
+            }
         }
 
         public ulong SpawnEntity(in GeaiEntityDesc desc)
         {
-            ulong id = GeaiNative.geai_spawn_entity(_handle, in desc);
-            if (id == 0)
+            IntPtr handle = GetValidHandle();
+            try
             {
-                throw new InvalidOperationException($"geai_spawn_entity failed: {GeaiNative.GetLastError()}");
+                ulong id = GeaiNative.geai_spawn_entity(handle, in desc);
+                if (id == 0)
+                {
+                    throw new InvalidOperationException($"geai_spawn_entity failed: {GeaiNative.GetLastError()}");
+                }
+                return id;
             }
-            return id;
+            finally
+            {
+                GC.KeepAlive(this);
+            }
         }
 
-        public void DestroyEntity(ulong entityId) => Check(GeaiNative.geai_destroy_entity(_handle, entityId));
+        public void DestroyEntity(ulong entityId)
+        {
+            IntPtr handle = GetValidHandle();
+            try
+            {
+                Check(GeaiNative.geai_destroy_entity(handle, entityId));
+            }
+            finally
+            {
+                GC.KeepAlive(this);
+            }
+        }
 
         public GeaiEntityState GetEntity(ulong entityId)
         {
-            Check(GeaiNative.geai_get_entity(_handle, entityId, out GeaiEntityState state));
-            return state;
+            IntPtr handle = GetValidHandle();
+            try
+            {
+                Check(GeaiNative.geai_get_entity(handle, entityId, out GeaiEntityState state));
+                return state;
+            }
+            finally
+            {
+                GC.KeepAlive(this);
+            }
         }
 
-        public void Save(uint slot = 0) => Check(GeaiNative.geai_snapshot_save(_handle, slot));
+        public void Save(uint slot = 0)
+        {
+            IntPtr handle = GetValidHandle();
+            try
+            {
+                Check(GeaiNative.geai_snapshot_save(handle, slot));
+            }
+            finally
+            {
+                GC.KeepAlive(this);
+            }
+        }
 
-        public void Restore(uint slot = 0) => Check(GeaiNative.geai_snapshot_restore(_handle, slot));
+        public void Restore(uint slot = 0)
+        {
+            IntPtr handle = GetValidHandle();
+            try
+            {
+                Check(GeaiNative.geai_snapshot_restore(handle, slot));
+            }
+            finally
+            {
+                GC.KeepAlive(this);
+            }
+        }
 
-        public string ObserveJson() =>
-            GeaiNative.ReadUtf8((byte[]? buf, nuint size, out nuint written) =>
-                GeaiNative.geai_observe_json(_handle, buf, size, out written));
+        public string ObserveJson()
+        {
+            IntPtr handle = GetValidHandle();
+            try
+            {
+                return GeaiNative.ReadUtf8((byte[]? buf, nuint size, out nuint written) =>
+                    GeaiNative.geai_observe_json(handle, buf, size, out written));
+            }
+            finally
+            {
+                GC.KeepAlive(this);
+            }
+        }
 
-        public ulong StateHash => GeaiNative.geai_state_hash(_handle);
+        public ulong StateHash
+        {
+            get
+            {
+                IntPtr handle = GetValidHandle();
+                try
+                {
+                    return GeaiNative.geai_state_hash(handle);
+                }
+                finally
+                {
+                    GC.KeepAlive(this);
+                }
+            }
+        }
 
-        public ulong Tick => GeaiNative.geai_world_tick(_handle);
+        public ulong Tick
+        {
+            get
+            {
+                IntPtr handle = GetValidHandle();
+                try
+                {
+                    return GeaiNative.geai_world_tick(handle);
+                }
+                finally
+                {
+                    GC.KeepAlive(this);
+                }
+            }
+        }
 
-        public uint EntityCount => GeaiNative.geai_world_entity_count(_handle);
+        public uint EntityCount
+        {
+            get
+            {
+                IntPtr handle = GetValidHandle();
+                try
+                {
+                    return GeaiNative.geai_world_entity_count(handle);
+                }
+                finally
+                {
+                    GC.KeepAlive(this);
+                }
+            }
+        }
 
         private static void Check(GeaiResult res)
         {
@@ -617,10 +791,10 @@ namespace GameEngineForAI
 
         public void Dispose()
         {
-            if (_handle != IntPtr.Zero)
+            IntPtr h = Interlocked.Exchange(ref _handle, IntPtr.Zero);
+            if (h != IntPtr.Zero)
             {
-                GeaiNative.geai_world_destroy(_handle);
-                _handle = IntPtr.Zero;
+                GeaiNative.geai_world_destroy(h);
             }
             GC.SuppressFinalize(this);
         }
@@ -635,7 +809,17 @@ namespace GameEngineForAI
         private uint _lastRenderWidth = 640;
         private uint _lastRenderHeight = 480;
 
-        public IntPtr DangerousHandle => _handle;
+        public IntPtr DangerousHandle => Volatile.Read(ref _handle);
+
+        private IntPtr GetValidHandle()
+        {
+            IntPtr h = Volatile.Read(ref _handle);
+            if (h == IntPtr.Zero)
+            {
+                throw new ObjectDisposedException(nameof(GeaiGameHandle));
+            }
+            return h;
+        }
 
         public GeaiGameHandle(string blueprintJson)
         {
@@ -658,61 +842,143 @@ namespace GameEngineForAI
 
         public GeaiGameInfo Step(uint ticks = 1, GeaiButton buttons = GeaiButton.None, float pointerX = 0f, float pointerY = 0f)
         {
-            Check(GeaiNative.geai_game_step(_handle, ticks, (uint)buttons, pointerX, pointerY, out GeaiGameInfo info));
-            return info;
+            IntPtr handle = GetValidHandle();
+            try
+            {
+                Check(GeaiNative.geai_game_step(handle, ticks, (uint)buttons, pointerX, pointerY, out GeaiGameInfo info));
+                return info;
+            }
+            finally
+            {
+                GC.KeepAlive(this);
+            }
         }
 
         public void HotReload(string blueprintJson)
         {
+            IntPtr handle = GetValidHandle();
             byte[] bytes = Encoding.UTF8.GetBytes(blueprintJson);
             byte[] diagBuf = new byte[65536];
-            GeaiResult res = GeaiNative.geai_game_hot_reload(
-                _handle,
-                bytes,
-                (nuint)bytes.Length,
-                diagBuf,
-                (nuint)diagBuf.Length,
-                out nuint diagSize);
-            if (res != GeaiResult.Ok)
+            try
             {
-                string diag = DecodeDiagnostics(diagBuf, diagSize);
-                string detail = string.IsNullOrEmpty(diag) ? GeaiNative.GetLastError() : diag;
-                throw new InvalidOperationException($"geai_game_hot_reload failed ({res}): {detail}");
+                GeaiResult res = GeaiNative.geai_game_hot_reload(
+                    handle,
+                    bytes,
+                    (nuint)bytes.Length,
+                    diagBuf,
+                    (nuint)diagBuf.Length,
+                    out nuint diagSize);
+                if (res != GeaiResult.Ok)
+                {
+                    string diag = DecodeDiagnostics(diagBuf, diagSize);
+                    string detail = string.IsNullOrEmpty(diag) ? GeaiNative.GetLastError() : diag;
+                    throw new InvalidOperationException($"geai_game_hot_reload failed ({res}): {detail}");
+                }
+            }
+            finally
+            {
+                GC.KeepAlive(this);
             }
         }
 
-        public void LoadLevel(uint levelIndex) => Check(GeaiNative.geai_game_load_level(_handle, levelIndex));
+        public void LoadLevel(uint levelIndex)
+        {
+            IntPtr handle = GetValidHandle();
+            try
+            {
+                Check(GeaiNative.geai_game_load_level(handle, levelIndex));
+            }
+            finally
+            {
+                GC.KeepAlive(this);
+            }
+        }
 
-        public void SetVariable(string name, int value) => Check(GeaiNative.geai_game_set_variable(_handle, name, value));
+        public void SetVariable(string name, int value)
+        {
+            IntPtr handle = GetValidHandle();
+            try
+            {
+                Check(GeaiNative.geai_game_set_variable(handle, name, value));
+            }
+            finally
+            {
+                GC.KeepAlive(this);
+            }
+        }
 
         public int GetVariable(string name)
         {
-            Check(GeaiNative.geai_game_variable(_handle, name, out int value));
-            return value;
+            IntPtr handle = GetValidHandle();
+            try
+            {
+                Check(GeaiNative.geai_game_variable(handle, name, out int value));
+                return value;
+            }
+            finally
+            {
+                GC.KeepAlive(this);
+            }
         }
 
         public short[] PollAudioPcm(uint frameCount = 735)
         {
-            short[] pcm = new short[frameCount * 2];
-            Check(GeaiNative.geai_game_poll_audio_pcm(_handle, pcm, frameCount));
+            IntPtr handle = GetValidHandle();
+            ulong sampleCount = (ulong)frameCount * 2UL;
+            if (sampleCount > (ulong)GeaiNative.MaxManagedArrayLength)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(frameCount),
+                    $"PCM sample count ({sampleCount}) for {frameCount} frames exceeds maximum managed array length.");
+            }
+            short[] pcm = new short[(int)sampleCount];
+            if (frameCount > 0)
+            {
+                try
+                {
+                    Check(GeaiNative.geai_game_poll_audio_pcm(handle, pcm, frameCount));
+                }
+                finally
+                {
+                    GC.KeepAlive(this);
+                }
+            }
             return pcm;
         }
 
-        public string ObserveJson(float radius = 0f, uint maxThings = 0) =>
-            GeaiNative.ReadUtf8((byte[]? buf, nuint size, out nuint written) =>
-                GeaiNative.geai_game_observe_json(_handle, radius, maxThings, buf, size, out written));
+        public string ObserveJson(float radius = 0f, uint maxThings = 0)
+        {
+            IntPtr handle = GetValidHandle();
+            try
+            {
+                return GeaiNative.ReadUtf8((byte[]? buf, nuint size, out nuint written) =>
+                    GeaiNative.geai_game_observe_json(handle, radius, maxThings, buf, size, out written));
+            }
+            finally
+            {
+                GC.KeepAlive(this);
+            }
+        }
 
         public byte[] RenderRgb24(uint width, uint height)
         {
+            IntPtr handle = GetValidHandle();
             ulong byteCount = (ulong)width * (ulong)height * 3UL;
-            if (byteCount > int.MaxValue)
+            if (byteCount > (ulong)GeaiNative.MaxManagedArrayLength)
             {
                 throw new ArgumentOutOfRangeException(
                     nameof(width),
                     $"RGB24 buffer size ({byteCount} bytes) for {width}x{height} exceeds maximum managed array length.");
             }
             byte[] rgb = new byte[(int)byteCount];
-            Check(GeaiNative.geai_game_render(_handle, width, height, rgb, (nuint)rgb.Length));
+            try
+            {
+                Check(GeaiNative.geai_game_render(handle, width, height, rgb, (nuint)rgb.Length));
+            }
+            finally
+            {
+                GC.KeepAlive(this);
+            }
             _lastRenderWidth = width;
             _lastRenderHeight = height;
             return rgb;
@@ -723,30 +989,82 @@ namespace GameEngineForAI
 
         public (float X, float Y) PixelToWorld(uint width, uint height, float px, float py)
         {
-            Check(GeaiNative.geai_game_pixel_to_world(_handle, width, height, px, py, out float wx, out float wy));
-            return (wx, wy);
+            IntPtr handle = GetValidHandle();
+            try
+            {
+                Check(GeaiNative.geai_game_pixel_to_world(handle, width, height, px, py, out float wx, out float wy));
+                return (wx, wy);
+            }
+            finally
+            {
+                GC.KeepAlive(this);
+            }
         }
 
-        public void Save(uint slot = 0) => Check(GeaiNative.geai_game_snapshot_save(_handle, slot));
+        public void Save(uint slot = 0)
+        {
+            IntPtr handle = GetValidHandle();
+            try
+            {
+                Check(GeaiNative.geai_game_snapshot_save(handle, slot));
+            }
+            finally
+            {
+                GC.KeepAlive(this);
+            }
+        }
 
-        public void Restore(uint slot = 0) => Check(GeaiNative.geai_game_snapshot_restore(_handle, slot));
+        public void Restore(uint slot = 0)
+        {
+            IntPtr handle = GetValidHandle();
+            try
+            {
+                Check(GeaiNative.geai_game_snapshot_restore(handle, slot));
+            }
+            finally
+            {
+                GC.KeepAlive(this);
+            }
+        }
 
         public string Playtest(out uint errors, GeaiPlaytestConfig? config = null)
         {
-            if (config.HasValue)
+            IntPtr handle = GetValidHandle();
+            try
             {
-                GeaiPlaytestConfig cfg = config.Value;
-                Check(GeaiNative.geai_game_playtest(_handle, in cfg, out errors));
+                if (config.HasValue)
+                {
+                    GeaiPlaytestConfig cfg = config.Value;
+                    Check(GeaiNative.geai_game_playtest(handle, in cfg, out errors));
+                }
+                else
+                {
+                    Check(GeaiNative.geai_game_playtest(handle, IntPtr.Zero, out errors));
+                }
+                return GeaiNative.ReadUtf8((byte[]? buf, nuint size, out nuint written) =>
+                    GeaiNative.geai_game_playtest_json(handle, buf, size, out written));
             }
-            else
+            finally
             {
-                Check(GeaiNative.geai_game_playtest(_handle, IntPtr.Zero, out errors));
+                GC.KeepAlive(this);
             }
-            return GeaiNative.ReadUtf8((byte[]? buf, nuint size, out nuint written) =>
-                GeaiNative.geai_game_playtest_json(_handle, buf, size, out written));
         }
 
-        public ulong StateHash => GeaiNative.geai_game_state_hash(_handle);
+        public ulong StateHash
+        {
+            get
+            {
+                IntPtr handle = GetValidHandle();
+                try
+                {
+                    return GeaiNative.geai_game_state_hash(handle);
+                }
+                finally
+                {
+                    GC.KeepAlive(this);
+                }
+            }
+        }
 
         private static string DecodeDiagnostics(byte[] buffer, nuint reportedSize)
         {
@@ -774,10 +1092,10 @@ namespace GameEngineForAI
 
         public void Dispose()
         {
-            if (_handle != IntPtr.Zero)
+            IntPtr h = Interlocked.Exchange(ref _handle, IntPtr.Zero);
+            if (h != IntPtr.Zero)
             {
-                GeaiNative.geai_game_destroy(_handle);
-                _handle = IntPtr.Zero;
+                GeaiNative.geai_game_destroy(h);
             }
             GC.SuppressFinalize(this);
         }

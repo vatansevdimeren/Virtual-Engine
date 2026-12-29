@@ -195,6 +195,7 @@ struct FrameCaptureBuffer {
     bool req_vsync = true;
     bool req_quit = false;
     std::string save_dir = "saves";
+    std::string asset_root;  // Empty defaults to current working directory
     // v4.6 Live 3D Physics/Raycast, Immediate UI Widgets, InputMap Runtime & Gizmo/PBRv2
     geai::memory::LinearArena physics_3d_arena;
     geai::physics3d::PhysicsWorld3D physics_3d;
@@ -260,6 +261,14 @@ inline void set_host_error(FrameCaptureBuffer* buf, std::string_view msg) {
         buf->last_error.assign(msg.data(), msg.size());
     }
 }
+
+bool resolve_sandboxed_asset_path(const FrameCaptureBuffer& buf,
+                                  std::string_view raw_path,
+                                  std::filesystem::path& out_disk_path,
+                                  std::string& out_error);
+
+int host_mount_pak(FrameCaptureBuffer& capture, const std::string& pak_path_utf8);
+int host_load_input_map(FrameCaptureBuffer& capture, const std::string& json_path_utf8);
 
 bool try_read_mounted_pak(const FrameCaptureBuffer& buf,
                           const char* vpath,

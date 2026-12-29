@@ -6,6 +6,7 @@
 #include <chrono>
 #include <map>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -657,6 +658,42 @@ void test_cancel_and_timeout() {
     CHECK(r.status == Status::Network && contains(r.error, "timed out"));
 }
 
+void test_transport_exception_safety() {
+    LocalServer server([](LocalServer&, SOCKET s, const std::string&, int) {
+        const std::string hdr = kStreamHeader;
+        if (send(s, hdr.data(), static_cast<int>(hdr.size()), 0) <= 0) {
+            return;
+        }
+        const std::string piece = chunk("data: payload_chunk_0123456789\n\n");
+        for (int i = 0; i < 64; ++i) {
+            if (send(s, piece.data(), static_cast<int>(piece.size()), 0) <= 0) {
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    });
+
+    auto transport = make_http_transport();
+    for (int round = 0; round < 16; ++round) {
+        HttpRequest req{};
+        req.method = "GET";
+        req.url = server.url() + "/stream";
+        req.connect_timeout_ms = 5000u;
+        req.idle_timeout_ms = 5000u;
+        CancelToken cancel;
+        bool caught = false;
+        try {
+            (void)transport->send(
+                req,
+                [](std::string_view) -> bool { throw std::runtime_error("on_data_boom"); },
+                cancel);
+        } catch (const std::runtime_error& ex) {
+            caught = (std::string_view(ex.what()) == "on_data_boom");
+        }
+        CHECK(caught);
+    }
+}
+
 #endif
 
 }  // namespace
@@ -675,6 +712,7 @@ int main() {
     test_other_providers();
     test_errors_and_retries();
     test_cancel_and_timeout();
+    test_transport_exception_safety();
 #endif
     return test::finish("test_llm");
 }

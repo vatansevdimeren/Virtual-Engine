@@ -530,7 +530,7 @@ void poll_hot_reload(geai::module::MultiModuleOrchestrator& orchestrator,
         const auto cur_mtime = fs::last_write_time(reload_state.input_map_path, ec);
         if (!ec && cur_mtime != reload_state.input_map_mtime) {
             reload_state.input_map_mtime = cur_mtime;
-            if (cb_load_input_map(&capture, reload_state.input_map_path.c_str()) == 0) {
+            if (host_load_input_map(capture, reload_state.input_map_path) == 0) {
                 std::cerr << "[geai_agent] Hot-reloaded input_map: " << reload_state.input_map_path << '\n';
             } else {
                 std::cerr << "[geai_agent] Input map reload failed: " << reload_state.input_map_path << '\n';

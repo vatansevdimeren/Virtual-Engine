@@ -276,12 +276,23 @@ public:
             return fail(GetLastError());
         }
 
-        run(http.h, request, buffer, op, on_data, cancel, response);
-
         // Closing cancels whatever is pending. op and buffer may only go away once WinHTTP has
-        // confirmed that it will not touch them any more.
-        http.close();
-        WaitForSingleObject(op.closed, INFINITE);
+        // confirmed that it will not touch them any more — including when run() or on_data throws.
+        struct AsyncCloseGuard {
+            Handle& handle;
+            Operation& operation;
+            AsyncCloseGuard(Handle& h, Operation& op_ref) noexcept : handle(h), operation(op_ref) {}
+            ~AsyncCloseGuard() noexcept {
+                if (handle) {
+                    handle.close();
+                    WaitForSingleObject(operation.closed, INFINITE);
+                }
+            }
+            AsyncCloseGuard(const AsyncCloseGuard&) = delete;
+            AsyncCloseGuard& operator=(const AsyncCloseGuard&) = delete;
+        } close_guard{http, op};
+
+        run(http.h, request, buffer, op, on_data, cancel, response);
         return response;
     }
 

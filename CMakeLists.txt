@@ -517,6 +517,17 @@ if(GEAI_BUILD_TESTS)
                 COMMAND geai_agent module-run $<TARGET_FILE:apex_horizon> --ticks 60 --frames 1 --som --som-json test_apex_som.json --out test_apex_som.png)
             add_test(NAME agent_multicam_apex_horizon
                 COMMAND geai_agent module-run $<TARGET_FILE:apex_horizon> --ticks 60 --multi-cam --out test_apex_multicam.png)
+            if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_agent_cli_security.cpp")
+                add_executable(test_agent_cli_security "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_agent_cli_security.cpp")
+                target_link_libraries(test_agent_cli_security PRIVATE geai_core geai_build_options)
+                add_dependencies(test_agent_cli_security geai_agent apex_horizon)
+                target_compile_definitions(test_agent_cli_security PRIVATE
+                    GEAI_AGENT_EXE="$<TARGET_FILE:geai_agent>"
+                    GEAI_APEX_DLL="$<TARGET_FILE:apex_horizon>"
+                    GEAI_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")
+                add_test(NAME test_agent_cli_security COMMAND test_agent_cli_security)
+                set_tests_properties(test_agent_cli_security PROPERTIES FAIL_REGULAR_EXPRESSION "Detected memory leaks")
+            endif()
         endif()
     endif()
 

@@ -71,6 +71,7 @@ int main() {
     }
 
     geai::agent::FrameCaptureBuffer capture{};
+    capture.asset_root = tmp_dir.string();
     GeaiHostContext ctx{};
     geai::agent::init_host_context(ctx, capture);
     CHECK(ctx.mount_pak != nullptr);

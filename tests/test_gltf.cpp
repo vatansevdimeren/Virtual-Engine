@@ -1103,6 +1103,119 @@ void test_step_interpolation_missing_target_node_and_oob_indices() {
     }
 }
 
+std::vector<u8> pack_raw_glb_for_test(const std::string& json_str, const std::vector<u8>& bin_data) {
+    std::string padded_json = json_str;
+    while ((padded_json.size() & 3u) != 0u) {
+        padded_json.push_back(' ');
+    }
+    std::vector<u8> padded_bin = bin_data;
+    while ((padded_bin.size() & 3u) != 0u) {
+        padded_bin.push_back(0u);
+    }
+    const u32 total_len = static_cast<u32>(
+        12u + 8u + padded_json.size() + (padded_bin.empty() ? 0u : (8u + padded_bin.size())));
+    std::vector<u8> out;
+    out.reserve(total_len);
+    auto push_u32 = [&](u32 v) {
+        const usize pos = out.size();
+        out.resize(pos + 4u);
+        std::memcpy(out.data() + pos, &v, 4u);
+    };
+    push_u32(geai::gltf::kGlbMagic);
+    push_u32(geai::gltf::kGlbVersion);
+    push_u32(total_len);
+    push_u32(static_cast<u32>(padded_json.size()));
+    push_u32(geai::gltf::kChunkTypeJson);
+    out.insert(out.end(), padded_json.begin(), padded_json.end());
+    if (!padded_bin.empty()) {
+        push_u32(static_cast<u32>(padded_bin.size()));
+        push_u32(geai::gltf::kChunkTypeBin);
+        out.insert(out.end(), padded_bin.begin(), padded_bin.end());
+    }
+    return out;
+}
+
+void test_amplification_dos_limits() {
+    geai::gltf::GltfScene scene;
+    std::string err;
+
+    // 1. Embedded image byte amplification: 200 images aliasing a single 1 MiB bufferView (> 128 MiB cap).
+    {
+        std::vector<u8> bin(1024u * 1024u, 0u);
+        // 3 vertices at start of BIN (first 36 bytes)
+        const f32 tri[9] = {0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f, 0.f};
+        std::memcpy(bin.data(), tri, sizeof(tri));
+
+        std::string images_json = "[";
+        for (usize i = 0u; i < 200u; ++i) {
+            if (i > 0u) images_json.push_back(',');
+            images_json += "{\"bufferView\":1,\"mimeType\":\"image/png\"}";
+        }
+        images_json.push_back(']');
+
+        const std::string json_str =
+            "{\"asset\":{\"version\":\"2.0\"},"
+            "\"buffers\":[{\"byteLength\":1048576}],"
+            "\"bufferViews\":["
+            "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},"
+            "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":1048576}],"
+            "\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}],"
+            "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}],"
+            "\"images\":" + images_json + "}";
+
+        const std::vector<u8> glb = pack_raw_glb_for_test(json_str, bin);
+        CHECK(!geai::gltf::load_glb_scene_memory(glb.data(), glb.size(), scene, err));
+        CHECK(!err.empty());
+    }
+
+    // 2. Image count cap (> kMaxGlbImages).
+    {
+        const std::vector<u8> bin(36u, 0u);
+        std::string images_json = "[";
+        for (usize i = 0u; i < geai::gltf::kMaxGlbImages + 1u; ++i) {
+            if (i > 0u) images_json.push_back(',');
+            images_json += "{}";
+        }
+        images_json.push_back(']');
+
+        const std::string json_str =
+            "{\"asset\":{\"version\":\"2.0\"},"
+            "\"buffers\":[{\"byteLength\":36}],"
+            "\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36}],"
+            "\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}],"
+            "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}],"
+            "\"images\":" + images_json + "}";
+
+        const std::vector<u8> glb = pack_raw_glb_for_test(json_str, bin);
+        CHECK(!geai::gltf::load_glb_scene_memory(glb.data(), glb.size(), scene, err));
+        CHECK(!err.empty());
+    }
+
+    // 3. Cumulative vertex amplification: 210 primitives aliasing one 10,000-vertex accessor (2.1M > 2M cap).
+    {
+        constexpr usize kVertsPerPrim = 10000u;
+        constexpr usize kPrimByteLen = kVertsPerPrim * 12u;
+        const std::vector<u8> bin(kPrimByteLen, 0u);
+        std::string prims_json = "[";
+        for (usize i = 0u; i < 210u; ++i) {
+            if (i > 0u) prims_json.push_back(',');
+            prims_json += "{\"attributes\":{\"POSITION\":0}}";
+        }
+        prims_json.push_back(']');
+
+        const std::string json_str =
+            "{\"asset\":{\"version\":\"2.0\"},"
+            "\"buffers\":[{\"byteLength\":" + std::to_string(kPrimByteLen) + "}],"
+            "\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":" + std::to_string(kPrimByteLen) + "}],"
+            "\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":" + std::to_string(kVertsPerPrim) + ",\"type\":\"VEC3\"}],"
+            "\"meshes\":[{\"primitives\":" + prims_json + "}]}";
+
+        const std::vector<u8> glb = pack_raw_glb_for_test(json_str, bin);
+        CHECK(!geai::gltf::load_glb_scene_memory(glb.data(), glb.size(), scene, err));
+        CHECK(!err.empty());
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1118,5 +1231,6 @@ int main() {
     test_blend_skin_matrices();
     test_multi_primitive_multi_material_glb();
     test_step_interpolation_missing_target_node_and_oob_indices();
+    test_amplification_dos_limits();
     return ::test::finish("test_gltf");
 }

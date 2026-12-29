@@ -35,6 +35,12 @@ inline constexpr u32 kComponentFloat = 5126u;
 
 inline constexpr u32 kModeTriangles = 4u;
 inline constexpr usize kMaxGlbFileBytes = 256u * 1024u * 1024u;
+inline constexpr usize kMaxGlbNodes = 16384u;
+inline constexpr usize kMaxGlbPrimitives = 4096u;
+inline constexpr usize kMaxGlbTotalVertices = 2'000'000u;
+inline constexpr usize kMaxGlbTotalIndices = 6'000'000u;
+inline constexpr usize kMaxGlbImages = 512u;
+inline constexpr usize kMaxGlbTotalImageBytes = 128u * 1024u * 1024u;
 
 namespace detail {
 
@@ -781,6 +787,10 @@ inline bool load_mesh_prim_attributes(const json::Value& root,
         out_error = "POSITION accessor has zero vertices";
         return false;
     }
+    if (vertex_count > kMaxGlbTotalVertices) {
+        out_error = "POSITION vertex count exceeds maximum allowed limit";
+        return false;
+    }
 
     std::vector<gpu::MeshVertex3D> vertices(vertex_count);
     for (usize i = 0; i < vertex_count; ++i) {
@@ -1052,6 +1062,10 @@ inline bool load_mesh_prim_attributes(const json::Value& root,
             return false;
         }
 
+        if (idx_view.count > kMaxGlbTotalIndices) {
+            out_error = "indices count exceeds maximum allowed limit";
+            return false;
+        }
         indices.resize(idx_view.count);
         for (usize i = 0; i < idx_view.count; ++i) {
             const u8* p = idx_view.data + i * idx_view.stride;
@@ -1099,6 +1113,11 @@ inline bool load_glb_memory(std::span<const u8> data,
     out_i.clear();
     out_error.clear();
 
+    if (data.size() > kMaxGlbFileBytes) {
+        out_error = "GLB buffer exceeds maximum allowed size";
+        return false;
+    }
+
     json::Value root;
     std::span<const u8> bin_slice;
     if (!detail::parse_glb_chunks(data, root, bin_slice, out_error)) {
@@ -1141,6 +1160,10 @@ inline bool load_glb_scene_memory(const u8* data,
         out_error = "GLB buffer is null or too small for 12-byte header";
         return false;
     }
+    if (size > kMaxGlbFileBytes) {
+        out_error = "GLB buffer exceeds maximum allowed size";
+        return false;
+    }
 
     json::Value root;
     std::span<const u8> bin_slice;
@@ -1152,6 +1175,10 @@ inline bool load_glb_scene_memory(const u8* data,
 
     // 0. Scene node hierarchy (rest-pose TRS, optional matrix, children -> parent, cycle rejection).
     if (const json::Value* nodes = root.find("nodes"); nodes != nullptr && nodes->is_array()) {
+        if (nodes->size() > kMaxGlbNodes) {
+            out_error = "glTF node count exceeds maximum allowed limit";
+            return false;
+        }
         scene.nodes.reserve(nodes->size());
         for (usize i = 0; i < nodes->size(); ++i) {
             const json::Value& node_obj = (*nodes)[i];
@@ -1266,6 +1293,7 @@ inline bool load_glb_scene_memory(const u8* data,
         return false;
     }
 
+    usize total_primitives = 0u;
     for (usize m = 0; m < meshes->size(); ++m) {
         const json::Value& mesh_obj = (*meshes)[m];
         if (!mesh_obj.is_object()) {
@@ -1287,6 +1315,10 @@ inline bool load_glb_scene_memory(const u8* data,
         }
 
         for (usize p = 0; p < primitives->size(); ++p) {
+            if (++total_primitives > kMaxGlbPrimitives) {
+                out_error = "glTF primitive count exceeds maximum allowed limit";
+                return false;
+            }
             const json::Value& prim = (*primitives)[p];
             if (!prim.is_object()) {
                 out_error = "mesh primitive entry is not an object";
@@ -1313,12 +1345,20 @@ inline bool load_glb_scene_memory(const u8* data,
             }
 
             const usize base_vertex_sz = scene.verts.size();
+            if (prim_verts.size() > kMaxGlbTotalVertices - base_vertex_sz) {
+                out_error = "combined vertex count exceeds maximum allowed limit";
+                return false;
+            }
             if (base_vertex_sz > static_cast<usize>(std::numeric_limits<u32>::max()) ||
                 prim_verts.size() > static_cast<usize>(std::numeric_limits<u32>::max()) - base_vertex_sz) {
                 out_error = "combined vertex count exceeds 32-bit index range";
                 return false;
             }
             const usize base_index_sz = scene.indices.size();
+            if (prim_indices.size() > kMaxGlbTotalIndices - base_index_sz) {
+                out_error = "combined index count exceeds maximum allowed limit";
+                return false;
+            }
             if (base_index_sz > static_cast<usize>(std::numeric_limits<u32>::max()) ||
                 prim_indices.size() > static_cast<usize>(std::numeric_limits<u32>::max()) - base_index_sz) {
                 out_error = "combined index count exceeds 32-bit index range";
@@ -1370,6 +1410,11 @@ inline bool load_glb_scene_memory(const u8* data,
     // 2. Embedded images from bufferViews.
     const json::Value* buffer_views = root.find("bufferViews");
     if (const json::Value* images = root.find("images"); images != nullptr && images->is_array()) {
+        if (images->size() > kMaxGlbImages) {
+            out_error = "glTF image count exceeds maximum allowed limit";
+            return false;
+        }
+        usize total_image_bytes = 0u;
         scene.images.reserve(images->size());
         for (usize i = 0; i < images->size(); ++i) {
             const json::Value& img_obj = (*images)[i];
@@ -1416,6 +1461,11 @@ inline bool load_glb_scene_memory(const u8* data,
                     out_error = "image bufferView exceeds BIN chunk bounds";
                     return false;
                 }
+                if (bv_length > static_cast<u64>(kMaxGlbTotalImageBytes - total_image_bytes)) {
+                    out_error = "combined embedded image size exceeds maximum allowed limit";
+                    return false;
+                }
+                total_image_bytes += static_cast<usize>(bv_length);
                 img.bytes.assign(bin_slice.data() + static_cast<usize>(bv_offset),
                                  bin_slice.data() + static_cast<usize>(bv_offset + bv_length));
             }

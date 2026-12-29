@@ -1,10 +1,14 @@
 #include "test_support.hpp"
 
 #include "agent/host_bridge.hpp"
+#include "geai/gltf.hpp"
+#include "geai/image.hpp"
+#include "geai/pak_archive.hpp"
 
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -283,6 +287,131 @@ void test_v10_blend_glb_animations_guard(const std::filesystem::path& tmp_dir) {
     CHECK(!std::string(ctx.get_last_error(ctx.render_user)).empty());
 }
 
+void test_host_asset_sandboxing(const std::filesystem::path& tmp_dir) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    auto write_bytes = [](const fs::path& p, const void* data, size_t n) {
+        std::error_code wec;
+        fs::create_directories(p.parent_path(), wec);
+        std::ofstream out(p, std::ios::binary | std::ios::trunc);
+        out.write(static_cast<const char*>(data), static_cast<std::streamsize>(n));
+        out.flush();
+    };
+    auto make_minimal_wav = []() {
+        std::vector<geai::u8> w(48u, 0u);
+        auto put_u16 = [&](size_t off, geai::u16 v) { std::memcpy(w.data() + off, &v, 2u); };
+        auto put_u32 = [&](size_t off, geai::u32 v) { std::memcpy(w.data() + off, &v, 4u); };
+        std::memcpy(w.data() + 0u, "RIFF", 4u);
+        put_u32(4u, 40u);
+        std::memcpy(w.data() + 8u, "WAVE", 4u);
+        std::memcpy(w.data() + 12u, "fmt ", 4u);
+        put_u32(16u, 16u);
+        put_u16(20u, 1u);
+        put_u16(22u, 1u);
+        put_u32(24u, 22050u);
+        put_u32(28u, 44100u);
+        put_u16(32u, 2u);
+        put_u16(34u, 16u);
+        std::memcpy(w.data() + 36u, "data", 4u);
+        put_u32(40u, 4u);
+        return w;
+    };
+
+    const fs::path sandbox_dir = tmp_dir / "sandbox";
+    const fs::path outside_dir = tmp_dir / "outside";
+    const fs::path prefix_evil_dir = fs::path(sandbox_dir.string() + "_evil");
+    fs::create_directories(sandbox_dir, ec);
+    fs::create_directories(outside_dir, ec);
+    fs::create_directories(prefix_evil_dir, ec);
+
+    const std::vector<geai::u8> rgb24(4u * 4u * 3u, 180u);
+    const std::vector<geai::u8> png_bytes = geai::observer::encode_png(rgb24.data(), 4u, 4u);
+    const std::string obj_text = "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
+    const std::vector<geai::u8> glb_bytes = geai::gltf::build_test_pbr_skinned_glb();
+    const std::vector<geai::u8> wav_bytes = make_minimal_wav();
+    const std::string imap_text = "{\"name\":\"sb_map\",\"actions\":{\"jump\":[\"Space\"]}}";
+
+    std::vector<geai::u8> pak_bytes;
+    {
+        geai::pak::PakWriter pw;
+        CHECK(pw.add_memory("vfs/pak_tex.png", png_bytes.data(), png_bytes.size()));
+        const fs::path tmp_pak = outside_dir / "tmp_seed.gpak";
+        std::string perr;
+        CHECK(pw.write_to_file(tmp_pak.string(), perr));
+        std::ifstream in(tmp_pak, std::ios::binary | std::ios::ate);
+        const auto sz = static_cast<size_t>(in.tellg());
+        in.seekg(0, std::ios::beg);
+        pak_bytes.resize(sz);
+        in.read(reinterpret_cast<char*>(pak_bytes.data()), static_cast<std::streamsize>(sz));
+    }
+
+    for (const fs::path& d : {sandbox_dir, outside_dir}) {
+        write_bytes(d / "tex.png", png_bytes.data(), png_bytes.size());
+        write_bytes(d / "tri.obj", obj_text.data(), obj_text.size());
+        write_bytes(d / "hero.glb", glb_bytes.data(), glb_bytes.size());
+        write_bytes(d / "beep.wav", wav_bytes.data(), wav_bytes.size());
+        write_bytes(d / "pack.gpak", pak_bytes.data(), pak_bytes.size());
+        write_bytes(d / "imap.json", imap_text.data(), imap_text.size());
+    }
+    write_bytes(prefix_evil_dir / "tex.png", png_bytes.data(), png_bytes.size());
+
+    geai::agent::FrameCaptureBuffer sb_cap{};
+    sb_cap.asset_root = sandbox_dir.string();
+    GeaiHostContext sb_ctx{};
+    geai::agent::init_host_context(sb_ctx, sb_cap);
+
+    auto check_all_rejected = [&](const std::string& p_tex,
+                                  const std::string& p_obj,
+                                  const std::string& p_glb,
+                                  const std::string& p_wav,
+                                  const std::string& p_pak,
+                                  const std::string& p_map) {
+        GeaiGlbSceneInfo info{};
+        sb_cap.last_error.clear();
+        CHECK(sb_ctx.load_texture_png(sb_ctx.render_user, p_tex.c_str(), 0u) == 0u);
+        CHECK(!std::string(sb_ctx.get_last_error(sb_ctx.render_user)).empty());
+        sb_cap.last_error.clear();
+        CHECK(sb_ctx.load_mesh_obj(sb_ctx.render_user, p_obj.c_str(), 1.0f, 1.0f, 1.0f) == 0u);
+        CHECK(!std::string(sb_ctx.get_last_error(sb_ctx.render_user)).empty());
+        sb_cap.last_error.clear();
+        CHECK(sb_ctx.load_mesh_glb(sb_ctx.render_user, p_glb.c_str()) == 0u);
+        CHECK(!std::string(sb_ctx.get_last_error(sb_ctx.render_user)).empty());
+        sb_cap.last_error.clear();
+        CHECK(sb_ctx.load_glb_scene(sb_ctx.render_user, p_glb.c_str(), &info) == 0u);
+        CHECK(!std::string(sb_ctx.get_last_error(sb_ctx.render_user)).empty());
+        sb_cap.last_error.clear();
+        CHECK(sb_ctx.load_wav_clip(sb_ctx.render_user, p_wav.c_str()) == 0u);
+        CHECK(!std::string(sb_ctx.get_last_error(sb_ctx.render_user)).empty());
+        sb_cap.last_error.clear();
+        CHECK(sb_ctx.mount_pak(sb_ctx.render_user, p_pak.c_str()) != 0);
+        CHECK(!std::string(sb_ctx.get_last_error(sb_ctx.render_user)).empty());
+        sb_cap.last_error.clear();
+        CHECK(sb_ctx.load_input_map(sb_ctx.render_user, p_map.c_str()) != 0);
+        CHECK(!std::string(sb_ctx.get_last_error(sb_ctx.render_user)).empty());
+    };
+
+    check_all_rejected("../outside/tex.png", "../outside/tri.obj", "../outside/hero.glb",
+                       "../outside/beep.wav", "../outside/pack.gpak", "../outside/imap.json");
+    check_all_rejected((outside_dir / "tex.png").string(), (outside_dir / "tri.obj").string(),
+                       (outside_dir / "hero.glb").string(), (outside_dir / "beep.wav").string(),
+                       (outside_dir / "pack.gpak").string(), (outside_dir / "imap.json").string());
+    check_all_rejected((prefix_evil_dir / "tex.png").string(), (prefix_evil_dir / "tri.obj").string(),
+                       (prefix_evil_dir / "hero.glb").string(), (prefix_evil_dir / "beep.wav").string(),
+                       (prefix_evil_dir / "pack.gpak").string(), (prefix_evil_dir / "imap.json").string());
+    check_all_rejected("\\\\localhost\\c$\\secret.png", "CON.obj", "nul/hero.glb",
+                       "bad./beep.wav", "bad /pack.gpak", "sub/PRN.json");
+
+    CHECK(sb_ctx.load_texture_png(sb_ctx.render_user, "tex.png", 0u) != 0u);
+    CHECK(sb_ctx.load_mesh_obj(sb_ctx.render_user, "tri.obj", 1.0f, 1.0f, 1.0f) >= 100u);
+    CHECK(sb_ctx.load_mesh_glb(sb_ctx.render_user, "hero.glb") >= 100u);
+    GeaiGlbSceneInfo ok_info{};
+    CHECK(sb_ctx.load_glb_scene(sb_ctx.render_user, (sandbox_dir / "hero.glb").string().c_str(), &ok_info) != 0u);
+    CHECK(sb_ctx.load_wav_clip(sb_ctx.render_user, "beep.wav") != 0u);
+    CHECK(sb_ctx.mount_pak(sb_ctx.render_user, "pack.gpak") == 0);
+    CHECK(sb_ctx.load_input_map(sb_ctx.render_user, "imap.json") == 0);
+    CHECK(sb_ctx.load_texture_png(sb_ctx.render_user, "vfs/pak_tex.png", 1u) != 0u);
+}
+
 }  // namespace
 
 int main() {
@@ -431,6 +560,7 @@ int main() {
     test_v10_spot_lights_and_bloom_pyramid(tmp_dir);
     test_v10_capsule_and_character_controller(tmp_dir);
     test_v10_blend_glb_animations_guard(tmp_dir);
+    test_host_asset_sandboxing(tmp_dir);
 
     fs::remove_all(tmp_dir, ec);
     return ::test::finish("test_v81_runtime");

@@ -453,7 +453,7 @@ int cmd_daemon(int /*argc*/, char** argv) {
             session.capture.window_info.framebuffer_h = h;
 
             if (!pak_path.empty()) {
-                if (cb_mount_pak(&session.capture, pak_path.c_str()) != 0) {
+                if (host_mount_pak(session.capture, pak_path) != 0) {
                     session.close();
                     emit_session_error(id_json, cmd, "Failed to mount pak: " + pak_path);
                     continue;
