@@ -275,6 +275,34 @@ struct alignas(16) MeshCB {
 };
 static_assert(sizeof(MeshCB) % 16 == 0, "MeshCB must be 16-byte aligned");
 
+struct GpuSpotLight3D {
+    f32 pos_x = 0.0f;
+    f32 pos_y = 0.0f;
+    f32 pos_z = 0.0f;
+    f32 range = 16.0f;
+    f32 dir_x = 0.0f;
+    f32 dir_y = -1.0f;
+    f32 dir_z = 0.0f;
+    f32 inner_cos = 0.90f;
+    f32 r = 1.0f;
+    f32 g = 1.0f;
+    f32 b = 1.0f;
+    f32 outer_cos = 0.75f;
+    f32 intensity = 0.0f;
+    f32 pad0 = 0.0f;
+    f32 pad1 = 0.0f;
+    f32 pad2 = 0.0f;
+};
+
+struct alignas(16) SpotLightsCB {
+    f32 spot_count = 0.0f;
+    f32 pad0 = 0.0f;
+    f32 pad1 = 0.0f;
+    f32 pad2 = 0.0f;
+    GpuSpotLight3D spot_lights[kMaxSpotLights3D]{};
+};
+static_assert(sizeof(SpotLightsCB) % 16 == 0, "SpotLightsCB must be 16-byte aligned");
+
 struct alignas(16) SkyCB {
     f32 cam_fwd_x = 0.0f, cam_fwd_y = 0.0f, cam_fwd_z = 1.0f, tan_half_fov = 0.577f;
     f32 cam_right_x = 1.0f, cam_right_y = 0.0f, cam_right_z = 0.0f, aspect = 1.777f;
@@ -537,6 +565,8 @@ struct Dx11Renderer::Impl {
     u32 vp_height = 0;
     u32 bloom_width = 0;
     u32 bloom_height = 0;
+    u32 bloom_q_width = 0;
+    u32 bloom_q_height = 0;
     GpuFrameStats stats{};
     PostProcessConfig post_cfg{};
     Fog3D fog_3d{};
@@ -546,6 +576,7 @@ struct Dx11Renderer::Impl {
     bool wireframe_3d = false;
     Mat4 light_view_proj = Mat4::identity();
     bool shadow_map_valid = false;
+    std::vector<SpotLight3D> spot_lights_3d;
     std::vector<TextDraw> pending_texts;
     std::vector<UiRectDraw> pending_ui_rects;
 
@@ -566,6 +597,12 @@ struct Dx11Renderer::Impl {
     ComPtr<ID3D11Texture2D> bloom_b_tex;
     ComPtr<ID3D11RenderTargetView> bloom_b_rtv;
     ComPtr<ID3D11ShaderResourceView> bloom_b_srv;
+    ComPtr<ID3D11Texture2D> bloom_q_a_tex;
+    ComPtr<ID3D11RenderTargetView> bloom_q_a_rtv;
+    ComPtr<ID3D11ShaderResourceView> bloom_q_a_srv;
+    ComPtr<ID3D11Texture2D> bloom_q_b_tex;
+    ComPtr<ID3D11RenderTargetView> bloom_q_b_rtv;
+    ComPtr<ID3D11ShaderResourceView> bloom_q_b_srv;
     ComPtr<ID3D11Texture2D> depth_tex;
     ComPtr<ID3D11DepthStencilView> dsv;
     ComPtr<ID3D11ShaderResourceView> depth_srv;
@@ -620,6 +657,7 @@ struct Dx11Renderer::Impl {
     ComPtr<ID3D11InputLayout> mesh_skinned_layout;
     ComPtr<ID3D11InputLayout> shadow_skinned_layout;
     ComPtr<ID3D11Buffer> mesh_cb;
+    ComPtr<ID3D11Buffer> spot_lights_cb;
     ComPtr<ID3D11Buffer> bone_cb;
     ComPtr<ID3D11Buffer> mesh_vb;
     usize mesh_vb_cap = 0;
@@ -693,6 +731,12 @@ struct Dx11Renderer::Impl {
         depth_srv.Reset();
         dsv.Reset();
         depth_tex.Reset();
+        bloom_q_b_srv.Reset();
+        bloom_q_b_rtv.Reset();
+        bloom_q_b_tex.Reset();
+        bloom_q_a_srv.Reset();
+        bloom_q_a_rtv.Reset();
+        bloom_q_a_tex.Reset();
         bloom_b_srv.Reset();
         bloom_b_rtv.Reset();
         bloom_b_tex.Reset();
@@ -788,6 +832,14 @@ struct Dx11Renderer::Impl {
             return false;
         }
 
+        // Quarter-resolution bloom ping-pong targets (wide cinematic halo)
+        const u32 bqw = std::max(1u, bw / 2u);
+        const u32 bqh = std::max(1u, bh / 2u);
+        if (!create_hdr_target(bqw, bqh, bloom_q_a_tex, bloom_q_a_rtv, bloom_q_a_srv, out_error, "Failed to create bloom Q-A target") ||
+            !create_hdr_target(bqw, bqh, bloom_q_b_tex, bloom_q_b_rtv, bloom_q_b_srv, out_error, "Failed to create bloom Q-B target")) {
+            return false;
+        }
+
         // Depth stencil texture (R24G8_TYPELESS) with DSV + SRV for depth-based SSAO
         D3D11_TEXTURE2D_DESC ds_desc{};
         ds_desc.Width = w;
@@ -847,6 +899,8 @@ struct Dx11Renderer::Impl {
         vp_height = h;
         bloom_width = bw;
         bloom_height = bh;
+        bloom_q_width = bqw;
+        bloom_q_height = bqh;
         return true;
     }
 
@@ -946,6 +1000,40 @@ struct Dx11Renderer::Impl {
         }
         context->PSSetShaderResources(0u, 1u, &srv);
         context->PSSetSamplers(0u, 1u, &samp);
+    }
+
+    u32 upload_and_bind_spot_lights_ps() {
+        if (!spot_lights_cb) {
+            return 0u;
+        }
+        const u32 active_sl = std::min(static_cast<u32>(spot_lights_3d.size()), kMaxSpotLights3D);
+        SpotLightsCB scb{};
+        scb.spot_count = static_cast<f32>(active_sl);
+        for (u32 i = 0u; i < active_sl; ++i) {
+            const SpotLight3D& sl = spot_lights_3d[i];
+            const Vec3 ndir = vec3_normalize(sl.dir);
+            scb.spot_lights[i].pos_x = sl.pos.x;
+            scb.spot_lights[i].pos_y = sl.pos.y;
+            scb.spot_lights[i].pos_z = sl.pos.z;
+            scb.spot_lights[i].range = sl.range;
+            scb.spot_lights[i].dir_x = ndir.x;
+            scb.spot_lights[i].dir_y = ndir.y;
+            scb.spot_lights[i].dir_z = ndir.z;
+            scb.spot_lights[i].inner_cos = sl.inner_cos;
+            scb.spot_lights[i].r = sl.r;
+            scb.spot_lights[i].g = sl.g;
+            scb.spot_lights[i].b = sl.b;
+            scb.spot_lights[i].outer_cos = sl.outer_cos;
+            scb.spot_lights[i].intensity = sl.intensity;
+        }
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (SUCCEEDED(context->Map(spot_lights_cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
+            std::memcpy(mapped.pData, &scb, sizeof(scb));
+            context->Unmap(spot_lights_cb.Get(), 0u);
+        }
+        ID3D11Buffer* ps_spot_cb[1] = {spot_lights_cb.Get()};
+        context->PSSetConstantBuffers(3u, 1u, ps_spot_cb);
+        return active_sl;
     }
 
     void unbind_ps_srvs() {
@@ -1268,6 +1356,7 @@ struct Dx11Renderer::Impl {
         context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         context->VSSetConstantBuffers(0u, 1u, cbs);
         context->PSSetConstantBuffers(0u, 1u, cbs);
+        const u32 active_sl = upload_and_bind_spot_lights_ps();
         context->VSSetShader(mesh_inst_vs.Get(), nullptr, 0u);
         context->PSSetShader(mesh_ps.Get(), nullptr, 0u);
         context->PSSetShaderResources(0u, 5u, srvs);
@@ -1275,7 +1364,7 @@ struct Dx11Renderer::Impl {
         context->DrawIndexedInstanced(index_count, instance_count, 0u, 0, 0u);
 
         stats.triangles_3d += (index_count / 3u) * instance_count;
-        stats.lights_active = std::max(stats.lights_active, active_pl);
+        stats.lights_active = std::max(stats.lights_active, active_pl + active_sl);
         frame_finalized = false;
     }
 
@@ -1322,7 +1411,9 @@ struct Dx11Renderer::Impl {
         mesh_skinned_vb.Reset();
         mesh_inst_vb.Reset();
         bone_cb.Reset();
+        spot_lights_cb.Reset();
         mesh_cb.Reset();
+        spot_lights_3d.clear();
         shadow_skinned_layout.Reset();
         mesh_skinned_layout.Reset();
         mesh_inst_layout.Reset();
@@ -1409,6 +1500,8 @@ struct Dx11Renderer::Impl {
         vp_height = 0;
         bloom_width = 0;
         bloom_height = 0;
+        bloom_q_width = 0;
+        bloom_q_height = 0;
         debug_view_mode = DebugViewMode::Lit;
         wireframe_3d = false;
         stats = {};
@@ -1470,6 +1563,26 @@ void Dx11Renderer::set_fog_3d(const Fog3D& fog) {
 const Fog3D& Dx11Renderer::fog_3d() const noexcept {
     static const Fog3D kDefault{};
     return impl_ ? impl_->fog_3d : kDefault;
+}
+
+void Dx11Renderer::add_spot_light_3d(const SpotLight3D& light) {
+    if (!impl_) {
+        return;
+    }
+    if (impl_->spot_lights_3d.size() >= kMaxSpotLights3D) {
+        return;
+    }
+    if (!std::isfinite(light.pos.x) || !std::isfinite(light.pos.y) || !std::isfinite(light.pos.z) ||
+        !std::isfinite(light.dir.x) || !std::isfinite(light.dir.y) || !std::isfinite(light.dir.z) ||
+        !std::isfinite(light.range) || light.range <= 0.0f ||
+        !std::isfinite(light.intensity) || light.intensity <= 0.0f ||
+        !std::isfinite(light.inner_cos) || !std::isfinite(light.outer_cos) ||
+        !std::isfinite(light.r) || !std::isfinite(light.g) || !std::isfinite(light.b)) {
+        return;
+    }
+    SpotLight3D normalized = light;
+    normalized.dir = vec3_normalize(light.dir);
+    impl_->spot_lights_3d.push_back(normalized);
 }
 
 void Dx11Renderer::set_debug_view_mode(DebugViewMode mode) {
@@ -2087,6 +2200,12 @@ bool Dx11Renderer::init(const GpuConfig& config, std::string& out_error) {
         impl_->reset();
         return false;
     }
+    cb_desc.ByteWidth = static_cast<UINT>((sizeof(SpotLightsCB) + 15u) & ~usize{15u});
+    if (FAILED(impl_->device->CreateBuffer(&cb_desc, nullptr, impl_->spot_lights_cb.GetAddressOf()))) {
+        out_error = "Failed to create 3D spot lights constant buffer.";
+        impl_->reset();
+        return false;
+    }
     cb_desc.ByteWidth = static_cast<UINT>((sizeof(BonePaletteCB) + 15u) & ~usize{15u});
     if (FAILED(impl_->device->CreateBuffer(&cb_desc, nullptr, impl_->bone_cb.GetAddressOf()))) {
         out_error = "Failed to create bone palette constant buffer.";
@@ -2293,6 +2412,8 @@ bool Dx11Renderer::resize(u32 new_width, u32 new_height, std::string& out_error)
             impl_->height = 0u;
             impl_->bloom_width = 0u;
             impl_->bloom_height = 0u;
+            impl_->bloom_q_width = 0u;
+            impl_->bloom_q_height = 0u;
             impl_->frame_finalized = true;
             out_error = hr_message("IDXGISwapChain::ResizeBuffers failed", hr);
             return false;
@@ -2306,6 +2427,8 @@ bool Dx11Renderer::resize(u32 new_width, u32 new_height, std::string& out_error)
         impl_->height = 0u;
         impl_->bloom_width = 0u;
         impl_->bloom_height = 0u;
+        impl_->bloom_q_width = 0u;
+        impl_->bloom_q_height = 0u;
         impl_->frame_finalized = true;
         return false;
     }
@@ -2499,6 +2622,7 @@ void Dx11Renderer::begin_frame(f32 clear_r, f32 clear_g, f32 clear_b) {
         return;
     }
     impl_->unbind_ps_srvs();
+    impl_->spot_lights_3d.clear();
     impl_->pending_texts.clear();
     impl_->pending_ui_rects.clear();
 
@@ -3159,6 +3283,7 @@ void Dx11Renderer::draw_3d_mesh_pbr(const Camera3D& cam,
     impl_->context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     impl_->context->VSSetConstantBuffers(0u, 1u, cbs);
     impl_->context->PSSetConstantBuffers(0u, 1u, cbs);
+    const u32 active_sl = impl_->upload_and_bind_spot_lights_ps();
     impl_->context->VSSetShader(impl_->mesh_vs.Get(), nullptr, 0u);
     impl_->context->PSSetShader(impl_->mesh_ps.Get(), nullptr, 0u);
     impl_->context->PSSetShaderResources(0u, 5u, srvs);
@@ -3166,7 +3291,7 @@ void Dx11Renderer::draw_3d_mesh_pbr(const Camera3D& cam,
     impl_->context->DrawIndexed(index_count, 0u, 0);
 
     impl_->stats.triangles_3d += index_count / 3u;
-    impl_->stats.lights_active = std::max(impl_->stats.lights_active, active_pl);
+    impl_->stats.lights_active = std::max(impl_->stats.lights_active, active_pl + active_sl);
     impl_->frame_finalized = false;
 }
 
@@ -3321,6 +3446,7 @@ void Dx11Renderer::draw_3d_mesh_skinned(const Camera3D& cam,
     impl_->context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     impl_->context->VSSetConstantBuffers(0u, 2u, vs_cbs);
     impl_->context->PSSetConstantBuffers(0u, 1u, ps_cbs);
+    const u32 active_sl = impl_->upload_and_bind_spot_lights_ps();
     impl_->context->VSSetShader(impl_->mesh_skinned_vs.Get(), nullptr, 0u);
     impl_->context->PSSetShader(impl_->mesh_ps.Get(), nullptr, 0u);
     impl_->context->PSSetShaderResources(0u, 5u, srvs);
@@ -3328,7 +3454,7 @@ void Dx11Renderer::draw_3d_mesh_skinned(const Camera3D& cam,
     impl_->context->DrawIndexed(index_count, 0u, 0);
 
     impl_->stats.triangles_3d += index_count / 3u;
-    impl_->stats.lights_active = std::max(impl_->stats.lights_active, active_pl);
+    impl_->stats.lights_active = std::max(impl_->stats.lights_active, active_pl + active_sl);
     impl_->frame_finalized = false;
 }
 
@@ -3889,9 +4015,51 @@ void Dx11Renderer::end_frame() {
         ctx->PSSetShaderResources(0u, 1u, &bloom_b_srv);
         ctx->Draw(3u, 0u);
         impl_->unbind_ps_srvs();
-    } else if (impl_->bloom_a_rtv) {
+
+        // Passes 3b–3c: Quarter-resolution Bloom (downsample half -> quarter + H/V 9-tap Gaussian blur)
+        D3D11_VIEWPORT bqvp{};
+        bqvp.Width = static_cast<f32>(impl_->bloom_q_width);
+        bqvp.Height = static_cast<f32>(impl_->bloom_q_height);
+        bqvp.MinDepth = 0.0f;
+        bqvp.MaxDepth = 1.0f;
+        ctx->RSSetViewports(1u, &bqvp);
+
+        // Pass 3b: Downsample + Horizontal blur (bloom_a_srv -> bloom_q_b_rtv)
+        bcb.dir_x = 1.0f;
+        bcb.dir_y = 0.0f;
+        bcb.inv_bloom_w = 1.0f / static_cast<f32>(std::max(impl_->bloom_q_width, 1u));
+        bcb.inv_bloom_h = 1.0f / static_cast<f32>(std::max(impl_->bloom_q_height, 1u));
+        if (SUCCEEDED(ctx->Map(impl_->blur_cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
+            std::memcpy(mapped.pData, &bcb, sizeof(bcb));
+            ctx->Unmap(impl_->blur_cb.Get(), 0u);
+        }
+        ID3D11RenderTargetView* bloom_q_b_rtv = impl_->bloom_q_b_rtv.Get();
+        ctx->OMSetRenderTargets(1u, &bloom_q_b_rtv, nullptr);
+        ctx->PSSetShaderResources(0u, 1u, &bloom_a_srv);
+        ctx->Draw(3u, 0u);
+        impl_->unbind_ps_srvs();
+
+        // Pass 3c: Vertical blur (bloom_q_b_srv -> bloom_q_a_rtv)
+        bcb.dir_x = 0.0f;
+        bcb.dir_y = 1.0f;
+        if (SUCCEEDED(ctx->Map(impl_->blur_cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
+            std::memcpy(mapped.pData, &bcb, sizeof(bcb));
+            ctx->Unmap(impl_->blur_cb.Get(), 0u);
+        }
+        ID3D11RenderTargetView* bloom_q_a_rtv = impl_->bloom_q_a_rtv.Get();
+        ctx->OMSetRenderTargets(1u, &bloom_q_a_rtv, nullptr);
+        ID3D11ShaderResourceView* bloom_q_b_srv = impl_->bloom_q_b_srv.Get();
+        ctx->PSSetShaderResources(0u, 1u, &bloom_q_b_srv);
+        ctx->Draw(3u, 0u);
+        impl_->unbind_ps_srvs();
+    } else {
         const f32 black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
-        ctx->ClearRenderTargetView(impl_->bloom_a_rtv.Get(), black);
+        if (impl_->bloom_a_rtv) {
+            ctx->ClearRenderTargetView(impl_->bloom_a_rtv.Get(), black);
+        }
+        if (impl_->bloom_q_a_rtv) {
+            ctx->ClearRenderTargetView(impl_->bloom_q_a_rtv.Get(), black);
+        }
     }
 
     // Pass 4: Post-Process Composite -> Final R8G8B8A8_UNORM RT
@@ -3904,8 +4072,13 @@ void Dx11Renderer::end_frame() {
 
     ID3D11RenderTargetView* rtv = impl_->rtv.Get();
     ctx->OMSetRenderTargets(1u, &rtv, nullptr);
-    ID3D11ShaderResourceView* comp_srvs[3] = {impl_->hdr_srv.Get(), impl_->bloom_a_srv.Get(), impl_->depth_srv.Get()};
-    ctx->PSSetShaderResources(0u, 3u, comp_srvs);
+    ID3D11ShaderResourceView* comp_srvs[4] = {
+        impl_->hdr_srv.Get(),
+        impl_->bloom_a_srv.Get(),
+        impl_->depth_srv.Get(),
+        impl_->bloom_q_a_srv.Get(),
+    };
+    ctx->PSSetShaderResources(0u, 4u, comp_srvs);
     ctx->PSSetShader(
         (impl_->custom_post_ps && !debug_bypass) ? impl_->custom_post_ps.Get() : impl_->default_post_ps.Get(),
         nullptr,
@@ -4130,6 +4303,8 @@ void Dx11Renderer::draw_3d_mesh_skinned(const Camera3D& /*cam*/, const SkinnedVe
 void Dx11Renderer::draw_3d_billboards(const Camera3D& /*cam*/, const Billboard3D* /*billboards*/, u32 /*count*/) {}
 void Dx11Renderer::draw_3d_decals(const Camera3D& /*cam*/, const Decal3D* /*decals*/, u32 /*count*/, const Vec3& /*light_dir*/, const PointLight3D* /*point_lights*/, u32 /*point_light_count*/) {}
 void Dx11Renderer::draw_3d_water(const Camera3D& /*cam*/, const WaterPlane3D& /*water*/, Vec3 /*light_dir*/) {}
+
+void Dx11Renderer::add_spot_light_3d(const SpotLight3D& /*light*/) {}
 
 void Dx11Renderer::draw_ui_rect_screen(f32 /*x_px*/,
                                        f32 /*y_px*/,

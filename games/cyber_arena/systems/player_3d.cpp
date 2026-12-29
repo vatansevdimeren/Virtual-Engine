@@ -75,6 +75,55 @@ int ca_tick_player_3d(GeaiHostContext* ctx) {
         s->flash_intensity = clampf(s->flash_intensity - dt * 7.5f, 0.0f, 3.0f);
     }
 
+    // One-time 3D static collision world setup (floor, walls, obelisk, cover pillars)
+    if (s->physics_initialized == 0u && ctx->physics_3d_clear && ctx->physics_3d_add_box) {
+        ctx->physics_3d_clear(ctx->render_user);
+        constexpr float kFloorPad = 1.0f;
+        constexpr float kWallThick = 1.0f;
+        constexpr float kWallHeight = 4.0f;
+
+        // Arena floor: y in [-1.0f, 0.0f]
+        (void)ctx->physics_3d_add_box(ctx->render_user,
+                                      -kArenaHalfSize - kFloorPad, -1.0f, -kArenaHalfSize - kFloorPad,
+                                       kArenaHalfSize + kFloorPad,  0.0f,  kArenaHalfSize + kFloorPad,
+                                      1u);
+
+        // 4 perimeter arena walls
+        (void)ctx->physics_3d_add_box(ctx->render_user,
+                                      -kArenaHalfSize - kWallThick, 0.0f,  kArenaHalfSize,
+                                       kArenaHalfSize + kWallThick, kWallHeight,  kArenaHalfSize + kWallThick,
+                                      1u);
+        (void)ctx->physics_3d_add_box(ctx->render_user,
+                                      -kArenaHalfSize - kWallThick, 0.0f, -kArenaHalfSize - kWallThick,
+                                       kArenaHalfSize + kWallThick, kWallHeight, -kArenaHalfSize,
+                                      1u);
+        (void)ctx->physics_3d_add_box(ctx->render_user,
+                                      -kArenaHalfSize - kWallThick, 0.0f, -kArenaHalfSize,
+                                      -kArenaHalfSize, kWallHeight,  kArenaHalfSize,
+                                      1u);
+        (void)ctx->physics_3d_add_box(ctx->render_user,
+                                       kArenaHalfSize, 0.0f, -kArenaHalfSize,
+                                       kArenaHalfSize + kWallThick, kWallHeight,  kArenaHalfSize,
+                                      1u);
+
+        // Central energy obelisk base
+        (void)ctx->physics_3d_add_box(ctx->render_user,
+                                      -kObeliskRadius, 0.0f, -kObeliskRadius,
+                                       kObeliskRadius, 4.5f,  kObeliskRadius,
+                                      1u);
+
+        // 4 corner cover pillars
+        for (uint32_t pi = 0u; pi < kPillarCount; ++pi) {
+            const float px = kPillarPositions[pi].x;
+            const float pz = kPillarPositions[pi].y;
+            (void)ctx->physics_3d_add_box(ctx->render_user,
+                                          px - kPillarRadius, 0.0f, pz - kPillarRadius,
+                                          px + kPillarRadius, 5.0f, pz + kPillarRadius,
+                                          1u);
+        }
+        s->physics_initialized = 1u;
+    }
+
     // Handle game-over auto-restart (with 30-tick lockout before manual restart)
     if (s->game_over != 0u) {
         if (s->restart_timer > 0u) {
@@ -86,8 +135,12 @@ int ca_tick_player_3d(GeaiHostContext* ctx) {
         const bool click_restart = (ctx->mouse_buttons & GEAI_MOUSE_LMB) != 0u;
         if (s->restart_timer == 0u || (lockout_done && (action_edge || click_restart))) {
             const uint32_t reloads = s->reload_count;
+            const uint32_t mesh_id = s->hero_skinned_mesh_id;
+            const uint32_t phys_init = s->physics_initialized;
             init_fresh_state(s);
             s->reload_count = reloads;
+            s->hero_skinned_mesh_id = mesh_id;
+            s->physics_initialized = phys_init;
         }
         return 0;
     }
@@ -188,10 +241,61 @@ int ca_tick_player_3d(GeaiHostContext* ctx) {
         s->player_vz = move_z * kPlayerSpeed;
     }
 
-    s->player_x += s->player_vx * dt;
-    s->player_z += s->player_vz * dt;
-    resolve_arena_obstacles(s->player_x, s->player_z, kPlayerRadius);
-    s->player_y = kPlayerHoverY + 0.12f * std::sin(s->elapsed_sec * 5.2f);
+    // Jump impulse when grounded (GEAI_BTN_JUMP edge or VK_SPACE key press)
+    const bool jump_btn_edge = ((btns & GEAI_BTN_JUMP) != 0u) &&
+                               ((ctx->prev_buttons & GEAI_BTN_JUMP) == 0u);
+    const bool space_edge = (ctx->input_state != nullptr) &&
+                            (ctx->input_state->keys_pressed[0x20u] != 0u);
+    if ((jump_btn_edge || space_edge) && s->player_grounded != 0u) {
+        s->player_vy = kPlayerJumpSpeed;
+        s->player_grounded = 0u;
+        play_sfx_3d(ctx, GEAI_SFX_DASH, s->player_x, s->player_z, 0.45f, 1.35f);
+    }
+
+    // 3D capsule move-and-slide controller (ABI v4.11) with safe fallback
+    bool used_char_controller = false;
+    if (ctx->character_3d_move_and_slide) {
+        GeaiCharMoveResult3D move_res{};
+        const int ok = ctx->character_3d_move_and_slide(
+            ctx->render_user,
+            s->player_x, s->player_y, s->player_z,
+            s->player_vx, s->player_vy, s->player_vz,
+            kPlayerCapsuleRadius, kPlayerCapsuleHalfHeight,
+            dt, kPlayerGravity, kPlayerStepHeight,
+            1u,
+            &move_res);
+        if (ok != 0 &&
+            std::isfinite(move_res.x) && std::isfinite(move_res.y) && std::isfinite(move_res.z) &&
+            std::isfinite(move_res.vy)) {
+            s->player_x = clampf(move_res.x, -kArenaPlayLimit + kPlayerRadius, kArenaPlayLimit - kPlayerRadius);
+            s->player_y = clampf(move_res.y, kPlayerCapsuleFeetOffset, 12.0f);
+            s->player_z = clampf(move_res.z, -kArenaPlayLimit + kPlayerRadius, kArenaPlayLimit - kPlayerRadius);
+            s->player_vy = move_res.vy;
+            s->player_grounded = (move_res.grounded != 0u) ? 1u : 0u;
+            used_char_controller = true;
+        }
+    }
+    if (!used_char_controller) {
+        s->player_x += s->player_vx * dt;
+        s->player_z += s->player_vz * dt;
+        resolve_arena_obstacles(s->player_x, s->player_z, kPlayerRadius);
+        s->player_vy += kPlayerGravity * dt;
+        s->player_y += s->player_vy * dt;
+        if (s->player_y <= kPlayerCapsuleFeetOffset) {
+            s->player_y = kPlayerCapsuleFeetOffset;
+            s->player_vy = 0.0f;
+            s->player_grounded = 1u;
+        }
+    }
+
+    // Advance deterministic walk cycle phase from horizontal speed
+    const float hspeed = std::sqrt(s->player_vx * s->player_vx + s->player_vz * s->player_vz);
+    if (hspeed > 0.20f) {
+        s->walk_phase += hspeed * dt * 1.15f;
+        if (s->walk_phase > kTwoPi * 1024.0f) {
+            s->walk_phase -= kTwoPi * 1024.0f;
+        }
+    }
 
     // Compute aiming direction (auto-track nearest drone when firing or moving)
     float aim_x = std::sin(s->player_yaw);

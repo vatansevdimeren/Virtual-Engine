@@ -141,6 +141,7 @@ struct FrameCaptureBuffer {
     std::vector<geai::gpu::Decal3D> decals_3d;
     std::vector<geai::gpu::WaterPlane3D> waters_3d;
     std::vector<geai::gpu::PointLight3D> lights_3d;
+    std::vector<geai::gpu::SpotLight3D> spot_lights_3d;
     std::vector<CapturedEntityMeta> entities_meta;
     std::vector<DeferredTexture> textures;             // 1-based handles returned to DLLs
     std::vector<u32> free_texture_slots;
@@ -242,6 +243,7 @@ struct FrameCaptureBuffer {
         decals_3d.clear();
         waters_3d.clear();
         lights_3d.clear();
+        spot_lights_3d.clear();
         entities_meta.clear();
         has_camera_3d = false;
         culled_3d_count = 0u;
@@ -357,6 +359,26 @@ uint32_t cb_nav_3d_find_path(void* user,
                              float gx, float gy, float gz,
                              float* out_xyz_points, uint32_t max_points);
 const char* cb_get_last_error(void* user);
+void cb_emit_spot_light_3d(void* user, const GeaiSpotLight3D* spot);
+uint32_t cb_physics_3d_add_capsule(void* user,
+                                   float cx, float cy, float cz,
+                                   float radius, float half_height, float mass,
+                                   uint32_t layer_mask);
+int cb_character_3d_move_and_slide(void* user,
+                                   float x, float y, float z,
+                                   float vx, float vy, float vz,
+                                   float radius, float half_height,
+                                   float dt, float gravity_y, float step_height,
+                                   uint32_t layer_mask,
+                                   GeaiCharMoveResult3D* out_res);
+uint32_t cb_blend_glb_animations(void* user,
+                                 uint32_t scene_id,
+                                 uint32_t anim_a, float time_a,
+                                 uint32_t anim_b, float time_b,
+                                 float blend_alpha,
+                                 uint32_t loop,
+                                 float* out_bone_matrices_16,
+                                 uint32_t max_bones);
 
 void mix_wav_clips_into_pcm(FrameCaptureBuffer& capture, std::span<i16> stereo_pcm) noexcept;
 

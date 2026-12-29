@@ -67,10 +67,25 @@ int ca_tick_enemies_3d(GeaiHostContext* ctx) {
         d.vz = (target_z - d.z) * pull;
         d.x += d.vx * dt;
         d.z += d.vz * dt;
-        resolve_arena_obstacles(d.x, d.z, d.radius);
+        // Keep enemies cleanly separated from arena walls, central obelisk, and cover pillars
+        resolve_arena_obstacles(d.x, d.z, d.radius + 0.15f);
 
         const float base_y = d.is_boss ? 2.15f : 1.45f;
         d.y = base_y + (d.is_boss ? 0.35f : 0.25f) * std::sin(d.bob_phase);
+
+        if (ctx->report_entity_meta) {
+            GeaiEntityMeta meta{};
+            meta.entity_id = 100u + i;
+            meta.name = d.is_boss ? "boss_drone" : "drone";
+            meta.tag = "enemy";
+            meta.x = d.x;
+            meta.y = d.y;
+            meta.z = d.z;
+            meta.radius = d.radius;
+            meta.health = d.hp;
+            meta.flags = d.is_boss ? 1u : 0u;
+            ctx->report_entity_meta(ctx->render_user, &meta);
+        }
 
         // Fire plasma orbs toward player
         d.fire_cd -= dt;
@@ -237,6 +252,21 @@ int ca_tick_enemies_3d(GeaiHostContext* ctx) {
         if (p.life <= 0.0f) {
             p.active = 0u;
         }
+    }
+
+    // Report player semantic entity telemetry when supported
+    if (ctx->report_entity_meta) {
+        GeaiEntityMeta hero_meta{};
+        hero_meta.entity_id = 1u;
+        hero_meta.name = "cyber_mech";
+        hero_meta.tag = "player";
+        hero_meta.x = s->player_x;
+        hero_meta.y = s->player_y;
+        hero_meta.z = s->player_z;
+        hero_meta.radius = kPlayerCapsuleRadius;
+        hero_meta.health = s->player_hp;
+        hero_meta.flags = s->player_grounded;
+        ctx->report_entity_meta(ctx->render_user, &hero_meta);
     }
 
     return 0;

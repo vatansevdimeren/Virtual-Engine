@@ -320,6 +320,53 @@ void cb_emit_light_3d(void* user, const GeaiPointLight3D* light) {
     buf->lights_3d.push_back(out);
 }
 
+void cb_emit_spot_light_3d(void* user, const GeaiSpotLight3D* spot) {
+    if (!user || !spot) {
+        return;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(spot->x) || !finite_f32(spot->y) || !finite_f32(spot->z) ||
+        !finite_f32(spot->dir_x) || !finite_f32(spot->dir_y) || !finite_f32(spot->dir_z) ||
+        !finite_f32(spot->range) || !finite_f32(spot->inner_cos) || !finite_f32(spot->outer_cos) ||
+        !finite_f32(spot->r) || !finite_f32(spot->g) || !finite_f32(spot->b) ||
+        !finite_f32(spot->intensity)) {
+        ++buf->anomalies;
+        return;
+    }
+    if (buf->spot_lights_3d.size() >= geai::gpu::kMaxSpotLights3D) {
+        ++buf->anomalies;
+        return;
+    }
+    f32 dx = spot->dir_x;
+    f32 dy = spot->dir_y;
+    f32 dz = spot->dir_z;
+    const f32 dlen = std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (dlen > 1e-6f) {
+        const f32 inv = 1.0f / dlen;
+        dx *= inv;
+        dy *= inv;
+        dz *= inv;
+    } else {
+        dx = 0.0f;
+        dy = -1.0f;
+        dz = 0.0f;
+    }
+    geai::gpu::SpotLight3D out{};
+    out.pos = {spot->x, spot->y, spot->z};
+    out.dir = {dx, dy, dz};
+    out.range = std::max(spot->range, 0.01f);
+    out.inner_cos = std::clamp(spot->inner_cos, -1.0f, 1.0f);
+    out.outer_cos = std::clamp(spot->outer_cos, -1.0f, 1.0f);
+    if (out.outer_cos > out.inner_cos) {
+        std::swap(out.inner_cos, out.outer_cos);
+    }
+    out.r = std::max(spot->r, 0.0f);
+    out.g = std::max(spot->g, 0.0f);
+    out.b = std::max(spot->b, 0.0f);
+    out.intensity = std::max(spot->intensity, 0.0f);
+    buf->spot_lights_3d.push_back(out);
+}
+
 void cb_log_msg(void* /*user*/, const char* msg) {
     if (msg) {
         std::cerr << "[module] " << msg << '\n';
@@ -1307,6 +1354,97 @@ uint32_t cb_sample_glb_animation(void* user,
     return count;
 }
 
+uint32_t cb_blend_glb_animations(void* user,
+                                 uint32_t scene_id,
+                                 uint32_t anim_a, float time_a,
+                                 uint32_t anim_b, float time_b,
+                                 float blend_alpha,
+                                 uint32_t loop,
+                                 float* out_bone_matrices_16,
+                                 uint32_t max_bones) {
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (buf == nullptr) {
+        return 0u;
+    }
+    if (out_bone_matrices_16 == nullptr || max_bones == 0u ||
+        !finite_f32(time_a) || !finite_f32(time_b) || !finite_f32(blend_alpha)) {
+        buf->last_error = "blend_glb_animations: invalid output buffer, max_bones, or non-finite time/alpha";
+        return 0u;
+    }
+    if (scene_id == 0u || scene_id > buf->glb_scenes.size()) {
+        buf->last_error = "blend_glb_animations: invalid scene_id";
+        return 0u;
+    }
+    const auto& scene = buf->glb_scenes[scene_id - 1u];
+    if (scene.skins.empty() || anim_a >= scene.animations.size() || anim_b >= scene.animations.size()) {
+        buf->last_error = "blend_glb_animations: scene has no skin or animation index out of range";
+        return 0u;
+    }
+
+    const f32 alpha = std::clamp(blend_alpha, 0.0f, 1.0f);
+    const f32 inv_alpha = 1.0f - alpha;
+    std::vector<geai::gpu::Mat4> mats_a;
+    std::vector<geai::gpu::Mat4> mats_b;
+    geai::gltf::evaluate_skin_matrices(scene, 0u, anim_a, time_a, loop != 0u, mats_a);
+    geai::gltf::evaluate_skin_matrices(scene, 0u, anim_b, time_b, loop != 0u, mats_b);
+
+    const u32 count = static_cast<u32>(
+        std::min<usize>({mats_a.size(), mats_b.size(), static_cast<usize>(max_bones), 64u}));
+
+    auto dot3 = [](const f32* a, const f32* b) noexcept -> f32 {
+        return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    };
+
+    for (u32 j = 0u; j < count; ++j) {
+        f32 m[16]{};
+        for (u32 k = 0u; k < 16u; ++k) {
+            m[k] = inv_alpha * mats_a[j].m[k] + alpha * mats_b[j].m[k];
+        }
+
+        // Gram-Schmidt re-orthonormalization of upper-left 3x3 basis preserving scale
+        f32 r0[3] = {m[0], m[1], m[2]};
+        f32 r1[3] = {m[4], m[5], m[6]};
+        f32 r2[3] = {m[8], m[9], m[10]};
+
+        const f32 s0 = std::sqrt(dot3(r0, r0));
+        const f32 s1 = std::sqrt(dot3(r1, r1));
+        const f32 s2 = std::sqrt(dot3(r2, r2));
+
+        if (s0 > 1e-6f && s1 > 1e-6f && s2 > 1e-6f) {
+            const f32 inv0 = 1.0f / s0;
+            f32 u0[3] = {r0[0] * inv0, r0[1] * inv0, r0[2] * inv0};
+
+            const f32 d10 = dot3(r1, u0);
+            f32 u1[3] = {r1[0] - d10 * u0[0], r1[1] - d10 * u0[1], r1[2] - d10 * u0[2]};
+            const f32 l1 = std::sqrt(dot3(u1, u1));
+            if (l1 > 1e-6f) {
+                const f32 inv1 = 1.0f / l1;
+                u1[0] *= inv1; u1[1] *= inv1; u1[2] *= inv1;
+
+                const f32 d20 = dot3(r2, u0);
+                const f32 d21 = dot3(r2, u1);
+                f32 u2[3] = {
+                    r2[0] - d20 * u0[0] - d21 * u1[0],
+                    r2[1] - d20 * u0[1] - d21 * u1[1],
+                    r2[2] - d20 * u0[2] - d21 * u1[2],
+                };
+                const f32 l2 = std::sqrt(dot3(u2, u2));
+                if (l2 > 1e-6f) {
+                    const f32 inv2 = 1.0f / l2;
+                    u2[0] *= inv2; u2[1] *= inv2; u2[2] *= inv2;
+
+                    m[0] = u0[0] * s0; m[1] = u0[1] * s0; m[2] = u0[2] * s0;
+                    m[4] = u1[0] * s1; m[5] = u1[1] * s1; m[6] = u1[2] * s1;
+                    m[8] = u2[0] * s2; m[9] = u2[1] * s2; m[10] = u2[2] * s2;
+                }
+            }
+        }
+
+        std::memcpy(out_bone_matrices_16 + static_cast<usize>(j) * 16u, m, 16u * sizeof(f32));
+    }
+    return count;
+}
+
 const char* cb_get_last_error(void* user) {
     if (!user) {
         return "";
@@ -1949,6 +2087,254 @@ uint32_t cb_physics_3d_add_sphere(void* user,
     return id;
 }
 
+uint32_t cb_physics_3d_add_capsule(void* user,
+                                   float cx, float cy, float cz,
+                                   float radius, float half_height, float mass,
+                                   uint32_t layer_mask) {
+    if (!user) {
+        return geai::physics3d::kInvalidBody;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(cx) || !finite_f32(cy) || !finite_f32(cz) ||
+        !finite_f32(radius) || !finite_f32(half_height) || !finite_f32(mass) ||
+        radius <= 0.0f || half_height < 0.0f || mass < 0.0f ||
+        (mass > 0.0f && (mass < 1e-6f || !finite_f32(1.0f / mass)))) {
+        ++buf->anomalies;
+        buf->last_error = "physics_3d_add_capsule: invalid radius, half_height, or mass";
+        return geai::physics3d::kInvalidBody;
+    }
+    if (!ensure_physics_3d_initialized(buf)) {
+        buf->last_error = "physics_3d_add_capsule: failed to initialize physics world";
+        return geai::physics3d::kInvalidBody;
+    }
+
+    geai::physics3d::BodyDesc3D desc{};
+    desc.pos = {cx, cy, cz};
+    const f32 r = std::max(radius, 0.001f);
+    const f32 hh = std::max(half_height, 0.0f);
+    desc.radius = r;
+    desc.height = 2.0f * (hh + r);
+    desc.half_extents = {r, hh + r, r};
+    desc.shape = geai::physics3d::ShapeType::Capsule;
+    if (mass == 0.0f) {
+        desc.is_static = 1u;
+        desc.inv_mass = 0.0f;
+    } else {
+        desc.is_static = 0u;
+        desc.inv_mass = 1.0f / mass;
+    }
+    desc.layer_mask = (layer_mask == 0u) ? 0xFFFFFFFFu : layer_mask;
+    desc.collide_mask = 0xFFFFFFFFu;
+
+    const u32 id = buf->physics_3d.add_body(desc);
+    if (id != geai::physics3d::kInvalidBody && id < buf->physics_3d_layers.size()) {
+        buf->physics_3d_layers[id] = desc.layer_mask;
+    }
+    return id;
+}
+
+int cb_character_3d_move_and_slide(void* user,
+                                   float x, float y, float z,
+                                   float vx, float vy, float vz,
+                                   float radius, float half_height,
+                                   float dt, float gravity_y, float step_height,
+                                   uint32_t layer_mask,
+                                   GeaiCharMoveResult3D* out_res) {
+    if (!user) {
+        return 0;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!out_res) {
+        buf->last_error = "character_3d_move_and_slide: null out_res";
+        return 0;
+    }
+    if (!finite_f32(x) || !finite_f32(y) || !finite_f32(z) ||
+        !finite_f32(vx) || !finite_f32(vy) || !finite_f32(vz) ||
+        !finite_f32(radius) || !finite_f32(half_height) ||
+        !finite_f32(dt) || !finite_f32(gravity_y) || !finite_f32(step_height) ||
+        radius <= 0.0f || half_height < 0.0f || dt <= 0.0f || step_height < 0.0f) {
+        ++buf->anomalies;
+        buf->last_error = "character_3d_move_and_slide: invalid or non-finite arguments";
+        return 0;
+    }
+
+    *out_res = GeaiCharMoveResult3D{};
+    out_res->hit_body_id = geai::physics3d::kInvalidBody;
+
+    vy += gravity_y * dt;
+
+    f32 px = x;
+    f32 py = y;
+    f32 pz = z;
+    const f32 char_hy = half_height + radius;
+    const u32 mask = (layer_mask == 0u) ? 0xFFFFFFFFu : layer_mask;
+    constexpr f32 kSkinEps = 1e-4f;
+
+    const u32 cap = buf->physics_3d.capacity();
+    const bool has_world = (cap > 0u && buf->physics_3d.active_count() > 0u);
+
+    auto find_first_overlap = [&](f32 tx, f32 ty, f32 tz, u32& out_id, geai::physics3d::AABB3& out_box) -> bool {
+        if (!has_world) {
+            return false;
+        }
+        for (u32 id = 0u; id < cap; ++id) {
+            if (!buf->physics_3d.is_active(id)) {
+                continue;
+            }
+            if (id < buf->physics_3d_layers.size() && (buf->physics_3d_layers[id] & mask) == 0u) {
+                continue;
+            }
+            const geai::physics3d::AABB3 box = buf->physics_3d.body_aabb(id);
+            if (tx > box.min.x - radius && tx < box.max.x + radius &&
+                ty > box.min.y - char_hy && ty < box.max.y + char_hy &&
+                tz > box.min.z - radius && tz < box.max.z + radius) {
+                out_id = id;
+                out_box = box;
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // Resolve horizontal X movement with optional step-up and wall slide
+    {
+        const f32 next_x = px + vx * dt;
+        u32 hit_id = geai::physics3d::kInvalidBody;
+        geai::physics3d::AABB3 hit_box{};
+        if (vx != 0.0f && find_first_overlap(next_x, py, pz, hit_id, hit_box)) {
+            bool stepped = false;
+            if (step_height > 0.0f) {
+                const f32 foot_y = py - char_hy;
+                const f32 obs_top = hit_box.max.y;
+                if (obs_top > foot_y && obs_top <= foot_y + step_height) {
+                    const f32 step_y = obs_top + char_hy + kSkinEps;
+                    u32 blk_id = geai::physics3d::kInvalidBody;
+                    geai::physics3d::AABB3 blk_box{};
+                    if (!find_first_overlap(next_x, step_y, pz, blk_id, blk_box)) {
+                        px = next_x;
+                        py = step_y;
+                        out_res->grounded = 1u;
+                        out_res->hit_body_id = hit_id;
+                        stepped = true;
+                    }
+                }
+            }
+            if (!stepped) {
+                if (vx > 0.0f) {
+                    px = std::min(next_x, hit_box.min.x - radius - kSkinEps);
+                } else {
+                    px = std::max(next_x, hit_box.max.x + radius + kSkinEps);
+                }
+                vx = 0.0f;
+                out_res->hit_wall = 1u;
+                out_res->hit_body_id = hit_id;
+            }
+        } else {
+            px = next_x;
+        }
+    }
+
+    // Resolve horizontal Z movement with optional step-up and wall slide
+    {
+        const f32 next_z = pz + vz * dt;
+        u32 hit_id = geai::physics3d::kInvalidBody;
+        geai::physics3d::AABB3 hit_box{};
+        if (vz != 0.0f && find_first_overlap(px, py, next_z, hit_id, hit_box)) {
+            bool stepped = false;
+            if (step_height > 0.0f) {
+                const f32 foot_y = py - char_hy;
+                const f32 obs_top = hit_box.max.y;
+                if (obs_top > foot_y && obs_top <= foot_y + step_height) {
+                    const f32 step_y = obs_top + char_hy + kSkinEps;
+                    u32 blk_id = geai::physics3d::kInvalidBody;
+                    geai::physics3d::AABB3 blk_box{};
+                    if (!find_first_overlap(px, step_y, next_z, blk_id, blk_box)) {
+                        pz = next_z;
+                        py = step_y;
+                        out_res->grounded = 1u;
+                        out_res->hit_body_id = hit_id;
+                        stepped = true;
+                    }
+                }
+            }
+            if (!stepped) {
+                if (vz > 0.0f) {
+                    pz = std::min(next_z, hit_box.min.z - radius - kSkinEps);
+                } else {
+                    pz = std::max(next_z, hit_box.max.z + radius + kSkinEps);
+                }
+                vz = 0.0f;
+                out_res->hit_wall = 1u;
+                out_res->hit_body_id = hit_id;
+            }
+        } else {
+            pz = next_z;
+        }
+    }
+
+    // Resolve vertical Y movement (floor / ceiling)
+    {
+        const f32 next_y = py + vy * dt;
+        if (has_world) {
+            bool hit_vert = false;
+            f32 resolved_y = next_y;
+            u32 best_id = geai::physics3d::kInvalidBody;
+
+            for (u32 id = 0u; id < cap; ++id) {
+                if (!buf->physics_3d.is_active(id)) {
+                    continue;
+                }
+                if (id < buf->physics_3d_layers.size() && (buf->physics_3d_layers[id] & mask) == 0u) {
+                    continue;
+                }
+                const geai::physics3d::AABB3 box = buf->physics_3d.body_aabb(id);
+                if (px > box.min.x - radius && px < box.max.x + radius &&
+                    next_y > box.min.y - char_hy && next_y < box.max.y + char_hy &&
+                    pz > box.min.z - radius && pz < box.max.z + radius) {
+                    if (vy <= 0.0f) {
+                        const f32 top_y = box.max.y + char_hy;
+                        if (!hit_vert || top_y > resolved_y) {
+                            resolved_y = top_y;
+                            best_id = id;
+                            hit_vert = true;
+                        }
+                    } else {
+                        const f32 bot_y = box.min.y - char_hy;
+                        if (!hit_vert || bot_y < resolved_y) {
+                            resolved_y = bot_y;
+                            best_id = id;
+                            hit_vert = true;
+                        }
+                    }
+                }
+            }
+
+            if (hit_vert) {
+                py = resolved_y;
+                if (vy <= 0.0f) {
+                    out_res->grounded = 1u;
+                } else {
+                    out_res->hit_ceiling = 1u;
+                }
+                vy = 0.0f;
+                out_res->hit_body_id = best_id;
+            } else {
+                py = next_y;
+            }
+        } else {
+            py = next_y;
+        }
+    }
+
+    out_res->x = px;
+    out_res->y = py;
+    out_res->z = pz;
+    out_res->vx = vx;
+    out_res->vy = vy;
+    out_res->vz = vz;
+    return 1;
+}
+
 int cb_physics_3d_remove_body(void* user, uint32_t body_id) {
     if (!user) {
         return 0;
@@ -2505,6 +2891,10 @@ void init_host_context(GeaiHostContext& ctx, FrameCaptureBuffer& capture) noexce
     ctx.nav_3d_add_poly = &cb_nav_3d_add_poly;
     ctx.nav_3d_find_path = &cb_nav_3d_find_path;
     ctx.get_last_error = &cb_get_last_error;
+    ctx.emit_spot_light_3d = &cb_emit_spot_light_3d;
+    ctx.physics_3d_add_capsule = &cb_physics_3d_add_capsule;
+    ctx.character_3d_move_and_slide = &cb_character_3d_move_and_slide;
+    ctx.blend_glb_animations = &cb_blend_glb_animations;
 }
 
 void draw_captured_ui(geai::gpu::Dx11Renderer& renderer,
@@ -3197,6 +3587,11 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
         // 2. Procedural 3D Skybox Pass
         if (capture.has_skybox_3d_override && capture.skybox_3d_override.enabled) {
             renderer.draw_skybox_3d(cam3d);
+        }
+
+        // 2b. Forward 3D Spot Lights (ABI v4.11)
+        for (const auto& spot : capture.spot_lights_3d) {
+            renderer.add_spot_light_3d(spot);
         }
 
         // Camera-prioritized 3D point light selection when exceeding kMaxPointLights3D (64)

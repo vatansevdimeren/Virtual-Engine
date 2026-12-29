@@ -475,6 +475,37 @@ typedef struct GeaiSkinnedMesh3DPbrV2Instance {
     uint32_t double_sided; /* 0=back-face cull, 1=double-sided */
 } GeaiSkinnedMesh3DPbrV2Instance;
 
+/* 3D Spot Light primitive (ABI v4.11) */
+typedef struct GeaiSpotLight3D {
+    float x;
+    float y;
+    float z;
+    float dir_x;
+    float dir_y;
+    float dir_z;
+    float range;
+    float inner_cos;
+    float outer_cos;
+    float r;
+    float g;
+    float b;
+    float intensity;
+} GeaiSpotLight3D;
+
+/* 3D Character Controller move-and-slide result (ABI v4.11) */
+typedef struct GeaiCharMoveResult3D {
+    float x;
+    float y;
+    float z;
+    float vx;
+    float vy;
+    float vz;
+    uint32_t grounded;
+    uint32_t hit_wall;
+    uint32_t hit_ceiling;
+    uint32_t hit_body_id;
+} GeaiCharMoveResult3D;
+
 typedef struct GeaiHostContext {
     uint32_t api_version;
     uint64_t tick;
@@ -618,6 +649,27 @@ typedef struct GeaiHostContext {
                                  float* out_xyz_points, uint32_t max_points);
     /* v4.10 Error Diagnostics (append-only, nullable). */
     const char* (*get_last_error)(void* user);
+    /* v4.11 3D Spot Lights, Capsule Physics, Character Controller & Animation Crossfade (append-only, all nullable). */
+    void (*emit_spot_light_3d)(void* user, const GeaiSpotLight3D* spot);
+    uint32_t (*physics_3d_add_capsule)(void* user,
+                                       float cx, float cy, float cz,
+                                       float radius, float half_height, float mass,
+                                       uint32_t layer_mask);
+    int (*character_3d_move_and_slide)(void* user,
+                                       float x, float y, float z,
+                                       float vx, float vy, float vz,
+                                       float radius, float half_height,
+                                       float dt, float gravity_y, float step_height,
+                                       uint32_t layer_mask,
+                                       GeaiCharMoveResult3D* out_res);
+    uint32_t (*blend_glb_animations)(void* user,
+                                     uint32_t scene_id,
+                                     uint32_t anim_a, float time_a,
+                                     uint32_t anim_b, float time_b,
+                                     float blend_alpha,
+                                     uint32_t loop,
+                                     float* out_bone_matrices_16,
+                                     uint32_t max_bones);
 } GeaiHostContext;
 
 /* ============================================================================

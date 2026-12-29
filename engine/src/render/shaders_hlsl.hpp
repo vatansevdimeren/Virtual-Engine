@@ -496,6 +496,16 @@ cbuffer MeshCB : register(b0) {
     } point_lights[64];
 };
 
+cbuffer SpotLightsCB : register(b3) {
+    float4 spot_meta; // x = spot_count, yzw = pad
+    struct {
+        float4 pos_range;     // xyz = pos, w = range
+        float4 dir_inner;     // xyz = normalized dir (light -> scene), w = inner_cos
+        float4 color_outer;   // rgb = color, w = outer_cos
+        float4 intensity_pad; // x = intensity, yzw = pad
+    } spot_lights[16];
+};
+
 Texture2D g_mesh_tex     : register(t0);
 Texture2D g_normal_tex   : register(t1);
 Texture2D g_orm_tex      : register(t2);
@@ -670,6 +680,36 @@ float4 main(PSIn input) : SV_TARGET {
         float3 pl_spec = ggx_spec(n, view_dir, pl_dir, roughness, f0) * 0.45f;
         light_accum += point_lights[i].color_int.rgb * (point_lights[i].color_int.w * att * (0.22f + 0.78f * pl_ndl) * diffuse_scale);
         spec_accum += point_lights[i].color_int.rgb * (point_lights[i].color_int.w * att) * pl_spec;
+    }
+
+    uint spot_count = (uint)spot_meta.x;
+    for (uint s = 0u; s < 16u; ++s) {
+        if (s >= spot_count) {
+            break;
+        }
+        float3 to_spot = spot_lights[s].pos_range.xyz - input.world_pos;
+        float range = max(spot_lights[s].pos_range.w, 0.0001f);
+        float dist_sq = dot(to_spot, to_spot);
+        if (dist_sq >= range * range) {
+            continue;
+        }
+        float dist = sqrt(dist_sq);
+        float att = 1.0f - smoothstep(0.0f, range, dist);
+        att = att * att;
+        float3 sl_dir = (dist > 0.0001f) ? (to_spot / dist) : float3(0.0f, 1.0f, 0.0f);
+        float3 cone_dir = normalize(spot_lights[s].dir_inner.xyz);
+        float theta = dot(-sl_dir, cone_dir);
+        float outer_cos = spot_lights[s].color_outer.w;
+        float inner_cos = max(spot_lights[s].dir_inner.w, outer_cos + 0.0001f);
+        float cone = smoothstep(outer_cos, inner_cos, theta);
+        if (cone <= 0.0001f) {
+            continue;
+        }
+        float sl_ndl = max(dot(n, sl_dir), 0.0f);
+        float3 sl_spec = ggx_spec(n, view_dir, sl_dir, roughness, f0) * 0.55f;
+        float contrib = spot_lights[s].intensity_pad.x * att * cone;
+        light_accum += spot_lights[s].color_outer.rgb * (contrib * (0.18f + 0.82f * sl_ndl) * diffuse_scale);
+        spec_accum += spot_lights[s].color_outer.rgb * contrib * sl_spec;
     }
 
     float em_factor = max(pbr_extra.x, 0.0f) * 2.2f;
@@ -1040,9 +1080,10 @@ cbuffer PostCB : register(b0) {
     float4 params3; // chromatic_aberration, film_grain, pad0, pad1
 };
 
-Texture2D g_scene_tex : register(t0);
-Texture2D g_bloom_tex : register(t1);
-Texture2D g_depth_tex : register(t2);
+Texture2D g_scene_tex   : register(t0);
+Texture2D g_bloom_tex   : register(t1);
+Texture2D g_depth_tex   : register(t2);
+Texture2D g_bloom_q_tex : register(t3);
 SamplerState g_linear_clamp : register(s0);
 
 struct PSIn {
@@ -1150,7 +1191,10 @@ float4 main(PSIn input) : SV_TARGET {
     float ssao = compute_depth_ssao(input.uv, params1.xy, params2.x);
     hdr *= ssao;
 
-    float3 bloom = g_bloom_tex.Sample(g_linear_clamp, input.uv).rgb;
+    // 2-level multi-mip bloom: half-res crisp core glow + quarter-res wide cinematic halo.
+    float3 bloom_half = g_bloom_tex.Sample(g_linear_clamp, input.uv).rgb;
+    float3 bloom_quarter = g_bloom_q_tex.Sample(g_linear_clamp, input.uv).rgb;
+    float3 bloom = bloom_half * 0.55f + bloom_quarter * 0.45f;
     float3 color = hdr + bloom * (params0.z * params1.w);
     color *= max(params0.y, 0.001f);
 

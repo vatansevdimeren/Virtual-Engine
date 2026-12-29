@@ -46,6 +46,12 @@ constexpr float kPlayerDashCD      = 1.10f;
 constexpr float kPlayerFireCD      = 0.17f;
 constexpr float kPlayerRadius      = 0.72f;
 constexpr float kPlayerHoverY      = 0.75f;
+constexpr float kPlayerCapsuleRadius     = 0.50f;
+constexpr float kPlayerCapsuleHalfHeight = 0.55f;
+constexpr float kPlayerCapsuleFeetOffset = kPlayerCapsuleRadius + kPlayerCapsuleHalfHeight; // 1.05f
+constexpr float kPlayerGravity           = -22.0f;
+constexpr float kPlayerJumpSpeed         = 9.2f;
+constexpr float kPlayerStepHeight        = 0.35f;
 
 constexpr float kBoltSpeed         = 26.0f;
 constexpr float kBoltRadius        = 0.30f;
@@ -127,11 +133,12 @@ struct CyberArenaState {
     uint64_t sim_tick;
     float elapsed_sec;
 
-    // Player hover-craft state (XZ plane + hover Y)
+    // Player 3D cyber-mech state (XZ plane + capsule center Y)
     float player_x;
     float player_y;
     float player_z;
     float player_vx;
+    float player_vy;
     float player_vz;
     float player_yaw;
     float player_hp;
@@ -144,6 +151,10 @@ struct CyberArenaState {
     float dash_dir_x;
     float dash_dir_z;
     float autopilot_angle;
+    float walk_phase;
+    uint32_t player_grounded;
+    uint32_t hero_skinned_mesh_id;
+    uint32_t physics_initialized;
     uint32_t autopilot_active;
     uint32_t manual_cooldown_ticks;
 
@@ -492,9 +503,10 @@ inline void init_fresh_state(CyberArenaState* s) noexcept {
     s->elapsed_sec = 0.0f;
 
     s->player_x = 0.0f;
-    s->player_y = kPlayerHoverY;
+    s->player_y = kPlayerCapsuleFeetOffset;
     s->player_z = -7.6f;
     s->player_vx = 0.0f;
+    s->player_vy = 0.0f;
     s->player_vz = 0.0f;
     s->player_yaw = 0.0f;
     s->player_hp = kPlayerMaxHp;
@@ -507,6 +519,10 @@ inline void init_fresh_state(CyberArenaState* s) noexcept {
     s->dash_dir_x = 0.0f;
     s->dash_dir_z = 1.0f;
     s->autopilot_angle = -kPi * 0.5f;
+    s->walk_phase = 0.0f;
+    s->player_grounded = 1u;
+    s->hero_skinned_mesh_id = 0u;
+    s->physics_initialized = 0u;
     s->autopilot_active = 1u;
     s->manual_cooldown_ticks = 0u;
 

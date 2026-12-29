@@ -3,7 +3,287 @@
 #include "agent/host_bridge.hpp"
 
 #include <cmath>
+#include <cstring>
 #include <filesystem>
+#include <iostream>
+#include <string>
+#include <vector>
+
+namespace {
+
+void test_v10_spot_lights_and_bloom_pyramid(const std::filesystem::path& tmp_dir) {
+    geai::agent::FrameCaptureBuffer capture{};
+    capture.save_dir = (tmp_dir / "saves_v10_spot").string();
+
+    GeaiHostContext ctx{};
+    geai::agent::init_host_context(ctx, capture);
+
+    CHECK(ctx.emit_spot_light_3d != nullptr);
+    CHECK(ctx.set_camera_3d != nullptr);
+    CHECK(ctx.emit_mesh_3d_pbr != nullptr);
+    CHECK(ctx.set_post_process_v2 != nullptr);
+    CHECK(ctx.get_last_error != nullptr);
+
+    capture.last_error.clear();
+
+    GeaiCamera3D cam{};
+    cam.px = 0.0f;
+    cam.py = 4.0f;
+    cam.pz = -8.0f;
+    cam.tx = 0.0f;
+    cam.ty = 1.0f;
+    cam.tz = 0.0f;
+    cam.ux = 0.0f;
+    cam.uy = 1.0f;
+    cam.uz = 0.0f;
+    cam.fov_deg = 55.0f;
+    cam.near_z = 0.1f;
+    cam.far_z = 100.0f;
+    ctx.set_camera_3d(ctx.render_user, &cam);
+
+    // Lit PBR floor plane
+    GeaiMesh3DPbrInstance floor_inst{};
+    floor_inst.mesh_id = GEAI_MESH_PLANE;
+    floor_inst.model_mat4[0] = 20.0f;
+    floor_inst.model_mat4[5] = 1.0f;
+    floor_inst.model_mat4[10] = 20.0f;
+    floor_inst.model_mat4[15] = 1.0f;
+    floor_inst.r = 0.65f;
+    floor_inst.g = 0.68f;
+    floor_inst.b = 0.72f;
+    floor_inst.a = 1.0f;
+    floor_inst.roughness = 0.85f;
+    floor_inst.metallic = 0.05f;
+    floor_inst.cast_shadow = 0u;
+    ctx.emit_mesh_3d_pbr(ctx.render_user, &floor_inst);
+
+    // Lit PBR cube
+    GeaiMesh3DPbrInstance cube_inst{};
+    cube_inst.mesh_id = GEAI_MESH_CUBE;
+    cube_inst.model_mat4[0] = 2.0f;
+    cube_inst.model_mat4[5] = 2.0f;
+    cube_inst.model_mat4[10] = 2.0f;
+    cube_inst.model_mat4[13] = 1.0f;
+    cube_inst.model_mat4[15] = 1.0f;
+    cube_inst.r = 0.90f;
+    cube_inst.g = 0.90f;
+    cube_inst.b = 0.92f;
+    cube_inst.a = 1.0f;
+    cube_inst.roughness = 0.4f;
+    cube_inst.metallic = 0.15f;
+    cube_inst.emissive = 0.05f;
+    cube_inst.cast_shadow = 1u;
+    ctx.emit_mesh_3d_pbr(ctx.render_user, &cube_inst);
+
+    // Warm spotlight
+    GeaiSpotLight3D warm_spot{};
+    warm_spot.x = -2.5f;
+    warm_spot.y = 5.0f;
+    warm_spot.z = -2.0f;
+    warm_spot.dir_x = 0.42f;
+    warm_spot.dir_y = -0.84f;
+    warm_spot.dir_z = 0.34f;
+    warm_spot.range = 18.0f;
+    warm_spot.inner_cos = 0.90f;
+    warm_spot.outer_cos = 0.75f;
+    warm_spot.r = 1.0f;
+    warm_spot.g = 0.72f;
+    warm_spot.b = 0.38f;
+    warm_spot.intensity = 6.0f;
+    ctx.emit_spot_light_3d(ctx.render_user, &warm_spot);
+
+    // Cyan spotlight
+    GeaiSpotLight3D cyan_spot{};
+    cyan_spot.x = 2.5f;
+    cyan_spot.y = 5.0f;
+    cyan_spot.z = -2.0f;
+    cyan_spot.dir_x = -0.42f;
+    cyan_spot.dir_y = -0.84f;
+    cyan_spot.dir_z = 0.34f;
+    cyan_spot.range = 18.0f;
+    cyan_spot.inner_cos = 0.90f;
+    cyan_spot.outer_cos = 0.75f;
+    cyan_spot.r = 0.25f;
+    cyan_spot.g = 0.85f;
+    cyan_spot.b = 1.0f;
+    cyan_spot.intensity = 6.0f;
+    ctx.emit_spot_light_3d(ctx.render_user, &cyan_spot);
+
+    CHECK(capture.spot_lights_3d.size() == 2u);
+
+    GeaiPostProcessV2 pp{};
+    pp.enable_bloom = 1u;
+    pp.bloom_threshold = 0.75f;
+    pp.bloom_intensity = 0.65f;
+    pp.exposure = 1.15f;
+    pp.vignette = 0.20f;
+    pp.ssao_strength = 0.25f;
+    pp.saturation = 1.0f;
+    pp.contrast = 1.0f;
+    ctx.set_post_process_v2(ctx.render_user, &pp);
+
+    geai::gpu::Dx11Renderer renderer;
+    geai::gpu::GpuConfig gcfg{};
+    gcfg.width = 320u;
+    gcfg.height = 180u;
+    gcfg.headless = true;
+    std::string gpu_err;
+    if (!renderer.init(gcfg, gpu_err)) {
+        std::cerr << "[SKIP] DX11 init unavailable in test_v10_spot_lights_and_bloom_pyramid: "
+                  << gpu_err << "\n";
+        return;
+    }
+
+    geai::agent::BuiltinMeshCache mesh_cache{};
+    geai::agent::render_captured_frame(renderer, capture, mesh_cache, false, 0.25f, true, true);
+
+    std::vector<geai::u8> rgb;
+    CHECK(renderer.readback_rgb24(rgb));
+    geai::u64 sum = 0u;
+    for (geai::u8 v : rgb) {
+        sum += v;
+    }
+    CHECK(!rgb.empty());
+    CHECK(sum > 0u);
+    CHECK(capture.anomalies == 0u);
+    CHECK(std::string(ctx.get_last_error(ctx.render_user)).empty());
+
+    renderer.shutdown();
+}
+
+void test_v10_capsule_and_character_controller(const std::filesystem::path& tmp_dir) {
+    geai::agent::FrameCaptureBuffer capture{};
+    capture.save_dir = (tmp_dir / "saves_v10_char").string();
+
+    GeaiHostContext ctx{};
+    geai::agent::init_host_context(ctx, capture);
+
+    CHECK(ctx.physics_3d_add_capsule != nullptr);
+    CHECK(ctx.physics_3d_remove_body != nullptr);
+    CHECK(ctx.character_3d_move_and_slide != nullptr);
+
+    ctx.physics_3d_clear(ctx.render_user);
+
+    // Floor, wall at x=3..4, and low 0.25 step ledge at x=-4..-2
+    (void)ctx.physics_3d_add_box(ctx.render_user, -20.0f, -1.0f, -20.0f, 20.0f, 0.0f, 20.0f, 1u);
+    (void)ctx.physics_3d_add_box(ctx.render_user, 3.0f, 0.0f, -5.0f, 4.0f, 4.0f, 5.0f, 1u);
+    (void)ctx.physics_3d_add_box(ctx.render_user, -4.0f, 0.0f, -2.0f, -2.0f, 0.25f, 2.0f, 1u);
+
+    // Capsule body creation & removal
+    const geai::u32 capsule_id = ctx.physics_3d_add_capsule(
+        ctx.render_user, 0.0f, 3.0f, 0.0f, 0.4f, 0.5f, 1.0f, 1u);
+    CHECK(capsule_id != 0xFFFFFFFFu);
+    CHECK(ctx.physics_3d_remove_body(ctx.render_user, capsule_id) == 1);
+    CHECK(ctx.physics_3d_remove_body(ctx.render_user, capsule_id) == 0);
+
+    constexpr float kRadius = 0.4f;
+    constexpr float kHalfHeight = 0.5f;
+    constexpr float kDt = 1.0f / 60.0f;
+    constexpr float kGravity = -9.81f;
+    constexpr float kStepHeight = 0.35f;
+
+    // 1. Falling onto the floor
+    float floor_y = 0.0f;
+    {
+        GeaiCharMoveResult3D res{};
+        float x = 0.0f;
+        float y = 2.0f;
+        float z = 0.0f;
+        float vy = -2.0f;
+        for (int i = 0; i < 60; ++i) {
+            const int ok = ctx.character_3d_move_and_slide(
+                ctx.render_user,
+                x, y, z,
+                0.0f, vy, 0.0f,
+                kRadius, kHalfHeight,
+                kDt, kGravity, kStepHeight,
+                1u, &res);
+            CHECK(ok == 1);
+            x = res.x;
+            y = res.y;
+            z = res.z;
+            vy = res.vy;
+            if (res.grounded == 1u) {
+                break;
+            }
+        }
+        CHECK(res.grounded == 1u);
+        CHECK(res.vy == 0.0f);
+        floor_y = res.y;
+    }
+
+    // 2. Walking diagonally into the wall at x=3 and sliding along +Z
+    {
+        const float start_z = 0.0f;
+        float x = 2.4f;
+        float y = floor_y;
+        float z = start_z;
+        float vy = 0.0f;
+        GeaiCharMoveResult3D res{};
+        for (int i = 0; i < 15; ++i) {
+            const int ok = ctx.character_3d_move_and_slide(
+                ctx.render_user,
+                x, y, z,
+                6.0f, vy, 4.0f,
+                kRadius, kHalfHeight,
+                kDt, kGravity, kStepHeight,
+                1u, &res);
+            CHECK(ok == 1);
+            x = res.x;
+            y = res.y;
+            z = res.z;
+            vy = res.vy;
+        }
+        CHECK(res.hit_wall == 1u);
+        CHECK(res.x < 3.0f);
+        CHECK(res.z > start_z);
+    }
+
+    // 3. Walking onto the 0.25 step ledge with step_height=0.35f
+    {
+        float x = -1.4f;
+        float y = floor_y;
+        float z = 0.0f;
+        float vy = 0.0f;
+        GeaiCharMoveResult3D res{};
+        for (int i = 0; i < 20; ++i) {
+            const int ok = ctx.character_3d_move_and_slide(
+                ctx.render_user,
+                x, y, z,
+                -4.0f, vy, 0.0f,
+                kRadius, kHalfHeight,
+                kDt, kGravity, kStepHeight,
+                1u, &res);
+            CHECK(ok == 1);
+            x = res.x;
+            y = res.y;
+            z = res.z;
+            vy = res.vy;
+        }
+        CHECK(res.y >= floor_y + 0.24f);
+        CHECK(res.y >= 0.24f);
+    }
+}
+
+void test_v10_blend_glb_animations_guard(const std::filesystem::path& tmp_dir) {
+    geai::agent::FrameCaptureBuffer capture{};
+    capture.save_dir = (tmp_dir / "saves_v10_anim").string();
+
+    GeaiHostContext ctx{};
+    geai::agent::init_host_context(ctx, capture);
+
+    CHECK(ctx.blend_glb_animations != nullptr);
+    CHECK(ctx.get_last_error != nullptr);
+
+    capture.last_error.clear();
+    float out_bones[16]{};
+    const geai::u32 blended = ctx.blend_glb_animations(
+        ctx.render_user, 9999u, 0u, 0.0f, 1u, 0.5f, 0.5f, 1u, out_bones, 1u);
+    CHECK(blended == 0u);
+    CHECK(!std::string(ctx.get_last_error(ctx.render_user)).empty());
+}
+
+}  // namespace
 
 int main() {
     namespace fs = std::filesystem;
@@ -146,6 +426,11 @@ int main() {
             CHECK(std::fabs(capture.wav_mixer.bus_volume(1u) - 0.35f) < 1e-4f);
         }
     }
+
+    // v10.0.0 / ABI v4.11 unit & headless DX11 integration tests
+    test_v10_spot_lights_and_bloom_pyramid(tmp_dir);
+    test_v10_capsule_and_character_controller(tmp_dir);
+    test_v10_blend_glb_animations_guard(tmp_dir);
 
     fs::remove_all(tmp_dir, ec);
     return ::test::finish("test_v81_runtime");

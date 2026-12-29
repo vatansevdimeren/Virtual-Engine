@@ -15,6 +15,7 @@ namespace geai::gpu {
 
 inline constexpr u32 kMaxPointLights = 64u;
 inline constexpr u32 kMaxPointLights3D = 64u;
+inline constexpr u32 kMaxSpotLights3D = 16u;
 inline constexpr u32 kMaxOccluders2D = 32u;
 inline constexpr u32 kMaxBones = 64u;
 
@@ -101,6 +102,18 @@ struct PointLight3D {
     f32 g = 1.0f;
     f32 b = 1.0f;
     f32 intensity = 1.0f;
+};
+
+struct SpotLight3D {
+    Vec3 pos{};
+    Vec3 dir{0.0f, -1.0f, 0.0f};
+    f32 range = 16.0f;
+    f32 inner_cos = 0.90f;
+    f32 outer_cos = 0.75f;
+    f32 r = 1.0f;
+    f32 g = 1.0f;
+    f32 b = 1.0f;
+    f32 intensity = 2.0f;
 };
 
 struct PostProcessConfig {
@@ -405,6 +418,8 @@ public:
 
     void set_fog_3d(const Fog3D& fog);
     const Fog3D& fog_3d() const noexcept;
+
+    void add_spot_light_3d(const SpotLight3D& light);
 
     void set_debug_view_mode(DebugViewMode mode);
     void set_wireframe_3d(bool enabled);
