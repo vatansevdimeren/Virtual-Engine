@@ -1,0 +1,782 @@
+#include "agent/host_bridge.hpp"
+#include "agent/agent_common.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace geai::agent {
+
+// ============================================================================
+// Internal Save-Slot & Input-Token Helpers
+// ============================================================================
+
+namespace {
+
+constexpr usize kMaxSaveSlotNameLen = 64u;
+constexpr usize kMaxSaveBytes = 16u * 1024u * 1024u;  // 16 MiB cap
+
+bool is_valid_save_slot_name(const char* slot_name) noexcept {
+    if (slot_name == nullptr || slot_name[0] == '\0') {
+        return false;
+    }
+    usize len = 0u;
+    for (const char* p = slot_name; *p != '\0'; ++p) {
+        const char c = *p;
+        const bool ok = (c >= 'a' && c <= 'z') ||
+                        (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') ||
+                        c == '_' || c == '-';
+        if (!ok) {
+            return false;
+        }
+        ++len;
+        if (len > kMaxSaveSlotNameLen) {
+            return false;
+        }
+    }
+    if (len == 0u) {
+        return false;
+    }
+    if (is_windows_reserved_name(std::string_view(slot_name, len))) {
+        return false;
+    }
+    return true;
+}
+
+bool is_input_key_token_down(const FrameCaptureBuffer& buf, std::string_view k) noexcept {
+    if (k.empty()) {
+        return false;
+    }
+    if (k.size() == 1u) {
+        const unsigned char c = static_cast<unsigned char>(k[0]);
+        if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+            return buf.input_state.keys[c] != 0u;
+        }
+        return false;
+    }
+    if (k == "Left")   return buf.input_state.keys[0x25] != 0u;
+    if (k == "Up")     return buf.input_state.keys[0x26] != 0u;
+    if (k == "Right")  return buf.input_state.keys[0x27] != 0u;
+    if (k == "Down")   return buf.input_state.keys[0x28] != 0u;
+    if (k == "Space")  return buf.input_state.keys[0x20] != 0u;
+    if (k == "Shift")  return buf.input_state.keys[0x10] != 0u || buf.input_state.keys[0xA0] != 0u || buf.input_state.keys[0xA1] != 0u;
+    if (k == "Ctrl")   return buf.input_state.keys[0x11] != 0u || buf.input_state.keys[0xA2] != 0u || buf.input_state.keys[0xA3] != 0u;
+    if (k == "Alt")    return buf.input_state.keys[0x12] != 0u || buf.input_state.keys[0xA4] != 0u || buf.input_state.keys[0xA5] != 0u;
+    if (k == "Enter")  return buf.input_state.keys[0x0D] != 0u;
+    if (k == "Escape") return buf.input_state.keys[0x1B] != 0u;
+    if (k == "Tab")    return buf.input_state.keys[0x09] != 0u;
+    if (k == "LMB")    return (buf.ui_mouse_buttons & GEAI_MOUSE_LMB) != 0u || buf.input_state.keys[0x01] != 0u;
+    if (k == "RMB")    return (buf.ui_mouse_buttons & GEAI_MOUSE_RMB) != 0u || buf.input_state.keys[0x02] != 0u;
+    if (k == "GamepadA")     return (buf.input_state.gamepad_buttons & 0x1000u) != 0u;
+    if (k == "GamepadB")     return (buf.input_state.gamepad_buttons & 0x2000u) != 0u;
+    if (k == "GamepadX")     return (buf.input_state.gamepad_buttons & 0x4000u) != 0u;
+    if (k == "GamepadY")     return (buf.input_state.gamepad_buttons & 0x8000u) != 0u;
+    if (k == "GamepadUp")    return (buf.input_state.gamepad_buttons & 0x0001u) != 0u || buf.input_state.gamepad_ly > 0.35f;
+    if (k == "GamepadDown")  return (buf.input_state.gamepad_buttons & 0x0002u) != 0u || buf.input_state.gamepad_ly < -0.35f;
+    if (k == "GamepadLeft")  return (buf.input_state.gamepad_buttons & 0x0004u) != 0u || buf.input_state.gamepad_lx < -0.35f;
+    if (k == "GamepadRight") return (buf.input_state.gamepad_buttons & 0x0008u) != 0u || buf.input_state.gamepad_lx > 0.35f;
+    if (k == "GamepadLT")    return buf.input_state.gamepad_lt > 0.25f;
+    if (k == "GamepadRT")    return buf.input_state.gamepad_rt > 0.25f;
+    return false;
+}
+
+}  // namespace
+
+// ============================================================================
+// Logging & Structured Diagnostics
+// ============================================================================
+
+void cb_log_msg(void* /*user*/, const char* msg) {
+    if (msg) {
+        std::cerr << "[module] " << msg << '\n';
+    }
+}
+
+const char* cb_get_last_error(void* user) {
+    if (!user) {
+        return "";
+    }
+    const auto* buf = static_cast<const FrameCaptureBuffer*>(user);
+    return !buf->last_error.empty() ? buf->last_error.c_str() : "";
+}
+
+// ============================================================================
+// Procedural SFX, Music, WAV Clips, Voices, Buses & 3D Reverb
+// ============================================================================
+
+void cb_emit_sfx(void* user, GeaiSfxId sfx, float volume, float /*pitch*/) {
+    if (!user) {
+        return;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (sfx == GEAI_SFX_NONE) {
+        return;
+    }
+    ++buf->sfx_events;
+    if (buf->mixer) {
+        const u32 idx = static_cast<u32>(sfx);
+        if (idx >= 1u && idx <= 8u) {
+            const f32 vol = finite_f32(volume) ? std::clamp(volume, 0.0f, 1.0f) : 0.7f;
+            buf->mixer->play(idx, vol, 0.0f);
+        }
+    }
+}
+
+void cb_emit_sfx_spatial(void* user, GeaiSfxId sfx, float world_x, float world_y, float volume, float pitch) {
+    if (!user) {
+        return;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (sfx == GEAI_SFX_NONE) {
+        return;
+    }
+    if (!finite_f32(world_x) || !finite_f32(world_y) || !finite_f32(volume) || !finite_f32(pitch)) {
+        ++buf->anomalies;
+        return;
+    }
+    ++buf->sfx_events;
+    if (buf->mixer) {
+        const u32 idx = static_cast<u32>(sfx);
+        if (idx >= 1u && idx <= 8u) {
+            const f32 base_vol = std::clamp(volume, 0.0f, 1.0f);
+            const geai::audio::SpatialParams sp = geai::audio::compute_spatial_2d(
+                buf->camera.center_x, buf->camera.center_y, world_x, world_y, 26.0f, base_vol);
+            if (sp.gain > 0.0f) {
+                buf->mixer->play_panned(idx, sp.gain, sp.pan);
+            }
+        }
+    }
+}
+
+void cb_set_music_state(void* user, uint32_t track_id, float intensity) {
+    if (!user) {
+        return;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(intensity)) {
+        ++buf->anomalies;
+        return;
+    }
+    buf->music_track_id = track_id;
+    buf->music_intensity = std::clamp(intensity, 0.0f, 1.0f);
+    {
+        std::scoped_lock lock(buf->audio_mutex);
+        if (buf->mixer) {
+            const auto builtin = geai::audio::builtin_music();
+            if (track_id == geai::audio::Mixer::kNoMusic || buf->music_intensity <= 0.0f || builtin.empty()) {
+                buf->mixer->set_music(geai::audio::Mixer::kNoMusic);
+            } else {
+                const u32 resolved = track_id % static_cast<u32>(builtin.size());
+                buf->mixer->set_music(resolved);
+            }
+        }
+    }
+}
+
+uint32_t cb_load_wav_clip(void* user, const char* path_utf8) {
+    if (!user || !path_utf8 || path_utf8[0] == '\0') {
+        return 0u;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    {
+        std::scoped_lock lock(buf->audio_mutex);
+        if (buf->wav_mixer.clip_count() >= 128u) {
+            return 0u;
+        }
+    }
+    geai::audio::wav::AudioClip clip{};
+    std::string err;
+    if (!geai::audio::wav::load_wav_file(path_utf8, clip, err)) {
+        std::vector<u8> pak_bytes;
+        if (!try_read_mounted_pak(*buf, path_utf8, pak_bytes) ||
+            !geai::audio::wav::load_wav_memory(std::span<const u8>(pak_bytes.data(), pak_bytes.size()), clip, err)) {
+            return 0u;
+        }
+    }
+    std::scoped_lock lock(buf->audio_mutex);
+    if (buf->wav_mixer.clip_count() >= 128u) {
+        return 0u;
+    }
+    return buf->wav_mixer.add_clip(std::move(clip)) + 1u;  // 1-based handle
+}
+
+void cb_play_wav_clip(void* user, uint32_t clip_id, float volume, float pan) {
+    if (!user || clip_id == 0u || !finite_f32(volume) || !finite_f32(pan)) {
+        return;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    std::scoped_lock lock(buf->audio_mutex);
+    if (buf->wav_mixer.play(clip_id - 1u, std::clamp(volume, 0.0f, 2.0f), std::clamp(pan, -1.0f, 1.0f), 1.0f, false)) {
+        ++buf->sfx_events;
+    }
+}
+
+void mix_wav_clips_into_pcm(FrameCaptureBuffer& capture, std::span<i16> stereo_pcm) noexcept {
+    if (stereo_pcm.empty()) {
+        return;
+    }
+    std::scoped_lock lock(capture.audio_mutex);
+    const bool has_wav = (capture.wav_mixer.active_voices() > 0u);
+    if (!has_wav && !capture.live_reverb_enabled) {
+        return;
+    }
+    const f32 vol = std::clamp(capture.master_volume.load(std::memory_order_relaxed), 0.0f, 1.0f);
+    i16 chunk[1024]{};
+    usize offset = 0u;
+    while (offset < stereo_pcm.size()) {
+        const usize n = std::min<usize>(stereo_pcm.size() - offset, 1024u);
+        const usize aligned = n & ~usize{1u};
+        if (aligned == 0u) {
+            break;
+        }
+        if (has_wav) {
+            std::span<i16> chunk_span(chunk, aligned);
+            capture.wav_mixer.render(chunk_span);
+            if (vol > 0.0f) {
+                for (usize i = 0u; i < aligned; ++i) {
+                    const i32 scaled = static_cast<i32>(std::lround(static_cast<f32>(chunk[i]) * vol));
+                    const i32 mixed = static_cast<i32>(stereo_pcm[offset + i]) + scaled;
+                    stereo_pcm[offset + i] = static_cast<i16>(std::clamp(mixed, -32768, 32767));
+                }
+            }
+        }
+        if (capture.live_reverb_enabled) {
+            f32 fbuf[1024]{};
+            const usize frames = aligned / 2u;
+            for (usize i = 0u; i < aligned; ++i) {
+                fbuf[i] = static_cast<f32>(stereo_pcm[offset + i]) / 32768.0f;
+            }
+            capture.live_reverb.process_stereo(fbuf, frames);
+            for (usize i = 0u; i < aligned; ++i) {
+                stereo_pcm[offset + i] = static_cast<i16>(std::clamp(fbuf[i] * 32767.0f, -32768.0f, 32767.0f));
+            }
+        }
+        offset += aligned;
+    }
+}
+
+void cb_set_audio_listener_3d(void* user, const GeaiAudioListener3D* l) {
+    if (!user || !l) return;
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(l->px) || !finite_f32(l->py) || !finite_f32(l->pz) ||
+        !finite_f32(l->vx) || !finite_f32(l->vy) || !finite_f32(l->vz) ||
+        !finite_f32(l->fx) || !finite_f32(l->fy) || !finite_f32(l->fz) ||
+        !finite_f32(l->ux) || !finite_f32(l->uy) || !finite_f32(l->uz)) {
+        ++buf->anomalies;
+        return;
+    }
+    buf->audio_listener_3d.pos = {l->px, l->py, l->pz};
+    buf->audio_listener_3d.vel = {l->vx, l->vy, l->vz};
+    buf->audio_listener_3d.forward = {l->fx, l->fy, l->fz};
+    buf->audio_listener_3d.up = {l->ux, l->uy, l->uz};
+}
+
+void cb_play_wav_clip_ex(void* user, uint32_t clip_id, float volume, float pan, float pitch, uint32_t loop) {
+    if (!user || clip_id == 0u || !finite_f32(volume) || !finite_f32(pan) || !finite_f32(pitch)) return;
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    std::scoped_lock lock(buf->audio_mutex);
+    if (buf->wav_mixer.play(clip_id - 1u, std::clamp(volume, 0.0f, 2.0f), std::clamp(pan, -1.0f, 1.0f),
+                            std::clamp(pitch, 0.25f, 4.0f), loop != 0u)) {
+        ++buf->sfx_events;
+    }
+}
+
+void cb_play_wav_clip_3d(void* user, uint32_t clip_id, float x, float y, float z, float min_dist, float max_dist, float volume, uint32_t loop) {
+    if (!user || clip_id == 0u) return;
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(x) || !finite_f32(y) || !finite_f32(z) ||
+        !finite_f32(min_dist) || !finite_f32(max_dist) || !finite_f32(volume)) {
+        ++buf->anomalies;
+        return;
+    }
+    geai::audio3d::Emitter3D em{};
+    em.pos = {x, y, z};
+    em.min_dist = std::max(min_dist, 0.1f);
+    em.max_dist = std::max(max_dist, em.min_dist + 0.5f);
+    em.base_gain = std::clamp(volume, 0.0f, 2.0f);
+    const auto mix = geai::audio3d::solve_spatial_3d(buf->audio_listener_3d, em);
+    if (mix.audible) {
+        std::scoped_lock lock(buf->audio_mutex);
+        if (buf->wav_mixer.play(clip_id - 1u, mix.gain, mix.pan, mix.pitch, loop != 0u)) {
+            ++buf->sfx_events;
+        }
+    }
+}
+
+void cb_set_audio_reverb(void* user, float room_size, float damping, float wet_mix) {
+    if (!user || !finite_f32(room_size) || !finite_f32(damping) || !finite_f32(wet_mix)) return;
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    const f32 w = std::clamp(wet_mix, 0.0f, 1.0f);
+    std::scoped_lock lock(buf->audio_mutex);
+    buf->live_reverb.set_room_size(std::clamp(room_size, 0.0f, 1.0f));
+    buf->live_reverb.set_damping(std::clamp(damping, 0.0f, 1.0f));
+    buf->live_reverb.set_wet(w);
+    buf->live_reverb_enabled = (w > 0.005f);
+}
+
+uint32_t cb_play_wav_voice(void* user,
+                           uint32_t clip_id,
+                           float volume,
+                           float pan,
+                           float pitch,
+                           uint32_t loop,
+                           uint32_t bus_id) {
+    if (!user || clip_id == 0u || !finite_f32(volume) || !finite_f32(pan) || !finite_f32(pitch)) {
+        return 0u;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    std::scoped_lock lock(buf->audio_mutex);
+    const u32 voice = buf->wav_mixer.play_voice(
+        clip_id - 1u,
+        std::clamp(volume, 0.0f, 2.0f),
+        std::clamp(pan, -1.0f, 1.0f),
+        std::clamp(pitch, 0.25f, 4.0f),
+        loop != 0u,
+        bus_id);
+    if (voice != 0u) {
+        ++buf->sfx_events;
+    }
+    return voice;
+}
+
+void cb_stop_wav_voice(void* user, uint32_t voice_id) {
+    if (!user || voice_id == 0u) {
+        return;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    std::scoped_lock lock(buf->audio_mutex);
+    (void)buf->wav_mixer.stop_voice(voice_id);
+}
+
+void cb_update_wav_voice_3d(void* user,
+                            uint32_t voice_id,
+                            float x,
+                            float y,
+                            float z,
+                            float min_dist,
+                            float max_dist,
+                            float volume) {
+    if (!user || voice_id == 0u) {
+        return;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(x) || !finite_f32(y) || !finite_f32(z) ||
+        !finite_f32(min_dist) || !finite_f32(max_dist) || !finite_f32(volume)) {
+        ++buf->anomalies;
+        return;
+    }
+    geai::audio3d::Emitter3D em{};
+    em.pos = {x, y, z};
+    em.min_dist = std::max(min_dist, 0.1f);
+    em.max_dist = std::max(max_dist, em.min_dist + 0.5f);
+    em.base_gain = std::clamp(volume, 0.0f, 2.0f);
+    const auto mix = geai::audio3d::solve_spatial_3d(buf->audio_listener_3d, em);
+    const f32 eff_gain = mix.audible ? mix.gain : 0.0f;
+    std::scoped_lock lock(buf->audio_mutex);
+    (void)buf->wav_mixer.set_voice_params(voice_id, eff_gain, mix.pan, mix.pitch);
+}
+
+void cb_set_audio_bus_volume(void* user, uint32_t bus_id, float volume) {
+    if (!user || !finite_f32(volume)) {
+        return;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    std::scoped_lock lock(buf->audio_mutex);
+    buf->wav_mixer.set_bus_volume(bus_id, std::clamp(volume, 0.0f, 2.0f));
+}
+
+// ============================================================================
+// Window Control Callbacks
+// ============================================================================
+
+void cb_set_cursor_locked(void* user, uint32_t locked) {
+    if (!user) {
+        return;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    buf->req_cursor_locked = (locked != 0u);
+    buf->want_cursor_lock_change = true;
+}
+
+void cb_set_window_title(void* user, const char* title_utf8) {
+    if (!user || !title_utf8) {
+        return;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    const std::string_view sv(title_utf8);
+    const usize clamped_len = std::min<usize>(sv.size(), 256u);
+    buf->req_window_title.assign(sv.data(), clamped_len);
+    buf->want_title_change = true;
+}
+
+void cb_set_fullscreen(void* user, uint32_t fullscreen) {
+    if (!user) {
+        return;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    buf->req_fullscreen = (fullscreen != 0u);
+    buf->want_fullscreen_change = true;
+}
+
+void cb_set_vsync(void* user, uint32_t vsync) {
+    if (!user) {
+        return;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    buf->req_vsync = (vsync != 0u);
+}
+
+void cb_request_quit(void* user) {
+    if (!user) {
+        return;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    buf->req_quit = true;
+}
+
+// ============================================================================
+// Sandboxed Atomic Save / Load Callbacks
+// ============================================================================
+
+int cb_save_write(void* user, const char* slot_name, const void* data, size_t size) {
+    if (!user) {
+        return -1;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!is_valid_save_slot_name(slot_name)) {
+        set_host_error(buf, "save_write: invalid slot name (path traversal or disallowed characters)");
+        return -1;
+    }
+    if (size > kMaxSaveBytes || (size > 0u && data == nullptr)) {
+        set_host_error(buf, "save_write: invalid payload size or null data");
+        return -1;
+    }
+    const std::filesystem::path dir_path = buf->save_dir.empty()
+                                               ? std::filesystem::path("saves")
+                                               : std::filesystem::path(buf->save_dir);
+    std::error_code ec;
+    std::filesystem::create_directories(dir_path, ec);
+    if (ec) {
+        return -1;
+    }
+    const std::string filename = std::string(slot_name) + ".sav";
+    const std::filesystem::path dst_path = dir_path / filename;
+    const std::filesystem::path tmp_path = dir_path / (filename + ".tmp");
+
+    {
+        std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+        if (!ofs) {
+            return -1;
+        }
+        if (size > 0u) {
+            ofs.write(static_cast<const char*>(data), static_cast<std::streamsize>(size));
+            if (!ofs) {
+                ofs.close();
+                std::filesystem::remove(tmp_path, ec);
+                return -1;
+            }
+        }
+        ofs.flush();
+        if (!ofs) {
+            ofs.close();
+            std::filesystem::remove(tmp_path, ec);
+            return -1;
+        }
+    }
+
+    std::filesystem::rename(tmp_path, dst_path, ec);
+    if (ec) {
+        std::error_code rm_ec;
+        std::filesystem::remove(tmp_path, rm_ec);
+        return -1;
+    }
+    return 0;
+}
+
+int cb_save_read(void* user, const char* slot_name, void* out_buf, size_t capacity, size_t* out_size) {
+    if (out_size) {
+        *out_size = 0u;
+    }
+    if (!user) {
+        return -1;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!is_valid_save_slot_name(slot_name)) {
+        set_host_error(buf, "save_read: invalid slot name (path traversal or disallowed characters)");
+        return -1;
+    }
+    const std::filesystem::path dir_path = buf->save_dir.empty()
+                                               ? std::filesystem::path("saves")
+                                               : std::filesystem::path(buf->save_dir);
+    const std::filesystem::path src_path = dir_path / (std::string(slot_name) + ".sav");
+    std::error_code ec;
+    if (!std::filesystem::exists(src_path, ec) || ec || !std::filesystem::is_regular_file(src_path, ec) || ec) {
+        return -1;
+    }
+    const auto file_size_raw = std::filesystem::file_size(src_path, ec);
+    if (ec || file_size_raw > static_cast<std::uintmax_t>(kMaxSaveBytes)) {
+        return -1;
+    }
+    const size_t file_size = static_cast<size_t>(file_size_raw);
+    if (out_size) {
+        *out_size = file_size;
+    }
+    if (file_size == 0u) {
+        return 0;
+    }
+    if (out_buf == nullptr || capacity < file_size) {
+        return -1;
+    }
+    std::ifstream ifs(src_path, std::ios::binary);
+    if (!ifs) {
+        return -1;
+    }
+    ifs.read(static_cast<char*>(out_buf), static_cast<std::streamsize>(file_size));
+    if (static_cast<size_t>(ifs.gcount()) != file_size) {
+        return -1;
+    }
+    return 0;
+}
+
+// ============================================================================
+// Entity Metadata Telemetry
+// ============================================================================
+
+void cb_report_entity_meta(void* user, const GeaiEntityMeta* meta) {
+    if (!user || !meta) {
+        return;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(meta->x) || !finite_f32(meta->y) || !finite_f32(meta->z) ||
+        !finite_f32(meta->radius) || !finite_f32(meta->health)) {
+        ++buf->anomalies;
+        return;
+    }
+    if (buf->entities_meta.size() >= 512u) {
+        ++buf->anomalies;
+        return;
+    }
+    CapturedEntityMeta out{};
+    out.entity_id = meta->entity_id;
+    if (meta->name) {
+        const std::string_view sv(meta->name);
+        out.name.assign(sv.data(), std::min<usize>(sv.size(), 64u));
+    }
+    if (meta->tag) {
+        const std::string_view sv(meta->tag);
+        out.tag.assign(sv.data(), std::min<usize>(sv.size(), 64u));
+    }
+    out.x = meta->x;
+    out.y = meta->y;
+    out.z = meta->z;
+    out.radius = std::max(meta->radius, 0.05f);
+    out.health = meta->health;
+    out.flags = meta->flags;
+    buf->entities_meta.push_back(std::move(out));
+}
+
+// ============================================================================
+// Immediate-Mode UI Widgets (Button / Slider)
+// ============================================================================
+
+int cb_ui_button(void* user, uint32_t id,
+                 float x, float y, float w, float h,
+                 const char* label, float r, float g, float b) {
+    if (!user) {
+        return 0;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(x) || !finite_f32(y) || !finite_f32(w) || !finite_f32(h) ||
+        !finite_f32(r) || !finite_f32(g) || !finite_f32(b) ||
+        w <= 0.0f || h <= 0.0f) {
+        ++buf->anomalies;
+        return 0;
+    }
+    const u32 button_key = (id != 0u) ? id : 1u;
+
+    const bool hovered = (buf->ui_mouse_x >= x && buf->ui_mouse_x <= x + w &&
+                          buf->ui_mouse_y >= y && buf->ui_mouse_y <= y + h);
+    const bool lmb_down = (buf->ui_mouse_buttons & GEAI_MOUSE_LMB) != 0u;
+    const bool lmb_prev = (buf->ui_prev_mouse_buttons & GEAI_MOUSE_LMB) != 0u;
+    if (!lmb_down) {
+        buf->ui_active_button_id = 0u;
+    }
+    bool clicked = false;
+    if (hovered && lmb_down && !lmb_prev && buf->ui_active_button_id == 0u) {
+        buf->ui_active_button_id = button_key;
+        clicked = true;
+    }
+    const bool active = hovered && lmb_down && (buf->ui_active_button_id == button_key);
+
+    const f32 boost = active ? 1.35f : (hovered ? 1.18f : 1.0f);
+    const f32 cr = std::clamp(r * boost, 0.0f, 1.0f);
+    const f32 cg = std::clamp(g * boost, 0.0f, 1.0f);
+    const f32 cb = std::clamp(b * boost, 0.0f, 1.0f);
+
+    if (buf->ui_rects.size() + 2u <= kMaxFrameQuads) {
+        buf->ui_rects.push_back(UiRectDraw{x, y, w, h, cr, cg, cb, 0.90f});
+        const f32 br = std::clamp(cr + (hovered ? 0.25f : 0.12f), 0.0f, 1.0f);
+        const f32 bg = std::clamp(cg + (hovered ? 0.25f : 0.12f), 0.0f, 1.0f);
+        const f32 bb = std::clamp(cb + (hovered ? 0.25f : 0.12f), 0.0f, 1.0f);
+        buf->ui_rects.push_back(UiRectDraw{x, y, w, std::min(1.5f, h), br, bg, bb, 0.95f});
+    }
+    if (label && label[0] != '\0' && buf->texts.size() < kMaxFrameTexts) {
+        const f32 scale = 1.0f;
+        const f32 text_w = static_cast<f32>(std::strlen(label)) * 6.0f * scale;
+        const f32 tx = x + std::max(4.0f, (w - text_w) * 0.5f);
+        const f32 ty = y + std::max(2.0f, (h - 8.0f * scale) * 0.5f);
+        geai::gpu::TextDraw td{};
+        td.x = tx;
+        td.y = ty;
+        td.scale = scale;
+        td.r = 1.0f;
+        td.g = 1.0f;
+        td.b = 1.0f;
+        td.a = 1.0f;
+        td.text = label;
+        buf->texts.push_back(std::move(td));
+    }
+    return clicked ? 1 : 0;
+}
+
+int cb_ui_slider(void* user, uint32_t id,
+                 float x, float y, float w, float h,
+                 const char* label, float* value_inout,
+                 float min_val, float max_val) {
+    if (!user || !value_inout) {
+        return 0;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(x) || !finite_f32(y) || !finite_f32(w) || !finite_f32(h) ||
+        !finite_f32(min_val) || !finite_f32(max_val) || !finite_f32(*value_inout) ||
+        w <= 0.0f || h <= 0.0f || max_val <= min_val) {
+        ++buf->anomalies;
+        return 0;
+    }
+    const u32 slider_key = (id != 0u) ? id : 1u;
+    const bool hovered = (buf->ui_mouse_x >= x && buf->ui_mouse_x <= x + w &&
+                          buf->ui_mouse_y >= y && buf->ui_mouse_y <= y + h);
+    const bool lmb_down = (buf->ui_mouse_buttons & GEAI_MOUSE_LMB) != 0u;
+    const bool lmb_prev = (buf->ui_prev_mouse_buttons & GEAI_MOUSE_LMB) != 0u;
+
+    if (!lmb_down) {
+        buf->ui_active_slider_id = 0u;
+    }
+    if (hovered && lmb_down && !lmb_prev) {
+        buf->ui_active_slider_id = slider_key;
+    }
+    const bool active = lmb_down && (buf->ui_active_slider_id == slider_key);
+
+    f32 cur_val = std::clamp(*value_inout, min_val, max_val);
+    bool changed = false;
+    if (active) {
+        const f32 t = std::clamp((buf->ui_mouse_x - x) / w, 0.0f, 1.0f);
+        const f32 new_val = min_val + t * (max_val - min_val);
+        if (std::fabs(new_val - cur_val) > 1e-6f) {
+            changed = true;
+        }
+        cur_val = new_val;
+        *value_inout = cur_val;
+    }
+
+    const f32 frac = std::clamp((cur_val - min_val) / (max_val - min_val), 0.0f, 1.0f);
+    if (buf->ui_rects.size() + 3u <= kMaxFrameQuads) {
+        buf->ui_rects.push_back(UiRectDraw{x, y, w, h, 0.14f, 0.16f, 0.22f, 0.88f});
+        const f32 fill_w = std::max(1.0f, w * frac);
+        const f32 fr = active ? 0.30f : (hovered ? 0.24f : 0.18f);
+        const f32 fg = active ? 0.86f : (hovered ? 0.78f : 0.70f);
+        const f32 fb = 0.96f;
+        buf->ui_rects.push_back(UiRectDraw{x, y, fill_w, h, fr, fg, fb, 0.92f});
+        const f32 knob_w = std::min(6.0f, w * 0.2f);
+        const f32 knob_x = std::clamp(x + w * frac - knob_w * 0.5f, x, x + w - knob_w);
+        buf->ui_rects.push_back(UiRectDraw{knob_x, y, knob_w, h, 0.95f, 0.97f, 1.0f, 0.98f});
+    }
+    if (label && label[0] != '\0' && buf->texts.size() < kMaxFrameTexts) {
+        geai::gpu::TextDraw td{};
+        td.x = x + 4.0f;
+        td.y = y + std::max(2.0f, (h - 8.0f) * 0.5f);
+        td.scale = 1.0f;
+        td.r = 1.0f;
+        td.g = 1.0f;
+        td.b = 1.0f;
+        td.a = 1.0f;
+        td.text = label;
+        buf->texts.push_back(std::move(td));
+    }
+    return changed ? 1 : 0;
+}
+
+// ============================================================================
+// Declarative InputMap Runtime Callbacks
+// ============================================================================
+
+int cb_load_input_map(void* user, const char* json_path_utf8) {
+    if (!user || !json_path_utf8 || json_path_utf8[0] == '\0') {
+        return -1;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    std::string text;
+    std::string io_err;
+    if (!read_text_file(json_path_utf8, text, io_err)) {
+        std::vector<u8> pak_bytes;
+        if (!try_read_mounted_pak(*buf, json_path_utf8, pak_bytes) || pak_bytes.empty()) {
+            return -1;
+        }
+        text.assign(reinterpret_cast<const char*>(pak_bytes.data()), pak_bytes.size());
+    }
+    geai::input::InputMap parsed{};
+    std::string parse_err;
+    if (!geai::input::parse_input_map_json(text, parsed, parse_err)) {
+        return -1;
+    }
+    buf->input_map = std::move(parsed);
+    buf->has_input_map = true;
+    return 0;
+}
+
+int cb_is_action_down(void* user, const char* action_name) {
+    if (!user || !action_name || action_name[0] == '\0') {
+        return 0;
+    }
+    const auto* buf = static_cast<const FrameCaptureBuffer*>(user);
+    const std::string_view act(action_name);
+    if (buf->has_input_map) {
+        for (const auto& b : buf->input_map.bindings) {
+            if (b.action != act) {
+                continue;
+            }
+            for (const auto& k : b.keys) {
+                if (is_input_key_token_down(*buf, k)) {
+                    return 1;
+                }
+            }
+            if (b.button_bit != 0u && (buf->ui_buttons_mask & b.button_bit) != 0u) {
+                return 1;
+            }
+            if (b.mouse_bit != 0u && (buf->ui_mouse_buttons & b.mouse_bit) != 0u) {
+                return 1;
+            }
+            return 0;
+        }
+        return 0;
+    }
+    u32 btn_bit = 0u;
+    u32 mouse_bit = 0u;
+    if (geai::input::resolve_standard_button(act, btn_bit, mouse_bit)) {
+        if ((btn_bit != 0u && (buf->ui_buttons_mask & btn_bit) != 0u) ||
+            (mouse_bit != 0u && (buf->ui_mouse_buttons & mouse_bit) != 0u)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+}  // namespace geai::agent

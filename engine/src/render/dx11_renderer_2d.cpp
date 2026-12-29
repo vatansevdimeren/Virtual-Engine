@@ -1,0 +1,536 @@
+#include "dx11_internal.hpp"
+
+namespace geai::gpu {
+
+#if GEAI_PLATFORM_WINDOWS
+
+// ============================================================================
+// Dx11Renderer::Impl — 2D Texture Binding & Deferred HUD / UI Passes
+// ============================================================================
+
+void Dx11Renderer::Impl::bind_quad_texture(u32 texture_id) {
+    ID3D11ShaderResourceView* srv = white_srv.Get();
+    ID3D11SamplerState* samp = sampler_point_clamp.Get();
+    if (texture_id != 0u) {
+        const usize idx = static_cast<usize>(texture_id - 1u);
+        if (idx < textures.size() && textures[idx].alive && textures[idx].srv) {
+            srv = textures[idx].srv.Get();
+            samp = textures[idx].pixel_art ? sampler_point_clamp.Get() : sampler_linear_clamp.Get();
+        }
+    }
+    context->PSSetShaderResources(0u, 1u, &srv);
+    context->PSSetSamplers(0u, 1u, &samp);
+}
+
+void Dx11Renderer::Impl::draw_pending_ui_rects() {
+    if (pending_ui_rects.empty() || !white_srv || !hud_vs || !hud_ps) {
+        pending_ui_rects.clear();
+        return;
+    }
+
+    hud_verts.clear();
+    hud_verts.reserve(pending_ui_rects.size() * 6u);
+    for (const UiRectDraw& rc : pending_ui_rects) {
+        const f32 x0 = rc.x;
+        const f32 y0 = rc.y;
+        const f32 x1 = rc.x + rc.w;
+        const f32 y1 = rc.y + rc.h;
+
+        hud_verts.push_back(TextVertex{x0, y0, 0.0f, 0.0f, rc.r, rc.g, rc.b, rc.a});
+        hud_verts.push_back(TextVertex{x1, y0, 1.0f, 0.0f, rc.r, rc.g, rc.b, rc.a});
+        hud_verts.push_back(TextVertex{x1, y1, 1.0f, 1.0f, rc.r, rc.g, rc.b, rc.a});
+
+        hud_verts.push_back(TextVertex{x0, y0, 0.0f, 0.0f, rc.r, rc.g, rc.b, rc.a});
+        hud_verts.push_back(TextVertex{x1, y1, 1.0f, 1.0f, rc.r, rc.g, rc.b, rc.a});
+        hud_verts.push_back(TextVertex{x0, y1, 0.0f, 1.0f, rc.r, rc.g, rc.b, rc.a});
+    }
+    pending_ui_rects.clear();
+
+    if (hud_verts.empty()) {
+        return;
+    }
+
+    const usize bytes = hud_verts.size() * sizeof(TextVertex);
+    if (!ensure_dynamic_buffer(device.Get(), hud_vb, hud_vb_cap, bytes, D3D11_BIND_VERTEX_BUFFER)) {
+        return;
+    }
+
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(context->Map(hud_vb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
+        return;
+    }
+    std::memcpy(mapped.pData, hud_verts.data(), bytes);
+    context->Unmap(hud_vb.Get(), 0u);
+
+    HudCB hcb{};
+    hcb.inv_width = 1.0f / static_cast<f32>(std::max(width, 1u));
+    hcb.inv_height = 1.0f / static_cast<f32>(std::max(height, 1u));
+    if (FAILED(context->Map(hud_cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
+        return;
+    }
+    std::memcpy(mapped.pData, &hcb, sizeof(hcb));
+    context->Unmap(hud_cb.Get(), 0u);
+
+    const f32 blend_factor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    context->OMSetBlendState(alpha_blend_state.Get(), blend_factor, 0xFFFFFFFFu);
+    context->OMSetDepthStencilState(depth_disabled_state.Get(), 0u);
+    context->RSSetState(rast_no_cull.Get());
+
+    const UINT stride = sizeof(TextVertex);
+    const UINT offset = 0u;
+    ID3D11Buffer* vbs[1] = {hud_vb.Get()};
+    ID3D11Buffer* cbs[1] = {hud_cb.Get()};
+    ID3D11ShaderResourceView* srvs[1] = {white_srv.Get()};
+    ID3D11SamplerState* samps[1] = {sampler_point_clamp.Get()};
+
+    context->IASetInputLayout(hud_layout.Get());
+    context->IASetVertexBuffers(0u, 1u, vbs, &stride, &offset);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context->VSSetConstantBuffers(0u, 1u, cbs);
+    context->VSSetShader(hud_vs.Get(), nullptr, 0u);
+    context->PSSetShader(hud_ps.Get(), nullptr, 0u);
+    context->PSSetShaderResources(0u, 1u, srvs);
+    context->PSSetSamplers(0u, 1u, samps);
+    context->Draw(static_cast<UINT>(hud_verts.size()), 0u);
+}
+
+void Dx11Renderer::Impl::draw_pending_hud_text() {
+    if (pending_texts.empty() || !font_srv || !hud_vs || !hud_ps) {
+        pending_texts.clear();
+        return;
+    }
+
+    hud_verts.clear();
+    const f32 atlas_lh = std::max(font_atlas.line_height, 1.0f);
+    const detail::GlyphInfo* space_glyph = font_atlas.find_glyph(static_cast<u32>(' '));
+
+    for (const TextDraw& td : pending_texts) {
+        const f32 s = std::max(td.scale, 0.25f);
+        const f32 norm_s = s * (static_cast<f32>(detail::kGlyphH) / atlas_lh);
+        const f32 line_h = static_cast<f32>(detail::kGlyphH + 2u) * s;
+        const f32 tab_adv = (space_glyph && space_glyph->advance > 0.0f)
+                                ? (space_glyph->advance * norm_s * 4.0f)
+                                : (static_cast<f32>(detail::kGlyphW + 1u) * s * 4.0f);
+
+        f32 cur_x = td.x;
+        f32 cur_y = td.y;
+        usize off = 0u;
+        while (off < td.text.size()) {
+            const u32 cp = detail::decode_utf8_next(td.text, off);
+            if (cp == 0u || cp == static_cast<u32>('\r')) {
+                continue;
+            }
+            if (cp == static_cast<u32>('\n')) {
+                cur_x = td.x;
+                cur_y += line_h;
+                continue;
+            }
+            if (cp == static_cast<u32>('\t')) {
+                cur_x += tab_adv;
+                continue;
+            }
+            if (cp < 32u) {
+                continue;
+            }
+            const detail::GlyphInfo* g = font_atlas.find_glyph(cp);
+            if (!g) {
+                continue;
+            }
+            if (g->width > 0.0f && g->height > 0.0f) {
+                const f32 x0 = cur_x + g->x_offset * norm_s;
+                const f32 y0 = cur_y + g->y_offset * norm_s;
+                const f32 x1 = x0 + g->width * norm_s;
+                const f32 y1 = y0 + g->height * norm_s;
+
+                hud_verts.push_back(TextVertex{x0, y0, g->u0, g->v0, td.r, td.g, td.b, td.a});
+                hud_verts.push_back(TextVertex{x1, y0, g->u1, g->v0, td.r, td.g, td.b, td.a});
+                hud_verts.push_back(TextVertex{x1, y1, g->u1, g->v1, td.r, td.g, td.b, td.a});
+
+                hud_verts.push_back(TextVertex{x0, y0, g->u0, g->v0, td.r, td.g, td.b, td.a});
+                hud_verts.push_back(TextVertex{x1, y1, g->u1, g->v1, td.r, td.g, td.b, td.a});
+                hud_verts.push_back(TextVertex{x0, y1, g->u0, g->v1, td.r, td.g, td.b, td.a});
+            }
+            cur_x += g->advance * norm_s;
+        }
+    }
+    pending_texts.clear();
+
+    if (hud_verts.empty()) {
+        return;
+    }
+
+    const usize bytes = hud_verts.size() * sizeof(TextVertex);
+    if (!ensure_dynamic_buffer(device.Get(), hud_vb, hud_vb_cap, bytes, D3D11_BIND_VERTEX_BUFFER)) {
+        return;
+    }
+
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(context->Map(hud_vb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
+        return;
+    }
+    std::memcpy(mapped.pData, hud_verts.data(), bytes);
+    context->Unmap(hud_vb.Get(), 0u);
+
+    HudCB hcb{};
+    hcb.inv_width = 1.0f / static_cast<f32>(std::max(width, 1u));
+    hcb.inv_height = 1.0f / static_cast<f32>(std::max(height, 1u));
+    if (FAILED(context->Map(hud_cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
+        return;
+    }
+    std::memcpy(mapped.pData, &hcb, sizeof(hcb));
+    context->Unmap(hud_cb.Get(), 0u);
+
+    const f32 blend_factor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    context->OMSetBlendState(alpha_blend_state.Get(), blend_factor, 0xFFFFFFFFu);
+    context->OMSetDepthStencilState(depth_disabled_state.Get(), 0u);
+    context->RSSetState(rast_no_cull.Get());
+
+    const UINT stride = sizeof(TextVertex);
+    const UINT offset = 0u;
+    ID3D11Buffer* vbs[1] = {hud_vb.Get()};
+    ID3D11Buffer* cbs[1] = {hud_cb.Get()};
+    ID3D11ShaderResourceView* srvs[1] = {font_srv.Get()};
+    ID3D11SamplerState* samps[1] = {sampler_linear_clamp.Get()};
+
+    context->IASetInputLayout(hud_layout.Get());
+    context->IASetVertexBuffers(0u, 1u, vbs, &stride, &offset);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context->VSSetConstantBuffers(0u, 1u, cbs);
+    context->VSSetShader(hud_vs.Get(), nullptr, 0u);
+    context->PSSetShader(hud_ps.Get(), nullptr, 0u);
+    context->PSSetShaderResources(0u, 1u, srvs);
+    context->PSSetSamplers(0u, 1u, samps);
+    context->Draw(static_cast<UINT>(hud_verts.size()), 0u);
+}
+
+// ============================================================================
+// 2D Instanced Quads, Dynamic Lights, Occluders & Debug Wireframes
+// ============================================================================
+
+void Dx11Renderer::draw_2d_scene(const Camera2D& cam,
+                                 const Quad2D* quads,
+                                 u32 quad_count,
+                                 const PointLight2D* lights,
+                                 u32 light_count,
+                                 f32 ambient_intensity,
+                                 const DebugBox2D* debug_boxes,
+                                 u32 debug_count,
+                                 const Occluder2D* occluders,
+                                 u32 occluder_count) {
+    if (!is_initialized()) {
+        return;
+    }
+
+    ID3D11RenderTargetView* hdr_rtv = impl_->hdr_rtv.Get();
+    impl_->context->OMSetRenderTargets(1u, &hdr_rtv, impl_->dsv.Get());
+
+    const u32 active_lights = (lights != nullptr) ? std::min(light_count, kMaxPointLights) : 0u;
+    const u32 active_occluders = (occluders != nullptr) ? std::min(occluder_count, kMaxOccluders2D) : 0u;
+
+    SceneCB cb{};
+    cb.cam_center_x = cam.center_x;
+    cb.cam_center_y = cam.center_y;
+    cb.cam_view_w = cam.view_width;
+    cb.cam_view_h = cam.view_height;
+    cb.ambient_intensity = ambient_intensity;
+    cb.light_count = static_cast<f32>(active_lights);
+    cb.inv_width = 1.0f / static_cast<f32>(std::max(impl_->width, 1u));
+    cb.inv_height = 1.0f / static_cast<f32>(std::max(impl_->height, 1u));
+
+    for (u32 i = 0; i < active_lights; ++i) {
+        cb.lights[i].pos_x = lights[i].x;
+        cb.lights[i].pos_y = lights[i].y;
+        cb.lights[i].radius = lights[i].radius;
+        cb.lights[i].intensity = lights[i].intensity;
+        cb.lights[i].r = lights[i].r;
+        cb.lights[i].g = lights[i].g;
+        cb.lights[i].b = lights[i].b;
+        cb.lights[i].pad = 0.0f;
+    }
+
+    cb.occluder_count = static_cast<f32>(active_occluders);
+    for (u32 i = 0; i < active_occluders; ++i) {
+        cb.occluders[i].min_x = occluders[i].min_x;
+        cb.occluders[i].min_y = occluders[i].min_y;
+        cb.occluders[i].max_x = occluders[i].max_x;
+        cb.occluders[i].max_y = occluders[i].max_y;
+    }
+
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(impl_->context->Map(impl_->scene_cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
+        return;
+    }
+    std::memcpy(mapped.pData, &cb, sizeof(cb));
+    impl_->context->Unmap(impl_->scene_cb.Get(), 0u);
+
+    const f32 blend_factor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    impl_->context->OMSetBlendState(impl_->alpha_blend_state.Get(), blend_factor, 0xFFFFFFFFu);
+    impl_->context->OMSetDepthStencilState(impl_->depth_disabled_state.Get(), 0u);
+    impl_->context->RSSetState(impl_->rast_no_cull.Get());
+
+    ID3D11Buffer* cbs[1] = {impl_->scene_cb.Get()};
+    impl_->context->VSSetConstantBuffers(0u, 1u, cbs);
+    impl_->context->PSSetConstantBuffers(0u, 1u, cbs);
+
+    // Draw instanced 2D quads batched by (texture_id, blend) runs.
+    if (quads != nullptr && quad_count > 0u) {
+        const usize bytes = static_cast<usize>(quad_count) * sizeof(Quad2D);
+        if (ensure_dynamic_buffer(impl_->device.Get(),
+                                  impl_->quad_vb,
+                                  impl_->quad_vb_cap,
+                                  bytes,
+                                  D3D11_BIND_VERTEX_BUFFER)) {
+            if (SUCCEEDED(impl_->context->Map(impl_->quad_vb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
+                std::memcpy(mapped.pData, quads, bytes);
+                impl_->context->Unmap(impl_->quad_vb.Get(), 0u);
+
+                const UINT stride = sizeof(Quad2D);
+                const UINT offset = 0u;
+                ID3D11Buffer* vbs[1] = {impl_->quad_vb.Get()};
+                impl_->context->IASetInputLayout(impl_->quad_layout.Get());
+                impl_->context->IASetVertexBuffers(0u, 1u, vbs, &stride, &offset);
+                impl_->context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+                impl_->context->VSSetShader(impl_->quad_vs.Get(), nullptr, 0u);
+                impl_->context->PSSetShader(
+                    impl_->custom_quad_ps ? impl_->custom_quad_ps.Get() : impl_->default_quad_ps.Get(),
+                    nullptr,
+                    0u);
+
+                u32 run_start = 0u;
+                while (run_start < quad_count) {
+                    const u32 tex_id = quads[run_start].texture_id;
+                    const BlendMode mode = quads[run_start].blend;
+                    u32 run_end = run_start + 1u;
+                    while (run_end < quad_count &&
+                           quads[run_end].texture_id == tex_id &&
+                           quads[run_end].blend == mode) {
+                        ++run_end;
+                    }
+                    ID3D11BlendState* bs = (mode == BlendMode::Additive)
+                                               ? impl_->additive_blend_state.Get()
+                                               : impl_->alpha_blend_state.Get();
+                    impl_->context->OMSetBlendState(bs, blend_factor, 0xFFFFFFFFu);
+                    impl_->bind_quad_texture(tex_id);
+                    impl_->context->DrawInstanced(4u, run_end - run_start, 0u, run_start);
+                    run_start = run_end;
+                }
+                impl_->context->OMSetBlendState(impl_->alpha_blend_state.Get(), blend_factor, 0xFFFFFFFFu);
+
+                impl_->stats.quads_drawn += quad_count;
+                impl_->stats.lights_active = active_lights;
+            }
+        }
+    }
+
+    // Draw debug wireframe boxes reusing persistent vector capacity.
+    if (debug_boxes != nullptr && debug_count > 0u) {
+        impl_->debug_verts.clear();
+        const usize needed_verts = static_cast<usize>(debug_count) * 8u;
+        if (impl_->debug_verts.capacity() < needed_verts) {
+            impl_->debug_verts.reserve(needed_verts);
+        }
+        for (u32 i = 0; i < debug_count; ++i) {
+            const DebugBox2D& b = debug_boxes[i];
+            const DebugVertex bl{b.min_x, b.min_y, b.r, b.g, b.b};
+            const DebugVertex br{b.max_x, b.min_y, b.r, b.g, b.b};
+            const DebugVertex tr{b.max_x, b.max_y, b.r, b.g, b.b};
+            const DebugVertex tl{b.min_x, b.max_y, b.r, b.g, b.b};
+            impl_->debug_verts.push_back(bl);
+            impl_->debug_verts.push_back(br);
+            impl_->debug_verts.push_back(br);
+            impl_->debug_verts.push_back(tr);
+            impl_->debug_verts.push_back(tr);
+            impl_->debug_verts.push_back(tl);
+            impl_->debug_verts.push_back(tl);
+            impl_->debug_verts.push_back(bl);
+        }
+
+        const usize bytes = impl_->debug_verts.size() * sizeof(DebugVertex);
+        if (ensure_dynamic_buffer(impl_->device.Get(),
+                                  impl_->debug_vb,
+                                  impl_->debug_vb_cap,
+                                  bytes,
+                                  D3D11_BIND_VERTEX_BUFFER)) {
+            if (SUCCEEDED(impl_->context->Map(impl_->debug_vb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
+                std::memcpy(mapped.pData, impl_->debug_verts.data(), bytes);
+                impl_->context->Unmap(impl_->debug_vb.Get(), 0u);
+
+                const UINT stride = sizeof(DebugVertex);
+                const UINT offset = 0u;
+                ID3D11Buffer* vbs[1] = {impl_->debug_vb.Get()};
+                impl_->context->IASetInputLayout(impl_->debug_layout.Get());
+                impl_->context->IASetVertexBuffers(0u, 1u, vbs, &stride, &offset);
+                impl_->context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
+                impl_->context->VSSetShader(impl_->debug_vs.Get(), nullptr, 0u);
+                impl_->context->PSSetShader(impl_->debug_ps.Get(), nullptr, 0u);
+                impl_->context->Draw(static_cast<UINT>(impl_->debug_verts.size()), 0u);
+            }
+        }
+    }
+
+    impl_->frame_finalized = false;
+}
+
+void Dx11Renderer::draw_2d_line(const Camera2D& cam,
+                                f32 x0,
+                                f32 y0,
+                                f32 x1,
+                                f32 y1,
+                                f32 r,
+                                f32 g,
+                                f32 b_col) {
+    if (!is_initialized() ||
+        !std::isfinite(x0) || !std::isfinite(y0) ||
+        !std::isfinite(x1) || !std::isfinite(y1) ||
+        !std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b_col)) {
+        return;
+    }
+
+    SceneCB cb{};
+    cb.cam_center_x = cam.center_x;
+    cb.cam_center_y = cam.center_y;
+    cb.cam_view_w = cam.view_width;
+    cb.cam_view_h = cam.view_height;
+    cb.inv_width = 1.0f / static_cast<f32>(std::max(impl_->width, 1u));
+    cb.inv_height = 1.0f / static_cast<f32>(std::max(impl_->height, 1u));
+
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(impl_->context->Map(impl_->scene_cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
+        return;
+    }
+    std::memcpy(mapped.pData, &cb, sizeof(cb));
+    impl_->context->Unmap(impl_->scene_cb.Get(), 0u);
+
+    const DebugVertex verts[2] = {
+        {x0, y0, r, g, b_col},
+        {x1, y1, r, g, b_col},
+    };
+    const usize bytes = sizeof(verts);
+    if (!ensure_dynamic_buffer(impl_->device.Get(), impl_->debug_vb, impl_->debug_vb_cap, bytes, D3D11_BIND_VERTEX_BUFFER)) {
+        return;
+    }
+    if (FAILED(impl_->context->Map(impl_->debug_vb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
+        return;
+    }
+    std::memcpy(mapped.pData, verts, bytes);
+    impl_->context->Unmap(impl_->debug_vb.Get(), 0u);
+
+    ID3D11RenderTargetView* hdr_rtv = impl_->hdr_rtv.Get();
+    impl_->context->OMSetRenderTargets(1u, &hdr_rtv, impl_->dsv.Get());
+
+    const f32 blend_factor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    impl_->context->OMSetBlendState(impl_->alpha_blend_state.Get(), blend_factor, 0xFFFFFFFFu);
+    impl_->context->OMSetDepthStencilState(impl_->depth_disabled_state.Get(), 0u);
+    impl_->context->RSSetState(impl_->rast_no_cull.Get());
+
+    const UINT stride = sizeof(DebugVertex);
+    const UINT offset = 0u;
+    ID3D11Buffer* vbs[1] = {impl_->debug_vb.Get()};
+    ID3D11Buffer* cbs[1] = {impl_->scene_cb.Get()};
+    impl_->context->IASetInputLayout(impl_->debug_layout.Get());
+    impl_->context->IASetVertexBuffers(0u, 1u, vbs, &stride, &offset);
+    impl_->context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
+    impl_->context->VSSetConstantBuffers(0u, 1u, cbs);
+    impl_->context->VSSetShader(impl_->debug_vs.Get(), nullptr, 0u);
+    impl_->context->PSSetShader(impl_->debug_ps.Get(), nullptr, 0u);
+    impl_->context->Draw(2u, 0u);
+
+    impl_->frame_finalized = false;
+}
+
+// ============================================================================
+// Immediate Screen-Space UI Rects & HUD Text Queue
+// ============================================================================
+
+void Dx11Renderer::draw_ui_rect_screen(f32 x_px,
+                                       f32 y_px,
+                                       f32 w_px,
+                                       f32 h_px,
+                                       f32 r,
+                                       f32 g,
+                                       f32 b,
+                                       f32 a) {
+    if (!is_initialized() ||
+        !std::isfinite(x_px) || !std::isfinite(y_px) ||
+        !std::isfinite(w_px) || !std::isfinite(h_px) ||
+        !std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b) || !std::isfinite(a) ||
+        w_px <= 0.0f || h_px <= 0.0f) {
+        return;
+    }
+    impl_->pending_ui_rects.push_back(UiRectDraw{x_px, y_px, w_px, h_px, r, g, b, a});
+    impl_->frame_finalized = false;
+}
+
+void Dx11Renderer::draw_text_screen(f32 x_px,
+                                    f32 y_px,
+                                    f32 scale,
+                                    f32 r,
+                                    f32 g,
+                                    f32 b,
+                                    f32 a,
+                                    std::string_view text) {
+    if (!is_initialized() || text.empty() ||
+        !std::isfinite(x_px) || !std::isfinite(y_px) || !std::isfinite(scale) ||
+        !std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b) || !std::isfinite(a)) {
+        return;
+    }
+    TextDraw td{};
+    td.x = x_px;
+    td.y = y_px;
+    td.scale = scale;
+    td.r = r;
+    td.g = g;
+    td.b = b;
+    td.a = a;
+    td.text.assign(text.data(), text.size());
+    impl_->pending_texts.push_back(std::move(td));
+    impl_->frame_finalized = false;
+}
+
+#else  // !GEAI_PLATFORM_WINDOWS
+
+// ============================================================================
+// Non-Windows 2D & HUD Stubs
+// ============================================================================
+
+void Dx11Renderer::draw_2d_scene(const Camera2D& /*cam*/,
+                                 const Quad2D* /*quads*/,
+                                 u32 /*quad_count*/,
+                                 const PointLight2D* /*lights*/,
+                                 u32 /*light_count*/,
+                                 f32 /*ambient_intensity*/,
+                                 const DebugBox2D* /*debug_boxes*/,
+                                 u32 /*debug_count*/,
+                                 const Occluder2D* /*occluders*/,
+                                 u32 /*occluder_count*/) {}
+
+void Dx11Renderer::draw_2d_line(const Camera2D& /*cam*/,
+                                f32 /*x0*/,
+                                f32 /*y0*/,
+                                f32 /*x1*/,
+                                f32 /*y1*/,
+                                f32 /*r*/,
+                                f32 /*g*/,
+                                f32 /*b_col*/) {}
+
+void Dx11Renderer::draw_ui_rect_screen(f32 /*x_px*/,
+                                       f32 /*y_px*/,
+                                       f32 /*w_px*/,
+                                       f32 /*h_px*/,
+                                       f32 /*r*/,
+                                       f32 /*g*/,
+                                       f32 /*b*/,
+                                       f32 /*a*/) {}
+
+void Dx11Renderer::draw_text_screen(f32 /*x_px*/,
+                                    f32 /*y_px*/,
+                                    f32 /*scale*/,
+                                    f32 /*r*/,
+                                    f32 /*g*/,
+                                    f32 /*b*/,
+                                    f32 /*a*/,
+                                    std::string_view /*text*/) {}
+
+#endif  // GEAI_PLATFORM_WINDOWS
+
+}  // namespace geai::gpu

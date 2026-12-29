@@ -1,0 +1,768 @@
+#include "agent/host_bridge.hpp"
+#include "agent/agent_common.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <vector>
+
+namespace geai::agent {
+
+// ============================================================================
+// Internal 3D Physics World Initialization Helper
+// ============================================================================
+
+namespace {
+
+constexpr u32 kMaxHostPhysics3DBodies = 2048u;
+
+bool ensure_physics_3d_initialized(FrameCaptureBuffer* buf) noexcept {
+    if (buf == nullptr) {
+        return false;
+    }
+    if (buf->physics_3d.capacity() == 0u) {
+        if (!buf->physics_3d_arena.is_initialized()) {
+            if (!buf->physics_3d_arena.init(1024ULL * 1024ULL, 256ULL * 1024ULL, geai::memory::MEM_PHYSICS)) {
+                return false;
+            }
+        }
+        buf->physics_3d_arena.reset();
+        if (!buf->physics_3d.init(kMaxHostPhysics3DBodies, buf->physics_3d_arena)) {
+            return false;
+        }
+        buf->physics_3d_layers.assign(kMaxHostPhysics3DBodies, 0u);
+    }
+    return true;
+}
+
+}  // namespace
+
+// ============================================================================
+// 3D Physics World Callbacks
+// ============================================================================
+
+void cb_physics_3d_clear(void* user) {
+    if (!user) {
+        return;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (buf->physics_3d_arena.is_initialized()) {
+        buf->physics_3d_arena.reset();
+        (void)buf->physics_3d.init(kMaxHostPhysics3DBodies, buf->physics_3d_arena);
+        buf->physics_3d_layers.assign(buf->physics_3d.capacity(), 0u);
+    }
+}
+
+uint32_t cb_physics_3d_add_box(void* user,
+                               float min_x, float min_y, float min_z,
+                               float max_x, float max_y, float max_z,
+                               uint32_t layer_mask) {
+    if (!user) {
+        return geai::physics3d::kInvalidBody;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(min_x) || !finite_f32(min_y) || !finite_f32(min_z) ||
+        !finite_f32(max_x) || !finite_f32(max_y) || !finite_f32(max_z)) {
+        ++buf->anomalies;
+        return geai::physics3d::kInvalidBody;
+    }
+    if (!ensure_physics_3d_initialized(buf)) {
+        return geai::physics3d::kInvalidBody;
+    }
+    const f32 x0 = std::min(min_x, max_x);
+    const f32 x1 = std::max(min_x, max_x);
+    const f32 y0 = std::min(min_y, max_y);
+    const f32 y1 = std::max(min_y, max_y);
+    const f32 z0 = std::min(min_z, max_z);
+    const f32 z1 = std::max(min_z, max_z);
+
+    geai::physics3d::BodyDesc3D desc{};
+    desc.pos = {(x0 + x1) * 0.5f, (y0 + y1) * 0.5f, (z0 + z1) * 0.5f};
+    desc.half_extents = {
+        std::max((x1 - x0) * 0.5f, 0.001f),
+        std::max((y1 - y0) * 0.5f, 0.001f),
+        std::max((z1 - z0) * 0.5f, 0.001f),
+    };
+    desc.shape = geai::physics3d::ShapeType::AABB;
+    desc.is_static = 1u;
+    desc.inv_mass = 0.0f;
+    desc.layer_mask = (layer_mask == 0u) ? 0xFFFFFFFFu : layer_mask;
+    desc.collide_mask = 0xFFFFFFFFu;
+
+    const u32 id = buf->physics_3d.add_body(desc);
+    if (id != geai::physics3d::kInvalidBody && id < buf->physics_3d_layers.size()) {
+        buf->physics_3d_layers[id] = desc.layer_mask;
+    }
+    return id;
+}
+
+uint32_t cb_physics_3d_add_dynamic_box(void* user,
+                                       float cx, float cy, float cz,
+                                       float hx, float hy, float hz,
+                                       float mass,
+                                       uint32_t layer_mask) {
+    if (!user) {
+        return geai::physics3d::kInvalidBody;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(cx) || !finite_f32(cy) || !finite_f32(cz) ||
+        !finite_f32(hx) || !finite_f32(hy) || !finite_f32(hz) ||
+        !finite_f32(mass) || hx <= 0.0f || hy <= 0.0f || hz <= 0.0f ||
+        mass < 1e-6f || !finite_f32(1.0f / mass)) {
+        ++buf->anomalies;
+        set_host_error(buf, "physics_3d_add_dynamic_box: invalid extents or mass");
+        return geai::physics3d::kInvalidBody;
+    }
+    if (!ensure_physics_3d_initialized(buf)) {
+        return geai::physics3d::kInvalidBody;
+    }
+
+    geai::physics3d::BodyDesc3D desc{};
+    desc.pos = {cx, cy, cz};
+    desc.half_extents = {
+        std::max(hx, 0.001f),
+        std::max(hy, 0.001f),
+        std::max(hz, 0.001f),
+    };
+    desc.shape = geai::physics3d::ShapeType::AABB;
+    desc.is_static = 0u;
+    desc.inv_mass = 1.0f / mass;
+    desc.layer_mask = (layer_mask == 0u) ? 0xFFFFFFFFu : layer_mask;
+    desc.collide_mask = 0xFFFFFFFFu;
+
+    const u32 id = buf->physics_3d.add_body(desc);
+    if (id != geai::physics3d::kInvalidBody && id < buf->physics_3d_layers.size()) {
+        buf->physics_3d_layers[id] = desc.layer_mask;
+    }
+    return id;
+}
+
+uint32_t cb_physics_3d_add_sphere(void* user,
+                                  float cx, float cy, float cz,
+                                  float radius, float mass,
+                                  uint32_t layer_mask) {
+    if (!user) {
+        return geai::physics3d::kInvalidBody;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(cx) || !finite_f32(cy) || !finite_f32(cz) ||
+        !finite_f32(radius) || !finite_f32(mass) || radius <= 0.0f ||
+        mass < 0.0f || (mass > 0.0f && (mass < 1e-6f || !finite_f32(1.0f / mass)))) {
+        ++buf->anomalies;
+        set_host_error(buf, "physics_3d_add_sphere: invalid radius or mass");
+        return geai::physics3d::kInvalidBody;
+    }
+    if (!ensure_physics_3d_initialized(buf)) {
+        return geai::physics3d::kInvalidBody;
+    }
+
+    geai::physics3d::BodyDesc3D desc{};
+    desc.pos = {cx, cy, cz};
+    const f32 r = std::max(radius, 0.001f);
+    desc.radius = r;
+    desc.half_extents = {r, r, r};
+    desc.shape = geai::physics3d::ShapeType::Sphere;
+    if (mass == 0.0f) {
+        desc.is_static = 1u;
+        desc.inv_mass = 0.0f;
+    } else {
+        desc.is_static = 0u;
+        desc.inv_mass = 1.0f / mass;
+    }
+    desc.layer_mask = (layer_mask == 0u) ? 0xFFFFFFFFu : layer_mask;
+    desc.collide_mask = 0xFFFFFFFFu;
+
+    const u32 id = buf->physics_3d.add_body(desc);
+    if (id != geai::physics3d::kInvalidBody && id < buf->physics_3d_layers.size()) {
+        buf->physics_3d_layers[id] = desc.layer_mask;
+    }
+    return id;
+}
+
+uint32_t cb_physics_3d_add_capsule(void* user,
+                                   float cx, float cy, float cz,
+                                   float radius, float half_height, float mass,
+                                   uint32_t layer_mask) {
+    if (!user) {
+        return geai::physics3d::kInvalidBody;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(cx) || !finite_f32(cy) || !finite_f32(cz) ||
+        !finite_f32(radius) || !finite_f32(half_height) || !finite_f32(mass) ||
+        radius <= 0.0f || half_height < 0.0f || mass < 0.0f ||
+        (mass > 0.0f && (mass < 1e-6f || !finite_f32(1.0f / mass)))) {
+        ++buf->anomalies;
+        set_host_error(buf, "physics_3d_add_capsule: invalid radius, half_height, or mass");
+        return geai::physics3d::kInvalidBody;
+    }
+    if (!ensure_physics_3d_initialized(buf)) {
+        set_host_error(buf, "physics_3d_add_capsule: failed to initialize physics world");
+        return geai::physics3d::kInvalidBody;
+    }
+
+    geai::physics3d::BodyDesc3D desc{};
+    desc.pos = {cx, cy, cz};
+    const f32 r = std::max(radius, 0.001f);
+    const f32 hh = std::max(half_height, 0.0f);
+    desc.radius = r;
+    desc.height = 2.0f * (hh + r);
+    desc.half_extents = {r, hh + r, r};
+    desc.shape = geai::physics3d::ShapeType::Capsule;
+    if (mass == 0.0f) {
+        desc.is_static = 1u;
+        desc.inv_mass = 0.0f;
+    } else {
+        desc.is_static = 0u;
+        desc.inv_mass = 1.0f / mass;
+    }
+    desc.layer_mask = (layer_mask == 0u) ? 0xFFFFFFFFu : layer_mask;
+    desc.collide_mask = 0xFFFFFFFFu;
+
+    const u32 id = buf->physics_3d.add_body(desc);
+    if (id != geai::physics3d::kInvalidBody && id < buf->physics_3d_layers.size()) {
+        buf->physics_3d_layers[id] = desc.layer_mask;
+    }
+    return id;
+}
+
+int cb_physics_3d_remove_body(void* user, uint32_t body_id) {
+    if (!user) {
+        return 0;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (buf->physics_3d.capacity() == 0u || !buf->physics_3d.is_active(body_id)) {
+        set_host_error(buf, "physics_3d_remove_body: invalid or inactive body id");
+        return 0;
+    }
+    buf->physics_3d.remove_body(body_id);
+    if (body_id < buf->physics_3d_layers.size()) {
+        buf->physics_3d_layers[body_id] = 0u;
+    }
+    return 1;
+}
+
+void cb_physics_3d_step(void* user, float dt, float gravity_y) {
+    if (!user) {
+        return;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(dt) || !finite_f32(gravity_y) || dt < 0.0f) {
+        ++buf->anomalies;
+        return;
+    }
+    if (dt == 0.0f || buf->physics_3d.capacity() == 0u || buf->physics_3d.active_count() == 0u) {
+        return;
+    }
+    const f32 clamped_dt = std::clamp(dt, 0.0f, 0.1f);
+    alignas(64) thread_local geai::byte scratch_buf[256u * 1024u];
+    geai::memory::FrameStackAllocator scratch;
+    if (!scratch.init_external(scratch_buf, sizeof(scratch_buf))) {
+        return;
+    }
+    (void)buf->physics_3d.step(scratch, clamped_dt, {0.0f, gravity_y, 0.0f}, nullptr, 0u);
+}
+
+int cb_physics_3d_get_body_pos(void* user,
+                               uint32_t body_id,
+                               float* out_x, float* out_y, float* out_z) {
+    if (!user) {
+        return 0;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (buf->physics_3d.capacity() == 0u || !buf->physics_3d.is_active(body_id)) {
+        return 0;
+    }
+    const geai::physics3d::Vec3 pos = buf->physics_3d.position(body_id);
+    if (!finite_f32(pos.x) || !finite_f32(pos.y) || !finite_f32(pos.z)) {
+        ++buf->anomalies;
+        return 0;
+    }
+    if (out_x) *out_x = pos.x;
+    if (out_y) *out_y = pos.y;
+    if (out_z) *out_z = pos.z;
+    return 1;
+}
+
+int cb_physics_3d_set_body_vel(void* user,
+                               uint32_t body_id,
+                               float vx, float vy, float vz) {
+    if (!user) {
+        return 0;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(vx) || !finite_f32(vy) || !finite_f32(vz)) {
+        ++buf->anomalies;
+        return 0;
+    }
+    if (buf->physics_3d.capacity() == 0u || !buf->physics_3d.is_active(body_id)) {
+        return 0;
+    }
+    buf->physics_3d.set_velocity(body_id, {vx, vy, vz});
+    return 1;
+}
+
+int cb_physics_3d_raycast(void* user,
+                          float ox, float oy, float oz,
+                          float dx, float dy, float dz,
+                          float max_dist,
+                          uint32_t layer_mask,
+                          GeaiRaycastHit3D* out_hit) {
+    if (out_hit) {
+        *out_hit = GeaiRaycastHit3D{};
+        out_hit->body_id = geai::physics3d::kInvalidBody;
+    }
+    if (!user) {
+        return 0;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(ox) || !finite_f32(oy) || !finite_f32(oz) ||
+        !finite_f32(dx) || !finite_f32(dy) || !finite_f32(dz) ||
+        !finite_f32(max_dist) || max_dist < 0.0f) {
+        ++buf->anomalies;
+        return 0;
+    }
+    if (buf->physics_3d.capacity() == 0u || buf->physics_3d.active_count() == 0u) {
+        return 0;
+    }
+    const u32 mask = (layer_mask == 0u) ? 0xFFFFFFFFu : layer_mask;
+    const geai::physics3d::RaycastHit3D h =
+        buf->physics_3d.raycast({ox, oy, oz}, {dx, dy, dz}, max_dist, mask);
+    if (!h.hit) {
+        return 0;
+    }
+    if (out_hit) {
+        out_hit->hit = 1u;
+        out_hit->body_id = h.body;
+        out_hit->t = h.distance;
+        out_hit->px = h.point.x;
+        out_hit->py = h.point.y;
+        out_hit->pz = h.point.z;
+        out_hit->nx = h.normal.x;
+        out_hit->ny = h.normal.y;
+        out_hit->nz = h.normal.z;
+    }
+    return 1;
+}
+
+int cb_physics_3d_sphere_overlap(void* user,
+                                 float cx, float cy, float cz,
+                                 float radius,
+                                 uint32_t layer_mask,
+                                 uint32_t* out_body_id) {
+    if (out_body_id) {
+        *out_body_id = geai::physics3d::kInvalidBody;
+    }
+    if (!user) {
+        return 0;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(cx) || !finite_f32(cy) || !finite_f32(cz) ||
+        !finite_f32(radius) || radius < 0.0f) {
+        ++buf->anomalies;
+        return 0;
+    }
+    if (buf->physics_3d.capacity() == 0u || buf->physics_3d.active_count() == 0u) {
+        return 0;
+    }
+    const u32 mask = (layer_mask == 0u) ? 0xFFFFFFFFu : layer_mask;
+    const f32 r2 = radius * radius;
+    const u32 cap = buf->physics_3d.capacity();
+    for (u32 id = 0u; id < cap; ++id) {
+        if (!buf->physics_3d.is_active(id)) {
+            continue;
+        }
+        if (id < buf->physics_3d_layers.size() && (buf->physics_3d_layers[id] & mask) == 0u) {
+            continue;
+        }
+        const geai::physics3d::AABB3 box = buf->physics_3d.body_aabb(id);
+        const f32 px = std::clamp(cx, box.min.x, box.max.x);
+        const f32 py = std::clamp(cy, box.min.y, box.max.y);
+        const f32 pz = std::clamp(cz, box.min.z, box.max.z);
+        const f32 ddx = px - cx;
+        const f32 ddy = py - cy;
+        const f32 ddz = pz - cz;
+        if (ddx * ddx + ddy * ddy + ddz * ddz <= r2) {
+            if (out_body_id) {
+                *out_body_id = id;
+            }
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// ============================================================================
+// 3D Character Controller (Move & Slide with Auto Step-Up)
+// ============================================================================
+
+int cb_character_3d_move_and_slide(void* user,
+                                   float x, float y, float z,
+                                   float vx, float vy, float vz,
+                                   float radius, float half_height,
+                                   float dt, float gravity_y, float step_height,
+                                   uint32_t layer_mask,
+                                   GeaiCharMoveResult3D* out_res) {
+    if (!user) {
+        return 0;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!out_res) {
+        set_host_error(buf, "character_3d_move_and_slide: null out_res");
+        return 0;
+    }
+    if (!finite_f32(x) || !finite_f32(y) || !finite_f32(z) ||
+        !finite_f32(vx) || !finite_f32(vy) || !finite_f32(vz) ||
+        !finite_f32(radius) || !finite_f32(half_height) ||
+        !finite_f32(dt) || !finite_f32(gravity_y) || !finite_f32(step_height) ||
+        radius <= 0.0f || half_height < 0.0f || dt <= 0.0f || step_height < 0.0f) {
+        ++buf->anomalies;
+        set_host_error(buf, "character_3d_move_and_slide: invalid or non-finite arguments");
+        return 0;
+    }
+
+    *out_res = GeaiCharMoveResult3D{};
+    out_res->hit_body_id = geai::physics3d::kInvalidBody;
+
+    vy += gravity_y * dt;
+
+    f32 px = x;
+    f32 py = y;
+    f32 pz = z;
+    const f32 char_hy = half_height + radius;
+    const u32 mask = (layer_mask == 0u) ? 0xFFFFFFFFu : layer_mask;
+    constexpr f32 kSkinEps = 1e-4f;
+
+    const u32 cap = buf->physics_3d.capacity();
+    const bool has_world = (cap > 0u && buf->physics_3d.active_count() > 0u);
+
+    auto find_first_overlap = [&](f32 tx, f32 ty, f32 tz, u32& out_id, geai::physics3d::AABB3& out_box) -> bool {
+        if (!has_world) {
+            return false;
+        }
+        for (u32 id = 0u; id < cap; ++id) {
+            if (!buf->physics_3d.is_active(id)) {
+                continue;
+            }
+            if (id < buf->physics_3d_layers.size() && (buf->physics_3d_layers[id] & mask) == 0u) {
+                continue;
+            }
+            const geai::physics3d::AABB3 box = buf->physics_3d.body_aabb(id);
+            if (tx > box.min.x - radius && tx < box.max.x + radius &&
+                ty > box.min.y - char_hy && ty < box.max.y + char_hy &&
+                tz > box.min.z - radius && tz < box.max.z + radius) {
+                out_id = id;
+                out_box = box;
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // Resolve horizontal X movement with optional step-up and wall slide
+    {
+        const f32 next_x = px + vx * dt;
+        u32 hit_id = geai::physics3d::kInvalidBody;
+        geai::physics3d::AABB3 hit_box{};
+        if (vx != 0.0f && find_first_overlap(next_x, py, pz, hit_id, hit_box)) {
+            bool stepped = false;
+            if (step_height > 0.0f) {
+                const f32 foot_y = py - char_hy;
+                const f32 obs_top = hit_box.max.y;
+                if (obs_top > foot_y && obs_top <= foot_y + step_height) {
+                    const f32 step_y = obs_top + char_hy + kSkinEps;
+                    u32 blk_id = geai::physics3d::kInvalidBody;
+                    geai::physics3d::AABB3 blk_box{};
+                    if (!find_first_overlap(next_x, step_y, pz, blk_id, blk_box)) {
+                        px = next_x;
+                        py = step_y;
+                        out_res->grounded = 1u;
+                        out_res->hit_body_id = hit_id;
+                        stepped = true;
+                    }
+                }
+            }
+            if (!stepped) {
+                if (vx > 0.0f) {
+                    px = std::min(next_x, hit_box.min.x - radius - kSkinEps);
+                } else {
+                    px = std::max(next_x, hit_box.max.x + radius + kSkinEps);
+                }
+                vx = 0.0f;
+                out_res->hit_wall = 1u;
+                out_res->hit_body_id = hit_id;
+            }
+        } else {
+            px = next_x;
+        }
+    }
+
+    // Resolve horizontal Z movement with optional step-up and wall slide
+    {
+        const f32 next_z = pz + vz * dt;
+        u32 hit_id = geai::physics3d::kInvalidBody;
+        geai::physics3d::AABB3 hit_box{};
+        if (vz != 0.0f && find_first_overlap(px, py, next_z, hit_id, hit_box)) {
+            bool stepped = false;
+            if (step_height > 0.0f) {
+                const f32 foot_y = py - char_hy;
+                const f32 obs_top = hit_box.max.y;
+                if (obs_top > foot_y && obs_top <= foot_y + step_height) {
+                    const f32 step_y = obs_top + char_hy + kSkinEps;
+                    u32 blk_id = geai::physics3d::kInvalidBody;
+                    geai::physics3d::AABB3 blk_box{};
+                    if (!find_first_overlap(px, step_y, next_z, blk_id, blk_box)) {
+                        pz = next_z;
+                        py = step_y;
+                        out_res->grounded = 1u;
+                        out_res->hit_body_id = hit_id;
+                        stepped = true;
+                    }
+                }
+            }
+            if (!stepped) {
+                if (vz > 0.0f) {
+                    pz = std::min(next_z, hit_box.min.z - radius - kSkinEps);
+                } else {
+                    pz = std::max(next_z, hit_box.max.z + radius + kSkinEps);
+                }
+                vz = 0.0f;
+                out_res->hit_wall = 1u;
+                out_res->hit_body_id = hit_id;
+            }
+        } else {
+            pz = next_z;
+        }
+    }
+
+    // Resolve vertical Y movement (floor / ceiling)
+    {
+        const f32 next_y = py + vy * dt;
+        if (has_world) {
+            bool hit_vert = false;
+            f32 resolved_y = next_y;
+            u32 best_id = geai::physics3d::kInvalidBody;
+
+            for (u32 id = 0u; id < cap; ++id) {
+                if (!buf->physics_3d.is_active(id)) {
+                    continue;
+                }
+                if (id < buf->physics_3d_layers.size() && (buf->physics_3d_layers[id] & mask) == 0u) {
+                    continue;
+                }
+                const geai::physics3d::AABB3 box = buf->physics_3d.body_aabb(id);
+                if (px > box.min.x - radius && px < box.max.x + radius &&
+                    next_y > box.min.y - char_hy && next_y < box.max.y + char_hy &&
+                    pz > box.min.z - radius && pz < box.max.z + radius) {
+                    if (vy <= 0.0f) {
+                        const f32 top_y = box.max.y + char_hy;
+                        if (!hit_vert || top_y > resolved_y) {
+                            resolved_y = top_y;
+                            best_id = id;
+                            hit_vert = true;
+                        }
+                    } else {
+                        const f32 bot_y = box.min.y - char_hy;
+                        if (!hit_vert || bot_y < resolved_y) {
+                            resolved_y = bot_y;
+                            best_id = id;
+                            hit_vert = true;
+                        }
+                    }
+                }
+            }
+
+            if (hit_vert) {
+                py = resolved_y;
+                if (vy <= 0.0f) {
+                    out_res->grounded = 1u;
+                } else {
+                    out_res->hit_ceiling = 1u;
+                }
+                vy = 0.0f;
+                out_res->hit_body_id = best_id;
+            } else {
+                py = next_y;
+            }
+        } else {
+            py = next_y;
+        }
+    }
+
+    out_res->x = px;
+    out_res->y = py;
+    out_res->z = pz;
+    out_res->vx = vx;
+    out_res->vy = vy;
+    out_res->vz = vz;
+    return 1;
+}
+
+// ============================================================================
+// 3D Camera Screen-to-Ray Picking
+// ============================================================================
+
+int cb_camera_screen_to_ray_3d(void* user,
+                               float screen_x, float screen_y,
+                               float* out_ox, float* out_oy, float* out_oz,
+                               float* out_dx, float* out_dy, float* out_dz) {
+    if (!user) {
+        return 0;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(screen_x) || !finite_f32(screen_y)) {
+        ++buf->anomalies;
+        return 0;
+    }
+    const auto& c = buf->camera_3d;
+    if (!finite_f32(c.pos.x) || !finite_f32(c.pos.y) || !finite_f32(c.pos.z) ||
+        !finite_f32(c.target.x) || !finite_f32(c.target.y) || !finite_f32(c.target.z) ||
+        !finite_f32(c.up.x) || !finite_f32(c.up.y) || !finite_f32(c.up.z) ||
+        !finite_f32(c.fov_deg)) {
+        ++buf->anomalies;
+        return 0;
+    }
+    const f32 fb_w = (buf->window_info.framebuffer_w > 0u && buf->window_info.framebuffer_h > 0u)
+                         ? static_cast<f32>(buf->window_info.framebuffer_w)
+                         : 640.0f;
+    const f32 fb_h = (buf->window_info.framebuffer_w > 0u && buf->window_info.framebuffer_h > 0u)
+                         ? static_cast<f32>(buf->window_info.framebuffer_h)
+                         : 360.0f;
+    const f32 aspect = (buf->target_aspect > 0.01f && finite_f32(buf->target_aspect))
+                           ? buf->target_aspect
+                           : (fb_w / fb_h);
+
+    const f32 ndc_x = (screen_x / fb_w) * 2.0f - 1.0f;
+    const f32 ndc_y = 1.0f - (screen_y / fb_h) * 2.0f;
+
+    const f32 fx = c.target.x - c.pos.x;
+    const f32 fy = c.target.y - c.pos.y;
+    const f32 fz = c.target.z - c.pos.z;
+    const f32 fl = std::sqrt(fx * fx + fy * fy + fz * fz);
+    const f32 zx = (fl > 1e-6f) ? (fx / fl) : 0.0f;
+    const f32 zy = (fl > 1e-6f) ? (fy / fl) : 0.0f;
+    const f32 zz = (fl > 1e-6f) ? (fz / fl) : 1.0f;
+
+    f32 ux = c.up.x;
+    f32 uy = c.up.y;
+    f32 uz = c.up.z;
+    f32 rx = uy * zz - uz * zy;
+    f32 ry = uz * zx - ux * zz;
+    f32 rz = ux * zy - uy * zx;
+    f32 rl = std::sqrt(rx * rx + ry * ry + rz * rz);
+    if (rl <= 1e-5f) {
+        ux = 0.0f;
+        uy = (std::fabs(zy) > 0.98f) ? 0.0f : 1.0f;
+        uz = (std::fabs(zy) > 0.98f) ? 1.0f : 0.0f;
+        rx = uy * zz - uz * zy;
+        ry = uz * zx - ux * zz;
+        rz = ux * zy - uy * zx;
+        rl = std::sqrt(rx * rx + ry * ry + rz * rz);
+    }
+    const f32 inv_rl = (rl > 1e-6f) ? (1.0f / rl) : 1.0f;
+    rx *= inv_rl;
+    ry *= inv_rl;
+    rz *= inv_rl;
+
+    const f32 yx = zy * rz - zz * ry;
+    const f32 yy = zz * rx - zx * rz;
+    const f32 yz = zx * ry - zy * rx;
+
+    const f32 fov_rad = std::clamp(c.fov_deg, 10.0f, 150.0f) * 3.1415926535f / 180.0f;
+    const f32 tan_half = std::tan(fov_rad * 0.5f);
+    const f32 vx = ndc_x * tan_half * aspect;
+    const f32 vy = ndc_y * tan_half;
+
+    f32 dx = rx * vx + yx * vy + zx;
+    f32 dy = ry * vx + yy * vy + zy;
+    f32 dz = rz * vx + yz * vy + zz;
+    const f32 dlen = std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (dlen <= 1e-6f || !finite_f32(dlen)) {
+        ++buf->anomalies;
+        return 0;
+    }
+    const f32 inv_dlen = 1.0f / dlen;
+    dx *= inv_dlen;
+    dy *= inv_dlen;
+    dz *= inv_dlen;
+
+    if (out_ox) *out_ox = c.pos.x;
+    if (out_oy) *out_oy = c.pos.y;
+    if (out_oz) *out_oz = c.pos.z;
+    if (out_dx) *out_dx = dx;
+    if (out_dy) *out_dy = dy;
+    if (out_dz) *out_dz = dz;
+    return 1;
+}
+
+// ============================================================================
+// 3D NavMesh Callbacks
+// ============================================================================
+
+void cb_nav_3d_clear(void* user) {
+    if (!user) {
+        return;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    buf->nav_3d.clear();
+    buf->nav_3d_dirty = false;
+}
+
+uint32_t cb_nav_3d_add_poly(void* user, const float* xyz_verts, uint32_t vert_count) {
+    if (!user) {
+        return 0xFFFFFFFFu;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!xyz_verts || vert_count < 3u || vert_count > 16u) {
+        ++buf->anomalies;
+        return 0xFFFFFFFFu;
+    }
+    std::vector<geai::nav3d::Vec3> verts;
+    verts.reserve(vert_count);
+    for (uint32_t i = 0u; i < vert_count; ++i) {
+        const f32 x = xyz_verts[i * 3u + 0u];
+        const f32 y = xyz_verts[i * 3u + 1u];
+        const f32 z = xyz_verts[i * 3u + 2u];
+        if (!finite_f32(x) || !finite_f32(y) || !finite_f32(z)) {
+            ++buf->anomalies;
+            return 0xFFFFFFFFu;
+        }
+        verts.emplace_back(x, y, z);
+    }
+    const u32 id = buf->nav_3d.add_polygon(std::move(verts));
+    buf->nav_3d_dirty = true;
+    return id;
+}
+
+uint32_t cb_nav_3d_find_path(void* user,
+                             float sx, float sy, float sz,
+                             float gx, float gy, float gz,
+                             float* out_xyz_points, uint32_t max_points) {
+    if (!user || !out_xyz_points || max_points == 0u) {
+        return 0u;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(sx) || !finite_f32(sy) || !finite_f32(sz) ||
+        !finite_f32(gx) || !finite_f32(gy) || !finite_f32(gz)) {
+        ++buf->anomalies;
+        return 0u;
+    }
+    if (buf->nav_3d.poly_count() == 0u) {
+        return 0u;
+    }
+    if (buf->nav_3d_dirty) {
+        buf->nav_3d.build_adjacency();
+        buf->nav_3d_dirty = false;
+    }
+    std::vector<geai::nav3d::Vec3> waypoints;
+    if (!buf->nav_3d.find_path({sx, sy, sz}, {gx, gy, gz}, waypoints)) {
+        return 0u;
+    }
+    const u32 count = static_cast<u32>(std::min<usize>(waypoints.size(), static_cast<usize>(max_points)));
+    for (u32 i = 0u; i < count; ++i) {
+        out_xyz_points[i * 3u + 0u] = waypoints[i].x;
+        out_xyz_points[i * 3u + 1u] = waypoints[i].y;
+        out_xyz_points[i * 3u + 2u] = waypoints[i].z;
+    }
+    return count;
+}
+
+}  // namespace geai::agent

@@ -168,6 +168,9 @@ target_link_libraries(geai_module PUBLIC geai_core PRIVATE geai_build_options)
 
 add_library(geai_gpu STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/render/dx11_renderer.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/render/dx11_renderer_2d.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/render/dx11_renderer_3d.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/render/dx11_renderer_resources.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/render/mesh_builders.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/render/font_atlas.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/render/keyframe_strip.cpp"
@@ -177,6 +180,14 @@ if(WIN32)
     target_link_libraries(geai_gpu PRIVATE d3d11 d3dcompiler dxgi gdi32)
 endif()
 
+# Shared ABI v4.11 host bridge sources (reused by geai_agent and runtime ABI tests)
+set(GEAI_HOST_BRIDGE_SOURCES
+    "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/host_bridge.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/host_bridge_assets.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/host_bridge_physics.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/host_bridge_audio_io.cpp"
+)
+
 # ============================================================================
 # v2 CLI-First Agent Command Processor: geai_agent
 # ============================================================================
@@ -185,10 +196,14 @@ if(GEAI_BUILD_CLI AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/main_agent.
     add_executable(geai_agent
         "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/main_agent.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/agent_common.cpp"
-        "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/host_bridge.cpp"
+        ${GEAI_HOST_BRIDGE_SOURCES}
         "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/context_window.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/cmd_runtime.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/cmd_runtime_window.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/cmd_runtime_tools.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/cmd_assets.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/cmd_assets_gen.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/cmd_assets_cook.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/cmd_qa.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/cmd_daemon.cpp"
     )
@@ -326,7 +341,7 @@ if(GEAI_BUILD_TESTS)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_v62_glb_vfs.cpp")
         add_executable(test_v62_glb_vfs
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_v62_glb_vfs.cpp"
-            "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/host_bridge.cpp"
+            ${GEAI_HOST_BRIDGE_SOURCES}
             "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/agent_common.cpp")
         target_include_directories(test_v62_glb_vfs PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/engine/src")
         target_link_libraries(test_v62_glb_vfs PRIVATE geai_core geai_gpu geai_platform geai_module geai_build_options)
@@ -337,7 +352,7 @@ if(GEAI_BUILD_TESTS)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_v70_runtime_abi.cpp")
         add_executable(test_v70_runtime_abi
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_v70_runtime_abi.cpp"
-            "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/host_bridge.cpp"
+            ${GEAI_HOST_BRIDGE_SOURCES}
             "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/agent_common.cpp")
         target_include_directories(test_v70_runtime_abi PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/engine/src")
         target_link_libraries(test_v70_runtime_abi PRIVATE geai_core geai_gpu geai_platform geai_module geai_build_options)
@@ -348,7 +363,7 @@ if(GEAI_BUILD_TESTS)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_v81_runtime.cpp")
         add_executable(test_v81_runtime
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_v81_runtime.cpp"
-            "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/host_bridge.cpp"
+            ${GEAI_HOST_BRIDGE_SOURCES}
             "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/agent_common.cpp")
         target_include_directories(test_v81_runtime PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/engine/src")
         target_link_libraries(test_v81_runtime PRIVATE geai_core geai_gpu geai_platform geai_module geai_build_options)

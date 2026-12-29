@@ -18,6 +18,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -254,6 +255,23 @@ inline bool finite_f32(f32 v) noexcept {
     return std::isfinite(v);
 }
 
+inline void set_host_error(FrameCaptureBuffer* buf, std::string_view msg) {
+    if (buf) {
+        buf->last_error.assign(msg.data(), msg.size());
+    }
+}
+
+bool try_read_mounted_pak(const FrameCaptureBuffer& buf,
+                          const char* vpath,
+                          std::vector<u8>& out_bytes);
+
+const BuiltinMesh3D& resolve_gpu_mesh(const FrameCaptureBuffer& capture,
+                                      const BuiltinMeshCache& mesh_cache,
+                                      u32 mesh_id) noexcept;
+
+const CustomSkinnedMesh3D* resolve_gpu_skinned_mesh(const FrameCaptureBuffer& capture,
+                                                    u32 skinned_mesh_id) noexcept;
+
 
 void cb_set_camera_2d(void* user, float center_x, float center_y, float view_w, float view_h, float ambient);
 void cb_emit_ui_rect(void* user, float x, float y, float w, float h, float r, float g, float b, float a);
@@ -333,6 +351,18 @@ int cb_save_read(void* user, const char* slot_name, void* out_buf, size_t capaci
 void cb_report_entity_meta(void* user, const GeaiEntityMeta* meta);
 void cb_physics_3d_clear(void* user);
 uint32_t cb_physics_3d_add_box(void* user, float min_x, float min_y, float min_z, float max_x, float max_y, float max_z, uint32_t layer_mask);
+uint32_t cb_physics_3d_add_dynamic_box(void* user,
+                                       float cx, float cy, float cz,
+                                       float hx, float hy, float hz,
+                                       float mass,
+                                       uint32_t layer_mask);
+void cb_physics_3d_step(void* user, float dt, float gravity_y);
+int cb_physics_3d_get_body_pos(void* user,
+                               uint32_t body_id,
+                               float* out_x, float* out_y, float* out_z);
+int cb_physics_3d_set_body_vel(void* user,
+                               uint32_t body_id,
+                               float vx, float vy, float vz);
 int cb_physics_3d_raycast(void* user, float ox, float oy, float oz, float dx, float dy, float dz, float max_dist, uint32_t layer_mask, GeaiRaycastHit3D* out_hit);
 int cb_physics_3d_sphere_overlap(void* user, float cx, float cy, float cz, float radius, uint32_t layer_mask, uint32_t* out_body_id);
 int cb_ui_button(void* user, uint32_t id, float x, float y, float w, float h, const char* label, float r, float g, float b);
