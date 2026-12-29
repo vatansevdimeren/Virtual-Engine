@@ -117,8 +117,12 @@ bool is_path_within(const std::filesystem::path& child, const std::filesystem::p
 // Windows device names, trailing dot/space segments, and escaping `..` traversal.
 // Returns true on success with `out_normalized` set (lowercased ASCII).
 // If the trimmed input is empty, returns true with `out_normalized` empty.
-bool normalize_relative_path(std::string_view raw_path, std::string& out_normalized, std::string& out_reason) {
-    out_normalized.clear();
+bool normalize_relative_path_ex(std::string_view raw_path,
+                                std::string& out_normalized_lower,
+                                std::string& out_display_case,
+                                std::string& out_reason) {
+    out_normalized_lower.clear();
+    out_display_case.clear();
     out_reason.clear();
 
     for (unsigned char ch : raw_path) {
@@ -148,7 +152,8 @@ bool normalize_relative_path(std::string_view raw_path, std::string& out_normali
         return false;
     }
 
-    std::vector<std::string> segments;
+    std::vector<std::string> lower_segments;
+    std::vector<std::string> display_segments;
     usize pos = 0;
     while (pos < slash_path.size()) {
         const usize next = slash_path.find('/', pos);
@@ -158,11 +163,12 @@ bool normalize_relative_path(std::string_view raw_path, std::string& out_normali
                 : std::string_view(slash_path).substr(pos, next - pos);
         if (!seg.empty() && seg != ".") {
             if (seg == "..") {
-                if (segments.empty()) {
+                if (lower_segments.empty()) {
                     out_reason = "Path escapes repository root via '..' traversal";
                     return false;
                 }
-                segments.pop_back();
+                lower_segments.pop_back();
+                display_segments.pop_back();
             } else {
                 if (seg.back() == '.' || seg.back() == ' ') {
                     out_reason = "Path segment must not end with '.' or space";
@@ -173,7 +179,8 @@ bool normalize_relative_path(std::string_view raw_path, std::string& out_normali
                     out_reason = "Windows reserved device names are not permitted";
                     return false;
                 }
-                segments.push_back(std::move(lower_seg));
+                lower_segments.push_back(std::move(lower_seg));
+                display_segments.emplace_back(seg);
             }
         }
         if (next == std::string::npos) {
@@ -182,13 +189,20 @@ bool normalize_relative_path(std::string_view raw_path, std::string& out_normali
         pos = next + 1;
     }
 
-    for (usize i = 0; i < segments.size(); ++i) {
+    for (usize i = 0; i < lower_segments.size(); ++i) {
         if (i > 0) {
-            out_normalized.push_back('/');
+            out_normalized_lower.push_back('/');
+            out_display_case.push_back('/');
         }
-        out_normalized += segments[i];
+        out_normalized_lower += lower_segments[i];
+        out_display_case += display_segments[i];
     }
     return true;
+}
+
+bool normalize_relative_path(std::string_view raw_path, std::string& out_normalized, std::string& out_reason) {
+    std::string display_unused;
+    return normalize_relative_path_ex(raw_path, out_normalized, display_unused, out_reason);
 }
 
 struct ComponentBitEntry {
@@ -938,8 +952,9 @@ bool verify_owned_files_exist(const std::vector<AgentSystemSpec>& systems,
     for (const auto& s : systems) {
         for (const auto& raw_file : s.owned_files) {
             std::string normalized;
+            std::string display_path;
             std::string reason;
-            if (!normalize_relative_path(raw_file, normalized, reason)) {
+            if (!normalize_relative_path_ex(raw_file, normalized, display_path, reason)) {
                 all_ok = false;
                 if (!has_invalid_path_hazard(report, s.name, raw_file)) {
                     report.hazards.push_back(Hazard{
@@ -957,7 +972,7 @@ bool verify_owned_files_exist(const std::vector<AgentSystemSpec>& systems,
             }
 
             std::error_code ec;
-            const std::filesystem::path full_path = root / std::filesystem::path(normalized);
+            const std::filesystem::path full_path = root / std::filesystem::path(display_path);
             const std::filesystem::path canonical_full = std::filesystem::weakly_canonical(full_path, ec);
             if (root_ec || ec || !is_path_within(canonical_full, canonical_root)) {
                 all_ok = false;
@@ -978,8 +993,8 @@ bool verify_owned_files_exist(const std::vector<AgentSystemSpec>& systems,
                 report.hazards.push_back(Hazard{
                     HazardKind::MissingOwnedFile,
                     s.name,
-                    normalized,
-                    "Owned file '" + normalized + "' declared by system '" +
+                    display_path,
+                    "Owned file '" + display_path + "' declared by system '" +
                         s.name + "' does not exist under '" + repo_root + "'",
                 });
             }
@@ -1009,19 +1024,26 @@ bool load_manifest_directory(const std::string& dir_path,
 
     std::vector<std::filesystem::path> files;
     constexpr std::string_view kSuffix = ".manifest.json";
-    for (const auto& entry : std::filesystem::recursive_directory_iterator(dir, ec)) {
+    std::filesystem::recursive_directory_iterator it(
+        dir, std::filesystem::directory_options::skip_permission_denied, ec);
+    const std::filesystem::recursive_directory_iterator end;
+    if (ec) {
+        out_error = "Failed iterating manifest directory: " + ec.message();
+        return false;
+    }
+    for (; it != end; it.increment(ec)) {
         if (ec) {
             out_error = "Failed iterating manifest directory: " + ec.message();
             return false;
         }
-        if (!entry.is_regular_file(ec) || ec) {
-            ec.clear();
+        std::error_code entry_ec;
+        if (!it->is_regular_file(entry_ec) || entry_ec) {
             continue;
         }
-        const std::string fname = entry.path().filename().string();
+        const std::string fname = it->path().filename().string();
         if (fname.size() >= kSuffix.size() &&
             fname.compare(fname.size() - kSuffix.size(), kSuffix.size(), kSuffix) == 0) {
-            files.push_back(entry.path());
+            files.push_back(it->path());
         }
     }
 

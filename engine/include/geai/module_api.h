@@ -7,7 +7,11 @@
 extern "C" {
 #endif
 
-#define GEAI_MODULE_API_VERSION 4u
+#define GEAI_MODULE_API_VERSION 5u
+#define GEAI_MODULE_ABI_MINOR 0u
+
+#define GEAI_HOST_HAS(ctx, field) \
+    ((ctx) != NULL && (size_t)((ctx)->struct_size) >= (offsetof(GeaiHostContext, field) + sizeof((ctx)->field)))
 
 #if defined(_WIN32) || defined(_WIN64)
 #define GEAI_MODULE_EXPORT __declspec(dllexport)
@@ -508,6 +512,8 @@ typedef struct GeaiCharMoveResult3D {
 
 typedef struct GeaiHostContext {
     uint32_t api_version;
+    uint32_t struct_size;
+    uint32_t abi_minor;
     uint64_t tick;
     float dt;
     uint32_t buttons;      /* 1=left, 2=right, 4=up, 8=down, 16=fire/action, 32=dash/alt */

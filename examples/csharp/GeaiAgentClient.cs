@@ -1,4 +1,4 @@
-// Zero-dependency C# (.NET 8+) client for Virtual Engine v10.0.0 (`geai_agent`).
+// Zero-dependency C# (.NET 8+) client for Virtual Engine v10.0.1 (`geai_agent`).
 // Uses only System.Diagnostics.Process and System.Text.Json.
 
 #nullable enable
@@ -27,7 +27,7 @@ public sealed record GeaiCommandResult(
 }
 
 /// <summary>
-/// Zero-dependency subprocess wrapper for <c>geai_agent</c> CLI commands (Virtual Engine v10.0.0).
+/// Zero-dependency subprocess wrapper for <c>geai_agent</c> CLI commands (Virtual Engine v10.0.1).
 /// </summary>
 public sealed class GeaiAgentClient
 {
@@ -112,7 +112,7 @@ public sealed class GeaiAgentClient
         {
             await process.WaitForExitAsync(cts.Token).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException)
         {
             try
             {
@@ -122,7 +122,11 @@ public sealed class GeaiAgentClient
             {
                 // Ignore race where process exited just before kill.
             }
-            throw new TimeoutException($"geai_agent timed out after {(timeout ?? DefaultTimeout).TotalSeconds:0.#}s.");
+            if (!cancellationToken.IsCancellationRequested)
+            {
+                throw new TimeoutException($"geai_agent timed out after {(timeout ?? DefaultTimeout).TotalSeconds:0.#}s.");
+            }
+            throw;
         }
 
         string stdout = await stdoutTask.ConfigureAwait(false);
@@ -533,8 +537,25 @@ public sealed class GeaiDaemonClient : IAsyncDisposable, IDisposable
     public string AgentPath { get; }
     public string? WorkingDirectory { get; }
 
+    private const int MaxStderrLines = 256;
+
     private Process? _process;
+    private readonly SemaphoreSlim _sendLock = new(1, 1);
+    private readonly object _stderrLock = new();
+    private readonly Queue<string> _stderrLines = new();
     private int _nextId = 1;
+
+    /// <summary>Rolling tail of stderr emitted by the daemon process.</summary>
+    public string StdErr
+    {
+        get
+        {
+            lock (_stderrLock)
+            {
+                return string.Join(Environment.NewLine, _stderrLines);
+            }
+        }
+    }
 
     public GeaiDaemonClient(string? agentPath = null, string? workingDirectory = null)
     {
@@ -547,6 +568,25 @@ public sealed class GeaiDaemonClient : IAsyncDisposable, IDisposable
         if (_process is { HasExited: false })
         {
             return;
+        }
+
+        Process? stale = Interlocked.Exchange(ref _process, null);
+        if (stale is not null)
+        {
+            try
+            {
+                stale.CancelErrorRead();
+            }
+            catch
+            {
+                // Ignore if async error read was never started or already ended.
+            }
+            stale.Dispose();
+        }
+
+        lock (_stderrLock)
+        {
+            _stderrLines.Clear();
         }
 
         var psi = new ProcessStartInfo
@@ -568,36 +608,62 @@ public sealed class GeaiDaemonClient : IAsyncDisposable, IDisposable
             psi.WorkingDirectory = WorkingDirectory;
         }
 
-        _process = Process.Start(psi)
+        var proc = Process.Start(psi)
             ?? throw new InvalidOperationException($"Failed to start {AgentPath} daemon");
+
+        // Drain stderr asynchronously so >4KB output cannot deadlock the child process.
+        proc.ErrorDataReceived += (_, e) =>
+        {
+            if (e.Data is null) return;
+            lock (_stderrLock)
+            {
+                if (_stderrLines.Count >= MaxStderrLines)
+                {
+                    _stderrLines.Dequeue();
+                }
+                _stderrLines.Enqueue(e.Data);
+            }
+        };
+        proc.BeginErrorReadLine();
+
+        _process = proc;
     }
 
     public async Task<JsonDocument> SendAsync(
         IDictionary<string, object?> request,
         CancellationToken ct = default)
     {
-        if (_process is null || _process.HasExited)
+        await _sendLock.WaitAsync(ct).ConfigureAwait(false);
+        try
         {
-            Start();
-        }
+            if (_process is null || _process.HasExited)
+            {
+                Start();
+            }
 
-        var payload = new Dictionary<string, object?>(request);
-        if (!payload.ContainsKey("id") || payload["id"] is null)
+            Process proc = _process!;
+            var payload = new Dictionary<string, object?>(request);
+            if (!payload.ContainsKey("id") || payload["id"] is null)
+            {
+                payload["id"] = _nextId++;
+            }
+
+            string line = JsonSerializer.Serialize(payload);
+            await proc.StandardInput.WriteLineAsync(line.AsMemory(), ct).ConfigureAwait(false);
+            await proc.StandardInput.FlushAsync(ct).ConfigureAwait(false);
+
+            string? response = await proc.StandardOutput.ReadLineAsync(ct).ConfigureAwait(false);
+            if (response is null)
+            {
+                throw new EndOfStreamException("geai_agent daemon closed stdout unexpectedly.");
+            }
+
+            return JsonDocument.Parse(response);
+        }
+        finally
         {
-            payload["id"] = _nextId++;
+            _sendLock.Release();
         }
-
-        string line = JsonSerializer.Serialize(payload);
-        await _process!.StandardInput.WriteLineAsync(line.AsMemory(), ct).ConfigureAwait(false);
-        await _process.StandardInput.FlushAsync(ct).ConfigureAwait(false);
-
-        string? response = await _process.StandardOutput.ReadLineAsync(ct).ConfigureAwait(false);
-        if (response is null)
-        {
-            throw new EndOfStreamException("geai_agent daemon closed stdout unexpectedly.");
-        }
-
-        return JsonDocument.Parse(response);
     }
 
     public Task<JsonDocument> PingAsync(CancellationToken ct = default) =>
@@ -740,9 +806,8 @@ public sealed class GeaiDaemonClient : IAsyncDisposable, IDisposable
 
     public void Dispose()
     {
-        if (_process is null) return;
-        Process proc = _process;
-        _process = null;
+        Process? proc = Interlocked.Exchange(ref _process, null);
+        if (proc is null) return;
         try
         {
             proc.StandardInput.Close();
@@ -762,6 +827,14 @@ public sealed class GeaiDaemonClient : IAsyncDisposable, IDisposable
         catch
         {
             // Ignore race on exit.
+        }
+        try
+        {
+            proc.CancelErrorRead();
+        }
+        catch
+        {
+            // Ignore if async error read was never started or already ended.
         }
         proc.Dispose();
     }

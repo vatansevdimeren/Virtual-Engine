@@ -76,21 +76,6 @@ void print_mermaid_dag(const std::vector<geai::conflict::AgentSystemSpec>& specs
     }
 }
 
-void sync_input_state_from_buttons(FrameCaptureBuffer& capture, uint32_t buttons, uint32_t prev_buttons) noexcept {
-    auto sync_key = [&](u8 vk, bool down, bool was_down) noexcept {
-        capture.input_state.keys[vk] = down ? 1u : 0u;
-        capture.input_state.keys_pressed[vk] = (down && !was_down) ? 1u : 0u;
-    };
-    sync_key('W', (buttons & GEAI_BTN_UP) != 0u, (prev_buttons & GEAI_BTN_UP) != 0u);
-    sync_key('S', (buttons & GEAI_BTN_DOWN) != 0u, (prev_buttons & GEAI_BTN_DOWN) != 0u);
-    sync_key('A', (buttons & GEAI_BTN_LEFT) != 0u, (prev_buttons & GEAI_BTN_LEFT) != 0u);
-    sync_key('D', (buttons & GEAI_BTN_RIGHT) != 0u, (prev_buttons & GEAI_BTN_RIGHT) != 0u);
-    sync_key('E', (buttons & GEAI_BTN_INTERACT) != 0u, (prev_buttons & GEAI_BTN_INTERACT) != 0u);
-    sync_key(0x20u, (buttons & (GEAI_BTN_JUMP | GEAI_BTN_ACTION)) != 0u,
-             (prev_buttons & (GEAI_BTN_JUMP | GEAI_BTN_ACTION)) != 0u);  // VK_SPACE
-    sync_key(0x10u, (buttons & GEAI_BTN_DASH) != 0u, (prev_buttons & GEAI_BTN_DASH) != 0u);  // VK_SHIFT
-}
-
 }  // namespace
 
 int cmd_verify_conflicts(int argc, char** argv) {
@@ -548,6 +533,7 @@ int cmd_qa_gate(int argc, char** argv) {
         ctx.dt = 1.0f / 60.0f;
         sync_input_state_from_buttons(capture, ctx.buttons, ctx.prev_buttons);
         capture.clear_frame();
+        clear_host_error(&capture);
         capture.ui_prev_mouse_buttons = capture.ui_mouse_buttons;
         capture.ui_mouse_buttons = ctx.mouse_buttons;
         capture.ui_buttons_mask = ctx.buttons;
@@ -663,6 +649,10 @@ int cmd_scene_patch(int argc, char** argv) {
     }
     const std::string scene_path = argv[2];
     const std::string patch_path = argv[3];
+    if (scene_path.rfind("--", 0u) == 0u || patch_path.rfind("--", 0u) == 0u) {
+        print_json_error("Usage: geai_agent scene-patch <scene.json> <patch.json> [--out <out.json>]");
+        return 1;
+    }
     std::string out_path = scene_path;
     for (int i = 4; i < argc; ++i) {
         const std::string_view arg = argv[i];
@@ -693,9 +683,22 @@ int cmd_scene_patch(int argc, char** argv) {
         return 1;
     }
 
-    std::ofstream f(out_path, std::ios::binary | std::ios::trunc);
-    if (!f || !(f << patched_json)) {
-        print_json_error("Failed to write patched scene: " + out_path);
+    const fs::path tmp_path = fs::path(out_path + ".tmp");
+    {
+        std::ofstream f(tmp_path, std::ios::binary | std::ios::trunc);
+        if (!f || !(f << patched_json) || !(f.flush(), f.good())) {
+            std::error_code rm_ec;
+            fs::remove(tmp_path, rm_ec);
+            print_json_error("Failed to write patched scene: " + out_path);
+            return 1;
+        }
+    }
+    std::error_code ec;
+    fs::rename(tmp_path, out_path, ec);
+    if (ec) {
+        std::error_code rm_ec;
+        fs::remove(tmp_path, rm_ec);
+        print_json_error("Failed to atomically replace patched scene: " + out_path + ": " + ec.message());
         return 1;
     }
 
@@ -832,6 +835,7 @@ int cmd_test_scenario(int argc, char** argv) {
         ctx.dt = 1.0f / 60.0f;
         sync_input_state_from_buttons(capture, ctx.buttons, ctx.prev_buttons);
         capture.clear_frame();
+        clear_host_error(&capture);
         capture.ui_prev_mouse_buttons = capture.ui_mouse_buttons;
         capture.ui_mouse_buttons = ctx.mouse_buttons;
         capture.ui_buttons_mask = ctx.buttons;
@@ -1024,7 +1028,7 @@ int cmd_playtest_bot(int argc, char** argv) {
                 }
             }
             if (!match) continue;
-            const bool use_xz = (std::fabs(player.z) > 1e-4f || std::fabs(m.z) > 1e-4f);
+            const bool use_xz = capture.has_camera_3d;
             const f32 dx = m.x - player.x;
             const f32 dy = use_xz ? (m.z - player.z) : (m.y - player.y);
             const f32 d2 = dx * dx + dy * dy;
@@ -1036,22 +1040,17 @@ int cmd_playtest_bot(int argc, char** argv) {
         return best;
     };
 
-    auto steer_toward = [](const CapturedEntityMeta& player,
-                           const CapturedEntityMeta& target) noexcept -> u32 {
-        const bool use_xz = (std::fabs(player.z) > 1e-4f || std::fabs(target.z) > 1e-4f);
+    auto steer_toward = [&](const CapturedEntityMeta& player,
+                            const CapturedEntityMeta& target) noexcept -> u32 {
+        const bool use_xz = capture.has_camera_3d;
         const f32 dx = target.x - player.x;
         const f32 dy = use_xz ? (target.z - player.z) : (target.y - player.y);
         constexpr f32 kDeadzone = 0.15f;
         u32 btns = 0u;
         if (dx > kDeadzone) btns |= GEAI_BTN_RIGHT;
         else if (dx < -kDeadzone) btns |= GEAI_BTN_LEFT;
-        if (use_xz) {
-            if (dy > kDeadzone) btns |= GEAI_BTN_UP;
-            else if (dy < -kDeadzone) btns |= GEAI_BTN_DOWN;
-        } else {
-            if (dy > kDeadzone) btns |= GEAI_BTN_DOWN;
-            else if (dy < -kDeadzone) btns |= GEAI_BTN_UP;
-        }
+        if (dy > kDeadzone) btns |= GEAI_BTN_UP;
+        else if (dy < -kDeadzone) btns |= GEAI_BTN_DOWN;
         return btns;
     };
 
@@ -1088,6 +1087,39 @@ int cmd_playtest_bot(int argc, char** argv) {
         milestones.reserve(16u);
     }
 
+    geai::gpu::Dx11Renderer audit_renderer;
+    BuiltinMeshCache audit_mesh_cache;
+    bool audit_renderer_ready = false;
+    constexpr u32 kAuditFrameW = 640u;
+    constexpr u32 kAuditFrameH = 360u;
+    const u32 audit_target_frames = std::min<u32>(ticks, 4u);
+    std::vector<u32> audit_capture_ticks;
+    if (visual_audit) {
+        geai::gpu::GpuConfig gcfg{};
+        gcfg.width = kAuditFrameW;
+        gcfg.height = kAuditFrameH;
+        gcfg.headless = true;
+        std::string rerr;
+        if (!audit_renderer.init(gcfg, rerr)) {
+            orch.unload_all(&ctx);
+            print_json_error("playtest-bot visual audit DX11 init failed: " + rerr);
+            return 1;
+        }
+        audit_renderer_ready = true;
+        audit_capture_ticks.reserve(audit_target_frames);
+        if (audit_target_frames <= 1u) {
+            audit_capture_ticks.push_back(ticks - 1u);
+        } else {
+            for (u32 fi = 0u; fi < audit_target_frames; ++fi) {
+                audit_capture_ticks.push_back(static_cast<u32>(
+                    (static_cast<u64>(fi) * static_cast<u64>(ticks - 1u)) /
+                    static_cast<u64>(audit_target_frames - 1u)));
+            }
+        }
+    }
+    std::vector<std::vector<u8>> audit_frames_rgb;
+    usize next_audit_idx = 0u;
+
     for (u32 t = 0u; t < ticks; ++t) {
         ctx.prev_buttons = ctx.buttons;
         u32 btns = 0u;
@@ -1120,7 +1152,7 @@ int cmd_playtest_bot(int argc, char** argv) {
                 ? find_nearest(*player, {"enemy", "boss", "target"})
                 : nullptr;
             if (player && enemy) {
-                const bool use_xz = (std::fabs(player->z) > 1e-4f || std::fabs(enemy->z) > 1e-4f);
+                const bool use_xz = capture.has_camera_3d;
                 btns = steer_toward(*player, *enemy) | GEAI_BTN_ACTION;
                 if ((t % 12u) < 3u) btns |= GEAI_BTN_DASH;
                 mouse_btns = GEAI_MOUSE_LMB;
@@ -1180,6 +1212,7 @@ int cmd_playtest_bot(int argc, char** argv) {
         sync_key(0x10u, (btns & GEAI_BTN_DASH) != 0u);                      // VK_SHIFT
 
         capture.clear_frame();
+        clear_host_error(&capture);
         capture.ui_prev_mouse_buttons = capture.ui_mouse_buttons;
         capture.ui_mouse_buttons = ctx.mouse_buttons;
         capture.ui_buttons_mask = ctx.buttons;
@@ -1189,12 +1222,30 @@ int cmd_playtest_bot(int argc, char** argv) {
 
         const auto t0 = std::chrono::steady_clock::now();
         if (orch.tick_all(ctx) != 0) {
+            if (audit_renderer_ready) {
+                audit_renderer.shutdown();
+            }
             orch.unload_all(&ctx);
             print_json_error("playtest-bot tick_all crashed at tick " + std::to_string(t));
             return 1;
         }
         const auto t1 = std::chrono::steady_clock::now();
         total_us += std::chrono::duration<f64, std::micro>(t1 - t0).count();
+
+        if (audit_renderer_ready && next_audit_idx < audit_capture_ticks.size() &&
+            t == audit_capture_ticks[next_audit_idx]) {
+            render_captured_frame(audit_renderer, capture, audit_mesh_cache, false, static_cast<f32>(t) / 60.0f);
+            std::vector<u8> rgb24;
+            if (!audit_renderer.readback_rgb24(rgb24) ||
+                rgb24.size() < static_cast<usize>(kAuditFrameW) * static_cast<usize>(kAuditFrameH) * 3u) {
+                audit_renderer.shutdown();
+                orch.unload_all(&ctx);
+                print_json_error("playtest-bot visual audit readback failed");
+                return 1;
+            }
+            audit_frames_rgb.push_back(std::move(rgb24));
+            ++next_audit_idx;
+        }
 
         entities_seen = std::max<u32>(entities_seen, static_cast<u32>(capture.entities_meta.size()));
 
@@ -1244,41 +1295,32 @@ int cmd_playtest_bot(int argc, char** argv) {
     geai::qa::VisualAuditReport vrep{};
     bool has_visual_audit = false;
     if (visual_audit) {
-        geai::gpu::Dx11Renderer renderer;
-        geai::gpu::GpuConfig gcfg{};
-        gcfg.width = 640u;
-        gcfg.height = 360u;
-        gcfg.headless = true;
-        std::string rerr;
-        if (!renderer.init(gcfg, rerr)) {
+        if (audit_renderer_ready) {
+            audit_renderer.shutdown();
+            audit_renderer_ready = false;
+        }
+        const u32 fcount = static_cast<u32>(audit_frames_rgb.size());
+        if (fcount == 0u) {
             orch.unload_all(&ctx);
-            print_json_error("playtest-bot visual audit DX11 init failed: " + rerr);
+            print_json_error("playtest-bot visual audit captured no frames");
             return 1;
         }
-        BuiltinMeshCache mesh_cache;
-        render_captured_frame(renderer, capture, mesh_cache, false, static_cast<f32>(ticks) / 60.0f);
-        std::vector<u8> rgb24;
-        if (!renderer.readback_rgb24(rgb24)) {
-            renderer.shutdown();
-            orch.unload_all(&ctx);
-            print_json_error("playtest-bot visual audit readback failed");
-            return 1;
+        const u32 strip_w = kAuditFrameW * fcount;
+        std::vector<u8> rgba(static_cast<usize>(strip_w) * static_cast<usize>(kAuditFrameH) * 4u, 255u);
+        for (u32 f = 0u; f < fcount; ++f) {
+            const auto& rgb = audit_frames_rgb[f];
+            for (u32 y = 0u; y < kAuditFrameH; ++y) {
+                for (u32 x = 0u; x < kAuditFrameW; ++x) {
+                    const usize src = (static_cast<usize>(y) * kAuditFrameW + x) * 3u;
+                    const usize dst = (static_cast<usize>(y) * strip_w + (f * kAuditFrameW + x)) * 4u;
+                    rgba[dst + 0u] = rgb[src + 0u];
+                    rgba[dst + 1u] = rgb[src + 1u];
+                    rgba[dst + 2u] = rgb[src + 2u];
+                    rgba[dst + 3u] = 255u;
+                }
+            }
         }
-        renderer.shutdown();
-
-        const usize px_count = static_cast<usize>(640u) * static_cast<usize>(360u);
-        if (rgb24.size() < px_count * 3u) {
-            orch.unload_all(&ctx);
-            print_json_error("playtest-bot visual audit readback buffer truncated");
-            return 1;
-        }
-        std::vector<u8> rgba(px_count * 4u, 255u);
-        for (usize i = 0u; i < px_count; ++i) {
-            rgba[i * 4u + 0u] = rgb24[i * 3u + 0u];
-            rgba[i * 4u + 1u] = rgb24[i * 3u + 1u];
-            rgba[i * 4u + 2u] = rgb24[i * 3u + 2u];
-        }
-        vrep = geai::qa::audit_rgba8_strip(rgba.data(), 640u, 360u, 1u, style_prof.qa);
+        vrep = geai::qa::audit_rgba8_strip(rgba.data(), strip_w, kAuditFrameH, fcount, style_prof.qa);
         has_visual_audit = true;
     }
 
@@ -1315,11 +1357,11 @@ int cmd_playtest_bot(int argc, char** argv) {
                 const f32 nx = (px - min_x) / span_x;
                 const f32 ny = (py - min_y) / span_y;
                 const int gx = std::clamp(
-                    static_cast<int>(nx * static_cast<f32>(kHeatmapGridSize - 1u)),
+                    static_cast<int>(nx * static_cast<f32>(kHeatmapGridSize)),
                     0,
                     static_cast<int>(kHeatmapGridSize - 1u));
                 const int gy = std::clamp(
-                    static_cast<int>(ny * static_cast<f32>(kHeatmapGridSize - 1u)),
+                    static_cast<int>(ny * static_cast<f32>(kHeatmapGridSize)),
                     0,
                     static_cast<int>(kHeatmapGridSize - 1u));
                 grid[gy][gx] += 1u;
@@ -1372,6 +1414,11 @@ int cmd_playtest_bot(int argc, char** argv) {
                << ",\"static_streak\":" << milestones[i].static_streak << "}";
         }
         hf << "]}\n";
+        hf.flush();
+        if (!hf.good()) {
+            print_json_error("Failed to flush playtest-bot heatmap JSON: " + out_heatmap_path);
+            return 1;
+        }
     }
 
     std::cout << "{\"ok\":" << (pass ? "true" : "false")

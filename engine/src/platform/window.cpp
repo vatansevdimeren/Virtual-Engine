@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <iterator>
+#include <mutex>
 #include <optional>
 #include <thread>
 
@@ -80,7 +81,40 @@ Key special_key(WPARAM vk) noexcept {
     }
 }
 
-std::atomic<HWND> g_last_window{nullptr};
+std::mutex g_windows_mutex;
+HWND g_open_windows[64]{};
+usize g_open_window_count = 0u;
+
+void register_window(HWND hwnd) noexcept {
+    if (hwnd == nullptr) {
+        return;
+    }
+    const std::lock_guard<std::mutex> lock(g_windows_mutex);
+    for (usize i = 0u; i < g_open_window_count; ++i) {
+        if (g_open_windows[i] == hwnd) {
+            return;
+        }
+    }
+    if (g_open_window_count < std::size(g_open_windows)) {
+        g_open_windows[g_open_window_count++] = hwnd;
+    }
+}
+
+void unregister_window(HWND hwnd) noexcept {
+    if (hwnd == nullptr) {
+        return;
+    }
+    const std::lock_guard<std::mutex> lock(g_windows_mutex);
+    for (usize i = 0u; i < g_open_window_count; ++i) {
+        if (g_open_windows[i] == hwnd) {
+            for (usize j = i + 1u; j < g_open_window_count; ++j) {
+                g_open_windows[j - 1u] = g_open_windows[j];
+            }
+            g_open_windows[--g_open_window_count] = nullptr;
+            return;
+        }
+    }
+}
 
 bool is_right_key(LPARAM lp) noexcept {  // Right Ctrl, not the left one
     return (lp & (1 << 24)) != 0;
@@ -245,6 +279,58 @@ struct Window::Impl {
 
     HICON big_icon = nullptr;
     HICON small_icon = nullptr;
+    HDC back_dc = nullptr;
+    HBITMAP back_bmp = nullptr;
+    HGDIOBJ back_prev = nullptr;
+    int back_w = 0;
+    int back_h = 0;
+
+    ~Impl() {
+        release_backbuffer();
+    }
+
+    void release_backbuffer() noexcept {
+        if (back_dc != nullptr) {
+            if (back_prev != nullptr) {
+                SelectObject(back_dc, back_prev);
+                back_prev = nullptr;
+            }
+            if (back_bmp != nullptr) {
+                DeleteObject(back_bmp);
+                back_bmp = nullptr;
+            }
+            DeleteDC(back_dc);
+            back_dc = nullptr;
+        }
+        back_w = 0;
+        back_h = 0;
+    }
+
+    void set_key_state(WPARAM wp, LPARAM lp, bool down) noexcept {
+        const usize idx = wp & 0xFFu;
+        if (wp == VK_CONTROL) {
+            const usize side = is_right_key(lp) ? VK_RCONTROL : VK_LCONTROL;
+            held[side] = down;
+            if (down) {
+                pressed[side] = true;
+            }
+            held[VK_CONTROL] = held[VK_LCONTROL] || held[VK_RCONTROL];
+            if (down) {
+                pressed[VK_CONTROL] = true;
+            }
+            return;
+        }
+        held[idx] = down;
+        if (down) {
+            pressed[idx] = true;
+        }
+        if (wp == VK_LCONTROL || wp == VK_RCONTROL) {
+            held[VK_CONTROL] = held[VK_LCONTROL] || held[VK_RCONTROL];
+            if (down) {
+                pressed[VK_CONTROL] = true;
+            }
+        }
+    }
 
     void use_pointer() noexcept {
         pointer_used_ms = clock_ms();
@@ -365,35 +451,66 @@ struct Window::Impl {
         return RECT{x, y, x + w, y + h};
     }
 
-    bool blit(HDC dc) const noexcept {
+    bool blit(HDC dc) noexcept {
         RECT client{};
         GetClientRect(hwnd, &client);
+        const int cw = client.right;
+        const int ch = client.bottom;
         const RECT t = target();
-        const HBRUSH black = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
-        const RECT bars[4] = {{0, 0, client.right, t.top},
-                              {0, t.bottom, client.right, client.bottom},
-                              {0, t.top, t.left, t.bottom},
-                              {t.right, t.top, client.right, t.bottom}};
-        for (const RECT& bar : bars) {
-            if (bar.right > bar.left && bar.bottom > bar.top) {
-                FillRect(dc, &bar, black);
+        auto paint_to = [&](HDC dst) noexcept {
+            const HBRUSH black = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
+            const RECT bars[4] = {{0, 0, cw, t.top},
+                                  {0, t.bottom, cw, ch},
+                                  {0, t.top, t.left, t.bottom},
+                                  {t.right, t.top, cw, t.bottom}};
+            for (const RECT& bar : bars) {
+                if (bar.right > bar.left && bar.bottom > bar.top) {
+                    FillRect(dst, &bar, black);
+                }
+            }
+            if (pixels.empty() || t.right <= t.left) {
+                return true;
+            }
+            BITMAPINFO info{};
+            info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            info.bmiHeader.biWidth = static_cast<LONG>(width);
+            info.bmiHeader.biHeight = -static_cast<LONG>(height);  // Negative: first row on top
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            info.bmiHeader.biCompression = BI_RGB;
+            SetStretchBltMode(dst, COLORONCOLOR);
+            const int lines = StretchDIBits(dst, t.left, t.top, t.right - t.left, t.bottom - t.top, 0, 0,
+                                            static_cast<int>(width), static_cast<int>(height), pixels.data(), &info,
+                                            DIB_RGB_COLORS, SRCCOPY);
+            return lines != 0;
+        };
+        if (cw > 0 && ch > 0) {
+            if (back_dc == nullptr || back_w != cw || back_h != ch) {
+                release_backbuffer();
+                HDC mem = CreateCompatibleDC(dc);
+                HBITMAP bmp = mem != nullptr ? CreateCompatibleBitmap(dc, cw, ch) : nullptr;
+                if (mem != nullptr && bmp != nullptr) {
+                    back_dc = mem;
+                    back_bmp = bmp;
+                    back_prev = SelectObject(mem, bmp);
+                    back_w = cw;
+                    back_h = ch;
+                } else {
+                    if (bmp != nullptr) {
+                        DeleteObject(bmp);
+                    }
+                    if (mem != nullptr) {
+                        DeleteDC(mem);
+                    }
+                }
+            }
+            if (back_dc != nullptr) {
+                if (paint_to(back_dc) && BitBlt(dc, 0, 0, cw, ch, back_dc, 0, 0, SRCCOPY) != FALSE) {
+                    return true;
+                }
             }
         }
-        if (pixels.empty() || t.right <= t.left) {
-            return true;
-        }
-        BITMAPINFO info{};
-        info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        info.bmiHeader.biWidth = static_cast<LONG>(width);
-        info.bmiHeader.biHeight = -static_cast<LONG>(height);  // Negative: first row on top
-        info.bmiHeader.biPlanes = 1;
-        info.bmiHeader.biBitCount = 32;
-        info.bmiHeader.biCompression = BI_RGB;
-        SetStretchBltMode(dc, COLORONCOLOR);
-        const int lines = StretchDIBits(dc, t.left, t.top, t.right - t.left, t.bottom - t.top, 0, 0,
-                                        static_cast<int>(width), static_cast<int>(height), pixels.data(), &info,
-                                        DIB_RGB_COLORS, SRCCOPY);
-        return lines != 0;
+        return paint_to(dc);
     }
 
     void forget_presses() noexcept {
@@ -500,12 +617,7 @@ struct Window::Impl {
                         return 0;
                     }
                 }
-                held[wp & 0xFFu] = true;
-                pressed[wp & 0xFFu] = true;
-                if (wp == VK_CONTROL && is_right_key(lp)) {
-                    held[VK_RCONTROL] = true;
-                    pressed[VK_RCONTROL] = true;
-                }
+                set_key_state(wp, lp, true);
                 const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
                 const Key key = (ctrl && wp == 'V') ? Key::Paste : special_key(wp);
                 if (key != Key::None) {
@@ -514,16 +626,10 @@ struct Window::Impl {
                 return 0;
             }
             case WM_KEYUP:
-                held[wp & 0xFFu] = false;
-                if (wp == VK_CONTROL && is_right_key(lp)) {
-                    held[VK_RCONTROL] = false;
-                }
+                set_key_state(wp, lp, false);
                 return 0;
             case WM_SYSKEYUP:  // Sent instead of WM_KEYUP while Alt is down
-                held[wp & 0xFFu] = false;
-                if (wp == VK_CONTROL && is_right_key(lp)) {
-                    held[VK_RCONTROL] = false;
-                }
+                set_key_state(wp, lp, false);
                 break;
             case WM_SYSKEYDOWN:
                 if (wp == VK_F4) {
@@ -542,6 +648,7 @@ struct Window::Impl {
                     incoming.push_back(WindowEvent{Key::F10, 0u, (GetKeyState(VK_CONTROL) & 0x8000) != 0});
                     return 0;
                 }
+                set_key_state(wp, lp, true);
                 break;
             case WM_SYSCHAR:
                 if (wp == VK_RETURN) {
@@ -584,7 +691,9 @@ struct Window::Impl {
             }
             case WM_LBUTTONUP:
                 mouse_down = false;
-                ReleaseCapture();
+                if (GetCapture() == hwnd) {
+                    ReleaseCapture();
+                }
                 return 0;
             case WM_CAPTURECHANGED:
                 mouse_down = false;
@@ -639,7 +748,7 @@ bool Window::create(const std::string& title_utf8, u32 width, u32 height, bool v
         impl_->hwnd = nullptr;
         return false;
     }
-    g_last_window = hwnd;
+    register_window(hwnd);
     impl_->big_icon = make_icon(GetSystemMetrics(SM_CXICON));
     impl_->small_icon = make_icon(GetSystemMetrics(SM_CXSMICON));
     SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(impl_->big_icon));
@@ -676,12 +785,12 @@ bool Window::create(const std::string& title_utf8, u32 width, u32 height, bool v
 void Window::destroy() noexcept {
     if (impl_->hwnd != nullptr) {
         impl_->use_pointer();  // Brings it back if it is hidden
-        HWND mine = impl_->hwnd;
-        (void)g_last_window.compare_exchange_strong(mine, nullptr);
+        unregister_window(impl_->hwnd);
         SetWindowLongPtrW(impl_->hwnd, GWLP_USERDATA, 0);
         DestroyWindow(impl_->hwnd);
         impl_->hwnd = nullptr;
     }
+    impl_->release_backbuffer();
     for (HICON* icon : {&impl_->big_icon, &impl_->small_icon}) {
         if (*icon != nullptr) {
             DestroyIcon(*icon);
@@ -708,7 +817,11 @@ void Window::set_title(const std::string& title_utf8) {
 bool Window::pump() {
     MSG msg{};
     impl_->forget_presses();
-    while (impl_->hwnd != nullptr && PeekMessageW(&msg, impl_->hwnd, 0, 0, PM_REMOVE) != 0) {
+    while (impl_->hwnd != nullptr && PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE) != 0) {
+        if (msg.message == WM_QUIT) {
+            impl_->closed = true;
+            break;
+        }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
@@ -774,8 +887,19 @@ void Window::on_session_end(std::function<void()> callback) {
 }
 
 bool Window::close_from_outside() noexcept {
-    const HWND window = g_last_window.load();
-    return window != nullptr && PostMessageW(window, WM_CLOSE, 0, 0) != FALSE;
+    HWND target = nullptr;
+    {
+        const std::lock_guard<std::mutex> lock(g_windows_mutex);
+        while (g_open_window_count > 0u) {
+            const HWND candidate = g_open_windows[g_open_window_count - 1u];
+            if (candidate != nullptr && IsWindow(candidate) != FALSE) {
+                target = candidate;
+                break;
+            }
+            g_open_windows[--g_open_window_count] = nullptr;
+        }
+    }
+    return target != nullptr && PostMessageW(target, WM_CLOSE, 0, 0) != FALSE;
 }
 
 bool Window::set_fullscreen(bool fullscreen) {

@@ -6,6 +6,7 @@
 #include <chrono>
 #include <map>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -96,6 +97,23 @@ void test_config() {
     CHECK(!resolve_config({"nope", "", ""}, "", Env{}, c, error) && error.find("nope") != std::string::npos);
     CHECK(!resolve_config({}, "{\"key\":1}", Env{}, c, error) && !resolve_config({}, "{", Env{}, c, error));
     CHECK(!resolve_config({}, "{\"max_output_tokens\":-1}", Env{}, c, error));
+
+    // Invalid GEAI_PROVIDER must not leak GEAI_API_KEY when CLI --provider overrides it.
+    const Env bad_env{{{"GEAI_PROVIDER", "invalid_provider"}, {"GEAI_API_KEY", "leak-secret"}}};
+    c = config_of(bad_env, "", {"openai", "gpt-test", ""});
+    CHECK(c.provider == Provider::OpenAI && c.api_key.empty());
+
+    // Case-insensitive HTTPS and loopback validation.
+    LlmConfig ci_cfg{};
+    ci_cfg.provider = Provider::OpenAI;
+    ci_cfg.api_key = "k";
+    ci_cfg.model = "m";
+    ci_cfg.base_url = "HTTPS://api.openai.com";
+    CHECK(check_config(ci_cfg).ok());
+    ci_cfg.base_url = "HTTP://LOCALHOST:11434";
+    CHECK(check_config(ci_cfg).ok());
+    ci_cfg.base_url = "HTTP://example.com";
+    CHECK(!check_config(ci_cfg).ok());
 }
 
 json::Value parsed(const std::string& text) {
@@ -657,6 +675,42 @@ void test_cancel_and_timeout() {
     CHECK(r.status == Status::Network && contains(r.error, "timed out"));
 }
 
+void test_transport_exception_safety() {
+    LocalServer server([](LocalServer&, SOCKET s, const std::string&, int) {
+        const std::string hdr = kStreamHeader;
+        if (send(s, hdr.data(), static_cast<int>(hdr.size()), 0) <= 0) {
+            return;
+        }
+        const std::string piece = chunk("data: payload_chunk_0123456789\n\n");
+        for (int i = 0; i < 64; ++i) {
+            if (send(s, piece.data(), static_cast<int>(piece.size()), 0) <= 0) {
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    });
+
+    auto transport = make_http_transport();
+    for (int round = 0; round < 16; ++round) {
+        HttpRequest req{};
+        req.method = "GET";
+        req.url = server.url() + "/stream";
+        req.connect_timeout_ms = 5000u;
+        req.idle_timeout_ms = 5000u;
+        CancelToken cancel;
+        bool caught = false;
+        try {
+            (void)transport->send(
+                req,
+                [](std::string_view) -> bool { throw std::runtime_error("on_data_boom"); },
+                cancel);
+        } catch (const std::runtime_error& ex) {
+            caught = (std::string_view(ex.what()) == "on_data_boom");
+        }
+        CHECK(caught);
+    }
+}
+
 #endif
 
 }  // namespace
@@ -675,6 +729,7 @@ int main() {
     test_other_providers();
     test_errors_and_retries();
     test_cancel_and_timeout();
+    test_transport_exception_safety();
 #endif
     return test::finish("test_llm");
 }

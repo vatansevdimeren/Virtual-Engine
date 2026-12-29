@@ -244,6 +244,8 @@ void test_allocator_misuse_is_rejected() {
     void* y = pool.alloc();
     CHECK(x != nullptr && y != nullptr && x != y);
     CHECK(!pool.free(static_cast<byte*>(x) + 3 * pool.block_stride()));  // Never handed out
+    byte foreign[64]{};
+    CHECK(!pool.free(foreign));  // Foreign pointer outside pool returns false without asserting
     CHECK(pool.free(y) && pool.free(x));
 
     // reset() leaves old tags in the blocks; they must not make later frees look like repeats.
@@ -258,6 +260,8 @@ void test_allocator_misuse_is_rejected() {
     CHECK(big != nullptr && is_aligned(big, 1024 * 1024));
 
     LinearArena arena;
+    CHECK(!arena.init(kMax, 0, MEM_GENERAL, 4096));          // Reserve size align_up overflow
+    CHECK(!arena.init(1024 * 1024, kMax, MEM_GENERAL, 4096)); // Initial commit align_up overflow
     CHECK(arena.init(1024 * 1024, 0, MEM_GENERAL, kMax));
     CHECK(arena.alloc_array<u64>(kMax / 8 + 2) == nullptr);  // sizeof(T) * count would wrap
     byte* p = arena.alloc_array<byte>(100000);

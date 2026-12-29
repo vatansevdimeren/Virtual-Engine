@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <iomanip>
 #include <limits>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -666,6 +667,7 @@ void record_timing_sample(SystemTiming& timing, f64 elapsed_us) noexcept {
 struct ParallelEventSink {
     std::vector<GeaiEvent>* bucket = nullptr;
     const std::vector<GeaiEvent>* read_events = nullptr;
+    usize existing_count = 0u;
 };
 
 int cb_parallel_publish_event(void* user, const GeaiEvent* ev) noexcept {
@@ -676,7 +678,8 @@ int cb_parallel_publish_event(void* user, const GeaiEvent* ev) noexcept {
     if (sink->bucket == nullptr) {
         return -1;
     }
-    if (sink->bucket->size() >= MultiModuleOrchestrator::kMaxEventsPerTick) {
+    if (sink->existing_count >= MultiModuleOrchestrator::kMaxEventsPerTick ||
+        sink->bucket->size() >= MultiModuleOrchestrator::kMaxEventsPerTick - sink->existing_count) {
         return -2;
     }
     sink->bucket->push_back(*ev);
@@ -699,6 +702,139 @@ uint32_t cb_parallel_poll_events(void* user, const GeaiEvent** out_events) noexc
         *out_events = sink->read_events->data();
     }
     return count;
+}
+
+struct ParallelRenderProxy {
+    std::mutex* mutex = nullptr;
+    const GeaiHostContext* base = nullptr;
+};
+
+template <typename Fn, typename... Args>
+auto invoke_render_locked(void* user, Fn GeaiHostContext::*member, Args... args) noexcept {
+    auto* proxy = static_cast<ParallelRenderProxy*>(user);
+    std::lock_guard<std::mutex> lock(*proxy->mutex);
+    const auto fn = proxy->base->*member;
+    return fn(proxy->base->render_user, args...);
+}
+
+void install_locked_render_callbacks(GeaiHostContext& ctx,
+                                     const GeaiHostContext& base,
+                                     ParallelRenderProxy& proxy) noexcept {
+    ctx.render_user = &proxy;
+#define GEAI_WRAP_RENDER_CB(name, ret, params, args)                                        \
+    if (base.name != nullptr) {                                                             \
+        ctx.name = [](void* u, GEAI_UNWRAP params) noexcept -> ret {                        \
+            return invoke_render_locked(u, &GeaiHostContext::name, GEAI_UNWRAP args);       \
+        };                                                                                  \
+    }
+#define GEAI_UNWRAP(...) __VA_ARGS__
+    GEAI_WRAP_RENDER_CB(set_camera_2d, void, (float cx, float cy, float vw, float vh, float amb), (cx, cy, vw, vh, amb))
+    GEAI_WRAP_RENDER_CB(emit_quad, void, (const GeaiDrawQuad* q), (q))
+    GEAI_WRAP_RENDER_CB(emit_light, void, (const GeaiPointLight* l), (l))
+    GEAI_WRAP_RENDER_CB(emit_debug_box, void, (const GeaiDebugBox* b), (b))
+    GEAI_WRAP_RENDER_CB(emit_text, void, (const GeaiDrawText* t), (t))
+    GEAI_WRAP_RENDER_CB(emit_sfx, void, (GeaiSfxId s, float v, float p), (s, v, p))
+    GEAI_WRAP_RENDER_CB(log_msg, void, (const char* m), (m))
+    GEAI_WRAP_RENDER_CB(set_camera_3d, void, (const GeaiCamera3D* c), (c))
+    GEAI_WRAP_RENDER_CB(emit_mesh_3d, void, (const GeaiMesh3DInstance* m), (m))
+    GEAI_WRAP_RENDER_CB(emit_light_3d, void, (const GeaiPointLight3D* l), (l))
+    GEAI_WRAP_RENDER_CB(emit_sfx_spatial, void, (GeaiSfxId s, float wx, float wy, float v, float p), (s, wx, wy, v, p))
+    GEAI_WRAP_RENDER_CB(set_music_state, void, (uint32_t tr, float inten), (tr, inten))
+    GEAI_WRAP_RENDER_CB(emit_ui_rect, void, (float x, float y, float w, float h, float r, float g, float b, float a), (x, y, w, h, r, g, b, a))
+    GEAI_WRAP_RENDER_CB(create_texture_rgba8, uint32_t, (uint32_t w, uint32_t h, const uint8_t* rgba, uint32_t pa), (w, h, rgba, pa))
+    GEAI_WRAP_RENDER_CB(load_texture_png, uint32_t, (const char* p, uint32_t pa), (p, pa))
+    GEAI_WRAP_RENDER_CB(load_mesh_obj, uint32_t, (const char* p, float r, float g, float b), (p, r, g, b))
+    GEAI_WRAP_RENDER_CB(emit_occluder_2d, void, (float x0, float y0, float x1, float y1), (x0, y0, x1, y1))
+    GEAI_WRAP_RENDER_CB(set_post_process, void, (const GeaiPostProcess* pp), (pp))
+    GEAI_WRAP_RENDER_CB(set_fog_3d, void, (const GeaiFog3D* fog), (fog))
+    GEAI_WRAP_RENDER_CB(set_skybox_3d, void, (const GeaiSkybox3D* sky), (sky))
+    GEAI_WRAP_RENDER_CB(emit_mesh_3d_pbr, void, (const GeaiMesh3DPbrInstance* m), (m))
+    GEAI_WRAP_RENDER_CB(emit_billboard_3d, void, (const GeaiBillboard3D* bb), (bb))
+    GEAI_WRAP_RENDER_CB(create_mesh_3d, uint32_t, (const float* pos, const float* nrm, const float* uv, const float* col, uint32_t vc, const uint32_t* idx, uint32_t ic), (pos, nrm, uv, col, vc, idx, ic))
+    GEAI_WRAP_RENDER_CB(load_mesh_glb, uint32_t, (const char* p), (p))
+    GEAI_WRAP_RENDER_CB(load_wav_clip, uint32_t, (const char* p), (p))
+    GEAI_WRAP_RENDER_CB(play_wav_clip, void, (uint32_t id, float v, float pan), (id, v, pan))
+    GEAI_WRAP_RENDER_CB(set_post_process_v2, void, (const GeaiPostProcessV2* pp), (pp))
+    GEAI_WRAP_RENDER_CB(set_shadow_config_3d, void, (const GeaiShadowConfig3D* sc), (sc))
+    GEAI_WRAP_RENDER_CB(create_skinned_mesh_3d, uint32_t, (const float* pos, const float* nrm, const float* uv, const float* col, const uint32_t* bi, const float* bw, uint32_t vc, const uint32_t* idx, uint32_t ic), (pos, nrm, uv, col, bi, bw, vc, idx, ic))
+    GEAI_WRAP_RENDER_CB(emit_mesh_3d_skinned, void, (const GeaiSkinnedMesh3DInstance* inst), (inst))
+    GEAI_WRAP_RENDER_CB(emit_debug_box_3d, void, (float x0, float y0, float z0, float x1, float y1, float z1, float r, float g, float b), (x0, y0, z0, x1, y1, z1, r, g, b))
+    GEAI_WRAP_RENDER_CB(destroy_texture, void, (uint32_t id), (id))
+    GEAI_WRAP_RENDER_CB(mount_pak, int, (const char* p), (p))
+    GEAI_WRAP_RENDER_CB(set_audio_listener_3d, void, (const GeaiAudioListener3D* l), (l))
+    GEAI_WRAP_RENDER_CB(play_wav_clip_ex, void, (uint32_t id, float v, float pan, float pitch, uint32_t loop), (id, v, pan, pitch, loop))
+    GEAI_WRAP_RENDER_CB(play_wav_clip_3d, void, (uint32_t id, float x, float y, float z, float min_d, float max_d, float v, uint32_t loop), (id, x, y, z, min_d, max_d, v, loop))
+    GEAI_WRAP_RENDER_CB(set_audio_reverb, void, (float rs, float damp, float wet), (rs, damp, wet))
+    GEAI_WRAP_RENDER_CB(emit_decal_3d, void, (const GeaiDecal3D* d), (d))
+    GEAI_WRAP_RENDER_CB(emit_water_3d, void, (const GeaiWaterPlane3D* w), (w))
+    GEAI_WRAP_RENDER_CB(load_glb_scene, uint32_t, (const char* p, GeaiGlbSceneInfo* out), (p, out))
+    GEAI_WRAP_RENDER_CB(sample_glb_animation, uint32_t, (uint32_t sid, uint32_t ai, float t, uint32_t loop, float* out_m, uint32_t mb), (sid, ai, t, loop, out_m, mb))
+    GEAI_WRAP_RENDER_CB(set_cursor_locked, void, (uint32_t lk), (lk))
+    GEAI_WRAP_RENDER_CB(set_window_title, void, (const char* t), (t))
+    GEAI_WRAP_RENDER_CB(set_fullscreen, void, (uint32_t fs), (fs))
+    GEAI_WRAP_RENDER_CB(set_vsync, void, (uint32_t vs), (vs))
+    if (base.request_quit != nullptr) {
+        ctx.request_quit = [](void* u) noexcept {
+            auto* pr = static_cast<ParallelRenderProxy*>(u);
+            std::lock_guard<std::mutex> lock(*pr->mutex);
+            pr->base->request_quit(pr->base->render_user);
+        };
+    }
+    GEAI_WRAP_RENDER_CB(play_wav_voice, uint32_t, (uint32_t cid, float v, float pan, float pitch, uint32_t loop, uint32_t bus), (cid, v, pan, pitch, loop, bus))
+    GEAI_WRAP_RENDER_CB(stop_wav_voice, void, (uint32_t vid), (vid))
+    GEAI_WRAP_RENDER_CB(update_wav_voice_3d, void, (uint32_t vid, float x, float y, float z, float min_d, float max_d, float v), (vid, x, y, z, min_d, max_d, v))
+    GEAI_WRAP_RENDER_CB(set_audio_bus_volume, void, (uint32_t bus, float v), (bus, v))
+    GEAI_WRAP_RENDER_CB(save_write, int, (const char* slot, const void* d, size_t sz), (slot, d, sz))
+    GEAI_WRAP_RENDER_CB(save_read, int, (const char* slot, void* buf, size_t cap, size_t* out_sz), (slot, buf, cap, out_sz))
+    GEAI_WRAP_RENDER_CB(report_entity_meta, void, (const GeaiEntityMeta* m), (m))
+    if (base.physics_3d_clear != nullptr) {
+        ctx.physics_3d_clear = [](void* u) noexcept {
+            auto* pr = static_cast<ParallelRenderProxy*>(u);
+            std::lock_guard<std::mutex> lock(*pr->mutex);
+            pr->base->physics_3d_clear(pr->base->render_user);
+        };
+    }
+    GEAI_WRAP_RENDER_CB(physics_3d_add_box, uint32_t, (float x0, float y0, float z0, float x1, float y1, float z1, uint32_t lm), (x0, y0, z0, x1, y1, z1, lm))
+    GEAI_WRAP_RENDER_CB(physics_3d_raycast, int, (float ox, float oy, float oz, float dx, float dy, float dz, float md, uint32_t lm, GeaiRaycastHit3D* oh), (ox, oy, oz, dx, dy, dz, md, lm, oh))
+    GEAI_WRAP_RENDER_CB(physics_3d_sphere_overlap, int, (float cx, float cy, float cz, float r, uint32_t lm, uint32_t* ob), (cx, cy, cz, r, lm, ob))
+    GEAI_WRAP_RENDER_CB(ui_button, int, (uint32_t id, float x, float y, float w, float h, const char* lbl, float r, float g, float b), (id, x, y, w, h, lbl, r, g, b))
+    GEAI_WRAP_RENDER_CB(ui_slider, int, (uint32_t id, float x, float y, float w, float h, const char* lbl, float* val, float mn, float mx), (id, x, y, w, h, lbl, val, mn, mx))
+    GEAI_WRAP_RENDER_CB(emit_line_3d, void, (float ax, float ay, float az, float bx, float by, float bz, float r, float g, float b), (ax, ay, az, bx, by, bz, r, g, b))
+    GEAI_WRAP_RENDER_CB(emit_sphere_wire_3d, void, (float cx, float cy, float cz, float rad, float r, float g, float b), (cx, cy, cz, rad, r, g, b))
+    GEAI_WRAP_RENDER_CB(emit_line_2d, void, (float x0, float y0, float x1, float y1, float r, float g, float b), (x0, y0, x1, y1, r, g, b))
+    GEAI_WRAP_RENDER_CB(emit_mesh_3d_pbr_v2, void, (const GeaiMesh3DPbrV2Instance* m), (m))
+    GEAI_WRAP_RENDER_CB(load_input_map, int, (const char* p), (p))
+    GEAI_WRAP_RENDER_CB(is_action_down, int, (const char* act), (act))
+    GEAI_WRAP_RENDER_CB(physics_3d_add_dynamic_box, uint32_t, (float cx, float cy, float cz, float hx, float hy, float hz, float m, uint32_t lm), (cx, cy, cz, hx, hy, hz, m, lm))
+    GEAI_WRAP_RENDER_CB(physics_3d_step, void, (float dt, float gy), (dt, gy))
+    GEAI_WRAP_RENDER_CB(physics_3d_get_body_pos, int, (uint32_t id, float* ox, float* oy, float* oz), (id, ox, oy, oz))
+    GEAI_WRAP_RENDER_CB(physics_3d_set_body_vel, int, (uint32_t id, float vx, float vy, float vz), (id, vx, vy, vz))
+    GEAI_WRAP_RENDER_CB(emit_mesh_3d_skinned_pbr_v2, void, (const GeaiSkinnedMesh3DPbrV2Instance* inst), (inst))
+    GEAI_WRAP_RENDER_CB(physics_3d_add_sphere, uint32_t, (float cx, float cy, float cz, float r, float m, uint32_t lm), (cx, cy, cz, r, m, lm))
+    GEAI_WRAP_RENDER_CB(physics_3d_remove_body, int, (uint32_t id), (id))
+    GEAI_WRAP_RENDER_CB(camera_screen_to_ray_3d, int, (float sx, float sy, float* ox, float* oy, float* oz, float* dx, float* dy, float* dz), (sx, sy, ox, oy, oz, dx, dy, dz))
+    if (base.nav_3d_clear != nullptr) {
+        ctx.nav_3d_clear = [](void* u) noexcept {
+            auto* pr = static_cast<ParallelRenderProxy*>(u);
+            std::lock_guard<std::mutex> lock(*pr->mutex);
+            pr->base->nav_3d_clear(pr->base->render_user);
+        };
+    }
+    GEAI_WRAP_RENDER_CB(nav_3d_add_poly, uint32_t, (const float* xyz, uint32_t vc), (xyz, vc))
+    GEAI_WRAP_RENDER_CB(nav_3d_find_path, uint32_t, (float sx, float sy, float sz, float gx, float gy, float gz, float* out, uint32_t mp), (sx, sy, sz, gx, gy, gz, out, mp))
+    if (base.get_last_error != nullptr) {
+        ctx.get_last_error = [](void* u) noexcept -> const char* {
+            auto* pr = static_cast<ParallelRenderProxy*>(u);
+            std::lock_guard<std::mutex> lock(*pr->mutex);
+            return pr->base->get_last_error(pr->base->render_user);
+        };
+    }
+    GEAI_WRAP_RENDER_CB(emit_spot_light_3d, void, (const GeaiSpotLight3D* s), (s))
+    GEAI_WRAP_RENDER_CB(physics_3d_add_capsule, uint32_t, (float cx, float cy, float cz, float r, float hh, float m, uint32_t lm), (cx, cy, cz, r, hh, m, lm))
+    GEAI_WRAP_RENDER_CB(character_3d_move_and_slide, int, (float x, float y, float z, float vx, float vy, float vz, float r, float hh, float dt, float gy, float sh, uint32_t lm, GeaiCharMoveResult3D* out), (x, y, z, vx, vy, vz, r, hh, dt, gy, sh, lm, out))
+    GEAI_WRAP_RENDER_CB(blend_glb_animations, uint32_t, (uint32_t sid, uint32_t aa, float ta, uint32_t ab, float tb, float ba, uint32_t loop, float* out_m, uint32_t mb), (sid, aa, ta, ab, tb, ba, loop, out_m, mb))
+#undef GEAI_UNWRAP
+#undef GEAI_WRAP_RENDER_CB
 }
 
 }  // namespace
@@ -950,6 +1086,8 @@ GeaiHostContext MultiModuleOrchestrator::make_module_ctx(
     const GeaiHostContext& base_ctx, const ModuleSlot& slot) noexcept {
     GeaiHostContext mod_ctx = base_ctx;
     mod_ctx.api_version = GEAI_MODULE_API_VERSION;
+    mod_ctx.struct_size = static_cast<uint32_t>(sizeof(GeaiHostContext));
+    mod_ctx.abi_minor = GEAI_MODULE_ABI_MINOR;
     mod_ctx.persistent_state = slot.state_ptr;
     mod_ctx.persistent_capacity = slot.state_capacity;
     if (mod_ctx.publish_event == nullptr) {
@@ -968,6 +1106,8 @@ GeaiHostContext MultiModuleOrchestrator::make_module_ctx_const(
     const GeaiHostContext& base_ctx, const ModuleSlot& slot) const noexcept {
     GeaiHostContext mod_ctx = base_ctx;
     mod_ctx.api_version = GEAI_MODULE_API_VERSION;
+    mod_ctx.struct_size = static_cast<uint32_t>(sizeof(GeaiHostContext));
+    mod_ctx.abi_minor = GEAI_MODULE_ABI_MINOR;
     mod_ctx.persistent_state = slot.state_ptr;
     mod_ctx.persistent_capacity = slot.state_capacity;
     if (mod_ctx.poll_events == nullptr) {
@@ -1091,9 +1231,13 @@ int MultiModuleOrchestrator::init_all(GeaiHostContext& base_ctx) {
     events_.clear();
     events_.reserve(kMaxEventsPerTick);
 
+    bool need_slices = false;
     usize total_bytes = 0;
     for (const auto& slot : modules_) {
         if (slot.persistent_bytes > 0) {
+            if (slot.state_ptr == nullptr || slot.state_capacity < slot.persistent_bytes) {
+                need_slices = true;
+            }
             usize aligned = 0;
             if (!checked_align_up(slot.persistent_bytes, kCacheLineSize, aligned) ||
                 aligned > (std::numeric_limits<usize>::max)() - total_bytes) {
@@ -1103,22 +1247,76 @@ int MultiModuleOrchestrator::init_all(GeaiHostContext& base_ctx) {
         }
     }
 
-    if (!state_arena_.is_initialized() && total_bytes > 0) {
-        usize reserve_bytes = 0;
-        if (!checked_align_up(total_bytes, kCacheLineSize, reserve_bytes)) {
-            return -1;
-        }
-        if (!state_arena_.init(reserve_bytes, reserve_bytes, memory::MEM_GENERAL)) {
-            return -1;
-        }
-        for (auto& slot : modules_) {
-            if (slot.persistent_bytes > 0) {
-                slot.state_ptr = state_arena_.alloc(slot.persistent_bytes, kCacheLineSize);
-                if (slot.state_ptr == nullptr) {
+    if (need_slices && total_bytes > 0) {
+        if (!state_arena_.is_initialized()) {
+            usize reserve_bytes = 0;
+            if (!checked_align_up(total_bytes, kCacheLineSize, reserve_bytes)) {
+                return -1;
+            }
+            if (!state_arena_.init(reserve_bytes, reserve_bytes, memory::MEM_GENERAL)) {
+                return -1;
+            }
+            for (auto& slot : modules_) {
+                if (slot.persistent_bytes > 0) {
+                    slot.state_ptr = state_arena_.alloc(slot.persistent_bytes, kCacheLineSize);
+                    if (slot.state_ptr == nullptr) {
+                        return -1;
+                    }
+                    std::memset(slot.state_ptr, 0, slot.persistent_bytes);
+                    slot.state_capacity = slot.persistent_bytes;
+                }
+            }
+        } else {
+            // Try allocating missing slices directly from remaining arena capacity first.
+            bool need_grow = false;
+            for (usize i = 0; i < modules_.size(); ++i) {
+                auto& slot = modules_[i];
+                if (slot.persistent_bytes > 0 && slot.state_ptr == nullptr) {
+                    void* p = state_arena_.alloc(slot.persistent_bytes, kCacheLineSize);
+                    if (p == nullptr) {
+                        need_grow = true;
+                        break;
+                    }
+                    std::memset(p, 0, slot.persistent_bytes);
+                    slot.state_ptr = p;
+                    slot.state_capacity = slot.persistent_bytes;
+                }
+            }
+            if (need_grow) {
+                usize reserve_bytes = 0;
+                if (!checked_align_up(total_bytes, kCacheLineSize, reserve_bytes)) {
                     return -1;
                 }
-                std::memset(slot.state_ptr, 0, slot.persistent_bytes);
-                slot.state_capacity = slot.persistent_bytes;
+                memory::LinearArena next_arena;
+                if (!next_arena.init(reserve_bytes, reserve_bytes, memory::MEM_GENERAL)) {
+                    return -1;
+                }
+                std::vector<void*> new_ptrs(modules_.size(), nullptr);
+                for (usize i = 0; i < modules_.size(); ++i) {
+                    const auto& slot = modules_[i];
+                    if (slot.persistent_bytes == 0) {
+                        continue;
+                    }
+                    void* p = next_arena.alloc(slot.persistent_bytes, kCacheLineSize);
+                    if (p == nullptr) {
+                        return -1;
+                    }
+                    std::memset(p, 0, slot.persistent_bytes);
+                    if (slot.state_ptr != nullptr && slot.state_capacity > 0) {
+                        const usize copy_len = (slot.state_capacity < slot.persistent_bytes)
+                                                   ? slot.state_capacity
+                                                   : slot.persistent_bytes;
+                        std::memcpy(p, slot.state_ptr, copy_len);
+                    }
+                    new_ptrs[i] = p;
+                }
+                state_arena_ = std::move(next_arena);
+                for (usize i = 0; i < modules_.size(); ++i) {
+                    if (modules_[i].persistent_bytes > 0) {
+                        modules_[i].state_ptr = new_ptrs[i];
+                        modules_[i].state_capacity = modules_[i].persistent_bytes;
+                    }
+                }
             }
         }
     }
@@ -1164,7 +1362,7 @@ int MultiModuleOrchestrator::init_all(GeaiHostContext& base_ctx) {
 }
 
 int MultiModuleOrchestrator::tick_all(GeaiHostContext& base_ctx) {
-    if (!schedule_valid_ && !report_.ok) {
+    if (!schedule_valid_) {
         return -1;
     }
 
@@ -1251,7 +1449,7 @@ int MultiModuleOrchestrator::tick_all(GeaiHostContext& base_ctx) {
 
 int MultiModuleOrchestrator::tick_all_parallel(GeaiHostContext& base_ctx,
                                                geai::jobs::JobSystem& jobs) {
-    if (!schedule_valid_ && !report_.ok) {
+    if (!schedule_valid_) {
         return -1;
     }
     if (!jobs.is_initialized() || schedule_.empty()) {
@@ -1324,6 +1522,7 @@ int MultiModuleOrchestrator::tick_all_parallel(GeaiHostContext& base_ctx,
         struct ParallelBatchContext {
             MultiModuleOrchestrator* self = nullptr;
             const GeaiHostContext* base_ctx = nullptr;
+            ParallelRenderProxy* render_proxy = nullptr;
             const std::vector<usize>* runnable = nullptr;
             const std::vector<GeaiEvent>* read_events = nullptr;
             std::vector<std::vector<GeaiEvent>>* event_buckets = nullptr;
@@ -1334,7 +1533,16 @@ int MultiModuleOrchestrator::tick_all_parallel(GeaiHostContext& base_ctx,
         };
 
         const usize count = runnable.size();
-        const std::vector<GeaiEvent> read_snapshot = events_;
+        std::vector<GeaiEvent> read_snapshot = events_;
+        if (base_ctx.poll_events != nullptr) {
+            const GeaiEvent* ext_events = nullptr;
+            const u32 ext_count = base_ctx.poll_events(base_ctx.event_user, &ext_events);
+            if (ext_events != nullptr && ext_count > 0u) {
+                read_snapshot.assign(ext_events, ext_events + ext_count);
+            }
+        }
+        const usize existing_event_count =
+            (events_.size() > read_snapshot.size()) ? events_.size() : read_snapshot.size();
         std::vector<std::vector<GeaiEvent>> event_buckets(count);
         std::vector<ParallelEventSink> sinks(count);
         std::vector<int> return_codes(count, 0);
@@ -1344,11 +1552,16 @@ int MultiModuleOrchestrator::tick_all_parallel(GeaiHostContext& base_ctx,
         for (usize k = 0; k < count; ++k) {
             sinks[k].bucket = &event_buckets[k];
             sinks[k].read_events = &read_snapshot;
+            sinks[k].existing_count = existing_event_count;
         }
+
+        std::mutex render_mutex;
+        ParallelRenderProxy render_proxy{&render_mutex, &base_ctx};
 
         ParallelBatchContext pctx{
             this,
             &base_ctx,
+            &render_proxy,
             &runnable,
             &read_snapshot,
             &event_buckets,
@@ -1366,11 +1579,13 @@ int MultiModuleOrchestrator::tick_all_parallel(GeaiHostContext& base_ctx,
                 ModuleSlot& slot = ctx->self->modules_[entry.module_index];
 
                 GeaiHostContext mod_ctx = ctx->self->make_module_ctx(*ctx->base_ctx, slot);
-                if (ctx->base_ctx->publish_event == nullptr) {
-                    mod_ctx.publish_event = &cb_parallel_publish_event;
-                    mod_ctx.poll_events = &cb_parallel_poll_events;
-                    mod_ctx.event_user = &(*ctx->sinks)[k];
-                }
+                // Always buffer events per system during parallel execution so external
+                // event buses never race and global kMaxEventsPerTick stays deterministic.
+                mod_ctx.publish_event = &cb_parallel_publish_event;
+                mod_ctx.poll_events = &cb_parallel_poll_events;
+                mod_ctx.event_user = &(*ctx->sinks)[k];
+                // Serialize access to shared render_user capture/state callbacks.
+                install_locked_render_callbacks(mod_ctx, *ctx->base_ctx, *ctx->render_proxy);
 
                 unsigned long exc_code = 0UL;
                 const auto t0 = Clock::now();
@@ -1403,6 +1618,9 @@ int MultiModuleOrchestrator::tick_all_parallel(GeaiHostContext& base_ctx,
                     break;
                 }
                 events_.push_back(ev);
+                if (base_ctx.publish_event != nullptr) {
+                    (void)base_ctx.publish_event(base_ctx.event_user, &ev);
+                }
             }
         }
         for (usize k = 0; k < count; ++k) {
@@ -1607,6 +1825,12 @@ std::vector<ParallelBatch> MultiModuleOrchestrator::compute_parallel_batches() c
             can_join = true;
             for (usize prev_idx : batches.back().schedule_indices) {
                 const ScheduledSystem& prev = schedule_[prev_idx];
+
+                // Systems from the same module share persistent_state and must not run concurrently.
+                if (cur.module_index == prev.module_index) {
+                    can_join = false;
+                    break;
+                }
 
                 // Explicit dependency on a system in the same batch forbids parallel execution.
                 for (const auto& dep_name : cur.after) {

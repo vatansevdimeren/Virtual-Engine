@@ -350,6 +350,134 @@ void test_multi_writer_rw_and_raw_war_waw() {
     }
 }
 
+void test_aliasing_checks_kind_dims_and_format() {
+    // Disjoint lifetimes with identical byte size MUST NOT alias if kind, dimensions, or format differ.
+    RenderGraph graph;
+    const ResourceId tex_a = graph.create_resource({
+        .name = "TexA",
+        .kind = ResourceKind::Texture2D,
+        .width = 64u,
+        .height = 64u,
+        .bytes = 16384u,
+        .format = 1u,
+    });
+    const ResourceId depth_b = graph.create_resource({
+        .name = "DepthB",
+        .kind = ResourceKind::DepthBuffer,
+        .width = 64u,
+        .height = 64u,
+        .bytes = 16384u,
+        .format = 1u,
+    });
+    const ResourceId tex_dims = graph.create_resource({
+        .name = "TexDims",
+        .kind = ResourceKind::Texture2D,
+        .width = 128u,
+        .height = 32u,
+        .bytes = 16384u,
+        .format = 1u,
+    });
+    const ResourceId tex_fmt = graph.create_resource({
+        .name = "TexFmt",
+        .kind = ResourceKind::Texture2D,
+        .width = 64u,
+        .height = 64u,
+        .bytes = 16384u,
+        .format = 2u,
+    });
+    const ResourceId tex_match = graph.create_resource({
+        .name = "TexMatch",
+        .kind = ResourceKind::Texture2D,
+        .width = 64u,
+        .height = 64u,
+        .bytes = 16384u,
+        .format = 1u,
+    });
+    const ResourceId bb = graph.create_resource({
+        .name = "Backbuffer",
+        .kind = ResourceKind::Backbuffer,
+        .external = true,
+    });
+
+    graph.add_pass({.name = "P0", .reads = {}, .writes = {tex_a}});
+    graph.add_pass({.name = "P1", .reads = {tex_a}, .writes = {depth_b}});
+    graph.add_pass({.name = "P2", .reads = {depth_b}, .writes = {tex_dims}});
+    graph.add_pass({.name = "P3", .reads = {tex_dims}, .writes = {tex_fmt}});
+    graph.add_pass({.name = "P4", .reads = {tex_fmt}, .writes = {tex_match}});
+    graph.add_pass({.name = "P5", .reads = {tex_match}, .writes = {bb}});
+
+    const CompiledGraph compiled = graph.compile();
+    CHECK(compiled.ok);
+    const geai::u32 g_a = compiled.physical_alias_group[tex_a.index - 1u];
+    const geai::u32 g_d = compiled.physical_alias_group[depth_b.index - 1u];
+    const geai::u32 g_dims = compiled.physical_alias_group[tex_dims.index - 1u];
+    const geai::u32 g_fmt = compiled.physical_alias_group[tex_fmt.index - 1u];
+    const geai::u32 g_match = compiled.physical_alias_group[tex_match.index - 1u];
+
+    CHECK(g_a != g_d);
+    CHECK(g_a != g_dims);
+    CHECK(g_a != g_fmt);
+    CHECK(g_d != g_dims);
+    CHECK(g_d != g_fmt);
+    CHECK(g_dims != g_fmt);
+    CHECK(g_match == g_a);
+    CHECK(compiled.logical_bytes == 5u * 16384u);
+    CHECK(compiled.aliased_bytes == 4u * 16384u);
+}
+
+void test_external_temporal_feedback_no_false_cycle() {
+    RenderGraph graph;
+    const ResourceId history = graph.create_resource({
+        .name = "HistoryBuffer",
+        .kind = ResourceKind::Texture2D,
+        .width = 1280u,
+        .height = 720u,
+        .bytes = 1280u * 720u * 4u,
+        .external = true,
+    });
+    const ResourceId hdr = graph.create_resource({
+        .name = "HdrColor",
+        .kind = ResourceKind::Texture2D,
+        .width = 1280u,
+        .height = 720u,
+        .bytes = 1280u * 720u * 4u,
+    });
+    const ResourceId bb = graph.create_resource({
+        .name = "Backbuffer",
+        .kind = ResourceKind::Backbuffer,
+        .external = true,
+    });
+
+    std::vector<std::string> trace;
+    const geai::u32 p_lighting = graph.add_pass({
+        .name = "Lighting",
+        .reads = {history},
+        .writes = {hdr},
+        .execute = [&]() { trace.push_back("Lighting"); },
+    });
+    const geai::u32 p_taa = graph.add_pass({
+        .name = "TAA",
+        .reads = {hdr, history},
+        .writes = {history, bb},
+        .execute = [&]() { trace.push_back("TAA"); },
+    });
+
+    const CompiledGraph compiled = graph.compile();
+    CHECK(compiled.ok);
+    CHECK(compiled.error.empty());
+    CHECK(compiled.execution_order.size() == 2u);
+    if (compiled.execution_order.size() == 2u) {
+        CHECK(compiled.execution_order[0] == p_lighting);
+        CHECK(compiled.execution_order[1] == p_taa);
+    }
+    graph.execute(compiled);
+    CHECK(trace.size() == 2u);
+    if (trace.size() == 2u) {
+        CHECK(trace[0] == "Lighting");
+        CHECK(trace[1] == "TAA");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -359,5 +487,7 @@ int main() {
     test_transient_resource_aliasing();
     test_empty_and_invalid_resource();
     test_multi_writer_rw_and_raw_war_waw();
+    test_aliasing_checks_kind_dims_and_format();
+    test_external_temporal_feedback_no_false_cycle();
     return ::test::finish("test_render_graph");
 }

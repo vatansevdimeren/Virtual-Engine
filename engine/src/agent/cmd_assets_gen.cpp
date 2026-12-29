@@ -304,10 +304,10 @@ void add_pyramid_tip(std::vector<geai::gpu::MeshVertex3D>& dst_v,
         make_v( 0.0f,   base_y + tip_h, 0.0f, 0.5f, 0.5f),
     };
     const u32 faces[4][3] = {
-        {0u, 1u, 4u},
-        {1u, 2u, 4u},
-        {2u, 3u, 4u},
-        {3u, 0u, 4u},
+        {0u, 4u, 1u},
+        {1u, 4u, 2u},
+        {2u, 4u, 3u},
+        {3u, 4u, 0u},
     };
     for (const auto& f : faces) {
         const auto& v0 = corners[f[0]];

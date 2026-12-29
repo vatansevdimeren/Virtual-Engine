@@ -161,6 +161,12 @@ void test_play_screen(const char* picture_directory) {
     CHECK(screen.prompt() == "z\xC4\xB1p");
     press(screen, Key::Paste);
     CHECK(screen.prompt() == "z\xC4\xB1pyap\xC4\xB1\xC5\x9Ft\xC4\xB1r !");
+    // Invalid UTF-8 bytes (overlong, surrogate, > U+10FFFF, truncated sequence) must be stripped.
+    const std::string before_bad = screen.prompt();
+    screen.handle({Key::Paste, 0u, false}, [] {
+        return std::string("\xFF\xFE\xC0\xAF\xED\xA0\x80\xF4\x90\x80\x80ok\xE2\x82", 15u);
+    });
+    CHECK(screen.prompt() == before_bad + "ok");
     screen.update(10u, {game::BUTTON_RIGHT, {}});
     CHECK(session.game().level_tick() == 70u);
     press(screen, Key::FocusLost);
@@ -538,6 +544,30 @@ void test_export(const std::string& program) {
     bytes[bytes.size() - 200u] ^= 1;
     CHECK(write_text_file(target, bytes) && !read_attached_game(target, game));
     std::remove(target.c_str());
+
+    // Malformed PE (bad SizeOfOptionalHeader / Magic) must not have byte at Subsystem patched.
+    {
+        std::string fake_pe(256u, '\0');
+        fake_pe[0] = 'M';
+        fake_pe[1] = 'Z';
+        fake_pe[0x3Cu] = 0x40;  // PE header offset
+        fake_pe[0x40] = 'P';
+        fake_pe[0x41] = 'E';
+        fake_pe[0x40 + 20] = 60;  // SizeOfOptionalHeader < 70 (invalid)
+        fake_pe[0x40 + 24] = 0x0B;
+        fake_pe[0x40 + 25] = 0x02;
+        fake_pe[0x40 + 92] = 3;  // Subsystem byte must remain untouched
+        const std::string fake_src = "test_studio_fake_pe.bin";
+        const std::string fake_out = "test_studio_fake_pe.exe";
+        std::remove(fake_out.c_str());
+        CHECK(write_text_file(fake_src, fake_pe));
+        CHECK(export_game(fake_src, fake_out, text) == WriteResult::Ok);
+        std::string out_bytes;
+        CHECK(read_text_file(fake_out, out_bytes) && out_bytes.size() > 0x40u + 92u &&
+              static_cast<u8>(out_bytes[0x40u + 92u]) == 3u);
+        std::remove(fake_src.c_str());
+        std::remove(fake_out.c_str());
+    }
 }
 
 struct Terminal {
@@ -597,8 +627,22 @@ void test_commands() {
     CHECK(t.run({"schema"}) == 0 && contains(t.output, "geai.blueprint/1"));
     CHECK(t.run({"nonsense"}) == 2 && t.run({"play"}) == 2 && t.run({"new", "--bad"}) == 2 && t.run({"new", "--out"}) == 2);
     CHECK(t.run({"config"}) == 0 && contains(t.output, "ollama") && contains(t.output, "none"));
-    CHECK(t.run({"config", "--lang", "tr"}) == 0 && ai::read_environment("GEAI_LANG") == "tr");
-    CHECK(t.run({"config", "--lang", "en"}) == 0 && ai::read_environment("GEAI_LANG") == "en");
+    // GEAI_LANG is visible during run_studio() and restored when run_studio() returns.
+    const std::string prev_lang = ai::read_environment("GEAI_LANG");
+    std::string seen_lang;
+    StudioIo lang_io{};
+    lang_io.print = [](std::string_view) {};
+    lang_io.environment = [](const char*) { return std::string(); };
+    lang_io.list_models = [&](const ai::LlmConfig&, std::vector<std::string>&) {
+        seen_lang = ai::read_environment("GEAI_LANG");
+        ai::LlmResult ok{};
+        ok.status = ai::LlmResult::Status::Ok;
+        return ok;
+    };
+    CHECK(run_studio({"models", "--lang", "tr"}, lang_io) == 0 && seen_lang == "tr" &&
+          ai::read_environment("GEAI_LANG") == prev_lang);
+    CHECK(run_studio({"models", "--lang", "en"}, lang_io) == 0 && seen_lang == "en" &&
+          ai::read_environment("GEAI_LANG") == prev_lang);
     CHECK(t.run({"config", "--lang", "!!!"}) == 2);
     CHECK(t.run({"config", "--provider", "x"}) == 1 && t.run({"config", "--config", "missing.json"}) == 1);
     CHECK(t.run({"check", "missing.json"}) == 1);

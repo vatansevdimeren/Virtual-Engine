@@ -275,8 +275,8 @@ private:
     void index_blueprint();
     void start_new_game() noexcept;
     void reload_in_place(const Blueprint& next);
-    bool can_stay(const Blueprint& next) const noexcept;
-    void update_level(const Level& before, u64 rebuilt) noexcept;
+    bool can_stay(const Blueprint& next) const;
+    void update_level(const Level& before, u64 rebuilt);
     void stop_undriven(u32 dense, const Prefab& before) noexcept;
     void begin_level(u32 level) noexcept;
     EntityId spawn(u32 prefab, Vec2 position, Vec2 half, Vec2 velocity) noexcept;

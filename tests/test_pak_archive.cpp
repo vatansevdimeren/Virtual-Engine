@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -273,6 +274,122 @@ void test_corruption_detection() {
     }
 }
 
+void write_u64_le(u8* dst, geai::u64 value) {
+    for (size_t i = 0u; i < 8u; ++i) {
+        dst[i] = static_cast<u8>((value >> (i * 8u)) & 0xFFu);
+    }
+}
+
+std::vector<u8> build_raw_gpak(u32 entry_count,
+                               const std::vector<u8>& payload,
+                               const std::vector<std::tuple<std::string, geai::u64, geai::u64, u32>>& dir_entries) {
+    std::vector<u8> out;
+    out.resize(geai::pak::kPakHeaderSize, 0u);
+    std::memcpy(out.data(), geai::pak::kPakMagic.data(), 4u);
+    write_u32_le(out.data() + 4u, geai::pak::kPakVersion);
+    write_u32_le(out.data() + 8u, entry_count);
+    write_u32_le(out.data() + 12u, 0u);
+
+    out.insert(out.end(), payload.begin(), payload.end());
+    const geai::u64 dir_offset = static_cast<geai::u64>(out.size());
+    for (const auto& [path, off, sz, crc] : dir_entries) {
+        u8 tmp[20]{};
+        write_u32_le(tmp, static_cast<u32>(path.size()));
+        out.insert(out.end(), tmp, tmp + 4u);
+        out.insert(out.end(), path.begin(), path.end());
+        write_u64_le(tmp, off);
+        write_u64_le(tmp + 8u, sz);
+        write_u32_le(tmp + 16u, crc);
+        out.insert(out.end(), tmp, tmp + 20u);
+    }
+
+    u8 footer[geai::pak::kPakFooterSize]{};
+    write_u64_le(footer, dir_offset);
+    out.insert(out.end(), footer, footer + sizeof(footer));
+    const u32 arch_crc = geai::pak::crc32(out.data(), out.size() - 4u);
+    write_u32_le(out.data() + (out.size() - 4u), arch_crc);
+    return out;
+}
+
+void test_security_hardening() {
+    std::string norm;
+    // Reject trailing dots/spaces and invalid Windows filename chars.
+    CHECK(!geai::pak::normalize_virtual_path("assets/bad./file.png", norm));
+    CHECK(!geai::pak::normalize_virtual_path("assets/bad /file.png", norm));
+    CHECK(!geai::pak::normalize_virtual_path("assets/file.png.", norm));
+    CHECK(!geai::pak::normalize_virtual_path("assets/file.png ", norm));
+    CHECK(!geai::pak::normalize_virtual_path("assets/a*b.png", norm));
+    CHECK(!geai::pak::normalize_virtual_path("assets/a?b.png", norm));
+    CHECK(!geai::pak::normalize_virtual_path("assets/a\"b.png", norm));
+    CHECK(!geai::pak::normalize_virtual_path("assets/a<b.png", norm));
+    CHECK(!geai::pak::normalize_virtual_path("assets/a>b.png", norm));
+    CHECK(!geai::pak::normalize_virtual_path("assets/a|b.png", norm));
+    CHECK(!geai::pak::normalize_virtual_path(std::string(geai::pak::kMaxVirtualPathLen + 1u, 'a'), norm));
+
+    ScopedTempDir tmp("geai_test_pak_security");
+    std::string err;
+
+    // 1. Overlapping payload bomb (two entries pointing to exact same slice)
+    {
+        const std::vector<u8> payload(16u, 0xABu);
+        const u32 pcrc = geai::pak::crc32(payload.data(), payload.size());
+        const std::vector<u8> raw = build_raw_gpak(2u, payload, {
+            {"a.bin", geai::pak::kPakHeaderSize, 16u, pcrc},
+            {"b.bin", geai::pak::kPakHeaderSize, 16u, pcrc}
+        });
+        const fs::path p = tmp.path / "overlap_bomb.gpak";
+        CHECK(write_disk_file(p, raw));
+        geai::pak::PakReader reader;
+        CHECK(!reader.open(p.string(), err));
+        CHECK(err.find("overlapping") != std::string::npos);
+    }
+
+    // 2. Case-colliding virtual paths
+    {
+        const std::vector<u8> payload(8u, 0x11u);
+        const u32 pcrc = geai::pak::crc32(payload.data(), 4u);
+        const std::vector<u8> raw = build_raw_gpak(2u, payload, {
+            {"Assets/Hero.png", geai::pak::kPakHeaderSize, 4u, pcrc},
+            {"assets/hero.png", geai::pak::kPakHeaderSize + 4u, 4u, pcrc}
+        });
+        const fs::path p = tmp.path / "case_collision.gpak";
+        CHECK(write_disk_file(p, raw));
+        geai::pak::PakReader reader;
+        CHECK(!reader.open(p.string(), err));
+    }
+
+    // 3. Oversized entry_count
+    {
+        const std::vector<u8> raw = build_raw_gpak(geai::pak::kMaxPakEntries + 1u, {}, {});
+        const fs::path p = tmp.path / "too_many_entries.gpak";
+        CHECK(write_disk_file(p, raw));
+        geai::pak::PakReader reader;
+        CHECK(!reader.open(p.string(), err));
+    }
+
+    // 4. Symlink escape protection in extract_all (when OS permits creating directory symlinks)
+    {
+        geai::pak::PakWriter writer;
+        const std::string data = "should_not_escape";
+        CHECK(writer.add_memory("assets/pwned.txt", reinterpret_cast<const u8*>(data.data()), data.size()));
+        const fs::path pak_path = tmp.path / "sym.gpak";
+        CHECK(writer.write_to_file(pak_path.string(), err));
+
+        const fs::path outside_dir = tmp.path / "sym_outside";
+        const fs::path extract_dir = tmp.path / "sym_extract";
+        std::error_code ec;
+        fs::create_directories(outside_dir, ec);
+        fs::create_directories(extract_dir, ec);
+        fs::create_directory_symlink(outside_dir, extract_dir / "assets", ec);
+        if (!ec) {
+            geai::pak::PakReader reader;
+            CHECK(reader.open(pak_path.string(), err));
+            CHECK(!reader.extract_all(extract_dir.string(), err));
+            CHECK(!fs::exists(outside_dir / "pwned.txt", ec));
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -280,5 +397,6 @@ int main() {
     test_path_normalization_and_traversal();
     test_pack_read_and_extract();
     test_corruption_detection();
+    test_security_hardening();
     return ::test::finish("test_pak_archive");
 }

@@ -276,6 +276,11 @@ void test_changes_and_known_problems() {
     r = director.change(with(level("Level 1", true)), "duvar", 0u, cancel);
     CHECK(r.ok && r.attempts == 2u && r.note == "Added a wall" && r.diagnostics.has("not_completed"));
     CHECK(contains(model.requests[1].user, "whole change"));
+
+    // Empty patch on an uncompilable baseline blueprint must return ok == false.
+    model.answers = {kNothing};
+    r = director.change(json::Value::make_object(), "noop", 0u, cancel);
+    CHECK(!r.ok && r.status == Status::BadResponse);
 }
 
 LiveSession::Update wait_for(LiveSession& session) {

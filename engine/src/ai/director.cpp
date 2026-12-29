@@ -1083,12 +1083,18 @@ BuildResult GameDirector::repair_loop(std::string prompt, const std::string& goa
             }
             const std::string said = short_text(v.string_at("note"), 600u);
             if (patch->is_array() && patch->size() == 0u && original != nullptr && best == nullptr && current == *original) {
-                result.ok = true;
-                result.unchanged = true;
                 result.note = said;
-                result.error.clear();
                 result.document = *original;
-                (void)game::compile_blueprint(result.document, result.blueprint, result.diagnostics);
+                if (game::compile_blueprint(result.document, result.blueprint, result.diagnostics)) {
+                    result.ok = true;
+                    result.unchanged = true;
+                    result.error.clear();
+                } else {
+                    result.ok = false;
+                    result.unchanged = false;
+                    result.status = LlmResult::Status::BadResponse;
+                    result.error = "baseline blueprint failed to compile";
+                }
                 return result;
             }
             if (patch->is_array() && patch->size() == 0u) {

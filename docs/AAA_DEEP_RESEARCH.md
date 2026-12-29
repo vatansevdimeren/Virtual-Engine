@@ -1,4 +1,6 @@
-# Virtual Engine — Deep AAA Research & Honest Engine Audit (v5.0 → v6.0 Blueprint)
+# Virtual Engine — Deep AAA Research & Honest Engine Audit (Historical v5.0 → v6.0 Blueprint)
+
+> **Historical Snapshot (v5.0.0):** This audit reflects the v5.0.0 state (76 headers, 98 CTests). Many items listed below (GPU skinning, SSAO/color grading, `.gpak` VFS, `destroy_texture`, 3D audio/reverb, glTF 2.0 PBR/skin/anim, `asset-cook-3d`, `playtest-bot`, decals, Gerstner water, 64 point lights + 16 spot lights, 2-level HDR bloom) have since shipped in v6.0–v10.0.1 (**ABI v5.0**, 77 headers, 83 callbacks). See [CHANGELOG.md](../CHANGELOG.md) and [AI_CONTEXT.md](../AI_CONTEXT.md) for current status.
 
 > **Purpose:** Brutally honest technical audit of Virtual Engine v5.0.0 (76 headers, 98 CTests) compared against modern AAA engines (Unreal Engine 5, Frostbite, id Tech, Decima) and autonomous AI-agent AAA game production pipelines. **Research & planning document — no code modified in this step.**
 

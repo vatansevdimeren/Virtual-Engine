@@ -172,6 +172,42 @@ struct HighResClock {
 // RAII Move-Only Dynamic Library Loader
 // ============================================================================
 
+namespace detail {
+
+#if defined(_WIN32) || defined(_WIN64)
+inline std::wstring utf8_to_wide(std::string_view utf8) {
+    if (utf8.empty()) {
+        return {};
+    }
+    const int needed = ::MultiByteToWideChar(
+        CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+    if (needed <= 0) {
+        return {};
+    }
+    std::wstring out(static_cast<usize>(needed), L'\0');
+    (void)::MultiByteToWideChar(
+        CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), out.data(), needed);
+    return out;
+}
+
+inline std::string wide_to_utf8(std::wstring_view wide) {
+    if (wide.empty()) {
+        return {};
+    }
+    const int needed = ::WideCharToMultiByte(
+        CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) {
+        return {};
+    }
+    std::string out(static_cast<usize>(needed), '\0');
+    (void)::WideCharToMultiByte(
+        CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), out.data(), needed, nullptr, nullptr);
+    return out;
+}
+#endif
+
+}  // namespace detail
+
 class DynamicLibrary {
 public:
     DynamicLibrary() noexcept = default;
@@ -204,7 +240,12 @@ public:
         }
 
 #if defined(_WIN32) || defined(_WIN64)
-        HMODULE mod = ::LoadLibraryA(path.c_str());
+        const std::wstring wpath = detail::utf8_to_wide(path);
+        if (wpath.empty()) {
+            out_error = "DynamicLibrary::open: invalid UTF-8 path";
+            return false;
+        }
+        HMODULE mod = ::LoadLibraryW(wpath.c_str());
         if (mod == nullptr) {
             const DWORD err = ::GetLastError();
             out_error = format_win32_error(path, err);
@@ -260,19 +301,19 @@ public:
 private:
 #if defined(_WIN32) || defined(_WIN64)
     static std::string format_win32_error(const std::string& path, DWORD err) {
-        char* msg_buf = nullptr;
-        const DWORD len = ::FormatMessageA(
+        wchar_t* msg_buf = nullptr;
+        const DWORD len = ::FormatMessageW(
             FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
             nullptr,
             err,
             MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
-            reinterpret_cast<LPSTR>(&msg_buf),
+            reinterpret_cast<LPWSTR>(&msg_buf),
             0,
             nullptr);
 
         std::string message;
         if (len > 0 && msg_buf != nullptr) {
-            message.assign(msg_buf, len);
+            message = detail::wide_to_utf8(std::wstring_view(msg_buf, len));
             while (!message.empty() &&
                    (message.back() == '\r' || message.back() == '\n' || message.back() == ' ')) {
                 message.pop_back();
@@ -282,7 +323,7 @@ private:
             message = "error code " + std::to_string(static_cast<u64>(err));
         }
 
-        return "LoadLibraryA failed for '" + path + "': " + message;
+        return "LoadLibraryW failed for '" + path + "': " + message;
     }
 #endif
 
@@ -345,9 +386,9 @@ struct PlatformPaths {
 
     static std::string executable_dir() {
 #if defined(_WIN32) || defined(_WIN64)
-        std::vector<char> buffer(MAX_PATH, '\0');
+        std::vector<wchar_t> buffer(MAX_PATH, L'\0');
         for (;;) {
-            const DWORD copied = ::GetModuleFileNameA(
+            const DWORD copied = ::GetModuleFileNameW(
                 nullptr,
                 buffer.data(),
                 static_cast<DWORD>(buffer.size()));
@@ -355,11 +396,10 @@ struct PlatformPaths {
                 return {};
             }
             if (copied < static_cast<DWORD>(buffer.size()) - 1u) {
-                const std::string exe_path(buffer.data(), copied);
-                const std::filesystem::path p(exe_path);
-                return normalize_separators(p.parent_path().string());
+                const std::filesystem::path p(std::wstring_view(buffer.data(), copied));
+                return normalize_separators(detail::wide_to_utf8(p.parent_path().wstring()));
             }
-            buffer.resize(buffer.size() * 2u, '\0');
+            buffer.resize(buffer.size() * 2u, L'\0');
         }
 #elif defined(__linux__)
         std::vector<char> buffer(1024u, '\0');
@@ -396,14 +436,18 @@ struct PlatformPaths {
         std::error_code ec;
         const std::filesystem::path tmp = std::filesystem::temp_directory_path(ec);
         if (!ec && !tmp.empty()) {
+#if defined(_WIN32) || defined(_WIN64)
+            return normalize_separators(detail::wide_to_utf8(tmp.wstring()));
+#else
             return normalize_separators(tmp.string());
+#endif
         }
 
 #if defined(_WIN32) || defined(_WIN64)
-        char buffer[MAX_PATH + 1]{};
-        const DWORD len = ::GetTempPathA(static_cast<DWORD>(sizeof(buffer)), buffer);
-        if (len > 0u && len < sizeof(buffer)) {
-            return normalize_separators(std::string_view(buffer, len));
+        wchar_t buffer[MAX_PATH + 1]{};
+        const DWORD len = ::GetTempPathW(static_cast<DWORD>(MAX_PATH + 1), buffer);
+        if (len > 0u && len <= MAX_PATH) {
+            return normalize_separators(detail::wide_to_utf8(std::wstring_view(buffer, len)));
         }
         return {};
 #else

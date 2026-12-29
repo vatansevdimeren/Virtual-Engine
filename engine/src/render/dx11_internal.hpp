@@ -230,6 +230,11 @@ struct UiRectDraw {
     f32 a = 1.0f;
 };
 
+struct HudCmd {
+    bool is_text = false;
+    usize index = 0u;
+};
+
 struct GpuPointLight3D {
     f32 pos_x = 0.0f;
     f32 pos_y = 0.0f;
@@ -272,7 +277,7 @@ struct alignas(16) MeshCB {
     f32 has_emissive_map = 0.0f;
     f32 alpha_cutoff = -1.0f;
     f32 debug_view_mode = 0.0f;
-    f32 pbr_pad2 = 0.0f;
+    f32 pbr_alpha_mode = 0.0f;
     GpuPointLight3D point_lights[kMaxPointLights3D]{};
 };
 static_assert(sizeof(MeshCB) % 16 == 0, "MeshCB must be 16-byte aligned");
@@ -347,11 +352,17 @@ struct alignas(16) PostCB {
     f32 contrast = 1.0f;
     f32 temperature = 0.0f;
 
-    // params3: chromatic_aberration, film_grain, pad0, pad1
+    // params3: chromatic_aberration, film_grain, debug_bypass, pad1
     f32 chromatic_aberration = 0.0f;
     f32 film_grain = 0.0f;
     f32 pad0 = 0.0f;
     f32 pad1 = 0.0f;
+
+    // params4: cam_near_z, cam_far_z, pad2, pad3
+    f32 cam_near_z = 0.1f;
+    f32 cam_far_z = 200.0f;
+    f32 pad2 = 0.0f;
+    f32 pad3 = 0.0f;
 };
 
 struct alignas(16) BonePaletteCB {
@@ -510,6 +521,9 @@ struct Dx11Renderer::Impl {
     std::vector<SpotLight3D> spot_lights_3d;
     std::vector<TextDraw> pending_texts;
     std::vector<UiRectDraw> pending_ui_rects;
+    std::vector<HudCmd> pending_hud_cmds;
+    f32 last_cam_near_z = 0.1f;
+    f32 last_cam_far_z = 200.0f;
 
 #if GEAI_PLATFORM_WINDOWS
     // Core D3D11 device & swap chain
@@ -647,6 +661,7 @@ struct Dx11Renderer::Impl {
     ComPtr<ID3D11RasterizerState> rast_no_cull;
     ComPtr<ID3D11RasterizerState> rast_cull_back;
     ComPtr<ID3D11RasterizerState> rast_wireframe;
+    ComPtr<ID3D11RasterizerState> rast_shadow;
 
     // GPU frame timer queries (3-frame ring buffer)
     static constexpr u32 kGpuTimerRingSize = 3u;
@@ -716,8 +731,7 @@ struct Dx11Renderer::Impl {
 
     // Defined in dx11_renderer_2d.cpp (2D & HUD passes)
     void bind_quad_texture(u32 texture_id);
-    void draw_pending_ui_rects();
-    void draw_pending_hud_text();
+    void draw_pending_hud();
 
     // Defined in dx11_renderer_3d.cpp (3D PBR, shadows & debug lines)
     void draw_3d_lines_internal(const Camera3D& cam, const DebugVertex3D* verts, u32 vert_count);
@@ -733,7 +747,8 @@ struct Dx11Renderer::Impl {
                                          Vec3 light_dir,
                                          const PointLight3D* lights,
                                          u32 light_count,
-                                         bool depth_write);
+                                         bool depth_write,
+                                         bool clamp_albedo_sampler = false);
 #endif  // GEAI_PLATFORM_WINDOWS
 };
 

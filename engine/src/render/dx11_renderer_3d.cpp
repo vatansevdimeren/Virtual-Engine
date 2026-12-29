@@ -108,7 +108,8 @@ void Dx11Renderer::Impl::draw_3d_mesh_instanced_internal(const Camera3D& cam,
                                                          Vec3 light_dir,
                                                          const PointLight3D* lights,
                                                          u32 light_count,
-                                                         bool depth_write) {
+                                                         bool depth_write,
+                                                         bool clamp_albedo_sampler) {
     if (!initialized || verts == nullptr || vert_count == 0u || indices == nullptr || index_count < 3u ||
         instances == nullptr || instance_count == 0u) {
         return;
@@ -171,8 +172,11 @@ void Dx11Renderer::Impl::draw_3d_mesh_instanced_internal(const Camera3D& cam,
     cb.shadow_strength = shadow_cfg.strength;
     cb.inv_shadow_res = 1.0f / static_cast<f32>(kShadowMapSize);
     cb.has_emissive_map = is_texture_valid(material.emissive_tex_id) ? 1.0f : 0.0f;
+    last_cam_near_z = std::max(cam.near_z, 0.001f);
+    last_cam_far_z = std::max(cam.far_z, last_cam_near_z + 0.1f);
     cb.alpha_cutoff = (material.alpha_mode == AlphaMode3D::Mask) ? material.alpha_cutoff : -1.0f;
     cb.debug_view_mode = static_cast<f32>(static_cast<u32>(debug_view_mode));
+    cb.pbr_alpha_mode = static_cast<f32>(static_cast<u32>(material.alpha_mode));
     for (u32 i = 0; i < active_pl; ++i) {
         cb.point_lights[i].pos_x = lights[i].pos.x;
         cb.point_lights[i].pos_y = lights[i].pos.y;
@@ -193,7 +197,10 @@ void Dx11Renderer::Impl::draw_3d_mesh_instanced_internal(const Camera3D& cam,
 
     const f32 blend_factor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     const bool use_depth_write = depth_write && (material.alpha_mode != AlphaMode3D::Blend);
-    context->OMSetBlendState(alpha_blend_state.Get(), blend_factor, 0xFFFFFFFFu);
+    ID3D11BlendState* bs = (material.alpha_mode == AlphaMode3D::Opaque)
+                               ? opaque_blend_state.Get()
+                               : alpha_blend_state.Get();
+    context->OMSetBlendState(bs, blend_factor, 0xFFFFFFFFu);
     context->OMSetDepthStencilState(
         use_depth_write ? depth_enabled_state.Get() : depth_read_only_state.Get(), 0u);
     context->RSSetState(resolve_3d_rasterizer(material));
@@ -210,7 +217,9 @@ void Dx11Renderer::Impl::draw_3d_mesh_instanced_internal(const Camera3D& cam,
         resolve_texture_srv(material.emissive_tex_id),
     };
     ID3D11SamplerState* samps[3] = {
-        resolve_texture_sampler_wrap(material.albedo_tex_id),
+        clamp_albedo_sampler
+            ? resolve_texture_sampler(material.albedo_tex_id)
+            : resolve_texture_sampler_wrap(material.albedo_tex_id),
         sampler_shadow_pcf.Get(),
         sampler_aniso_wrap.Get(),
     };
@@ -305,15 +314,30 @@ void Dx11Renderer::begin_shadow_pass(const ShadowConfig3D& cfg) {
     }
 
     const Vec3 ldir = vec3_normalize(cfg.light_dir);
-    const f32 dist = std::max(cfg.ortho_half_size * 1.6f, 20.0f);
-    const Vec3 light_pos{
-        cfg.focus_pos.x + ldir.x * dist,
-        cfg.focus_pos.y + ldir.y * dist,
-        cfg.focus_pos.z + ldir.z * dist,
-    };
+    const f32 half_size = std::max(cfg.ortho_half_size, 0.5f);
+    const f32 dist = std::max(half_size * 1.6f, 20.0f);
+    const f32 near_z = std::max(cfg.near_z, 0.1f);
+    const f32 far_z = std::max(cfg.far_z, dist + half_size * 2.0f);
     const Vec3 up = (std::fabs(ldir.y) > 0.98f) ? Vec3{0.0f, 0.0f, 1.0f} : Vec3{0.0f, 1.0f, 0.0f};
-    const Mat4 lview = mat4_look_at_lh(light_pos, cfg.focus_pos, up);
-    const Mat4 lproj = mat4_ortho_lh(cfg.ortho_half_size * 2.0f, cfg.ortho_half_size * 2.0f, cfg.near_z, cfg.far_z);
+    const Vec3 z_axis = vec3_normalize({-ldir.x, -ldir.y, -ldir.z});
+    const Vec3 x_axis = safe_right_axis(up, z_axis);
+    const Vec3 y_axis = vec3_cross(z_axis, x_axis);
+    const f32 world_units_per_texel = (half_size * 2.0f) / static_cast<f32>(kShadowMapSize);
+    const f32 fx = std::floor(vec3_dot(cfg.focus_pos, x_axis) / world_units_per_texel) * world_units_per_texel;
+    const f32 fy = std::floor(vec3_dot(cfg.focus_pos, y_axis) / world_units_per_texel) * world_units_per_texel;
+    const f32 fz = vec3_dot(cfg.focus_pos, z_axis);
+    const Vec3 snapped_focus{
+        x_axis.x * fx + y_axis.x * fy + z_axis.x * fz,
+        x_axis.y * fx + y_axis.y * fy + z_axis.y * fz,
+        x_axis.z * fx + y_axis.z * fy + z_axis.z * fz,
+    };
+    const Vec3 light_pos{
+        snapped_focus.x + ldir.x * dist,
+        snapped_focus.y + ldir.y * dist,
+        snapped_focus.z + ldir.z * dist,
+    };
+    const Mat4 lview = mat4_look_at_lh(light_pos, snapped_focus, up);
+    const Mat4 lproj = mat4_ortho_lh(half_size * 2.0f, half_size * 2.0f, near_z, far_z);
     impl_->light_view_proj = Mat4::multiply(lview, lproj);
     impl_->shadow_map_valid = true;
 
@@ -327,7 +351,7 @@ void Dx11Renderer::begin_shadow_pass(const ShadowConfig3D& cfg) {
     svp.MaxDepth = 1.0f;
     impl_->context->RSSetViewports(1u, &svp);
     impl_->context->OMSetDepthStencilState(impl_->depth_enabled_state.Get(), 0u);
-    impl_->context->RSSetState(impl_->rast_cull_back.Get());
+    impl_->context->RSSetState(impl_->rast_shadow ? impl_->rast_shadow.Get() : impl_->rast_cull_back.Get());
 }
 
 void Dx11Renderer::draw_shadow_caster(const MeshVertex3D* verts,
@@ -556,6 +580,8 @@ void Dx11Renderer::draw_3d_mesh_pbr(const Camera3D& cam,
     impl_->context->Unmap(impl_->mesh_ib.Get(), 0u);
 
     const f32 aspect = static_cast<f32>(std::max(impl_->vp_width, 1u)) / static_cast<f32>(std::max(impl_->vp_height, 1u));
+    impl_->last_cam_near_z = std::max(cam.near_z, 0.001f);
+    impl_->last_cam_far_z = std::max(cam.far_z, impl_->last_cam_near_z + 0.1f);
     const Mat4 view = mat4_look_at_lh(cam.pos, cam.target, cam.up);
     const Mat4 proj = mat4_perspective_fov_lh(cam.fov_deg, aspect, cam.near_z, cam.far_z);
     const Vec3 norm_light = vec3_normalize(light_dir);
@@ -592,6 +618,7 @@ void Dx11Renderer::draw_3d_mesh_pbr(const Camera3D& cam,
     cb.has_emissive_map = impl_->is_texture_valid(material.emissive_tex_id) ? 1.0f : 0.0f;
     cb.alpha_cutoff = (material.alpha_mode == AlphaMode3D::Mask) ? material.alpha_cutoff : -1.0f;
     cb.debug_view_mode = static_cast<f32>(static_cast<u32>(impl_->debug_view_mode));
+    cb.pbr_alpha_mode = static_cast<f32>(static_cast<u32>(material.alpha_mode));
     for (u32 i = 0; i < active_pl; ++i) {
         cb.point_lights[i].pos_x = lights[i].pos.x;
         cb.point_lights[i].pos_y = lights[i].pos.y;
@@ -612,7 +639,10 @@ void Dx11Renderer::draw_3d_mesh_pbr(const Camera3D& cam,
 
     const f32 blend_factor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     const bool use_depth_write = (material.alpha_mode != AlphaMode3D::Blend);
-    impl_->context->OMSetBlendState(impl_->alpha_blend_state.Get(), blend_factor, 0xFFFFFFFFu);
+    ID3D11BlendState* bs = (material.alpha_mode == AlphaMode3D::Opaque)
+                               ? impl_->opaque_blend_state.Get()
+                               : impl_->alpha_blend_state.Get();
+    impl_->context->OMSetBlendState(bs, blend_factor, 0xFFFFFFFFu);
     impl_->context->OMSetDepthStencilState(
         use_depth_write ? impl_->depth_enabled_state.Get() : impl_->depth_read_only_state.Get(), 0u);
     impl_->context->RSSetState(impl_->resolve_3d_rasterizer(material));
@@ -722,6 +752,8 @@ void Dx11Renderer::draw_3d_mesh_skinned(const Camera3D& cam,
     impl_->context->Unmap(impl_->bone_cb.Get(), 0u);
 
     const f32 aspect = static_cast<f32>(std::max(impl_->vp_width, 1u)) / static_cast<f32>(std::max(impl_->vp_height, 1u));
+    impl_->last_cam_near_z = std::max(cam.near_z, 0.001f);
+    impl_->last_cam_far_z = std::max(cam.far_z, impl_->last_cam_near_z + 0.1f);
     const Mat4 view = mat4_look_at_lh(cam.pos, cam.target, cam.up);
     const Mat4 proj = mat4_perspective_fov_lh(cam.fov_deg, aspect, cam.near_z, cam.far_z);
     const Vec3 norm_light = vec3_normalize(light_dir);
@@ -751,6 +783,7 @@ void Dx11Renderer::draw_3d_mesh_skinned(const Camera3D& cam,
     cb.has_emissive_map = impl_->is_texture_valid(material.emissive_tex_id) ? 1.0f : 0.0f;
     cb.alpha_cutoff = (material.alpha_mode == AlphaMode3D::Mask) ? material.alpha_cutoff : -1.0f;
     cb.debug_view_mode = static_cast<f32>(static_cast<u32>(impl_->debug_view_mode));
+    cb.pbr_alpha_mode = static_cast<f32>(static_cast<u32>(material.alpha_mode));
     for (u32 i = 0; i < active_pl; ++i) {
         cb.point_lights[i].pos_x = lights[i].pos.x; cb.point_lights[i].pos_y = lights[i].pos.y; cb.point_lights[i].pos_z = lights[i].pos.z;
         cb.point_lights[i].radius = lights[i].radius;
@@ -767,7 +800,10 @@ void Dx11Renderer::draw_3d_mesh_skinned(const Camera3D& cam,
 
     const f32 blend_factor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     const bool use_depth_write = (material.alpha_mode != AlphaMode3D::Blend);
-    impl_->context->OMSetBlendState(impl_->alpha_blend_state.Get(), blend_factor, 0xFFFFFFFFu);
+    ID3D11BlendState* bs = (material.alpha_mode == AlphaMode3D::Opaque)
+                               ? impl_->opaque_blend_state.Get()
+                               : impl_->alpha_blend_state.Get();
+    impl_->context->OMSetBlendState(bs, blend_factor, 0xFFFFFFFFu);
     impl_->context->OMSetDepthStencilState(
         use_depth_write ? impl_->depth_enabled_state.Get() : impl_->depth_read_only_state.Get(), 0u);
     impl_->context->RSSetState(impl_->resolve_3d_rasterizer(material));
@@ -855,6 +891,8 @@ void Dx11Renderer::draw_3d_billboards(const Camera3D& cam,
     impl_->context->Unmap(impl_->bb_vb.Get(), 0u);
 
     const f32 aspect = static_cast<f32>(std::max(impl_->vp_width, 1u)) / static_cast<f32>(std::max(impl_->vp_height, 1u));
+    impl_->last_cam_near_z = std::max(cam.near_z, 0.001f);
+    impl_->last_cam_far_z = std::max(cam.far_z, impl_->last_cam_near_z + 0.1f);
     const Mat4 view = mat4_look_at_lh(cam.pos, cam.target, cam.up);
     const Mat4 proj = mat4_perspective_fov_lh(cam.fov_deg, aspect, cam.near_z, cam.far_z);
     const Vec3 fwd = vec3_normalize(vec3_sub(cam.target, cam.pos));
@@ -955,6 +993,7 @@ void Dx11Renderer::draw_3d_decals(const Camera3D& cam,
         mat.roughness = 0.85f;
         mat.metallic = 0.0f;
         mat.albedo_tex_id = tex_id;
+        mat.alpha_mode = AlphaMode3D::Blend;
         impl_->draw_3d_mesh_instanced_internal(cam,
                                                quad_v.data(),
                                                static_cast<u32>(quad_v.size()),
@@ -966,7 +1005,8 @@ void Dx11Renderer::draw_3d_decals(const Camera3D& cam,
                                                light_dir,
                                                point_lights,
                                                point_light_count,
-                                               false);
+                                               false,
+                                               true);
         run_start = run_end;
     }
     impl_->context->OMSetDepthStencilState(impl_->depth_enabled_state.Get(), 0u);
@@ -1026,6 +1066,8 @@ void Dx11Renderer::draw_3d_water(const Camera3D& cam,
     impl_->context->Unmap(impl_->mesh_ib.Get(), 0u);
 
     const f32 aspect = static_cast<f32>(std::max(impl_->vp_width, 1u)) / static_cast<f32>(std::max(impl_->vp_height, 1u));
+    impl_->last_cam_near_z = std::max(cam.near_z, 0.001f);
+    impl_->last_cam_far_z = std::max(cam.far_z, impl_->last_cam_near_z + 0.1f);
     const Mat4 view = mat4_look_at_lh(cam.pos, cam.target, cam.up);
     const Mat4 proj = mat4_perspective_fov_lh(cam.fov_deg, aspect, cam.near_z, cam.far_z);
     const Vec3 norm_light = vec3_normalize(light_dir);

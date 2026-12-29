@@ -2,6 +2,7 @@
 #include "geai/gltf.hpp"
 #include "geai/image.hpp"
 #include "geai/pak_archive.hpp"
+#include "test_support.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -11,20 +12,6 @@
 #include <iostream>
 #include <string>
 #include <vector>
-
-namespace {
-
-int g_failures = 0;
-
-#define CHECK(expr)                                                                 \
-    do {                                                                            \
-        if (!(expr)) {                                                              \
-            std::cerr << "[FAIL] " << __FILE__ << ":" << __LINE__ << ": " #expr "\n"; \
-            ++g_failures;                                                           \
-        }                                                                           \
-    } while (0)
-
-}  // namespace
 
 int main() {
     namespace fs = std::filesystem;
@@ -65,12 +52,14 @@ int main() {
     gcfg.headless = true;
     std::string gpu_err;
     if (!renderer.init(gcfg, gpu_err)) {
-        std::cerr << "[SKIP] DX11 init unavailable: " << gpu_err << "\n";
+        std::cerr << "[FAIL] DX11 init failed: " << gpu_err << "\n";
+        CHECK(false);
         fs::remove_all(tmp_dir, ec);
-        return 0;
+        return test::finish("test_v62_glb_vfs");
     }
 
     geai::agent::FrameCaptureBuffer capture{};
+    capture.asset_root = tmp_dir.string();
     GeaiHostContext ctx{};
     geai::agent::init_host_context(ctx, capture);
     CHECK(ctx.mount_pak != nullptr);
@@ -156,10 +145,5 @@ int main() {
     renderer.shutdown();
     fs::remove_all(tmp_dir, ec);
 
-    if (g_failures == 0) {
-        std::cout << "[OK] test_v62_glb_vfs: all checks passed\n";
-        return 0;
-    }
-    std::cerr << "[FAILED] test_v62_glb_vfs: " << g_failures << " checks\n";
-    return 1;
+    return test::finish("test_v62_glb_vfs");
 }

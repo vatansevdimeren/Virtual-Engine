@@ -112,7 +112,7 @@ const char* cb_get_last_error(void* user) {
 // Procedural SFX, Music, WAV Clips, Voices, Buses & 3D Reverb
 // ============================================================================
 
-void cb_emit_sfx(void* user, GeaiSfxId sfx, float volume, float /*pitch*/) {
+void cb_emit_sfx(void* user, GeaiSfxId sfx, float volume, float pitch) {
     if (!user) {
         return;
     }
@@ -120,6 +120,14 @@ void cb_emit_sfx(void* user, GeaiSfxId sfx, float volume, float /*pitch*/) {
     if (sfx == GEAI_SFX_NONE) {
         return;
     }
+    if (!finite_f32(pitch)) {
+        ++buf->anomalies;
+        set_host_error(buf, "emit_sfx: non-finite pitch");
+        return;
+    }
+    // geai::audio::Mixer::play has no pitch parameter (owned outside this branch).
+    const f32 clamped_pitch = std::clamp(pitch, 0.25f, 4.0f);
+    (void)clamped_pitch;
     ++buf->sfx_events;
     std::scoped_lock lock(buf->audio_mutex);
     if (buf->mixer) {
@@ -141,8 +149,12 @@ void cb_emit_sfx_spatial(void* user, GeaiSfxId sfx, float world_x, float world_y
     }
     if (!finite_f32(world_x) || !finite_f32(world_y) || !finite_f32(volume) || !finite_f32(pitch)) {
         ++buf->anomalies;
+        set_host_error(buf, "emit_sfx_spatial: non-finite argument");
         return;
     }
+    // geai::audio::Mixer::play_panned has no pitch parameter (owned outside this branch).
+    const f32 clamped_pitch = std::clamp(pitch, 0.25f, 4.0f);
+    (void)clamped_pitch;
     ++buf->sfx_events;
     std::scoped_lock lock(buf->audio_mutex);
     if (buf->mixer) {
@@ -184,29 +196,44 @@ void cb_set_music_state(void* user, uint32_t track_id, float intensity) {
 }
 
 uint32_t cb_load_wav_clip(void* user, const char* path_utf8) {
-    if (!user || !path_utf8 || path_utf8[0] == '\0') {
+    if (!user) {
         return 0u;
     }
     auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!path_utf8 || path_utf8[0] == '\0') {
+        set_host_error(buf, "load_wav_clip: empty path");
+        return 0u;
+    }
+    std::filesystem::path disk_path;
+    std::string path_err;
+    if (!resolve_sandboxed_asset_path(*buf, path_utf8, disk_path, path_err)) {
+        set_host_error(buf, "load_wav_clip: " + path_err);
+        return 0u;
+    }
     {
         std::scoped_lock lock(buf->audio_mutex);
         if (buf->wav_mixer.clip_count() >= 128u) {
+            set_host_error(buf, "load_wav_clip: clip slot limit (128) reached");
             return 0u;
         }
     }
     geai::audio::wav::AudioClip clip{};
     std::string err;
-    if (!geai::audio::wav::load_wav_file(path_utf8, clip, err)) {
-        std::vector<u8> pak_bytes;
-        if (!try_read_mounted_pak(*buf, path_utf8, pak_bytes) ||
-            !geai::audio::wav::load_wav_memory(std::span<const u8>(pak_bytes.data(), pak_bytes.size()), clip, err)) {
-            return 0u;
-        }
+    std::vector<u8> pak_bytes;
+    const bool in_pak = try_read_mounted_pak(*buf, path_utf8, pak_bytes);
+    const bool ok = in_pak
+        ? geai::audio::wav::load_wav_memory(std::span<const u8>(pak_bytes.data(), pak_bytes.size()), clip, err)
+        : geai::audio::wav::load_wav_file(disk_path.string(), clip, err);
+    if (!ok) {
+        set_host_error(buf, std::string("load_wav_clip failed: ") + path_utf8 + (err.empty() ? "" : (": " + err)));
+        return 0u;
     }
     std::scoped_lock lock(buf->audio_mutex);
     if (buf->wav_mixer.clip_count() >= 128u) {
+        set_host_error(buf, "load_wav_clip: clip slot limit (128) reached");
         return 0u;
     }
+    clear_host_error(buf);
     return buf->wav_mixer.add_clip(std::move(clip)) + 1u;  // 1-based handle
 }
 
@@ -467,6 +494,7 @@ int cb_save_write(void* user, const char* slot_name, const void* data, size_t si
     std::error_code ec;
     std::filesystem::create_directories(dir_path, ec);
     if (ec) {
+        set_host_error(buf, "save_write: failed to create save directory: " + ec.message());
         return -1;
     }
     const std::string filename = std::string(slot_name) + ".sav";
@@ -476,6 +504,7 @@ int cb_save_write(void* user, const char* slot_name, const void* data, size_t si
     {
         std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
         if (!ofs) {
+            set_host_error(buf, "save_write: failed to open temp save file");
             return -1;
         }
         if (size > 0u) {
@@ -483,6 +512,7 @@ int cb_save_write(void* user, const char* slot_name, const void* data, size_t si
             if (!ofs) {
                 ofs.close();
                 std::filesystem::remove(tmp_path, ec);
+                set_host_error(buf, "save_write: failed writing payload to temp file");
                 return -1;
             }
         }
@@ -490,6 +520,7 @@ int cb_save_write(void* user, const char* slot_name, const void* data, size_t si
         if (!ofs) {
             ofs.close();
             std::filesystem::remove(tmp_path, ec);
+            set_host_error(buf, "save_write: failed flushing temp file");
             return -1;
         }
     }
@@ -498,8 +529,10 @@ int cb_save_write(void* user, const char* slot_name, const void* data, size_t si
     if (ec) {
         std::error_code rm_ec;
         std::filesystem::remove(tmp_path, rm_ec);
+        set_host_error(buf, "save_write: failed atomic rename: " + ec.message());
         return -1;
     }
+    clear_host_error(buf);
     return 0;
 }
 
@@ -521,10 +554,12 @@ int cb_save_read(void* user, const char* slot_name, void* out_buf, size_t capaci
     const std::filesystem::path src_path = dir_path / (std::string(slot_name) + ".sav");
     std::error_code ec;
     if (!std::filesystem::exists(src_path, ec) || ec || !std::filesystem::is_regular_file(src_path, ec) || ec) {
+        set_host_error(buf, "save_read: save slot not found");
         return -1;
     }
     const auto file_size_raw = std::filesystem::file_size(src_path, ec);
     if (ec || file_size_raw > static_cast<std::uintmax_t>(kMaxSaveBytes)) {
+        set_host_error(buf, "save_read: invalid save file size");
         return -1;
     }
     const size_t file_size = static_cast<size_t>(file_size_raw);
@@ -532,19 +567,24 @@ int cb_save_read(void* user, const char* slot_name, void* out_buf, size_t capaci
         *out_size = file_size;
     }
     if (file_size == 0u) {
+        clear_host_error(buf);
         return 0;
     }
     if (out_buf == nullptr || capacity < file_size) {
+        set_host_error(buf, "save_read: output buffer null or too small");
         return -1;
     }
     std::ifstream ifs(src_path, std::ios::binary);
     if (!ifs) {
+        set_host_error(buf, "save_read: failed to open save file");
         return -1;
     }
     ifs.read(static_cast<char*>(out_buf), static_cast<std::streamsize>(file_size));
     if (static_cast<size_t>(ifs.gcount()) != file_size) {
+        set_host_error(buf, "save_read: short read from save file");
         return -1;
     }
+    clear_host_error(buf);
     return 0;
 }
 
@@ -722,28 +762,63 @@ int cb_ui_slider(void* user, uint32_t id,
 // Declarative InputMap Runtime Callbacks
 // ============================================================================
 
-int cb_load_input_map(void* user, const char* json_path_utf8) {
-    if (!user || !json_path_utf8 || json_path_utf8[0] == '\0') {
+int host_load_input_map(FrameCaptureBuffer& capture, const std::string& json_path_utf8) {
+    if (json_path_utf8.empty()) {
+        set_host_error(&capture, "load_input_map: empty path");
         return -1;
     }
-    auto* buf = static_cast<FrameCaptureBuffer*>(user);
     std::string text;
     std::string io_err;
     if (!read_text_file(json_path_utf8, text, io_err)) {
-        std::vector<u8> pak_bytes;
-        if (!try_read_mounted_pak(*buf, json_path_utf8, pak_bytes) || pak_bytes.empty()) {
-            return -1;
-        }
-        text.assign(reinterpret_cast<const char*>(pak_bytes.data()), pak_bytes.size());
+        set_host_error(&capture, "load_input_map read failed: " + (io_err.empty() ? json_path_utf8 : io_err));
+        return -1;
     }
     geai::input::InputMap parsed{};
     std::string parse_err;
     if (!geai::input::parse_input_map_json(text, parsed, parse_err)) {
+        set_host_error(&capture, "load_input_map parse failed: " + (parse_err.empty() ? json_path_utf8 : parse_err));
         return -1;
     }
-    buf->input_map = std::move(parsed);
-    buf->has_input_map = true;
+    capture.input_map = std::move(parsed);
+    capture.has_input_map = true;
+    clear_host_error(&capture);
     return 0;
+}
+
+int cb_load_input_map(void* user, const char* json_path_utf8) {
+    if (!user) {
+        return -1;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!json_path_utf8 || json_path_utf8[0] == '\0') {
+        set_host_error(buf, "load_input_map: empty path");
+        return -1;
+    }
+    std::filesystem::path disk_path;
+    std::string path_err;
+    if (!resolve_sandboxed_asset_path(*buf, json_path_utf8, disk_path, path_err)) {
+        set_host_error(buf, "load_input_map: " + path_err);
+        return -1;
+    }
+    std::vector<u8> pak_bytes;
+    if (try_read_mounted_pak(*buf, json_path_utf8, pak_bytes)) {
+        if (pak_bytes.empty()) {
+            set_host_error(buf, std::string("load_input_map: empty archive entry: ") + json_path_utf8);
+            return -1;
+        }
+        std::string text(reinterpret_cast<const char*>(pak_bytes.data()), pak_bytes.size());
+        geai::input::InputMap parsed{};
+        std::string parse_err;
+        if (!geai::input::parse_input_map_json(text, parsed, parse_err)) {
+            set_host_error(buf, "load_input_map parse failed: " + (parse_err.empty() ? std::string(json_path_utf8) : parse_err));
+            return -1;
+        }
+        buf->input_map = std::move(parsed);
+        buf->has_input_map = true;
+        clear_host_error(buf);
+        return 0;
+    }
+    return host_load_input_map(*buf, disk_path.string());
 }
 
 int cb_is_action_down(void* user, const char* action_name) {

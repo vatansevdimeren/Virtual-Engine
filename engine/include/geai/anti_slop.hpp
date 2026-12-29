@@ -127,12 +127,40 @@ inline VisualAuditReport audit_rgba8_strip(const u8* rgba,
         u32 divider = 0u;
         u32 fw = 0u;
         const u32 gaps = rep.frames - 1u;
-        const u32 candidate_dividers[] = {0u, 2u, 1u, 4u};
-        for (u32 d : candidate_dividers) {
-            if (width > d * gaps && ((width - d * gaps) % rep.frames) == 0u) {
-                divider = d;
-                fw = (width - d * gaps) / rep.frames;
-                break;
+        auto has_keyframe_divider = [&](u32 d, u32 frame_w) noexcept -> bool {
+            if (d == 0u || frame_w == 0u) {
+                return false;
+            }
+            const u32 st = frame_w + d;
+            for (u32 g = 0u; g < gaps; ++g) {
+                const u32 gx0 = (g + 1u) * frame_w + g * d;
+                for (u32 dx = 0u; dx < d; ++dx) {
+                    const u32 col = gx0 + dx;
+                    if (col >= width || col >= (g + 1u) * st) {
+                        return false;
+                    }
+                    for (u32 y = 0u; y < height; ++y) {
+                        const usize idx = (static_cast<usize>(y) * width + col) * 4u;
+                        if (rgba[idx + 0u] != 16u || rgba[idx + 1u] != 18u || rgba[idx + 2u] != 24u) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            return true;
+        };
+        if (width > 2u * gaps && ((width - 2u * gaps) % rep.frames) == 0u &&
+            has_keyframe_divider(2u, (width - 2u * gaps) / rep.frames)) {
+            divider = 2u;
+            fw = (width - 2u * gaps) / rep.frames;
+        } else {
+            const u32 candidate_dividers[] = {0u, 2u, 1u, 4u};
+            for (u32 d : candidate_dividers) {
+                if (width > d * gaps && ((width - d * gaps) % rep.frames) == 0u) {
+                    divider = d;
+                    fw = (width - d * gaps) / rep.frames;
+                    break;
+                }
             }
         }
         if (fw == 0u) {

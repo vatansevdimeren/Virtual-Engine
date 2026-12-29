@@ -4,6 +4,7 @@
 #include "geai/net.hpp"
 #include "geai/save.hpp"
 
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 
@@ -162,6 +163,19 @@ void test_chunks_and_corruption_and_atomic_file() {
     // 1-bit corruption in magic MUST be rejected
     std::memcpy(corrupted, buf, total_bytes);
     corrupted[0] ^= 0x01u;
+    CHECK(!save::validate_save_buffer(corrupted, total_bytes, bad_hdr));
+
+    // 1-bit corruption in SaveHeader metadata (tick, state_hash, schema_version) MUST be rejected
+    std::memcpy(corrupted, buf, total_bytes);
+    corrupted[offsetof(save::SaveHeader, tick)] ^= 0x01u;
+    CHECK(!save::validate_save_buffer(corrupted, total_bytes, bad_hdr));
+
+    std::memcpy(corrupted, buf, total_bytes);
+    corrupted[offsetof(save::SaveHeader, state_hash)] ^= 0x01u;
+    CHECK(!save::validate_save_buffer(corrupted, total_bytes, bad_hdr));
+
+    std::memcpy(corrupted, buf, total_bytes);
+    corrupted[offsetof(save::SaveHeader, game_schema_version)] ^= 0x01u;
     CHECK(!save::validate_save_buffer(corrupted, total_bytes, bad_hdr));
 
     // Atomic file write + overwrite + read back

@@ -1,6 +1,6 @@
 #pragma once
 
-#if defined(_MSC_VER) && defined(_DEBUG)
+#if defined(_MSC_VER) && defined(_DEBUG) && !defined(__SANITIZE_ADDRESS__)
     #include <crtdbg.h>
     #include <initializer_list>
 

@@ -44,6 +44,8 @@ bool write_text_file_exclusive(const fs::path& path, const std::string& text, st
 bool is_windows_reserved_name(std::string_view name) noexcept;
 bool is_safe_identifier(std::string_view name) noexcept;
 bool is_safe_relative_path(std::string_view path) noexcept;
+bool is_safe_launcher_filename(std::string_view name) noexcept;
+bool is_safe_workspace_dir_path(std::string_view path, std::string& out_error);
 std::string normalize_slashes(std::string path);
 
 // Binary Input Recording / Replay

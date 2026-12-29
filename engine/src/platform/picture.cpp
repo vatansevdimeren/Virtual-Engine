@@ -75,6 +75,9 @@ WICBitmapTransformOptions turn_of(IWICBitmapFrameDecode& frame) {
         orientation = value.uiVal;
     }
     (void)PropVariantClear(&value);
+    // WICBitmapTransformOptions applies Flip BEFORE Rotate:
+    //   EXIF 5 (transpose):  FlipH then Rotate270 CW => (x,y)->(W-1-x,y)->(y,x)
+    //   EXIF 7 (transverse): FlipH then Rotate90  CW => (x,y)->(W-1-x,y)->(H-1-y,W-1-x)
     constexpr int kTurns[] = {WICBitmapTransformRotate0,
                               WICBitmapTransformFlipHorizontal,
                               WICBitmapTransformRotate180,

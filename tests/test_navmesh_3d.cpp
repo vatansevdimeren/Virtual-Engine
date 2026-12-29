@@ -299,6 +299,39 @@ void test_rvo_nan_dt_leaves_agents_intact() {
     }
 }
 
+void test_point_in_poly_and_low_cost_astar() {
+    geai::nav3d::NavPoly degenerate{};
+    degenerate.verts = {Vec3{0.0f, 0.0f, 0.0f}, Vec3{2.0f, 0.0f, 0.0f}, Vec3{4.0f, 0.0f, 0.0f}};
+    CHECK(!geai::nav3d::detail::point_in_poly_xz(degenerate, Vec3{1.0f, 0.0f, 0.0f}));
+
+    geai::nav3d::NavPoly quad{};
+    quad.verts = {Vec3{0.0f, 0.0f, 0.0f}, Vec3{4.0f, 0.0f, 0.0f}, Vec3{4.0f, 0.0f, 4.0f}, Vec3{0.0f, 0.0f, 4.0f}};
+    CHECK(!geai::nav3d::detail::point_in_poly_xz(quad, Vec3{std::numeric_limits<f32>::quiet_NaN(), 0.0f, 1.0f}));
+    CHECK(geai::nav3d::detail::point_in_poly_xz(quad, Vec3{2.0f, 0.0f, 2.0f}));
+
+    // A* must choose the cheaper express lane (cost_mult = 0.25) even though it is geometrically longer.
+    NavMesh3D nav;
+    const u32 start_p = nav.add_polygon({{0, 0, 0}, {4, 0, 0}, {4, 0, 4}, {0, 0, 4}}, 1u, 1.0f);
+    // Direct bridge (cost 1.0, total center dist 8.0)
+    const u32 slow_p = nav.add_polygon({{4, 0, 0}, {8, 0, 0}, {8, 0, 4}, {4, 0, 4}}, 1u, 1.0f);
+    const u32 goal_p = nav.add_polygon({{8, 0, 0}, {12, 0, 0}, {12, 0, 4}, {8, 0, 4}}, 1u, 1.0f);
+    // Express detour north (cost 0.1 each -> much lower weighted cost despite longer distance)
+    const u32 fast_1 = nav.add_polygon({{0, 0, 4}, {4, 0, 4}, {4, 0, 8}, {0, 0, 8}}, 1u, 0.1f);
+    const u32 fast_2 = nav.add_polygon({{4, 0, 4}, {8, 0, 4}, {8, 0, 8}, {4, 0, 8}}, 1u, 0.1f);
+    const u32 fast_3 = nav.add_polygon({{8, 0, 4}, {12, 0, 4}, {12, 0, 8}, {8, 0, 8}}, 1u, 0.1f);
+    (void)start_p;
+    (void)slow_p;
+    (void)goal_p;
+    (void)fast_1;
+    (void)fast_2;
+    (void)fast_3;
+    nav.build_adjacency();
+
+    std::vector<u32> corridor;
+    CHECK(nav.find_poly_corridor(Vec3{2.0f, 0.0f, 2.0f}, Vec3{10.0f, 0.0f, 2.0f}, corridor));
+    CHECK(corridor.size() == 5u && corridor[1] == fast_1 && corridor[2] == fast_2 && corridor[3] == fast_3);
+}
+
 }  // namespace
 
 int main() {
@@ -310,5 +343,6 @@ int main() {
     test_rvo_two_agent_swap();
     test_rvo_eight_agent_circle_swap();
     test_rvo_nan_dt_leaves_agents_intact();
+    test_point_in_poly_and_low_cost_astar();
     return ::test::finish("navmesh_3d");
 }

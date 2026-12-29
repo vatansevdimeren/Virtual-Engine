@@ -23,9 +23,272 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#else
+#include <cerrno>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #endif
 
+#include <limits>
+
 namespace geai::agent {
+
+namespace {
+
+#if defined(_WIN32)
+std::wstring utf8_to_wide(std::string_view input) {
+    if (input.empty() || input.size() > static_cast<usize>((std::numeric_limits<int>::max)())) {
+        return {};
+    }
+    const int needed = MultiByteToWideChar(
+        CP_UTF8, 0u, input.data(), static_cast<int>(input.size()), nullptr, 0);
+    if (needed <= 0) {
+        return {};
+    }
+    std::wstring out(static_cast<usize>(needed), L'\0');
+    const int converted = MultiByteToWideChar(
+        CP_UTF8, 0u, input.data(), static_cast<int>(input.size()), out.data(), needed);
+    if (converted != needed) {
+        return {};
+    }
+    return out;
+}
+
+std::string wide_to_utf8(std::wstring_view input) {
+    if (input.empty() || input.size() > static_cast<usize>((std::numeric_limits<int>::max)())) {
+        return {};
+    }
+    const int needed = WideCharToMultiByte(
+        CP_UTF8, 0u, input.data(), static_cast<int>(input.size()), nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) {
+        return {};
+    }
+    std::string out(static_cast<usize>(needed), '\0');
+    const int converted = WideCharToMultiByte(
+        CP_UTF8, 0u, input.data(), static_cast<int>(input.size()), out.data(), needed, nullptr, nullptr);
+    if (converted != needed) {
+        return {};
+    }
+    return out;
+}
+
+std::wstring quote_win32_arg(std::wstring_view arg) {
+    if (!arg.empty() && arg.find_first_of(L" \t\n\v\"") == std::wstring_view::npos) {
+        return std::wstring(arg);
+    }
+    std::wstring out;
+    out.reserve(arg.size() + 4u);
+    out.push_back(L'"');
+    for (usize i = 0u; i < arg.size(); ++i) {
+        usize backslashes = 0u;
+        while (i < arg.size() && arg[i] == L'\\') {
+            ++backslashes;
+            ++i;
+        }
+        if (i == arg.size()) {
+            out.append(backslashes * 2u, L'\\');
+            break;
+        }
+        if (arg[i] == L'"') {
+            out.append(backslashes * 2u + 1u, L'\\');
+            out.push_back(L'"');
+        } else {
+            out.append(backslashes, L'\\');
+            out.push_back(arg[i]);
+        }
+    }
+    out.push_back(L'"');
+    return out;
+}
+
+fs::path get_current_executable_path(const char* argv0) {
+    std::wstring buf(MAX_PATH, L'\0');
+    for (;;) {
+        const DWORD len = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+        if (len == 0u) {
+            return fs::path(argv0 ? argv0 : "");
+        }
+        if (len < buf.size() - 1u) {
+            buf.resize(len);
+            return fs::path(buf);
+        }
+        if (buf.size() >= 32768u) {
+            return fs::path(argv0 ? argv0 : "");
+        }
+        buf.resize(buf.size() * 2u);
+    }
+}
+
+int run_process_stdout_to_stderr(const std::vector<std::string>& args, std::string& out_error) {
+    out_error.clear();
+    if (args.empty() || args[0].empty()) {
+        out_error = "Empty command arguments";
+        return -1;
+    }
+
+    const std::wstring wexe = utf8_to_wide(args[0]);
+    if (wexe.empty()) {
+        out_error = "Invalid UTF-8 executable name: " + args[0];
+        return -1;
+    }
+
+    const DWORD needed = SearchPathW(nullptr, wexe.c_str(), L".exe", 0u, nullptr, nullptr);
+    if (needed == 0u) {
+        out_error = "Executable not found on PATH: " + args[0];
+        return -1;
+    }
+    std::wstring resolved_exe(static_cast<usize>(needed), L'\0');
+    const DWORD written = SearchPathW(nullptr, wexe.c_str(), L".exe", needed, resolved_exe.data(), nullptr);
+    if (written == 0u || written >= needed) {
+        out_error = "Failed to resolve executable path: " + args[0];
+        return -1;
+    }
+    resolved_exe.resize(written);
+
+    std::wstring cmdline = quote_win32_arg(wexe);
+    for (usize i = 1u; i < args.size(); ++i) {
+        const std::wstring warg = args[i].empty() ? std::wstring{} : utf8_to_wide(args[i]);
+        if (!args[i].empty() && warg.empty()) {
+            out_error = "Invalid UTF-8 process argument";
+            return -1;
+        }
+        cmdline.push_back(L' ');
+        cmdline += quote_win32_arg(warg);
+    }
+
+    std::cout.flush();
+    std::cerr.flush();
+
+    HANDLE cur_proc = GetCurrentProcess();
+    HANDLE child_err = INVALID_HANDLE_VALUE;
+    HANDLE child_in = INVALID_HANDLE_VALUE;
+    bool own_err = false;
+    bool own_in = false;
+
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+
+    HANDLE src_err = GetStdHandle(STD_ERROR_HANDLE);
+    if (src_err != nullptr && src_err != INVALID_HANDLE_VALUE) {
+        if (DuplicateHandle(cur_proc, src_err, cur_proc, &child_err, 0u, TRUE, DUPLICATE_SAME_ACCESS)) {
+            own_err = true;
+        }
+    }
+    if (!own_err) {
+        child_err = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        own_err = (child_err != INVALID_HANDLE_VALUE);
+    }
+
+    HANDLE src_in = GetStdHandle(STD_INPUT_HANDLE);
+    if (src_in != nullptr && src_in != INVALID_HANDLE_VALUE) {
+        if (DuplicateHandle(cur_proc, src_in, cur_proc, &child_in, 0u, TRUE, DUPLICATE_SAME_ACCESS)) {
+            own_in = true;
+        }
+    }
+    if (!own_in) {
+        child_in = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        own_in = (child_in != INVALID_HANDLE_VALUE);
+    }
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = own_err ? child_err : INVALID_HANDLE_VALUE;
+    si.hStdError = own_err ? child_err : INVALID_HANDLE_VALUE;
+    si.hStdInput = own_in ? child_in : INVALID_HANDLE_VALUE;
+
+    PROCESS_INFORMATION pi{};
+    const BOOL ok = CreateProcessW(
+        resolved_exe.c_str(),
+        cmdline.data(),
+        nullptr,
+        nullptr,
+        TRUE,
+        0u,
+        nullptr,
+        nullptr,
+        &si,
+        &pi);
+
+    if (own_err && child_err != INVALID_HANDLE_VALUE) {
+        CloseHandle(child_err);
+    }
+    if (own_in && child_in != INVALID_HANDLE_VALUE) {
+        CloseHandle(child_in);
+    }
+
+    if (!ok) {
+        out_error = "CreateProcessW failed with error " + std::to_string(GetLastError());
+        return -1;
+    }
+
+    const DWORD wait_rc = WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD exit_code = 1u;
+    if (wait_rc != WAIT_OBJECT_0 || !GetExitCodeProcess(pi.hProcess, &exit_code)) {
+        out_error = "Failed waiting for child process";
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return -1;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return static_cast<int>(exit_code);
+}
+#else
+fs::path get_current_executable_path(const char* argv0) {
+    return fs::path(argv0 ? argv0 : "");
+}
+
+int run_process_stdout_to_stderr(const std::vector<std::string>& args, std::string& out_error) {
+    out_error.clear();
+    if (args.empty() || args[0].empty()) {
+        out_error = "Empty command arguments";
+        return -1;
+    }
+
+    std::cout.flush();
+    std::cerr.flush();
+
+    std::vector<char*> argv_exec;
+    argv_exec.reserve(args.size() + 1u);
+    for (const std::string& a : args) {
+        argv_exec.push_back(const_cast<char*>(a.c_str()));
+    }
+    argv_exec.push_back(nullptr);
+
+    const pid_t pid = ::fork();
+    if (pid < 0) {
+        out_error = "fork failed";
+        return -1;
+    }
+    if (pid == 0) {
+        if (::dup2(STDERR_FILENO, STDOUT_FILENO) < 0) {
+            ::_exit(126);
+        }
+        ::execvp(argv_exec[0], argv_exec.data());
+        ::_exit(127);
+    }
+
+    int status = 0;
+    while (::waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) {
+            out_error = "waitpid failed";
+            return -1;
+        }
+    }
+    if (WIFEXITED(status)) {
+        return WEXITSTATUS(status);
+    }
+    out_error = "Child process terminated abnormally";
+    return -1;
+}
+#endif
+
+}  // namespace
 
 // ============================================================================
 // Command: scaffold (Generate ABI v4 System Source, Manifest & Optional Shader)
@@ -329,8 +592,8 @@ int cmd_capabilities() {
         << "{"
         << "\"ok\":true,"
         << "\"engine\":\"Virtual Engine (GameEngineForAI)\","
-        << "\"version\":\"10.0.0\","
-        << "\"abi_version\":\"4.11\","
+        << "\"version\":\"10.0.1\","
+        << "\"abi_version\":\"5.0\","
         << "\"module_abi_version\":" << GEAI_MODULE_API_VERSION << ","
         << "\"zero_mcp\":true,"
         << "\"zero_third_party_deps\":true,"
@@ -362,7 +625,7 @@ int cmd_capabilities() {
         << "\"emit_line_3d\",\"emit_sphere_wire_3d\",\"emit_line_2d\","
         << "\"load_input_map\",\"is_action_down\","
         << "\"emit_sfx\",\"emit_sfx_spatial\",\"set_music_state\","
-        << "\"publish_event\",\"poll_events\",\"art_style\",\"get_last_error\""
+        << "\"log_msg\",\"publish_event\",\"poll_events\",\"get_last_error\""
         << "],"
         << "\"render_features\":[\"dx11_2d\",\"dx11_3d\",\"fxaa\",\"hd_truetype_font\",\"cook_torrance_ggx_pbr\",\"directional_3d_shadow_map_pcf\",\"procedural_3d_skybox\",\"pbr_normal_orm_maps\",\"gpu_instancing_3d\",\"billboards_3d\",\"dynamic_2d_shadows\",\"hdr_bloom\",\"custom_hlsl\",\"hd_vector_sdf_4x_ssaa\",\"sprite_atlas\",\"obj_meshes\",\"gltf_2_0_glb\",\"skeletal_animation_lbs\",\"fog_3d\",\"headless_png_strip\",\"live_context_window\",\"ssao\",\"color_grading\",\"decals_3d\",\"water_3d\",\"gpu_skinning_3d\",\"skinned_shadows_3d\",\"frustum_culling_3d\",\"emissive_map\",\"mipmaps_aniso_16x\",\"alpha_sort_3d\",\"gpu_frame_timing\",\"gerstner_water\",\"height_fog\",\"normal_ssao\",\"bloom_9tap\",\"spot_lights_3d\",\"bloom_pyramid_2lvl\"],"
         << "\"wired_runtime_systems\":[\"dx11_2d_3d\",\"pbr_cutout_blend_double_sided\",\"shadows_2048_pcf\",\"hdri_equirectangular_skybox\",\"gpu_skinning_hierarchy_blending\",\"gltf_2_0_multi_mesh\",\"obj_mtl_loader\",\"physics_3d_raycast_overlap\",\"immediate_ui_widgets\",\"input_map_runtime\",\"full_keyboard_raw_mouse_lock_gamepad\",\"audio_voices_buses_3d_reverb\",\"sandboxed_save_load\",\"gpak_vfs\",\"utf8_ttf_font_atlas\",\"rgba_png_pipeline\",\"seh_crash_guard\",\"stateful_daemon_session\",\"set_of_mark_som\",\"multi_cam_and_debug_buffers\",\"proc_3d_and_sfx_cli\",\"mipmaps_aniso_16x\",\"alpha_sort_3d\",\"gpu_frame_timing\",\"navmesh_3d_runtime\",\"camera_picking_3d\",\"get_last_error\",\"heatmap\",\"entity_inspector\",\"texture_dedup\",\"character_controller_3d_runtime\",\"animation_crossfade_runtime\"],"
@@ -490,40 +753,137 @@ int cmd_new_game(int argc, char** argv) {
         return 1;
     }
 
-    const fs::path root(game_dir);
-    std::error_code ec;
-    fs::create_directories(root / "manifests", ec);
-    fs::create_directories(root / "systems", ec);
-    fs::create_directories(root / "assets", ec);
-    if (ec) {
-        print_json_error("Failed to create game directories: " + ec.message());
+    std::string path_err;
+    if (!is_safe_workspace_dir_path(game_dir, path_err)) {
+        print_json_error(path_err);
         return 1;
     }
 
+    fs::path root(game_dir);
+    root = root.lexically_normal();
+    while (root.has_relative_path() && !root.has_filename()) {
+        const fs::path parent = root.parent_path();
+        if (parent == root) {
+            break;
+        }
+        root = parent;
+    }
+
     const std::string ident = geai::templates::detail::sanitize_ident(game_name);
+    const fs::path manifests_dir = root / "manifests";
+    const fs::path systems_dir = root / "systems";
+    const fs::path assets_dir = root / "assets";
     const fs::path style_path = root / "style.json";
     const fs::path state_path = root / (ident + "_state.hpp");
     const fs::path module_path = root / (ident + "_module.cpp");
-    const fs::path manifest_path = root / "manifests" / "core_loop.manifest.json";
+    const fs::path manifest_path = manifests_dir / "core_loop.manifest.json";
     const fs::path scenario_path = root / "smoke.scenario.json";
     const fs::path cmake_path = root / "CMakeLists.txt";
     const fs::path input_map_path = root / "input_map.json";
-    const std::string module_rel = normalize_slashes(module_path.string());
 
+    const fs::path target_files[] = {
+        style_path, state_path, module_path, manifest_path,
+        scenario_path, cmake_path, input_map_path
+    };
+    std::error_code ec;
+    for (const fs::path& fp : target_files) {
+        ec.clear();
+        const bool exists = fs::exists(fp, ec);
+        if (ec) {
+            print_json_error("Failed to inspect target path: " + normalize_slashes(fp.string()) + " (" + ec.message() + ")");
+            return 1;
+        }
+        if (exists) {
+            print_json_error("File already exists (refusing to overwrite): " + normalize_slashes(fp.string()));
+            return 1;
+        }
+    }
+
+    std::vector<fs::path> dirs_to_create;
+    {
+        fs::path cur = root;
+        while (!cur.empty()) {
+            ec.clear();
+            const bool exists = fs::exists(cur, ec);
+            if (ec) {
+                print_json_error("Failed to inspect directory: " + normalize_slashes(cur.string()) + " (" + ec.message() + ")");
+                return 1;
+            }
+            if (exists) {
+                break;
+            }
+            dirs_to_create.push_back(cur);
+            const fs::path parent = cur.parent_path();
+            if (parent == cur) {
+                break;
+            }
+            cur = parent;
+        }
+        std::reverse(dirs_to_create.begin(), dirs_to_create.end());
+        for (const fs::path& sub : {manifests_dir, systems_dir, assets_dir}) {
+            ec.clear();
+            const bool exists = fs::exists(sub, ec);
+            if (ec) {
+                print_json_error("Failed to inspect directory: " + normalize_slashes(sub.string()) + " (" + ec.message() + ")");
+                return 1;
+            }
+            if (!exists) {
+                dirs_to_create.push_back(sub);
+            }
+        }
+    }
+
+    std::vector<fs::path> created_dirs;
+    std::vector<fs::path> created_files;
+    auto rollback = [&]() {
+        std::error_code rm_ec;
+        for (auto it = created_files.rbegin(); it != created_files.rend(); ++it) {
+            rm_ec.clear();
+            fs::remove(*it, rm_ec);
+        }
+        for (auto it = created_dirs.rbegin(); it != created_dirs.rend(); ++it) {
+            rm_ec.clear();
+            fs::remove(*it, rm_ec);
+        }
+    };
+
+    for (const fs::path& dir : dirs_to_create) {
+        ec.clear();
+        const bool created = fs::create_directory(dir, ec);
+        if (created) {
+            created_dirs.push_back(dir);
+            continue;
+        }
+        if (ec || !fs::is_directory(dir, ec)) {
+            rollback();
+            print_json_error("Failed to create game directory: " + normalize_slashes(dir.string()) +
+                             (ec ? (" (" + ec.message() + ")") : ""));
+            return 1;
+        }
+    }
+
+    const std::string module_rel = normalize_slashes(module_path.string());
     const geai::templates::GenreTemplate genre = geai::templates::parse_template_name(tmpl_name);
     const geai::templates::GeneratedGameFiles gen =
         geai::templates::generate_game_template(game_name, genre, preset, module_rel);
 
+    const std::pair<const fs::path*, const std::string*> outputs[] = {
+        {&style_path, &gen.style_json},
+        {&state_path, &gen.state_hpp},
+        {&module_path, &gen.module_cpp},
+        {&manifest_path, &gen.manifest_json},
+        {&scenario_path, &gen.scenario_json},
+        {&cmake_path, &gen.cmake_lists},
+        {&input_map_path, &gen.input_map_json}
+    };
     std::string io_err;
-    if (!write_text_file_exclusive(style_path, gen.style_json, io_err) ||
-        !write_text_file_exclusive(state_path, gen.state_hpp, io_err) ||
-        !write_text_file_exclusive(module_path, gen.module_cpp, io_err) ||
-        !write_text_file_exclusive(manifest_path, gen.manifest_json, io_err) ||
-        !write_text_file_exclusive(scenario_path, gen.scenario_json, io_err) ||
-        !write_text_file_exclusive(cmake_path, gen.cmake_lists, io_err) ||
-        !write_text_file_exclusive(input_map_path, gen.input_map_json, io_err)) {
-        print_json_error(io_err);
-        return 1;
+    for (const auto& [fp, content] : outputs) {
+        if (!write_text_file_exclusive(*fp, *content, io_err)) {
+            rollback();
+            print_json_error(io_err);
+            return 1;
+        }
+        created_files.push_back(*fp);
     }
 
     std::cout << "{\"ok\":true"
@@ -581,11 +941,12 @@ int cmd_build_game(int argc, char** argv) {
             p.pop_back();
         }
     };
-    auto has_shell_meta = [](std::string_view s) {
+    auto has_unsafe_path_chars = [](std::string_view s) {
         for (char c : s) {
-            if (c == '"' || c == '&' || c == '|' || c == ';' || c == '`' ||
+            if (static_cast<unsigned char>(c) < 0x20u ||
+                c == '"' || c == '&' || c == '|' || c == ';' || c == '`' ||
                 c == '$' || c == '^' || c == '%' || c == '<' || c == '>' ||
-                c == '\n' || c == '\r') {
+                c == '!' || c == '\'') {
                 return true;
             }
         }
@@ -595,11 +956,19 @@ int cmd_build_game(int argc, char** argv) {
     strip_trailing_seps(game_dir);
     strip_trailing_seps(engine_include);
 
-    if (has_shell_meta(game_dir)) {
+    if (game_dir.empty() || game_dir[0] == '-') {
+        print_json_error("Invalid game directory path (must not be empty or start with '-'): " + game_dir);
+        return 1;
+    }
+    if (!engine_include.empty() && engine_include[0] == '-') {
+        print_json_error("Invalid --engine-include path (must not start with '-'): " + engine_include);
+        return 1;
+    }
+    if (has_unsafe_path_chars(game_dir)) {
         print_json_error("Invalid characters in game directory path: " + game_dir);
         return 1;
     }
-    if (has_shell_meta(engine_include)) {
+    if (has_unsafe_path_chars(engine_include)) {
         print_json_error("Invalid characters in --engine-include path: " + engine_include);
         return 1;
     }
@@ -635,7 +1004,7 @@ int cmd_build_game(int argc, char** argv) {
         return 1;
     }
     strip_trailing_seps(engine_include);
-    if (has_shell_meta(engine_include)) {
+    if (engine_include.empty() || engine_include[0] == '-' || has_unsafe_path_chars(engine_include)) {
         print_json_error("Invalid characters in resolved engine include path: " + engine_include);
         return 1;
     }
@@ -646,12 +1015,16 @@ int cmd_build_game(int argc, char** argv) {
     const std::string inc_gen = fs::path(engine_include).generic_string();
     const auto t0 = std::chrono::steady_clock::now();
 
-    const std::string cfg_cmd = "cmake -S \"" + root_gen + "\" -B \"" + build_gen +
-                                "\" -DGEAI_ENGINE_INCLUDE=\"" + inc_gen + "\" 1>&2";
-    int rc = std::system(cfg_cmd.c_str());
-    if (rc == 0) {
-        const std::string bld_cmd = "cmake --build \"" + build_gen + "\" --config " + config + " 1>&2";
-        rc = std::system(bld_cmd.c_str());
+    std::string launch_err;
+    const std::vector<std::string> cfg_args = {
+        "cmake", "-S", root_gen, "-B", build_gen, "-DGEAI_ENGINE_INCLUDE=" + inc_gen
+    };
+    int rc = run_process_stdout_to_stderr(cfg_args, launch_err);
+    if (rc == 0 && launch_err.empty()) {
+        const std::vector<std::string> bld_args = {
+            "cmake", "--build", build_gen, "--config", config
+        };
+        rc = run_process_stdout_to_stderr(bld_args, launch_err);
     }
 
     const auto t1 = std::chrono::steady_clock::now();
@@ -688,13 +1061,17 @@ int cmd_build_game(int argc, char** argv) {
         }
     }
 
-    const bool ok = (rc == 0);
+    const bool ok = (rc == 0 && launch_err.empty());
     std::cout << "{\"ok\":" << (ok ? "true" : "false")
               << ",\"game_dir\":\"" << json_escape(normalize_slashes(root.string())) << "\""
               << ",\"config\":\"" << json_escape(config) << "\""
               << ",\"build_dir\":\"" << json_escape(normalize_slashes(build_dir.string())) << "\""
               << ",\"dll\":\"" << json_escape(dll_path) << "\""
-              << ",\"elapsed_ms\":" << format_double(elapsed_ms) << "}\n";
+              << ",\"elapsed_ms\":" << format_double(elapsed_ms);
+    if (!launch_err.empty()) {
+        std::cout << ",\"error\":\"" << json_escape(launch_err) << "\"";
+    }
+    std::cout << "}\n";
     return ok ? 0 : 1;
 }
 
@@ -725,11 +1102,49 @@ int cmd_package(int argc, char** argv) {
             return 1;
         }
     }
-    if (out_dir.empty() || !std::filesystem::exists(dll_path)) {
+    std::error_code ec;
+    if (out_dir.empty() || !std::filesystem::exists(dll_path, ec) || ec ||
+        !std::filesystem::is_regular_file(dll_path, ec) || ec) {
         print_json_error("Missing --out <dir> or DLL does not exist.");
         return 1;
     }
-    std::error_code ec;
+    if (game_name.empty()) {
+        print_json_error("Game name must not be empty.");
+        return 1;
+    }
+    for (char ch : game_name) {
+        if (static_cast<unsigned char>(ch) < 0x20u || ch == '\0') {
+            print_json_error("Invalid control character in --name.");
+            return 1;
+        }
+    }
+
+#if defined(_WIN32)
+    const std::string dll_filename = wide_to_utf8(dll_path.filename().wstring());
+#else
+    const std::string dll_filename = dll_path.filename().string();
+#endif
+    if (!is_safe_launcher_filename(dll_filename)) {
+        print_json_error("Invalid DLL filename for launcher scripts (allowed: [A-Za-z0-9._-], no '..', no reserved device names): " + dll_filename);
+        return 1;
+    }
+
+    // Resolve host runner executable reliably before creating output directory
+    const std::filesystem::path exe_path = get_current_executable_path(argv[0]);
+    ec.clear();
+    const bool has_exe = std::filesystem::exists(exe_path, ec) && !ec &&
+                         std::filesystem::is_regular_file(exe_path, ec) && !ec;
+#if defined(_WIN32)
+    const std::string runner_name = has_exe ? wide_to_utf8(exe_path.filename().wstring()) : std::string("geai_agent.exe");
+#else
+    const std::string runner_name = has_exe ? exe_path.filename().string() : std::string("geai_agent.exe");
+#endif
+    if (!is_safe_launcher_filename(runner_name)) {
+        print_json_error("Invalid host runner filename for launcher scripts (allowed: [A-Za-z0-9._-], no '..', no reserved device names): " + runner_name);
+        return 1;
+    }
+
+    ec.clear();
     std::filesystem::create_directories(out_dir, ec);
     if (ec) {
         print_json_error("Failed to create output directory: " + ec.message());
@@ -741,18 +1156,7 @@ int cmd_package(int argc, char** argv) {
         print_json_error("Failed to copy DLL: " + ec.message());
         return 1;
     }
-    // Resolve host runner executable reliably (GetModuleFileNameA on Windows, fallback argv[0])
-    std::filesystem::path exe_path = argv[0];
-#if defined(_WIN32)
-    char mod_buf[MAX_PATH]{};
-    const DWORD mod_len = GetModuleFileNameA(nullptr, mod_buf, MAX_PATH);
-    if (mod_len > 0u && mod_len < MAX_PATH) {
-        exe_path = std::string(mod_buf, mod_len);
-    }
-#endif
-    std::string runner_name = "geai_agent.exe";
-    if (std::filesystem::exists(exe_path)) {
-        runner_name = exe_path.filename().string();
+    if (has_exe) {
         ec.clear();
         std::filesystem::copy_file(exe_path, out_dir / exe_path.filename(),
                                    std::filesystem::copy_options::overwrite_existing, ec);
@@ -789,7 +1193,7 @@ int cmd_package(int argc, char** argv) {
         std::ofstream bat(out_dir / "play.bat", std::ios::binary | std::ios::trunc);
         bat << "@echo off\r\n"
             << "cd /d \"%~dp0\"\r\n"
-            << "\"" << runner_name << "\" module-run \"" << dll_path.filename().string() << "\" --window\r\n";
+            << "\"" << runner_name << "\" module-run \"" << dll_filename << "\" --window\r\n";
         bat.flush();
         if (!bat.good()) {
             print_json_error("Failed to write play.bat");
@@ -797,36 +1201,14 @@ int cmd_package(int argc, char** argv) {
         }
     }
     // Write zero-console Windows VBScript launcher
-    auto vbs_escape = [](std::string_view s, std::string& out) -> bool {
-        out.clear();
-        out.reserve(s.size() + 8u);
-        for (char c : s) {
-            if (c == '\r' || c == '\n') {
-                return false;
-            }
-            if (c == '"') {
-                out += "\"\"";
-            } else {
-                out.push_back(c);
-            }
-        }
-        return true;
-    };
-    const std::string dll_filename = dll_path.filename().string();
-    std::string vbs_dll;
-    std::string vbs_runner;
-    if (!vbs_escape(dll_filename, vbs_dll) || !vbs_escape(runner_name, vbs_runner)) {
-        print_json_error("Invalid control character in DLL or runner filename for play_silent.vbs");
-        return 1;
-    }
     const std::filesystem::path silent_launcher_path = out_dir / "play_silent.vbs";
     {
         std::ofstream vbs(silent_launcher_path, std::ios::binary | std::ios::trunc);
         vbs << "Dim sh, dll\r\n"
             << "Set sh = CreateObject(\"WScript.Shell\")\r\n"
             << "sh.CurrentDirectory = CreateObject(\"Scripting.FileSystemObject\").GetParentFolderName(WScript.ScriptFullName)\r\n"
-            << "dll = \"" << vbs_dll << "\"\r\n"
-            << "sh.Run \"\"\"" << vbs_runner << "\"\" module-run \"\"\" & dll & \"\"\" --window\", 0, False\r\n";
+            << "dll = \"" << dll_filename << "\"\r\n"
+            << "sh.Run \"\"\"" << runner_name << "\"\" module-run \"\"\" & dll & \"\"\" --window\", 0, False\r\n";
         vbs.flush();
         if (!vbs.good()) {
             print_json_error("Failed to write play_silent.vbs");
@@ -835,7 +1217,7 @@ int cmd_package(int argc, char** argv) {
     }
     std::cout << "{\"ok\":true,\"game\":\"" << json_escape(game_name)
               << "\",\"out_dir\":\"" << json_escape(out_dir.generic_string())
-              << "\",\"dll\":\"" << json_escape(dll_path.filename().string())
+              << "\",\"dll\":\"" << json_escape(dll_filename)
               << "\",\"silent_launcher\":\"" << json_escape(silent_launcher_path.generic_string())
               << "\",\"pak_entries\":" << packed_entries << "}\n";
     return 0;

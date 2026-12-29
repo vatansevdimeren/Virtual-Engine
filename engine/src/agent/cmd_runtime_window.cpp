@@ -49,6 +49,19 @@ void enable_dpi_awareness() noexcept {
     SetProcessDPIAware();
 }
 
+std::wstring utf8_to_wide(const std::string& s) {
+    if (s.empty()) {
+        return {};
+    }
+    const int needed = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (needed <= 0) {
+        return std::wstring(s.begin(), s.end());
+    }
+    std::wstring out(static_cast<usize>(needed), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), needed);
+    return out;
+}
+
 struct WindowState {
     bool should_close = false;
     bool resized = false;
@@ -62,6 +75,9 @@ struct WindowState {
     i32 prev_mouse_x = 0;
     i32 prev_mouse_y = 0;
     bool has_prev_mouse = false;
+    bool has_recenter_target = false;
+    i32 recenter_x = 0;
+    i32 recenter_y = 0;
     f32 raw_mouse_dx = 0.0f;
     f32 raw_mouse_dy = 0.0f;
     bool raw_mouse_received = false;
@@ -71,6 +87,8 @@ struct WindowState {
     f32 mouse_wheel = 0.0f;
     uint8_t keys[256]{};
     uint8_t prev_keys[256]{};
+    uint8_t pressed[256]{};
+    wchar_t high_surrogate = 0;
     uint32_t text_utf32[16]{};
     uint32_t text_len = 0u;
     bool f1_pressed = false;
@@ -86,13 +104,13 @@ struct WindowState {
 
 LRESULT CALLBACK agent_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_NCCREATE) {
-        auto* cs = reinterpret_cast<CREATESTRUCTA*>(lp);
-        SetWindowLongPtrA(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
-        return DefWindowProcA(hwnd, msg, wp, lp);
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+        return DefWindowProcW(hwnd, msg, wp, lp);
     }
-    auto* state = reinterpret_cast<WindowState*>(GetWindowLongPtrA(hwnd, GWLP_USERDATA));
+    auto* state = reinterpret_cast<WindowState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     if (!state) {
-        return DefWindowProcA(hwnd, msg, wp, lp);
+        return DefWindowProcW(hwnd, msg, wp, lp);
     }
 
     switch (msg) {
@@ -136,7 +154,9 @@ LRESULT CALLBACK agent_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_MOUSEMOVE: {
             const i32 nx = static_cast<i32>(static_cast<short>(LOWORD(lp)));
             const i32 ny = static_cast<i32>(static_cast<short>(HIWORD(lp)));
-            if (state->has_prev_mouse) {
+            if (state->has_recenter_target && nx == state->recenter_x && ny == state->recenter_y) {
+                state->has_recenter_target = false;
+            } else if (state->has_prev_mouse) {
                 state->move_mouse_dx += static_cast<f32>(nx - state->prev_mouse_x);
                 state->move_mouse_dy += static_cast<f32>(ny - state->prev_mouse_y);
             }
@@ -147,6 +167,29 @@ LRESULT CALLBACK agent_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             state->mouse_y = ny;
             return 0;
         }
+
+        case WM_CAPTURECHANGED:
+            if (reinterpret_cast<HWND>(lp) != hwnd) {
+                state->mouse_buttons = 0u;
+            }
+            return 0;
+
+        case WM_DPICHANGED: {
+            if (const auto* suggested = reinterpret_cast<const RECT*>(lp)) {
+                SetWindowPos(hwnd, nullptr,
+                             suggested->left, suggested->top,
+                             suggested->right - suggested->left,
+                             suggested->bottom - suggested->top,
+                             SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            return 0;
+        }
+
+        case WM_SYSCOMMAND:
+            if ((wp & 0xFFF0u) == SC_KEYMENU) {
+                return 0;
+            }
+            break;
 
         case WM_LBUTTONDOWN:
             state->mouse_x = static_cast<i32>(static_cast<short>(LOWORD(lp)));
@@ -200,22 +243,39 @@ LRESULT CALLBACK agent_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             state->mouse_wheel += static_cast<f32>(GET_WHEEL_DELTA_WPARAM(wp)) / static_cast<f32>(WHEEL_DELTA);
             return 0;
 
-        case WM_CHAR:
-            if (wp > 0u && state->text_len < 16u) {
-                state->text_utf32[state->text_len++] = static_cast<uint32_t>(wp);
+        case WM_CHAR: {
+            const wchar_t ch = static_cast<wchar_t>(wp & 0xFFFFu);
+            if (ch >= 0xD800 && ch <= 0xDBFF) {
+                state->high_surrogate = ch;
+            } else if (ch >= 0xDC00 && ch <= 0xDFFF) {
+                if (state->high_surrogate != 0 && state->text_len < 16u) {
+                    const uint32_t hi = static_cast<uint32_t>(state->high_surrogate - 0xD800);
+                    const uint32_t lo = static_cast<uint32_t>(ch - 0xDC00);
+                    state->text_utf32[state->text_len++] = 0x10000u + ((hi << 10u) | lo);
+                }
+                state->high_surrogate = 0;
+            } else {
+                state->high_surrogate = 0;
+                if (ch > 0 && state->text_len < 16u) {
+                    state->text_utf32[state->text_len++] = static_cast<uint32_t>(ch);
+                }
             }
             return 0;
+        }
 
         case WM_KILLFOCUS:
             state->mouse_buttons = 0u;
             state->mouse_wheel = 0.0f;
             std::memset(state->keys, 0, sizeof(state->keys));
+            std::memset(state->pressed, 0, sizeof(state->pressed));
+            state->high_surrogate = 0;
             state->raw_mouse_dx = 0.0f;
             state->raw_mouse_dy = 0.0f;
             state->raw_mouse_received = false;
             state->move_mouse_dx = 0.0f;
             state->move_mouse_dy = 0.0f;
             state->has_prev_mouse = false;
+            state->has_recenter_target = false;
             state->text_len = 0u;
             state->focus_lost = true;
             return 0;
@@ -229,12 +289,15 @@ LRESULT CALLBACK agent_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             const u32 vk = static_cast<u32>(wp & 0xFFu);
             state->keys[vk] = 1u;
             const bool is_repeat = (lp & (1LL << 30)) != 0;
+            if (!is_repeat) {
+                state->pressed[vk] = 1u;
+            }
             if (msg == WM_SYSKEYDOWN) {
                 if (wp == VK_RETURN && !is_repeat && (lp & (1LL << 29)) != 0) {
                     state->alt_enter_pressed = true;
                     return 0;
                 }
-                break;  // Allow DefWindowProcA to handle Alt+F4 and system menus
+                break;  // Allow DefWindowProcW to handle Alt+F4 and system menus
             }
             if (!is_repeat) {
                 if (wp == VK_F1) {
@@ -271,7 +334,7 @@ LRESULT CALLBACK agent_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         default:
             break;
     }
-    return DefWindowProcA(hwnd, msg, wp, lp);
+    return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
 // ============================================================================
@@ -350,7 +413,7 @@ private:
         loaded_ = true;
         static constexpr const char* kDlls[] = {"xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll"};
         for (const char* name : kDlls) {
-            lib_ = LoadLibraryA(name);
+            lib_ = LoadLibraryExA(name, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
             if (lib_) {
                 get_state_ = reinterpret_cast<GetStateFn>(
                     reinterpret_cast<void*>(GetProcAddress(lib_, "XInputGetState")));
@@ -530,7 +593,7 @@ void poll_hot_reload(geai::module::MultiModuleOrchestrator& orchestrator,
         const auto cur_mtime = fs::last_write_time(reload_state.input_map_path, ec);
         if (!ec && cur_mtime != reload_state.input_map_mtime) {
             reload_state.input_map_mtime = cur_mtime;
-            if (cb_load_input_map(&capture, reload_state.input_map_path.c_str()) == 0) {
+            if (host_load_input_map(capture, reload_state.input_map_path) == 0) {
                 std::cerr << "[geai_agent] Hot-reloaded input_map: " << reload_state.input_map_path << '\n';
             } else {
                 std::cerr << "[geai_agent] Input map reload failed: " << reload_state.input_map_path << '\n';
@@ -556,7 +619,7 @@ void populate_window_tick_input(HWND hwnd,
     const f32 ny = 0.5f - (static_cast<f32>(win_state.mouse_y) / static_cast<f32>(cur_h));
 
     bool mouse_over_context = false;
-    if (show_context_window) {
+    if (show_context_window && !cursor_locked) {
         f32 px = 0.0f;
         f32 py = 0.0f;
         f32 pw = 0.0f;
@@ -581,12 +644,15 @@ void populate_window_tick_input(HWND hwnd,
     GeaiInputState& inp = capture.input_state;
     for (u32 k = 0u; k < 256u; ++k) {
         const uint8_t cur_k = is_fg ? win_state.keys[k] : 0u;
+        const uint8_t latch_p = is_fg ? win_state.pressed[k] : 0u;
         inp.keys[k] = cur_k;
-        inp.keys_pressed[k] = (cur_k != 0u && win_state.prev_keys[k] == 0u) ? 1u : 0u;
+        inp.keys_pressed[k] = ((cur_k != 0u && win_state.prev_keys[k] == 0u) || latch_p != 0u) ? 1u : 0u;
         win_state.prev_keys[k] = cur_k;
+        win_state.pressed[k] = 0u;
     }
     const f32 dx = win_state.raw_mouse_received ? win_state.raw_mouse_dx : win_state.move_mouse_dx;
     const f32 dy = win_state.raw_mouse_received ? win_state.raw_mouse_dy : win_state.move_mouse_dy;
+    const bool use_fallback_recenter = cursor_locked && is_fg && !win_state.raw_mouse_received;
     inp.mouse_dx = (is_fg && !mouse_over_context) ? dx : 0.0f;
     inp.mouse_dy = (is_fg && !mouse_over_context) ? dy : 0.0f;
     win_state.raw_mouse_dx = 0.0f;
@@ -594,6 +660,22 @@ void populate_window_tick_input(HWND hwnd,
     win_state.raw_mouse_received = false;
     win_state.move_mouse_dx = 0.0f;
     win_state.move_mouse_dy = 0.0f;
+    if (use_fallback_recenter) {
+        RECT cr{};
+        if (GetClientRect(hwnd, &cr)) {
+            const i32 cx = (cr.left + cr.right) / 2;
+            const i32 cy = (cr.top + cr.bottom) / 2;
+            POINT center{cx, cy};
+            ClientToScreen(hwnd, &center);
+            win_state.recenter_x = cx;
+            win_state.recenter_y = cy;
+            win_state.has_recenter_target = true;
+            win_state.prev_mouse_x = cx;
+            win_state.prev_mouse_y = cy;
+            win_state.has_prev_mouse = true;
+            SetCursorPos(center.x, center.y);
+        }
+    }
 
     inp.gamepad_lx = gp.left_x;
     inp.gamepad_ly = gp.left_y;
@@ -630,6 +712,7 @@ void populate_window_tick_input(HWND hwnd,
     ctx.tick = total_ticks;
     ctx.dt = dt;
     capture.clear_frame();
+    clear_host_error(&capture);
     capture.ui_prev_mouse_buttons = capture.ui_mouse_buttons;
     capture.ui_mouse_x = ctx.mouse_x * 640.0f / static_cast<f32>(cur_w);
     capture.ui_mouse_y = ctx.mouse_y * 360.0f / static_cast<f32>(cur_h);
@@ -714,14 +797,14 @@ int run_module_window(const ModuleRunOptions& opts,
 #if defined(_WIN32)
     enable_dpi_awareness();
 
-    const char* kClassName = "GeaiAgentWindowClassV1_1";
-    HINSTANCE hinst = GetModuleHandleA(nullptr);
-    WNDCLASSA wc{};
+    const wchar_t* kClassName = L"GeaiAgentWindowClassV10";
+    HINSTANCE hinst = GetModuleHandleW(nullptr);
+    WNDCLASSW wc{};
     wc.lpfnWndProc = &agent_wnd_proc;
     wc.hInstance = hinst;
     wc.lpszClassName = kClassName;
-    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
-    RegisterClassA(&wc);
+    wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));  // IDC_ARROW
+    RegisterClassW(&wc);
 
     RECT rect{0, 0, static_cast<LONG>(opts.width), static_cast<LONG>(opts.height)};
     AdjustWindowRect(&rect, WS_OVERLAPPEDWINDOW, FALSE);
@@ -730,8 +813,8 @@ int run_module_window(const ModuleRunOptions& opts,
     win_state.client_w = opts.width;
     win_state.client_h = opts.height;
 
-    const std::string title = "geai_agent v1.1 - " + opts.dll_paths.front();
-    HWND hwnd = CreateWindowExA(
+    const std::wstring title = utf8_to_wide("geai_agent v10.0.1 - " + opts.dll_paths.front());
+    HWND hwnd = CreateWindowExW(
         0,
         kClassName,
         title.c_str(),
@@ -745,7 +828,7 @@ int run_module_window(const ModuleRunOptions& opts,
         hinst,
         &win_state);
     if (!hwnd) {
-        UnregisterClassA(kClassName, hinst);
+        UnregisterClassW(kClassName, hinst);
         orchestrator.unload_all(&ctx);
         print_json_error("Failed to create Win32 window");
         return 1;
@@ -765,9 +848,9 @@ int run_module_window(const ModuleRunOptions& opts,
     }
 
     bool is_fullscreen = false;
-    DWORD saved_window_style = static_cast<DWORD>(GetWindowLongA(hwnd, GWL_STYLE));
-    RECT saved_window_rect{};
-    GetWindowRect(hwnd, &saved_window_rect);
+    LONG_PTR saved_window_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    WINDOWPLACEMENT saved_placement{sizeof(WINDOWPLACEMENT)};
+    GetWindowPlacement(hwnd, &saved_placement);
     bool cursor_locked = false;
     bool cursor_hidden = false;
 
@@ -801,15 +884,16 @@ int run_module_window(const ModuleRunOptions& opts,
             return;
         }
         if (want_fs) {
-            saved_window_style = static_cast<DWORD>(GetWindowLongA(hwnd, GWL_STYLE));
-            GetWindowRect(hwnd, &saved_window_rect);
+            saved_window_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            saved_placement.length = sizeof(WINDOWPLACEMENT);
+            GetWindowPlacement(hwnd, &saved_placement);
             HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
             MONITORINFO mi{};
             mi.cbSize = sizeof(mi);
-            if (GetMonitorInfoA(mon, &mi)) {
-                const DWORD fs_style =
-                    (saved_window_style & ~static_cast<DWORD>(WS_OVERLAPPEDWINDOW)) | WS_POPUP | WS_VISIBLE;
-                SetWindowLongA(hwnd, GWL_STYLE, static_cast<LONG>(fs_style));
+            if (GetMonitorInfoW(mon, &mi)) {
+                const LONG_PTR fs_style =
+                    (saved_window_style & ~static_cast<LONG_PTR>(WS_OVERLAPPEDWINDOW)) | WS_POPUP | WS_VISIBLE;
+                SetWindowLongPtrW(hwnd, GWL_STYLE, fs_style);
                 SetWindowPos(hwnd,
                              HWND_TOP,
                              mi.rcMonitor.left,
@@ -820,14 +904,12 @@ int run_module_window(const ModuleRunOptions& opts,
                 is_fullscreen = true;
             }
         } else {
-            SetWindowLongA(hwnd, GWL_STYLE, static_cast<LONG>(saved_window_style));
+            SetWindowLongPtrW(hwnd, GWL_STYLE, saved_window_style);
+            SetWindowPlacement(hwnd, &saved_placement);
             SetWindowPos(hwnd,
-                         HWND_NOTOPMOST,
-                         saved_window_rect.left,
-                         saved_window_rect.top,
-                         saved_window_rect.right - saved_window_rect.left,
-                         saved_window_rect.bottom - saved_window_rect.top,
-                         SWP_FRAMECHANGED | SWP_NOOWNERZORDER);
+                         nullptr,
+                         0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
             is_fullscreen = false;
         }
         if (cursor_locked) {
@@ -845,7 +927,7 @@ int run_module_window(const ModuleRunOptions& opts,
     std::string err;
     if (!renderer.init(cfg, err)) {
         DestroyWindow(hwnd);
-        UnregisterClassA(kClassName, hinst);
+        UnregisterClassW(kClassName, hinst);
         orchestrator.unload_all(&ctx);
         print_json_error(err);
         return 1;
@@ -857,7 +939,7 @@ int run_module_window(const ModuleRunOptions& opts,
         if (!renderer.compile_custom_post_shader(reload_state.shader_source, shader_err)) {
             renderer.shutdown();
             DestroyWindow(hwnd);
-            UnregisterClassA(kClassName, hinst);
+            UnregisterClassW(kClassName, hinst);
             orchestrator.unload_all(&ctx);
             print_json_error("Custom post shader failed: " + shader_err);
             return 1;
@@ -933,7 +1015,8 @@ int run_module_window(const ModuleRunOptions& opts,
         }
         if (capture.want_title_change) {
             capture.want_title_change = false;
-            SetWindowTextA(hwnd, capture.req_window_title.c_str());
+            const std::wstring wtitle = utf8_to_wide(capture.req_window_title);
+            SetWindowTextW(hwnd, wtitle.c_str());
         }
         if (capture.req_quit) {
             running = false;
@@ -945,9 +1028,9 @@ int run_module_window(const ModuleRunOptions& opts,
 
     while (running && !win_state.should_close) {
         MSG msg{};
-        while (PeekMessageA(&msg, nullptr, 0, 0, PM_REMOVE)) {
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
             TranslateMessage(&msg);
-            DispatchMessageA(&msg);
+            DispatchMessageW(&msg);
             if (msg.message == WM_QUIT) {
                 running = false;
             }
@@ -1198,6 +1281,8 @@ int run_module_window(const ModuleRunOptions& opts,
                 }
                 if (act.bloom_toggled) {
                     bloom_user_override = true;
+                    capture.has_bloom_user_override = true;
+                    capture.bloom_user_value = bloom_enabled;
                     geai::gpu::PostProcessConfig pp = renderer.post_process();
                     pp.enable_bloom = bloom_enabled;
                     renderer.set_post_process(pp);
@@ -1254,7 +1339,7 @@ int run_module_window(const ModuleRunOptions& opts,
     }
     renderer.shutdown();
     DestroyWindow(hwnd);
-    UnregisterClassA(kClassName, hinst);
+    UnregisterClassW(kClassName, hinst);
     orchestrator.unload_all(&ctx);
 
     const bool window_ok = (tick_error == 0) && record_ok;

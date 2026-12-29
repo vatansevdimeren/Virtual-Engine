@@ -6,12 +6,60 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace geai::agent {
+
+namespace {
+
+template <typename VertT>
+LocalBounds3D compute_local_bounds_impl(const std::vector<VertT>& verts) noexcept {
+    if (verts.empty()) {
+        return LocalBounds3D{};
+    }
+    f32 min_x = std::numeric_limits<f32>::max();
+    f32 min_y = std::numeric_limits<f32>::max();
+    f32 min_z = std::numeric_limits<f32>::max();
+    f32 max_x = -std::numeric_limits<f32>::max();
+    f32 max_y = -std::numeric_limits<f32>::max();
+    f32 max_z = -std::numeric_limits<f32>::max();
+    bool any_valid = false;
+    for (const auto& v : verts) {
+        if (!finite_f32(v.px) || !finite_f32(v.py) || !finite_f32(v.pz)) {
+            continue;
+        }
+        min_x = std::min(min_x, v.px);
+        min_y = std::min(min_y, v.py);
+        min_z = std::min(min_z, v.pz);
+        max_x = std::max(max_x, v.px);
+        max_y = std::max(max_y, v.py);
+        max_z = std::max(max_z, v.pz);
+        any_valid = true;
+    }
+    if (!any_valid) {
+        return LocalBounds3D{};
+    }
+    const f32 cx = (min_x + max_x) * 0.5f;
+    const f32 cy = (min_y + max_y) * 0.5f;
+    const f32 cz = (min_z + max_z) * 0.5f;
+    f32 max_r2 = 0.0f;
+    for (const auto& v : verts) {
+        if (!finite_f32(v.px) || !finite_f32(v.py) || !finite_f32(v.pz)) {
+            continue;
+        }
+        const f32 dx = v.px - cx;
+        const f32 dy = v.py - cy;
+        const f32 dz = v.pz - cz;
+        max_r2 = std::max(max_r2, dx * dx + dy * dy + dz * dz);
+    }
+    return LocalBounds3D{cx, cy, cz, std::max(std::sqrt(max_r2), 0.1f)};
+}
+
+}  // namespace
 
 // ============================================================================
 // Built-in Mesh Cache & Shared Asset Resolution Helpers
@@ -33,7 +81,145 @@ void BuiltinMeshCache::init() {
     geai::gpu::build_cylinder_mesh(
         0.5f, 1.0f, 16u, 1.0f, 1.0f, 1.0f,
         meshes[GEAI_MESH_CYLINDER].verts, meshes[GEAI_MESH_CYLINDER].indices);
+    for (auto& m : meshes) {
+        m.bounds = compute_local_bounds_impl(m.verts);
+    }
     initialized = true;
+}
+
+bool resolve_sandboxed_asset_path(const FrameCaptureBuffer& buf,
+                                  std::string_view raw_path,
+                                  std::filesystem::path& out_disk_path,
+                                  std::string& out_error) {
+    out_disk_path.clear();
+    out_error.clear();
+    if (raw_path.empty() || raw_path.size() > 512u) {
+        out_error = "invalid asset path (empty or exceeds 512 bytes)";
+        return false;
+    }
+    for (char ch : raw_path) {
+        if (static_cast<unsigned char>(ch) < 0x20u || ch == '\0') {
+            out_error = "invalid asset path (control character rejected)";
+            return false;
+        }
+    }
+    if (raw_path.size() >= 2u &&
+        ((raw_path[0] == '\\' && raw_path[1] == '\\') ||
+         (raw_path[0] == '/' && raw_path[1] == '/'))) {
+        out_error = "invalid asset path (UNC/device path rejected)";
+        return false;
+    }
+
+    auto has_invalid_segment_chars = [](std::string_view seg) noexcept {
+        for (char c : seg) {
+            if (c == ':' || c == '*' || c == '?' || c == '"' ||
+                c == '<' || c == '>' || c == '|') {
+                return true;
+            }
+        }
+        return false;
+    };
+    auto segment_is_reserved = [](std::string_view seg) noexcept {
+        const usize dot = seg.find('.');
+        const std::string_view stem = (dot == std::string_view::npos) ? seg : seg.substr(0u, dot);
+        return is_windows_reserved_name(stem);
+    };
+
+    namespace fs = std::filesystem;
+    const fs::path target{std::string(raw_path)};
+    for (const fs::path& part : target.relative_path()) {
+        const std::string seg = part.string();
+        if (seg.empty() || seg == ".") {
+            continue;
+        }
+        if (seg == "..") {
+            out_error = "asset path traversal ('..') rejected";
+            return false;
+        }
+        if (seg.back() == '.' || seg.back() == ' ') {
+            out_error = "asset path segment must not end with '.' or space";
+            return false;
+        }
+        if (has_invalid_segment_chars(seg)) {
+            out_error = "asset path segment contains invalid characters";
+            return false;
+        }
+        if (segment_is_reserved(seg)) {
+            out_error = "asset path contains Windows reserved device name";
+            return false;
+        }
+    }
+
+    std::error_code ec;
+    const fs::path root = buf.asset_root.empty() ? fs::current_path(ec) : fs::path(buf.asset_root);
+    if (ec) {
+        out_error = "failed to resolve asset sandbox root: " + ec.message();
+        return false;
+    }
+    const fs::path canon_root = fs::weakly_canonical(root, ec);
+    if (ec) {
+        out_error = "failed to canonicalize asset sandbox root: " + ec.message();
+        return false;
+    }
+    const fs::path candidate = target.is_absolute() ? target : (canon_root / target);
+    const fs::path canon_target = fs::weakly_canonical(candidate, ec);
+    if (ec) {
+        out_error = "failed to canonicalize asset path: " + ec.message();
+        return false;
+    }
+
+    auto split_parts = [](const fs::path& p) {
+        std::vector<std::string> parts;
+        for (const fs::path& part : p) {
+            const std::string s = part.string();
+            if (!s.empty()) {
+                parts.push_back(s);
+            }
+        }
+        return parts;
+    };
+    auto parts_equal = [](std::string_view a, std::string_view b) noexcept {
+#if defined(_WIN32)
+        if (a.size() != b.size()) {
+            return false;
+        }
+        for (usize i = 0u; i < a.size(); ++i) {
+            unsigned char ca = static_cast<unsigned char>(a[i]);
+            unsigned char cb = static_cast<unsigned char>(b[i]);
+            if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca + ('a' - 'A'));
+            if (cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb + ('a' - 'A'));
+            if (ca != cb) {
+                return false;
+            }
+        }
+        return true;
+#else
+        return a == b;
+#endif
+    };
+
+    const std::vector<std::string> root_parts = split_parts(canon_root);
+    const std::vector<std::string> target_parts = split_parts(canon_target);
+    if (target_parts.size() <= root_parts.size()) {
+        out_error = "asset path must lie strictly inside asset_root";
+        return false;
+    }
+    for (usize i = 0u; i < root_parts.size(); ++i) {
+        if (!parts_equal(root_parts[i], target_parts[i])) {
+            out_error = "asset path escapes asset_root sandbox";
+            return false;
+        }
+    }
+    for (usize i = root_parts.size(); i < target_parts.size(); ++i) {
+        const std::string_view seg = target_parts[i];
+        if (seg == ".." || seg.back() == '.' || seg.back() == ' ' || segment_is_reserved(seg)) {
+            out_error = "resolved asset path contains forbidden segment";
+            return false;
+        }
+    }
+
+    out_disk_path = canon_target;
+    return true;
 }
 
 bool try_read_mounted_pak(const FrameCaptureBuffer& buf,
@@ -78,21 +264,43 @@ u32 resolve_gpu_texture(geai::gpu::Dx11Renderer& renderer,
     if (!dt.attempted) {
         dt.attempted = true;
         if (!dt.png_path.empty()) {
-            dt.gpu_id = renderer.create_texture_from_png_file(dt.png_path, dt.pixel_art);
-            if (dt.gpu_id == 0u) {
-                std::vector<u8> pak_bytes;
-                if (try_read_mounted_pak(capture, dt.png_path.c_str(), pak_bytes) && !pak_bytes.empty()) {
-                    dt.gpu_id = renderer.create_texture_from_png_memory(
-                        pak_bytes.data(), pak_bytes.size(), dt.pixel_art);
+            std::vector<u8> pak_bytes;
+            if (try_read_mounted_pak(capture, dt.png_path.c_str(), pak_bytes) && !pak_bytes.empty()) {
+                dt.gpu_id = renderer.create_texture_from_png_memory(
+                    pak_bytes.data(), pak_bytes.size(), dt.pixel_art);
+                if (dt.gpu_id == 0u) {
+                    set_host_error(&capture, "load_texture_png: failed to decode image from pak: " + dt.png_path);
+                }
+            } else {
+                std::filesystem::path disk_path;
+                std::string path_err;
+                if (resolve_sandboxed_asset_path(capture, dt.png_path, disk_path, path_err)) {
+                    dt.gpu_id = renderer.create_texture_from_png_file(disk_path.string(), dt.pixel_art);
+                    if (dt.gpu_id == 0u) {
+                        set_host_error(&capture, "load_texture_png: failed to decode image file: " + dt.png_path);
+                    }
+                } else {
+                    set_host_error(&capture, "load_texture_png: " + path_err);
                 }
             }
         } else if (!dt.encoded_image_bytes.empty()) {
             dt.gpu_id = renderer.create_texture_from_png_memory(
                 dt.encoded_image_bytes.data(), dt.encoded_image_bytes.size(), dt.pixel_art);
+            if (dt.gpu_id == 0u) {
+                set_host_error(&capture, "load_texture: failed to decode embedded image bytes");
+            }
         } else if (!dt.rgba.empty() && dt.w > 0u && dt.h > 0u) {
             dt.gpu_id = renderer.create_texture_rgba8(dt.w, dt.h, dt.rgba.data(), dt.pixel_art);
+            if (dt.gpu_id == 0u) {
+                set_host_error(&capture, "create_texture_rgba8: GPU texture upload failed");
+            }
         }
-        if (dt.gpu_id == 0u && !dt.png_path.empty()) {
+        if (dt.gpu_id != 0u) {
+            dt.rgba.clear();
+            dt.rgba.shrink_to_fit();
+            dt.encoded_image_bytes.clear();
+            dt.encoded_image_bytes.shrink_to_fit();
+        } else if (!dt.png_path.empty()) {
             const std::string cache_key = (dt.pixel_art ? "1:" : "0:") + dt.png_path;
             capture.texture_path_cache.erase(cache_key);
         }
@@ -124,6 +332,7 @@ uint32_t cb_create_texture_rgba8(void* user, uint32_t w, uint32_t h, const uint8
     tex.h = h;
     tex.rgba.assign(rgba, rgba + bytes);
     tex.pixel_art = (pixel_art != 0u);
+    clear_host_error(buf);
     if (!buf->free_texture_slots.empty()) {
         const u32 idx = buf->free_texture_slots.back();
         buf->free_texture_slots.pop_back();
@@ -143,6 +352,12 @@ uint32_t cb_load_texture_png(void* user, const char* path_utf8, uint32_t pixel_a
         set_host_error(buf, "load_texture_png: empty path");
         return 0u;
     }
+    std::filesystem::path disk_path;
+    std::string path_err;
+    if (!resolve_sandboxed_asset_path(*buf, path_utf8, disk_path, path_err)) {
+        set_host_error(buf, "load_texture_png: " + path_err);
+        return 0u;
+    }
     const std::string norm_path = normalize_slashes(path_utf8);
     const std::string cache_key = (pixel_art != 0u ? "1:" : "0:") + norm_path;
     if (auto it = buf->texture_path_cache.find(cache_key); it != buf->texture_path_cache.end()) {
@@ -151,9 +366,11 @@ uint32_t cb_load_texture_png(void* user, const char* path_utf8, uint32_t pixel_a
             const auto& slot = buf->textures[cached_id - 1u];
             const bool is_freed = slot.attempted && slot.gpu_id == 0u &&
                                   slot.png_path.empty() && slot.rgba.empty() &&
+                                  slot.encoded_image_bytes.empty() &&
                                   slot.w == 0u && slot.h == 0u;
             const bool is_failed = slot.attempted && slot.gpu_id == 0u;
             if (!is_freed && !is_failed) {
+                clear_host_error(buf);
                 return cached_id;
             }
         }
@@ -178,6 +395,7 @@ uint32_t cb_load_texture_png(void* user, const char* path_utf8, uint32_t pixel_a
         handle = static_cast<uint32_t>(buf->textures.size());  // 1-based handle
     }
     buf->texture_path_cache[cache_key] = handle;
+    clear_host_error(buf);
     return handle;
 }
 
@@ -189,6 +407,7 @@ void cb_destroy_texture(void* user, uint32_t texture_id) {
         auto& slot = buf->textures[idx];
         const bool already_freed = slot.attempted && slot.gpu_id == 0u &&
                                    slot.png_path.empty() && slot.rgba.empty() &&
+                                   slot.encoded_image_bytes.empty() &&
                                    slot.w == 0u && slot.h == 0u;
         if (already_freed) {
             return;
@@ -209,17 +428,40 @@ void cb_destroy_texture(void* user, uint32_t texture_id) {
     }
 }
 
-int cb_mount_pak(void* user, const char* pak_path_utf8) {
-    if (!user || !pak_path_utf8 || pak_path_utf8[0] == '\0') return -1;
-    auto* buf = static_cast<FrameCaptureBuffer*>(user);
-    if (buf->mounted_paks.size() >= 16u) return -1;
+int host_mount_pak(FrameCaptureBuffer& capture, const std::string& pak_path_utf8) {
+    if (pak_path_utf8.empty()) {
+        set_host_error(&capture, "mount_pak: empty path");
+        return -1;
+    }
+    if (capture.mounted_paks.size() >= 16u) {
+        set_host_error(&capture, "mount_pak: mounted archive limit (16) reached");
+        return -1;
+    }
     auto reader = std::make_unique<geai::pak::PakReader>();
     std::string err;
     if (!reader->open(pak_path_utf8, err)) {
+        set_host_error(&capture, "mount_pak failed: " + (err.empty() ? pak_path_utf8 : err));
         return -1;
     }
-    buf->mounted_paks.push_back(std::move(reader));
+    capture.mounted_paks.push_back(std::move(reader));
+    clear_host_error(&capture);
     return 0;
+}
+
+int cb_mount_pak(void* user, const char* pak_path_utf8) {
+    if (!user) return -1;
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!pak_path_utf8 || pak_path_utf8[0] == '\0') {
+        set_host_error(buf, "mount_pak: empty path");
+        return -1;
+    }
+    std::filesystem::path disk_path;
+    std::string path_err;
+    if (!resolve_sandboxed_asset_path(*buf, pak_path_utf8, disk_path, path_err)) {
+        set_host_error(buf, "mount_pak: " + path_err);
+        return -1;
+    }
+    return host_mount_pak(*buf, disk_path.string());
 }
 
 // ============================================================================
@@ -251,6 +493,12 @@ uint32_t load_mesh_internal(void* user, const char* path_utf8, float r, float g,
         set_host_error(buf, "load_mesh: empty path");
         return 0u;
     }
+    std::filesystem::path disk_path;
+    std::string path_err;
+    if (!resolve_sandboxed_asset_path(*buf, path_utf8, disk_path, path_err)) {
+        set_host_error(buf, "load_mesh: " + path_err);
+        return 0u;
+    }
     if (buf->custom_meshes.size() >= 128u) {
         ++buf->anomalies;
         set_host_error(buf, "load_mesh: custom mesh slot limit (128) reached");
@@ -259,40 +507,47 @@ uint32_t load_mesh_internal(void* user, const char* path_utf8, float r, float g,
 
     BuiltinMesh3D mesh{};
     std::string parse_err;
+    std::vector<u8> pak_bytes;
+    const bool in_pak = try_read_mounted_pak(*buf, path_utf8, pak_bytes);
     const bool is_glb = force_glb || has_glb_extension(std::string_view(path_utf8));
     if (is_glb) {
-        if (!geai::gltf::load_glb_file(path_utf8, mesh.verts, mesh.indices, parse_err)) {
-            std::vector<u8> pak_bytes;
-            if (!try_read_mounted_pak(*buf, path_utf8, pak_bytes) ||
-                !geai::gltf::load_glb_memory(std::span<const u8>(pak_bytes.data(), pak_bytes.size()), mesh.verts, mesh.indices, parse_err)) {
-                set_host_error(buf, std::string("load_mesh_glb failed: ") + path_utf8 + (parse_err.empty() ? "" : (": " + parse_err)));
-                return 0u;
-            }
+        const bool ok = in_pak
+            ? geai::gltf::load_glb_memory(std::span<const u8>(pak_bytes.data(), pak_bytes.size()), mesh.verts, mesh.indices, parse_err)
+            : geai::gltf::load_glb_file(disk_path.string(), mesh.verts, mesh.indices, parse_err);
+        if (!ok) {
+            set_host_error(buf, std::string("load_mesh_glb failed: ") + path_utf8 + (parse_err.empty() ? "" : (": " + parse_err)));
+            return 0u;
         }
     } else {
         std::string obj_text;
-        std::string io_err;
-        if (!read_text_file(path_utf8, obj_text, io_err)) {
-            std::vector<u8> pak_bytes;
-            if (!try_read_mounted_pak(*buf, path_utf8, pak_bytes)) {
+        if (in_pak) {
+            obj_text.assign(reinterpret_cast<const char*>(pak_bytes.data()), pak_bytes.size());
+        } else {
+            std::string io_err;
+            if (!read_text_file(disk_path.string(), obj_text, io_err)) {
                 set_host_error(buf, std::string("load_mesh_obj read failed: ") + path_utf8);
                 return 0u;
             }
-            obj_text.assign(reinterpret_cast<const char*>(pak_bytes.data()), pak_bytes.size());
         }
         if (!geai::gpu::load_obj_mesh(obj_text, r, g, b, mesh.verts, mesh.indices, parse_err)) {
             set_host_error(buf, std::string("load_mesh_obj parse failed: ") + path_utf8 + (parse_err.empty() ? "" : (": " + parse_err)));
             return 0u;
         }
     }
+    mesh.bounds = compute_local_bounds_impl(mesh.verts);
     buf->custom_meshes.push_back(std::move(mesh));
+    clear_host_error(buf);
     return 100u + static_cast<uint32_t>(buf->custom_meshes.size() - 1u);
 }
 
 uint32_t register_deferred_encoded_texture(FrameCaptureBuffer* buf,
                                            const std::vector<u8>& bytes,
                                            bool pixel_art) {
-    if (buf == nullptr || bytes.empty()) {
+    if (buf == nullptr) {
+        return 0u;
+    }
+    if (bytes.empty()) {
+        set_host_error(buf, "register_deferred_encoded_texture: empty encoded image bytes");
         return 0u;
     }
     DeferredTexture dt{};
@@ -375,11 +630,14 @@ uint32_t cb_create_mesh_3d(void* user,
             !finite_f32(v.r) || !finite_f32(v.g) || !finite_f32(v.b) || !finite_f32(v.a) ||
             !finite_f32(v.u) || !finite_f32(v.v)) {
             ++buf->anomalies;
+            set_host_error(buf, "create_mesh_3d: non-finite vertex attribute");
             return 0u;
         }
     }
     mesh.indices.assign(indices, indices + index_count);
+    mesh.bounds = compute_local_bounds_impl(mesh.verts);
     buf->custom_meshes.push_back(std::move(mesh));
+    clear_host_error(buf);
     return 100u + static_cast<uint32_t>(buf->custom_meshes.size() - 1u);
 }
 
@@ -448,7 +706,9 @@ uint32_t cb_create_skinned_mesh_3d(void* user,
         }
     }
     mesh.indices.assign(indices, indices + index_count);
+    mesh.bounds = compute_local_bounds_impl(mesh.verts);
     buf->skinned_meshes.push_back(std::move(mesh));
+    clear_host_error(buf);
     return static_cast<uint32_t>(buf->skinned_meshes.size());  // 1-based handle
 }
 
@@ -465,6 +725,12 @@ uint32_t cb_load_glb_scene(void* user, const char* path_utf8, GeaiGlbSceneInfo* 
         set_host_error(buf, "load_glb_scene: empty path");
         return 0u;
     }
+    std::filesystem::path disk_path;
+    std::string path_err;
+    if (!resolve_sandboxed_asset_path(*buf, path_utf8, disk_path, path_err)) {
+        set_host_error(buf, "load_glb_scene: " + path_err);
+        return 0u;
+    }
     if (buf->glb_scenes.size() >= 64u || buf->custom_meshes.size() >= 128u) {
         ++buf->anomalies;
         set_host_error(buf, "load_glb_scene: scene or custom mesh limit reached");
@@ -473,13 +739,11 @@ uint32_t cb_load_glb_scene(void* user, const char* path_utf8, GeaiGlbSceneInfo* 
 
     geai::gltf::GltfScene scene;
     std::string err;
-    bool loaded = geai::gltf::load_glb_scene_file(path_utf8, scene, err);
-    if (!loaded) {
-        std::vector<u8> pak_bytes;
-        if (try_read_mounted_pak(*buf, path_utf8, pak_bytes) && !pak_bytes.empty()) {
-            loaded = geai::gltf::load_glb_scene_memory(pak_bytes.data(), pak_bytes.size(), scene, err);
-        }
-    }
+    std::vector<u8> pak_bytes;
+    const bool in_pak = try_read_mounted_pak(*buf, path_utf8, pak_bytes);
+    const bool loaded = in_pak
+        ? (!pak_bytes.empty() && geai::gltf::load_glb_scene_memory(pak_bytes.data(), pak_bytes.size(), scene, err))
+        : geai::gltf::load_glb_scene_file(disk_path.string(), scene, err);
     if (!loaded || scene.verts.empty() || scene.indices.empty()) {
         ++buf->anomalies;
         set_host_error(buf, std::string("load_glb_scene failed: ") + path_utf8 + (err.empty() ? "" : (": " + err)));
@@ -489,6 +753,7 @@ uint32_t cb_load_glb_scene(void* user, const char* path_utf8, GeaiGlbSceneInfo* 
     BuiltinMesh3D static_mesh;
     static_mesh.verts = scene.verts;
     static_mesh.indices = scene.indices;
+    static_mesh.bounds = compute_local_bounds_impl(static_mesh.verts);
     buf->custom_meshes.push_back(std::move(static_mesh));
     const u32 mesh_id = 100u + static_cast<u32>(buf->custom_meshes.size() - 1u);
 
@@ -506,11 +771,12 @@ uint32_t cb_load_glb_scene(void* user, const char* path_utf8, GeaiGlbSceneInfo* 
             dst.r = v.r; dst.g = v.g; dst.b = v.b; dst.a = v.a;
             dst.u = v.u; dst.v = v.v;
             for (u32 k = 0u; k < 4u; ++k) {
-                dst.bone_idx[k] = sw.joints[k];
+                dst.bone_idx[k] = std::min(sw.joints[k], geai::gpu::kMaxBones - 1u);
                 dst.bone_weight[k] = sw.weights[k];
             }
         }
         sk_mesh.indices = scene.indices;
+        sk_mesh.bounds = compute_local_bounds_impl(sk_mesh.verts);
         buf->skinned_meshes.push_back(std::move(sk_mesh));
         skinned_mesh_id = static_cast<u32>(buf->skinned_meshes.size());
     }
@@ -566,6 +832,7 @@ uint32_t cb_load_glb_scene(void* user, const char* path_utf8, GeaiGlbSceneInfo* 
     }
 
     buf->glb_scenes.push_back(std::move(scene));
+    clear_host_error(buf);
     return static_cast<uint32_t>(buf->glb_scenes.size());
 }
 
@@ -601,6 +868,7 @@ uint32_t cb_sample_glb_animation(void* user,
     for (u32 j = 0u; j < count; ++j) {
         std::memcpy(out_bone_matrices_16 + static_cast<usize>(j) * 16u, bones[j].m, 16u * sizeof(f32));
     }
+    clear_host_error(buf);
     return count;
 }
 
@@ -663,6 +931,7 @@ uint32_t cb_blend_glb_animations(void* user,
         const geai::gpu::Mat4 blended = geai::gltf::detail::make_trs_row_major(t, q, s);
         std::memcpy(out_bone_matrices_16 + static_cast<usize>(j) * 16u, blended.m, 16u * sizeof(f32));
     }
+    clear_host_error(buf);
     return count;
 }
 

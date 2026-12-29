@@ -47,7 +47,7 @@ ContextWindowActions draw_context_window(geai::gpu::Dx11Renderer& renderer,
     theme.border[1] = 0.72f;
     theme.border[2] = 0.90f;
     theme.border[3] = 0.95f;
-    theme.padding = 3.0f;
+    theme.padding = (panel_h < 360.0f) ? 2.0f : 3.0f;
     theme.font_scale = 1.0f;
 
     geai::ui::UiInput in = params.ui_input;
@@ -94,10 +94,10 @@ ContextWindowActions draw_context_window(geai::gpu::Dx11Renderer& renderer,
     if (params.schedule && !params.schedule->empty()) {
         char sys_buf[64]{};
         usize pos = 0u;
-        constexpr usize kMaxChars = 34u;
+        const usize max_sys_chars = (panel_w <= 232.0f) ? 32u : 34u;
         auto append_str = [&](std::string_view sv) noexcept {
             for (char ch : sv) {
-                if (pos >= kMaxChars) {
+                if (pos >= max_sys_chars) {
                     break;
                 }
                 sys_buf[pos++] = ch;
@@ -105,15 +105,15 @@ ContextWindowActions draw_context_window(geai::gpu::Dx11Renderer& renderer,
         };
         append_str("> ");
         const usize show_n = std::min<usize>(params.schedule->size(), 5u);
-        for (usize i = 0u; i < show_n && pos < kMaxChars; ++i) {
+        for (usize i = 0u; i < show_n && pos < max_sys_chars; ++i) {
             if (i > 0u) {
                 append_str(", ");
             }
             append_str((*params.schedule)[i].name);
         }
-        if (params.schedule->size() > 5u || pos >= kMaxChars) {
-            if (pos > kMaxChars - 3u) {
-                pos = kMaxChars - 3u;
+        if (params.schedule->size() > 5u || pos >= max_sys_chars) {
+            if (pos > max_sys_chars - 3u) {
+                pos = max_sys_chars - 3u;
             }
             sys_buf[pos++] = '.';
             sys_buf[pos++] = '.';
@@ -123,7 +123,7 @@ ContextWindowActions draw_context_window(geai::gpu::Dx11Renderer& renderer,
         ui_ctx.label(sys_buf);
     }
 
-    const f32 btn_h = (panel_h >= 320.0f) ? 18.0f : 15.0f;
+    const f32 btn_h = (panel_h >= 360.0f) ? 18.0f : 12.0f;
     bool tmp_debug = debug;
     bool tmp_bloom = bloom_enabled;
     f32 tmp_vol = master_volume;
@@ -162,7 +162,8 @@ ContextWindowActions draw_context_window(geai::gpu::Dx11Renderer& renderer,
         actions.volume_changed = true;
     }
 
-    const u32 shown_count = static_cast<u32>(std::min<usize>(params.entity_lines.size(), 6u));
+    const usize max_ent_rows = (panel_h >= 380.0f) ? 6u : (panel_h >= 320.0f ? 5u : 4u);
+    const u32 shown_count = static_cast<u32>(std::min<usize>(params.entity_lines.size(), max_ent_rows));
     const u32 total_entities = (params.entity_count > 0u) ? params.entity_count
                                                           : static_cast<u32>(params.entity_lines.size());
     std::snprintf(line, sizeof(line), "ENTITIES (%u):", static_cast<unsigned int>(total_entities));
@@ -171,12 +172,12 @@ ContextWindowActions draw_context_window(geai::gpu::Dx11Renderer& renderer,
     if (shown_count == 0u) {
         ui_ctx.label("  (none)");
     } else {
+        const usize max_ent_chars = (panel_w <= 232.0f) ? 34u : 36u;
         for (u32 i = 0u; i < shown_count; ++i) {
             const std::string& eline = params.entity_lines[i];
             char ent_buf[64]{};
-            constexpr usize kMaxEntChars = 36u;
-            const usize copy_len = std::min<usize>(eline.size(), kMaxEntChars);
-            if (eline.size() > kMaxEntChars && copy_len >= 3u) {
+            const usize copy_len = std::min<usize>(eline.size(), max_ent_chars);
+            if (eline.size() > max_ent_chars && copy_len >= 3u) {
                 usize trunc_len = copy_len - 3u;
                 while (trunc_len > 0u &&
                        (static_cast<unsigned char>(eline[trunc_len]) & 0xC0u) == 0x80u) {

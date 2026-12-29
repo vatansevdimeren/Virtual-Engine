@@ -28,6 +28,7 @@ std::atomic<std::size_t> g_allocations{0u};
 
 }  // namespace
 
+#if !defined(__SANITIZE_ADDRESS__)
 void* operator new(std::size_t size) {
     ++g_allocations;
     if (void* p = std::malloc(size != 0u ? size : 1u)) {
@@ -37,6 +38,7 @@ void* operator new(std::size_t size) {
 }
 void operator delete(void* p) noexcept { std::free(p); }
 void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+#endif
 
 namespace {
 
@@ -581,10 +583,15 @@ void test_audio() {
         std::printf("sound device: %s, 0.15 s of sound took %.3f s\n", output.has_device() ? "yes" : "no", seconds);
         CHECK(seconds > 0.1);  // Up to one queue shorter
 
+#if !defined(__SANITIZE_ADDRESS__)
         const std::size_t before = g_allocations;
         mixer.play(0u);
         std::this_thread::sleep_for(std::chrono::milliseconds(60));
         CHECK(g_allocations == before);
+#else
+        mixer.play(0u);
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+#endif
 
         // Another default device: the mixer goes on.
         for (u32 i = 0; i < 2u; ++i) {

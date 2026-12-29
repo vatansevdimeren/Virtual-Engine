@@ -120,6 +120,18 @@ void test_tiles() {
     const json::Value& last = hand.entities()[hand.entities().size() - 1u];
     CHECK(last.string_at("prefab") == "wall" && json::dump(*last.find("at")) == "[8,3.5]");
     CHECK(last.find("size") == nullptr);
+
+    // Non-ASCII byte in row must not alias ASCII legend key '#' (0x23 vs 0xA3).
+    json::Value non_ascii = parsed(kGame);
+    (*(*non_ascii.find("levels"))[0].find("tiles")->find("rows"))[0] = json::Value::make_string("\xA3...");
+    LevelEditor na_ed;
+    if (na_ed.open(non_ascii, 0u)) {
+        usize walls = 0u;
+        for (const LevelEditor::Item& it : na_ed.items()) {
+            walls += it.prefab == kWall ? 1u : 0u;
+        }
+        CHECK(walls == 4u);  // Only the 3 bottom tiles + 1 entity wall, not 0xA3 aliased to '#'
+    }
 }
 
 void test_entries() {
@@ -338,6 +350,9 @@ void test_in_the_game() {
     observer::SoftwareRenderer canvas;
     CHECK(screen.draw(canvas));
     CHECK(observer::write_png("test_editor.png", canvas.data(), canvas.width(), canvas.height()));
+    press(Key::F12);
+    CHECK(screen.notice().find("Screenshot") != std::string::npos || screen.notice().find("shot") != std::string::npos);
+    std::remove("test_editor_game_shot.png");
     const u32 things = session.game().world().entity_count();
     press(Key::F4);
     CHECK(!screen.is_editing() && screen.has_unsaved_changes() && session.undo_steps() == 1u);

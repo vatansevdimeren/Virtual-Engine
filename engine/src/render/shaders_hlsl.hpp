@@ -127,9 +127,16 @@ bool segment_hits_aabb(float2 p0, float2 p1, float4 box) {
     return (tmax >= tmin) && (tmax > 0.001f) && (tmin < 0.999f);
 }
 
+float3 srgb_to_linear(float3 c) {
+    c = saturate(c);
+    float3 lo = c / 12.92f;
+    float3 hi = pow(max((c + 0.055f) / 1.055f, 1e-6f), float3(2.4f, 2.4f, 2.4f));
+    return lerp(lo, hi, step(0.04045f, c));
+}
+
 float4 main(PSIn input) : SV_TARGET {
     float4 tex_sample = g_tex.Sample(g_samp, input.uv);
-    float4 base = tex_sample * input.color;
+    float4 base = float4(srgb_to_linear(tex_sample.rgb), tex_sample.a) * input.color;
 
     float3 accum = float3(light_params.x, light_params.x, light_params.x);
     uint count = (uint)light_params.y;
@@ -418,11 +425,19 @@ struct VSIn {
 };
 
 float4 main(VSIn input) : SV_POSITION {
-    uint4 bi = min(input.bone_idx, uint4(63u, 63u, 63u, 63u));
-    float4x4 skin = bones[bi.x] * input.bone_w.x +
-                    bones[bi.y] * input.bone_w.y +
-                    bones[bi.z] * input.bone_w.z +
-                    bones[bi.w] * input.bone_w.w;
+    float4 bw = max(input.bone_w, 0.0f);
+    float bw_sum = bw.x + bw.y + bw.z + bw.w;
+    uint4 bi = uint4(0u, 0u, 0u, 0u);
+    if (bw_sum > 1e-5f) {
+        bi = min(input.bone_idx, uint4(63u, 63u, 63u, 63u));
+        bw /= bw_sum;
+    } else {
+        bw = float4(1.0f, 0.0f, 0.0f, 0.0f);
+    }
+    float4x4 skin = bones[bi.x] * bw.x +
+                    bones[bi.y] * bw.y +
+                    bones[bi.z] * bw.z +
+                    bones[bi.w] * bw.w;
     float4 skinned_pos = mul(float4(input.pos, 1.0f), skin);
     float4 world = mul(skinned_pos, model);
     return mul(world, light_view_proj);
@@ -477,13 +492,23 @@ float3x3 adjugate_transpose_3x3(float3x3 m) {
 }
 
 PSIn main(VSIn input) {
-    uint4 bi = min(input.bone_idx, uint4(63u, 63u, 63u, 63u));
-    float4x4 skin = bones[bi.x] * input.bone_w.x +
-                    bones[bi.y] * input.bone_w.y +
-                    bones[bi.z] * input.bone_w.z +
-                    bones[bi.w] * input.bone_w.w;
+    float4 bw = max(input.bone_w, 0.0f);
+    float bw_sum = bw.x + bw.y + bw.z + bw.w;
+    uint4 bi = uint4(0u, 0u, 0u, 0u);
+    if (bw_sum > 1e-5f) {
+        bi = min(input.bone_idx, uint4(63u, 63u, 63u, 63u));
+        bw /= bw_sum;
+    } else {
+        bw = float4(1.0f, 0.0f, 0.0f, 0.0f);
+    }
+    float4x4 skin = bones[bi.x] * bw.x +
+                    bones[bi.y] * bw.y +
+                    bones[bi.z] * bw.z +
+                    bones[bi.w] * bw.w;
     float4 skinned_pos = mul(float4(input.pos, 1.0f), skin);
-    float3 skinned_n   = mul(float4(input.normal, 0.0f), skin).xyz;
+    float3 skinned_n   = mul(input.normal, adjugate_transpose_3x3((float3x3)skin));
+    float sn_len = length(skinned_n);
+    skinned_n = (sn_len > 1e-8f) ? (skinned_n / sn_len) : float3(0.0f, 1.0f, 0.0f);
 
     PSIn o;
     float4 world = mul(skinned_pos, model);
@@ -491,7 +516,7 @@ PSIn main(VSIn input) {
     o.world_pos = world.xyz;
     float3 wn = mul(skinned_n, adjugate_transpose_3x3((float3x3)model));
     float wn_len = length(wn);
-    o.normal = (wn_len > 1e-5f) ? (wn / wn_len) : float3(0.0f, 1.0f, 0.0f);
+    o.normal = (wn_len > 1e-8f) ? (wn / wn_len) : float3(0.0f, 1.0f, 0.0f);
     o.color = input.color;
     o.uv = input.uv;
     o.shadow_pos = mul(world, light_view_proj);
@@ -510,7 +535,7 @@ cbuffer MeshCB : register(b0) {
     float4 fog_range_pbr;    // x = fog_start, y = fog_end, z = roughness, w = metallic
     float4 pbr_extra;        // x = emissive, y = normal_scale, z = has_normal_map, w = has_orm_map
     float4 shadow_params;    // x = shadow_enabled, y = bias, z = strength, w = inv_shadow_res
-    float4 pbr_extra2;       // x = has_emissive_map, y = alpha_cutoff (<0 disabled), z = debug_view_mode, w = pad
+    float4 pbr_extra2;       // x = has_emissive_map, y = alpha_cutoff (<0 disabled), z = debug_view_mode, w = alpha_mode
     struct {
         float4 pos_radius;
         float4 color_int;
@@ -545,6 +570,18 @@ struct PSIn {
     float4 shadow_pos : TEXCOORD2;
 };
 
+float3 safe_normalize(float3 v, float3 fallback) {
+    float len = length(v);
+    return (len > 1e-5f) ? (v / len) : fallback;
+}
+
+float3 srgb_to_linear(float3 c) {
+    c = saturate(c);
+    float3 lo = c / 12.92f;
+    float3 hi = pow(max((c + 0.055f) / 1.055f, 1e-6f), float3(2.4f, 2.4f, 2.4f));
+    return lerp(lo, hi, step(0.04045f, c));
+}
+
 float3 perturb_normal(float3 n, float3 world_pos, float2 uv, float normal_scale) {
     float3 map_n = g_normal_tex.Sample(g_pbr_samp, uv).xyz * 2.0f - 1.0f;
     map_n.xy *= normal_scale;
@@ -558,7 +595,7 @@ float3 perturb_normal(float3 n, float3 world_pos, float2 uv, float normal_scale)
     float3 b = dp2perp * duv1.y + dp1perp * duv2.y;
     float invmax = rsqrt(max(dot(t, t), dot(b, b)) + 1e-8f);
     float3x3 tbn = float3x3(t * invmax, b * invmax, n);
-    return normalize(mul(map_n, tbn));
+    return safe_normalize(mul(map_n, tbn), n);
 }
 
 float sample_shadow_pcf(float4 shadow_pos, float bias, float strength, float inv_res) {
@@ -598,7 +635,7 @@ float3 ggx_spec(float3 n, float3 v, float3 l, float roughness, float3 f0) {
     float ndh = max(dot(n, h), 0.0f);
     float ndv = max(dot(n, v), 0.001f);
     float ndl = max(dot(n, l), 0.001f);
-    float vdh = max(dot(v, h), 0.0f);
+    float vdh = saturate(dot(v, h));
 
     float a = roughness * roughness;
     float a2 = a * a;
@@ -611,7 +648,7 @@ float3 ggx_spec(float3 n, float3 v, float3 l, float roughness, float3 f0) {
     float gl = ndl / (ndl * (1.0f - k) + k);
     float g = gv * gl;
 
-    float omv = max(1.0f - vdh, 0.0f);
+    float omv = 1.0f - vdh;
     float omv2 = omv * omv;
     float fres = omv2 * omv2 * omv;
     float3 f = f0 + (1.0f - f0) * fres;
@@ -620,12 +657,12 @@ float3 ggx_spec(float3 n, float3 v, float3 l, float roughness, float3 f0) {
 
 float4 main(PSIn input) : SV_TARGET {
     float4 tex_sample = g_mesh_tex.Sample(g_mesh_samp, input.uv);
-    float4 base = tex_sample * input.color;
+    float4 base = float4(srgb_to_linear(tex_sample.rgb), tex_sample.a) * input.color;
     if (pbr_extra2.y >= 0.0f && base.a < pbr_extra2.y) {
         discard;
     }
 
-    float3 n = normalize(input.normal);
+    float3 n = safe_normalize(input.normal, float3(0.0f, 1.0f, 0.0f));
     if (pbr_extra.z > 0.5f) {
         n = perturb_normal(n, input.world_pos, input.uv, pbr_extra.y);
     }
@@ -648,8 +685,8 @@ float4 main(PSIn input) : SV_TARGET {
         metallic  = clamp(orm.b * metallic,  0.0f, 1.0f);
     }
 
-    float3 l = normalize(light_dir.xyz);
-    float3 view_dir = normalize(point_meta.yzw - input.world_pos);
+    float3 l = safe_normalize(light_dir.xyz, float3(0.0f, 1.0f, 0.0f));
+    float3 view_dir = safe_normalize(point_meta.yzw - input.world_pos, float3(0.0f, 0.0f, -1.0f));
     float ndl = max(dot(n, l), 0.0f);
     float ambient = max(light_dir.w, 0.0f);
 
@@ -661,17 +698,16 @@ float4 main(PSIn input) : SV_TARGET {
         shadow = sample_shadow_pcf(input.shadow_pos, slope_bias, shadow_params.z, shadow_params.w);
     }
 
-    // Sky-to-ground hemisphere ambient + ground contact occlusion
+    // Sky-to-ground hemisphere ambient modulated by material AO
     float sky_t = saturate(n.y * 0.5f + 0.5f);
     float3 ground_amb = float3(ambient * 0.65f, ambient * 0.62f, ambient * 0.72f);
     float3 sky_amb    = float3(ambient * 1.15f, ambient * 1.25f, ambient * 1.48f);
-    float contact_ao  = saturate(0.76f + 0.24f * saturate(input.world_pos.y * 0.5f)) * tex_ao;
-    float diffuse_scale = lerp(1.0f, 0.22f, metallic);
-    float3 light_accum = lerp(ground_amb, sky_amb, sky_t) * contact_ao +
+    float diffuse_scale = 1.0f - metallic;
+    float3 light_accum = lerp(ground_amb, sky_amb, sky_t) * tex_ao +
                          float3(ndl, ndl, ndl) * (0.92f * diffuse_scale * shadow);
 
     // Cook-Torrance GGX key specular + Procedural IBL Environment Reflection (Split-Sum Fresnel)
-    float3 f0 = lerp(float3(0.04f, 0.04f, 0.04f), base.rgb, max(metallic, 0.25f));
+    float3 f0 = lerp(float3(0.04f, 0.04f, 0.04f), base.rgb, metallic);
     float3 spec_key = ggx_spec(n, view_dir, l, roughness, f0) * (ndl * (0.45f + metallic * 0.45f) * shadow);
     float ndv = saturate(dot(n, view_dir));
     float3 r_vec = reflect(-view_dir, n);
@@ -703,7 +739,7 @@ float4 main(PSIn input) : SV_TARGET {
         att = att * att;
         float3 pl_dir = (dist > 0.0001f) ? (to_light / dist) : float3(0.0f, 1.0f, 0.0f);
         float pl_ndl = max(dot(n, pl_dir), 0.0f);
-        float3 pl_spec = ggx_spec(n, view_dir, pl_dir, roughness, f0) * 0.45f;
+        float3 pl_spec = ggx_spec(n, view_dir, pl_dir, roughness, f0) * (pl_ndl * 0.45f);
         light_accum += point_lights[i].color_int.rgb * (point_lights[i].color_int.w * att * (0.22f + 0.78f * pl_ndl) * diffuse_scale);
         spec_accum += point_lights[i].color_int.rgb * (point_lights[i].color_int.w * att) * pl_spec;
     }
@@ -723,7 +759,7 @@ float4 main(PSIn input) : SV_TARGET {
         float att = 1.0f - smoothstep(0.0f, range, dist);
         att = att * att;
         float3 sl_dir = (dist > 0.0001f) ? (to_spot / dist) : float3(0.0f, 1.0f, 0.0f);
-        float3 cone_dir = normalize(spot_lights[s].dir_inner.xyz);
+        float3 cone_dir = safe_normalize(spot_lights[s].dir_inner.xyz, float3(0.0f, -1.0f, 0.0f));
         float theta = dot(-sl_dir, cone_dir);
         float outer_cos = spot_lights[s].color_outer.w;
         float inner_cos = max(spot_lights[s].dir_inner.w, outer_cos + 0.0001f);
@@ -732,7 +768,7 @@ float4 main(PSIn input) : SV_TARGET {
             continue;
         }
         float sl_ndl = max(dot(n, sl_dir), 0.0f);
-        float3 sl_spec = ggx_spec(n, view_dir, sl_dir, roughness, f0) * 0.55f;
+        float3 sl_spec = ggx_spec(n, view_dir, sl_dir, roughness, f0) * (sl_ndl * 0.55f);
         float contrib = spot_lights[s].intensity_pad.x * att * cone;
         light_accum += spot_lights[s].color_outer.rgb * (contrib * (0.18f + 0.82f * sl_ndl) * diffuse_scale);
         spec_accum += spot_lights[s].color_outer.rgb * contrib * sl_spec;
@@ -740,26 +776,32 @@ float4 main(PSIn input) : SV_TARGET {
 
     float em_factor = max(pbr_extra.x, 0.0f) * 2.2f;
     float3 emissive_rgb = (pbr_extra2.x > 0.5f)
-        ? (g_emissive_tex.Sample(g_pbr_samp, input.uv).rgb * em_factor)
+        ? (srgb_to_linear(g_emissive_tex.Sample(g_pbr_samp, input.uv).rgb) * em_factor)
         : (base.rgb * em_factor);
     float3 lit = base.rgb * light_accum + spec_accum + emissive_rgb;
 
     if (fog_color_enable.w > 0.5f) {
-        float cam_dist = length(input.world_pos - point_meta.yzw);
+        float3 to_frag = input.world_pos - point_meta.yzw;
+        float cam_dist = length(to_frag);
         float fog_span = max(fog_range_pbr.y - fog_range_pbr.x, 0.001f);
-        float linear_fog = saturate((cam_dist - fog_range_pbr.x) / fog_span);
-        // Height-attenuated exponential atmospheric haze: valleys gather depth while ridges stay crisp.
+        float fog_d = max(cam_dist - fog_range_pbr.x, 0.0f);
+        float linear_fog = saturate(fog_d / fog_span);
+        // Height-attenuated exponential haze starting at fog.start and reaching 1.0 at fog.end.
         float height_factor = saturate(exp(-max(input.world_pos.y, 0.0f) * 0.045f));
-        float exp_haze = 1.0f - exp(-max(cam_dist - fog_range_pbr.x * 0.5f, 0.0f) * (0.65f / fog_span));
-        float fog_t = saturate(lerp(linear_fog * 0.85f, max(linear_fog, exp_haze), height_factor));
-        float sky_blend = saturate(n.y * 0.5f + 0.5f);
+        float exp_haze = 1.0f - exp(-fog_d * (2.5f / fog_span));
+        float fog_t = (cam_dist >= fog_range_pbr.y)
+            ? 1.0f
+            : saturate(lerp(linear_fog, max(linear_fog, exp_haze), height_factor));
+        float3 view_ray = (cam_dist > 1e-5f) ? (to_frag / cam_dist) : float3(0.0f, 0.0f, 1.0f);
+        float sky_blend = saturate(view_ray.y * 0.5f + 0.5f);
         float3 horizon_color = lerp(fog_color_enable.rgb,
                                     fog_color_enable.rgb * 1.15f + float3(0.01f, 0.02f, 0.03f),
                                     sky_blend);
         lit = lerp(lit, horizon_color, fog_t);
     }
 
-    return float4(max(lit, 0.0f), base.a);
+    float out_alpha = (pbr_extra2.w < 0.5f) ? 1.0f : base.a;
+    return float4(max(lit, 0.0f), out_alpha);
 }
 )HLSL";
 
@@ -783,11 +825,24 @@ struct PSIn {
     float2 uv     : TEXCOORD0;
 };
 
+float3 safe_normalize(float3 v, float3 fallback) {
+    float len = length(v);
+    return (len > 1e-5f) ? (v / len) : fallback;
+}
+
+float3 srgb_to_linear(float3 c) {
+    c = saturate(c);
+    float3 lo = c / 12.92f;
+    float3 hi = pow(max((c + 0.055f) / 1.055f, 1e-6f), float3(2.4f, 2.4f, 2.4f));
+    return lerp(lo, hi, step(0.04045f, c));
+}
+
 float4 main(PSIn input) : SV_TARGET {
     float2 ndc = float2(input.uv.x * 2.0f - 1.0f, 1.0f - input.uv.y * 2.0f);
-    float3 ray = normalize(cam_fwd_fov.xyz +
-                           cam_right_asp.xyz * (ndc.x * cam_right_asp.w * cam_fwd_fov.w) +
-                           cam_up_pad.xyz * (ndc.y * cam_fwd_fov.w));
+    float3 ray = safe_normalize(cam_fwd_fov.xyz +
+                                cam_right_asp.xyz * (ndc.x * cam_right_asp.w * cam_fwd_fov.w) +
+                                cam_up_pad.xyz * (ndc.y * cam_fwd_fov.w),
+                                float3(0.0f, 0.0f, 1.0f));
 
     if (cam_up_pad.w > 0.5f) {
         float horiz_len_sq = ray.x * ray.x + ray.z * ray.z;
@@ -795,7 +850,7 @@ float4 main(PSIn input) : SV_TARGET {
             ? (atan2(ray.z, ray.x) / (2.0f * 3.14159265f) + 0.5f)
             : 0.5f;
         float env_v = clamp(0.5f - asin(clamp(ray.y, -1.0f, 1.0f)) / 3.14159265f, 0.001f, 0.999f);
-        float3 env_col = g_env_tex.SampleLevel(g_env_samp, float2(env_u, env_v), 0.0f).rgb;
+        float3 env_col = srgb_to_linear(g_env_tex.SampleLevel(g_env_samp, float2(env_u, env_v), 0.0f).rgb);
         return float4(max(env_col, 0.0f), 1.0f);
     }
 
@@ -809,7 +864,7 @@ float4 main(PSIn input) : SV_TARGET {
         sky = lerp(horizon_col.rgb * 0.72f, ground_col.rgb, t);
     }
 
-    float3 sdir = normalize(sun_dir_int.xyz);
+    float3 sdir = safe_normalize(sun_dir_int.xyz, float3(0.0f, 1.0f, 0.0f));
     float sdot = max(dot(ray, sdir), 0.0f);
     float sun_disc = smoothstep(0.9965f, 0.9992f, sdot);
     float sun_halo = pow(max(sdot, 1e-5f), 24.0f) * 0.42f + pow(max(sdot, 1e-5f), 5.0f) * 0.14f;
@@ -881,6 +936,13 @@ struct PSIn {
     float  emissive : TEXCOORD1;
 };
 
+float3 srgb_to_linear(float3 c) {
+    c = saturate(c);
+    float3 lo = c / 12.92f;
+    float3 hi = pow(max((c + 0.055f) / 1.055f, 1e-6f), float3(2.4f, 2.4f, 2.4f));
+    return lerp(lo, hi, step(0.04045f, c));
+}
+
 float4 main(PSIn input) : SV_TARGET {
     float4 tex = g_bb_tex.Sample(g_bb_samp, input.uv);
     float mask = 1.0f;
@@ -892,7 +954,7 @@ float4 main(PSIn input) : SV_TARGET {
     if (alpha < 0.01f) {
         discard;
     }
-    float3 rgb = tex.rgb * input.color.rgb * (1.0f + input.emissive * 2.2f);
+    float3 rgb = srgb_to_linear(tex.rgb) * input.color.rgb * (1.0f + input.emissive * 2.2f);
     return float4(max(rgb, 0.0f), alpha);
 }
 )HLSL";
@@ -989,10 +1051,15 @@ struct PSIn {
     float  crest     : TEXCOORD1;
 };
 
+float3 safe_normalize(float3 v, float3 fallback) {
+    float len = length(v);
+    return (len > 1e-5f) ? (v / len) : fallback;
+}
+
 float4 main(PSIn input) : SV_TARGET {
-    float3 n = normalize(input.normal);
-    float3 v = normalize(cam_pos_time.xyz - input.world_pos);
-    float3 l = normalize(sun_dir_pad.xyz);
+    float3 n = safe_normalize(input.normal, float3(0.0f, 1.0f, 0.0f));
+    float3 v = safe_normalize(cam_pos_time.xyz - input.world_pos, float3(0.0f, 1.0f, 0.0f));
+    float3 l = safe_normalize(sun_dir_pad.xyz, float3(0.0f, 1.0f, 0.0f));
     float ndv = saturate(dot(n, v));
     float omndv = max(1.0f - ndv, 0.0f);
     float omndv2 = omndv * omndv;
@@ -1006,7 +1073,7 @@ float4 main(PSIn input) : SV_TARGET {
     float3 zenith_col  = float3(0.18f, 0.42f, 0.78f);
     float3 sky_refl = lerp(horizon_col, zenith_col, pow(max(sky_elev, 1e-5f), 0.55f));
 
-    float3 h_vec = normalize(l + v);
+    float3 h_vec = safe_normalize(l + v, n);
     float ndh = max(dot(n, h_vec), 0.0f);
     float spec = pow(max(ndh, 1e-5f), 128.0f) * 1.55f;
     float sparkle_wave = sin(input.world_pos.x * 7.3f + cam_pos_time.w * 2.8f) *
@@ -1088,7 +1155,7 @@ float4 main(PSIn input) : SV_TARGET {
         0.0162160f,
     };
 
-    float2 step_uv = blur_params.xy * blur_params.zw * 2.0f;
+    float2 step_uv = blur_params.xy * blur_params.zw;
     float3 sum = g_src_tex.Sample(g_linear_clamp, input.uv).rgb * kWeights[0];
     [unroll]
     for (int i = 1; i < 5; ++i) {
@@ -1105,7 +1172,8 @@ cbuffer PostCB : register(b0) {
     float4 params0; // time_sec, exposure, bloom_intensity, vignette
     float4 params1; // inv_width, inv_height, bloom_threshold, enable_bloom
     float4 params2; // ssao_strength, saturation, contrast, temperature
-    float4 params3; // chromatic_aberration, film_grain, pad0, pad1
+    float4 params3; // chromatic_aberration, film_grain, debug_bypass, pad1
+    float4 params4; // cam_near_z, cam_far_z, pad2, pad3
 };
 
 Texture2D g_scene_tex   : register(t0);
@@ -1113,6 +1181,7 @@ Texture2D g_bloom_tex   : register(t1);
 Texture2D g_depth_tex   : register(t2);
 Texture2D g_bloom_q_tex : register(t3);
 SamplerState g_linear_clamp : register(s0);
+SamplerState g_point_clamp  : register(s1);
 
 struct PSIn {
     float4 sv_pos : SV_POSITION;
@@ -1128,13 +1197,25 @@ float3 tonemap_aces(float3 x) {
     return saturate((x * (a * x + b)) / (x * (c * x + d) + e));
 }
 
-float compute_depth_ssao(float2 uv, float2 inv_res, float strength) {
-    float d0 = g_depth_tex.SampleLevel(g_linear_clamp, uv, 0.0f).r;
-    // Compute depth-derived view-space normal outside non-uniform branches for ps_4_0 safety.
-    float3 view_pos = float3(uv * 2.0f - 1.0f, d0);
+float linearize_depth(float d, float near_z, float far_z) {
+    return (near_z * far_z) / max(far_z - d * (far_z - near_z), 1e-5f);
+}
+
+float3 safe_normalize_post(float3 v, float3 fallback) {
+    float len = length(v);
+    return (len > 1e-5f) ? (v / len) : fallback;
+}
+
+float compute_depth_ssao(float2 uv, float2 inv_res, float strength, float near_z, float far_z) {
+    float d0 = g_depth_tex.SampleLevel(g_point_clamp, uv, 0.0f).r;
+    float lin_d = linearize_depth(d0, near_z, far_z);
+    // Compute depth-derived slopes & view-space normal outside non-uniform branches for ps_4_0 safety.
+    float ddx_d0 = ddx(d0);
+    float ddy_d0 = ddy(d0);
+    float3 view_pos = float3((uv * 2.0f - 1.0f) * lin_d, lin_d);
     float3 dp_dx = ddx(view_pos);
     float3 dp_dy = ddy(view_pos);
-    float3 view_n = normalize(cross(dp_dx, dp_dy) + float3(0.0f, 0.0f, 1e-6f));
+    float3 view_n = safe_normalize_post(cross(dp_dx, dp_dy), float3(0.0f, 0.0f, 1.0f));
 
     if (strength <= 0.001f || d0 >= 0.9995f) {
         return 1.0f; // Disabled, sky, or 2D pass (depth cleared to 1.0)
@@ -1145,17 +1226,24 @@ float compute_depth_ssao(float2 uv, float2 inv_res, float strength) {
         float2( 0.7f,  0.7f), float2(-0.7f,  0.7f), float2( 0.7f, -0.7f), float2(-0.7f, -0.7f),
         float2( 2.2f,  1.0f), float2(-2.2f, -1.0f), float2( 1.0f, -2.2f), float2(-1.0f,  2.2f),
     };
-    float bias = 0.00025f + (1.0f - abs(view_n.z)) * 0.0015f;
+    float bias = max(0.03f, lin_d * 0.008f) * (1.0f + (1.0f - abs(view_n.z)) * 1.5f);
+    float max_range = clamp(lin_d * 0.15f, 0.5f, 4.0f);
     float occ = 0.0f;
     [unroll]
     for (int i = 0; i < 12; ++i) {
         float2 tap_px = kKernel[i] * 3.0f;
-        float ds = g_depth_tex.SampleLevel(g_linear_clamp, uv + tap_px * inv_res, 0.0f).r;
-        // Project sample depth onto the local tangent plane so flat tilted slopes do not self-occlude.
-        float slope_d = clamp(dp_dx.z * tap_px.x + dp_dy.z * tap_px.y, -0.008f, 0.008f);
-        float diff = (d0 + slope_d) - ds;
-        if (diff > bias && diff < 0.018f) {
-            occ += saturate((diff - bias) * 140.0f);
+        float ds = g_depth_tex.SampleLevel(g_point_clamp, uv + tap_px * inv_res, 0.0f).r;
+        if (ds >= 0.9995f) {
+            continue;
+        }
+        // Project sample depth onto the local tangent plane in NDC space (perspective-exact) before linearizing.
+        float slope_ndc = clamp(ddx_d0 * tap_px.x + ddy_d0 * tap_px.y, -0.05f, 0.05f);
+        float expected_lin_d = linearize_depth(saturate(d0 + slope_ndc), near_z, far_z);
+        float sample_lin_d = linearize_depth(ds, near_z, far_z);
+        float diff = expected_lin_d - sample_lin_d;
+        if (diff > bias && diff < max_range) {
+            float range_fade = smoothstep(max_range, max_range * 0.35f, diff);
+            occ += saturate((diff - bias) / max(max_range * 0.5f, 0.1f)) * range_fade;
         }
     }
     float ao = 1.0f - saturate((occ / 12.0f) * strength * 1.65f);
@@ -1208,15 +1296,17 @@ float4 main(PSIn input) : SV_TARGET {
     float3 hdr = sample_scene_fxaa(input.uv, params1.xy);
     float2 centered = input.uv - float2(0.5f, 0.5f);
 
-    // Optional radial Chromatic Aberration
+    // Optional radial Chromatic Aberration preserving FXAA anti-aliasing across shifted channels
     if (params3.x > 0.001f) {
         float2 ca_off = centered * params3.x * 0.012f;
-        hdr.r = g_scene_tex.Sample(g_linear_clamp, input.uv + ca_off).r;
-        hdr.b = g_scene_tex.Sample(g_linear_clamp, input.uv - ca_off).b;
+        hdr.r = sample_scene_fxaa(saturate(input.uv + ca_off), params1.xy).r;
+        hdr.b = sample_scene_fxaa(saturate(input.uv - ca_off), params1.xy).b;
     }
 
     // Depth-reconstructed Screen-Space Ambient Occlusion (active on 3D geometry)
-    float ssao = compute_depth_ssao(input.uv, params1.xy, params2.x);
+    float near_z = max(params4.x, 0.001f);
+    float far_z = max(params4.y, near_z + 0.1f);
+    float ssao = compute_depth_ssao(input.uv, params1.xy, params2.x, near_z, far_z);
     hdr *= ssao;
 
     // 2-level multi-mip bloom: half-res crisp core glow + quarter-res wide cinematic halo.

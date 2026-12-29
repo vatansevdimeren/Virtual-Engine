@@ -202,16 +202,19 @@ void LevelEditor::collect_items() {
     };
     const TileMap map = tile_map(document_, level_, bp.levels[level_].bounds.min);
     if (map) {
-        u32 legend[128];
+        u32 legend[256];
         std::fill(std::begin(legend), std::end(legend), game::kNone);
         for (usize i = 0; i < map.legend->size(); ++i) {
-            legend[static_cast<u8>(map.legend->keys()[i][0]) & 127u] = prefab_named((*map.legend)[i].as_string());
+            const std::string& key = map.legend->keys()[i];
+            if (key.size() == 1u) {
+                legend[static_cast<u8>(key[0])] = prefab_named((*map.legend)[i].as_string());
+            }
         }
         const usize height = map.rows->size();
         for (usize r = 0; r < height; ++r) {
             const std::string& row = (*map.rows)[r].as_string();
             for (usize c = 0; c < row.size(); ++c) {
-                const u32 prefab = row[c] == '.' || row[c] == ' ' ? game::kNone : legend[static_cast<u8>(row[c]) & 127u];
+                const u32 prefab = row[c] == '.' || row[c] == ' ' ? game::kNone : legend[static_cast<u8>(row[c])];
                 if (prefab >= bp.prefabs.size()) {
                     continue;
                 }
@@ -386,6 +389,7 @@ bool LevelEditor::put(json::Value& document, u32 prefab, Vec2 center, Vec2 half,
                 (*tiles.find("rows"))[row] = json::Value::make_string(std::move(text));
                 return true;
             }
+            return false;
         }
     }
     entry.set("prefab", json::Value::make_string(p.name));
@@ -474,7 +478,7 @@ void LevelEditor::place(bool same_step) {
     const bool in_map = landing(center, half);
     // A small thing does not cover its cell, and a click lasts several frames: never two at one place.
     for (const Item& item : items_) {
-        if (item.prefab == chosen_ && same(item.box.center(), center) && same(item.box.half_extents(), half)) {
+        if (item.prefab == chosen_ && same(item.box.center(), center)) {
             if (!same_step) {
                 say("Already placed here");
             }
@@ -709,6 +713,7 @@ void LevelEditor::update(const Input& input, u32 width, u32 height) {
                       std::clamp(camera_.center.y, bounds.min.y, bounds.max.y)};
     pointer_ = camera_.to_world(input.x, input.y);
 
+    const Input prev_input = input_;
     const bool pressed = input.left && !input_.left;
     const bool released = !input.left && input_.left;
     input_ = input;
@@ -725,8 +730,13 @@ void LevelEditor::update(const Input& input, u32 width, u32 height) {
         usize row = 0u;
         usize column = 0u;
         if (find_cell(pointer_, row, column)) {
-            place(true);
-            painting_ = true;  // Also after a cell where it was not possible
+            usize prev_row = 0u;
+            usize prev_col = 0u;
+            const Vec2 prev_world = camera_.to_world(prev_input.x, prev_input.y);
+            if (!find_cell(prev_world, prev_row, prev_col) || prev_row != row || prev_col != column) {
+                place(true);
+                painting_ = true;  // Also after a cell where it was not possible
+            }
         }
     }
     if (released) {

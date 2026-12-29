@@ -35,6 +35,12 @@ inline constexpr u32 kComponentFloat = 5126u;
 
 inline constexpr u32 kModeTriangles = 4u;
 inline constexpr usize kMaxGlbFileBytes = 256u * 1024u * 1024u;
+inline constexpr usize kMaxGlbNodes = 16384u;
+inline constexpr usize kMaxGlbPrimitives = 4096u;
+inline constexpr usize kMaxGlbTotalVertices = 2'000'000u;
+inline constexpr usize kMaxGlbTotalIndices = 6'000'000u;
+inline constexpr usize kMaxGlbImages = 512u;
+inline constexpr usize kMaxGlbTotalImageBytes = 128u * 1024u * 1024u;
 
 namespace detail {
 
@@ -518,6 +524,111 @@ inline void decompose_trs_row_major(const gpu::Mat4& m,
     quat_normalize(out_q);
 }
 
+inline bool mat4_inverse(const gpu::Mat4& src, gpu::Mat4& out) noexcept {
+    // Gauss-Jordan elimination with partial pivoting on augmented [src | I].
+    f64 aug[4][8]{};
+    for (usize r = 0u; r < 4u; ++r) {
+        for (usize c = 0u; c < 4u; ++c) {
+            aug[r][c] = static_cast<f64>(src.m[r * 4u + c]);
+        }
+        aug[r][4u + r] = 1.0;
+    }
+
+    for (usize col = 0u; col < 4u; ++col) {
+        usize pivot = col;
+        f64 best = std::fabs(aug[col][col]);
+        for (usize r = col + 1u; r < 4u; ++r) {
+            const f64 v = std::fabs(aug[r][col]);
+            if (v > best) {
+                best = v;
+                pivot = r;
+            }
+        }
+        if (!std::isfinite(best) || best < 1e-12) {
+            out = mat4_identity();
+            return false;
+        }
+        if (pivot != col) {
+            for (usize c = 0u; c < 8u; ++c) {
+                std::swap(aug[col][c], aug[pivot][c]);
+            }
+        }
+        const f64 inv_piv = 1.0 / aug[col][col];
+        for (usize c = 0u; c < 8u; ++c) {
+            aug[col][c] *= inv_piv;
+        }
+        for (usize r = 0u; r < 4u; ++r) {
+            if (r == col) {
+                continue;
+            }
+            const f64 factor = aug[r][col];
+            if (factor == 0.0) {
+                continue;
+            }
+            for (usize c = 0u; c < 8u; ++c) {
+                aug[r][c] -= factor * aug[col][c];
+            }
+        }
+    }
+
+    for (usize r = 0u; r < 4u; ++r) {
+        for (usize c = 0u; c < 4u; ++c) {
+            const f32 v = static_cast<f32>(aug[r][4u + c]);
+            if (!std::isfinite(v)) {
+                out = mat4_identity();
+                return false;
+            }
+            out.m[r * 4u + c] = v;
+        }
+    }
+    return true;
+}
+
+inline void compute_normal_matrix_row_major(const gpu::Mat4& m, f32 out[9]) noexcept {
+    // Upper-left 3x3 cofactor matrix (adjugate transpose) for row-vector normals n' = n * C.
+    const f32 a00 = m.m[0], a01 = m.m[1], a02 = m.m[2];
+    const f32 a10 = m.m[4], a11 = m.m[5], a12 = m.m[6];
+    const f32 a20 = m.m[8], a21 = m.m[9], a22 = m.m[10];
+
+    const f32 c00 = a11 * a22 - a12 * a21;
+    const f32 c01 = -(a10 * a22 - a12 * a20);
+    const f32 c02 = a10 * a21 - a11 * a20;
+    const f32 c10 = -(a01 * a22 - a02 * a21);
+    const f32 c11 = a00 * a22 - a02 * a20;
+    const f32 c12 = -(a00 * a21 - a01 * a20);
+    const f32 c20 = a01 * a12 - a02 * a11;
+    const f32 c21 = -(a00 * a12 - a02 * a10);
+    const f32 c22 = a00 * a11 - a01 * a10;
+
+    const f32 det = a00 * c00 + a01 * c01 + a02 * c02;
+    const f32 sign = (det < 0.0f) ? -1.0f : 1.0f;
+
+    out[0] = c00 * sign; out[1] = c01 * sign; out[2] = c02 * sign;
+    out[3] = c10 * sign; out[4] = c11 * sign; out[5] = c12 * sign;
+    out[6] = c20 * sign; out[7] = c21 * sign; out[8] = c22 * sign;
+}
+
+inline void transform_vertex_row_major(gpu::MeshVertex3D& v,
+                                       const gpu::Mat4& m,
+                                       const f32 nmat[9]) noexcept {
+    const f32 px = v.px, py = v.py, pz = v.pz;
+    v.px = px * m.m[0] + py * m.m[4] + pz * m.m[8] + m.m[12];
+    v.py = px * m.m[1] + py * m.m[5] + pz * m.m[9] + m.m[13];
+    v.pz = px * m.m[2] + py * m.m[6] + pz * m.m[10] + m.m[14];
+
+    const f32 nx = v.nx, ny = v.ny, nz = v.nz;
+    const f32 tnx = nx * nmat[0] + ny * nmat[3] + nz * nmat[6];
+    const f32 tny = nx * nmat[1] + ny * nmat[4] + nz * nmat[7];
+    const f32 tnz = nx * nmat[2] + ny * nmat[5] + nz * nmat[8];
+    const f32 len_sq = tnx * tnx + tny * tny + tnz * tnz;
+    if (std::isfinite(len_sq) && len_sq > 1e-12f) {
+        const f32 inv_len = 1.0f / std::sqrt(len_sq);
+        v.nx = tnx * inv_len;
+        v.ny = tny * inv_len;
+        v.nz = tnz * inv_len;
+    }
+}
+
 }  // namespace detail
 
 // ============================================================================
@@ -533,6 +644,12 @@ struct GltfMaterial {
     i32 albedo_image_idx = -1;
     i32 normal_image_idx = -1;
     i32 orm_image_idx = -1;
+    i32 emissive_image_idx = -1;
+    i32 occlusion_image_idx = -1;
+    f32 normal_scale = 1.0f;
+    u32 alpha_mode = 0u;  // 0=Opaque, 1=Mask, 2=Blend
+    f32 alpha_cutoff = 0.5f;
+    bool double_sided = false;
 };
 
 struct GltfEmbeddedImage {
@@ -779,6 +896,10 @@ inline bool load_mesh_prim_attributes(const json::Value& root,
     const usize vertex_count = pos_view.count;
     if (vertex_count == 0u) {
         out_error = "POSITION accessor has zero vertices";
+        return false;
+    }
+    if (vertex_count > kMaxGlbTotalVertices) {
+        out_error = "POSITION vertex count exceeds maximum allowed limit";
         return false;
     }
 
@@ -1052,6 +1173,10 @@ inline bool load_mesh_prim_attributes(const json::Value& root,
             return false;
         }
 
+        if (idx_view.count > kMaxGlbTotalIndices) {
+            out_error = "indices count exceeds maximum allowed limit";
+            return false;
+        }
         indices.resize(idx_view.count);
         for (usize i = 0; i < idx_view.count; ++i) {
             const u8* p = idx_view.data + i * idx_view.stride;
@@ -1099,6 +1224,11 @@ inline bool load_glb_memory(std::span<const u8> data,
     out_i.clear();
     out_error.clear();
 
+    if (data.size() > kMaxGlbFileBytes) {
+        out_error = "GLB buffer exceeds maximum allowed size";
+        return false;
+    }
+
     json::Value root;
     std::span<const u8> bin_slice;
     if (!detail::parse_glb_chunks(data, root, bin_slice, out_error)) {
@@ -1141,6 +1271,10 @@ inline bool load_glb_scene_memory(const u8* data,
         out_error = "GLB buffer is null or too small for 12-byte header";
         return false;
     }
+    if (size > kMaxGlbFileBytes) {
+        out_error = "GLB buffer exceeds maximum allowed size";
+        return false;
+    }
 
     json::Value root;
     std::span<const u8> bin_slice;
@@ -1152,6 +1286,10 @@ inline bool load_glb_scene_memory(const u8* data,
 
     // 0. Scene node hierarchy (rest-pose TRS, optional matrix, children -> parent, cycle rejection).
     if (const json::Value* nodes = root.find("nodes"); nodes != nullptr && nodes->is_array()) {
+        if (nodes->size() > kMaxGlbNodes) {
+            out_error = "glTF node count exceeds maximum allowed limit";
+            return false;
+        }
         scene.nodes.reserve(nodes->size());
         for (usize i = 0; i < nodes->size(); ++i) {
             const json::Value& node_obj = (*nodes)[i];
@@ -1259,15 +1397,60 @@ inline bool load_glb_scene_memory(const u8* data,
         }
     }
 
-    // 1. All primitives across all meshes (with optional JOINTS_0 / WEIGHTS_0 & GltfSubMesh records).
+    // 1. All primitives across all mesh-referencing nodes (applying rest-pose world transforms
+    //    for static nodes and supporting multi-node instancing), plus any unreferenced meshes.
     const json::Value* meshes = root.find("meshes");
     if (meshes == nullptr || !meshes->is_array() || meshes->size() == 0u) {
         out_error = "glTF JSON missing non-empty 'meshes' array";
         return false;
     }
 
-    for (usize m = 0; m < meshes->size(); ++m) {
-        const json::Value& mesh_obj = (*meshes)[m];
+    // Precompute rest-pose world transforms for all nodes.
+    std::vector<gpu::Mat4> rest_world(scene.nodes.size(), detail::mat4_identity());
+    {
+        const usize node_count = scene.nodes.size();
+        std::vector<gpu::Mat4> local(node_count);
+        for (usize i = 0u; i < node_count; ++i) {
+            const GltfNode& n = scene.nodes[i];
+            local[i] = n.has_matrix ? n.matrix : detail::make_trs_row_major(n.translation, n.rotation, n.scale);
+        }
+        std::vector<u8> state(node_count, 0u);
+        auto resolve_world = [&](auto&& self, usize idx, usize depth) -> const gpu::Mat4& {
+            if (state[idx] == 2u) {
+                return rest_world[idx];
+            }
+            if (state[idx] == 1u || depth > node_count) {
+                rest_world[idx] = local[idx];
+                state[idx] = 2u;
+                return rest_world[idx];
+            }
+            state[idx] = 1u;
+            const i32 parent = scene.nodes[idx].parent;
+            if (parent >= 0 && static_cast<usize>(parent) < node_count && static_cast<usize>(parent) != idx) {
+                rest_world[idx] = detail::mat4_multiply(local[idx], self(self, static_cast<usize>(parent), depth + 1u));
+            } else {
+                rest_world[idx] = local[idx];
+            }
+            state[idx] = 2u;
+            return rest_world[idx];
+        };
+        for (usize i = 0u; i < node_count; ++i) {
+            if (state[i] == 0u) {
+                (void)resolve_world(resolve_world, i, 0u);
+            }
+        }
+    }
+
+    usize total_primitives = 0u;
+    auto append_mesh_instance = [&](usize mesh_idx,
+                                    i32 node_idx,
+                                    bool apply_world_xform,
+                                    const gpu::Mat4& world_m) -> bool {
+        if (mesh_idx >= meshes->size()) {
+            out_error = "node mesh index out of range";
+            return false;
+        }
+        const json::Value& mesh_obj = (*meshes)[mesh_idx];
         if (!mesh_obj.is_object()) {
             out_error = "mesh entry is not an object";
             return false;
@@ -1278,15 +1461,16 @@ inline bool load_glb_scene_memory(const u8* data,
             return false;
         }
 
-        i32 mesh_node_idx = -1;
-        for (usize n = 0; n < scene.nodes.size(); ++n) {
-            if (scene.nodes[n].mesh_idx == static_cast<i32>(m)) {
-                mesh_node_idx = static_cast<i32>(n);
-                break;
-            }
+        f32 normal_mat[9]{};
+        if (apply_world_xform) {
+            detail::compute_normal_matrix_row_major(world_m, normal_mat);
         }
 
         for (usize p = 0; p < primitives->size(); ++p) {
+            if (++total_primitives > kMaxGlbPrimitives) {
+                out_error = "glTF primitive count exceeds maximum allowed limit";
+                return false;
+            }
             const json::Value& prim = (*primitives)[p];
             if (!prim.is_object()) {
                 out_error = "mesh primitive entry is not an object";
@@ -1312,13 +1496,27 @@ inline bool load_glb_scene_memory(const u8* data,
                 return false;
             }
 
+            if (apply_world_xform) {
+                for (gpu::MeshVertex3D& v : prim_verts) {
+                    detail::transform_vertex_row_major(v, world_m, normal_mat);
+                }
+            }
+
             const usize base_vertex_sz = scene.verts.size();
+            if (prim_verts.size() > kMaxGlbTotalVertices - base_vertex_sz) {
+                out_error = "combined vertex count exceeds maximum allowed limit";
+                return false;
+            }
             if (base_vertex_sz > static_cast<usize>(std::numeric_limits<u32>::max()) ||
                 prim_verts.size() > static_cast<usize>(std::numeric_limits<u32>::max()) - base_vertex_sz) {
                 out_error = "combined vertex count exceeds 32-bit index range";
                 return false;
             }
             const usize base_index_sz = scene.indices.size();
+            if (prim_indices.size() > kMaxGlbTotalIndices - base_index_sz) {
+                out_error = "combined index count exceeds maximum allowed limit";
+                return false;
+            }
             if (base_index_sz > static_cast<usize>(std::numeric_limits<u32>::max()) ||
                 prim_indices.size() > static_cast<usize>(std::numeric_limits<u32>::max()) - base_index_sz) {
                 out_error = "combined index count exceeds 32-bit index range";
@@ -1348,8 +1546,37 @@ inline bool load_glb_scene_memory(const u8* data,
             sub.first_index = first_index;
             sub.index_count = static_cast<u32>(prim_indices.size());
             sub.material_idx = material_idx;
-            sub.node_idx = mesh_node_idx;
+            sub.node_idx = node_idx;
             scene.submeshes.push_back(sub);
+        }
+        return true;
+    };
+
+    std::vector<u8> mesh_emitted(meshes->size(), 0u);
+    for (usize n = 0; n < scene.nodes.size(); ++n) {
+        const GltfNode& node = scene.nodes[n];
+        if (node.mesh_idx < 0) {
+            continue;
+        }
+        const usize m = static_cast<usize>(node.mesh_idx);
+        if (m >= meshes->size()) {
+            out_error = "node mesh index out of range";
+            return false;
+        }
+        // Skinned meshes stay in local space because skin matrices include inverse(meshNodeWorld).
+        const bool apply_xform = (node.skin_idx < 0);
+        if (!append_mesh_instance(m, static_cast<i32>(n), apply_xform, rest_world[n])) {
+            return false;
+        }
+        mesh_emitted[m] = 1u;
+    }
+    const gpu::Mat4 identity_m = detail::mat4_identity();
+    for (usize m = 0; m < meshes->size(); ++m) {
+        if (mesh_emitted[m] != 0u) {
+            continue;
+        }
+        if (!append_mesh_instance(m, -1, false, identity_m)) {
+            return false;
         }
     }
 
@@ -1370,6 +1597,11 @@ inline bool load_glb_scene_memory(const u8* data,
     // 2. Embedded images from bufferViews.
     const json::Value* buffer_views = root.find("bufferViews");
     if (const json::Value* images = root.find("images"); images != nullptr && images->is_array()) {
+        if (images->size() > kMaxGlbImages) {
+            out_error = "glTF image count exceeds maximum allowed limit";
+            return false;
+        }
+        usize total_image_bytes = 0u;
         scene.images.reserve(images->size());
         for (usize i = 0; i < images->size(); ++i) {
             const json::Value& img_obj = (*images)[i];
@@ -1416,6 +1648,11 @@ inline bool load_glb_scene_memory(const u8* data,
                     out_error = "image bufferView exceeds BIN chunk bounds";
                     return false;
                 }
+                if (bv_length > static_cast<u64>(kMaxGlbTotalImageBytes - total_image_bytes)) {
+                    out_error = "combined embedded image size exceeds maximum allowed limit";
+                    return false;
+                }
+                total_image_bytes += static_cast<usize>(bv_length);
                 img.bytes.assign(bin_slice.data() + static_cast<usize>(bv_offset),
                                  bin_slice.data() + static_cast<usize>(bv_offset + bv_length));
             }
@@ -1452,7 +1689,35 @@ inline bool load_glb_scene_memory(const u8* data,
                 mat.orm_image_idx = detail::resolve_texture_image_index(root, pbr->find("metallicRoughnessTexture"));
             }
             (void)detail::read_f32_tuple(mat_obj.find("emissiveFactor"), mat.emissive, 3u);
-            mat.normal_image_idx = detail::resolve_texture_image_index(root, mat_obj.find("normalTexture"));
+            const json::Value* normal_tex = mat_obj.find("normalTexture");
+            mat.normal_image_idx = detail::resolve_texture_image_index(root, normal_tex);
+            if (normal_tex != nullptr && normal_tex->is_object()) {
+                if (const json::Value* sc = normal_tex->find("scale"); sc != nullptr && sc->is_number()) {
+                    const f32 sv = static_cast<f32>(sc->as_number());
+                    if (std::isfinite(sv)) {
+                        mat.normal_scale = sv;
+                    }
+                }
+            }
+            mat.emissive_image_idx = detail::resolve_texture_image_index(root, mat_obj.find("emissiveTexture"));
+            mat.occlusion_image_idx = detail::resolve_texture_image_index(root, mat_obj.find("occlusionTexture"));
+            const std::string_view alpha_mode = mat_obj.string_at("alphaMode");
+            if (alpha_mode == "MASK") {
+                mat.alpha_mode = 1u;
+            } else if (alpha_mode == "BLEND") {
+                mat.alpha_mode = 2u;
+            } else {
+                mat.alpha_mode = 0u;
+            }
+            if (const json::Value* ac = mat_obj.find("alphaCutoff"); ac != nullptr && ac->is_number()) {
+                const f32 av = static_cast<f32>(ac->as_number());
+                if (std::isfinite(av) && av >= 0.0f) {
+                    mat.alpha_cutoff = av;
+                }
+            }
+            if (const json::Value* ds = mat_obj.find("doubleSided"); ds != nullptr && ds->is_bool()) {
+                mat.double_sided = ds->as_bool();
+            }
             scene.materials.push_back(std::move(mat));
         }
     }
@@ -1652,6 +1917,10 @@ inline bool load_glb_scene_memory(const u8* data,
                         out_error = "animation keyframe time is non-finite";
                         return false;
                     }
+                    if (k > 0u && t < ch.times[k - 1u]) {
+                        out_error = "animation keyframe times must be monotonically non-decreasing";
+                        return false;
+                    }
                     ch.times[k] = t;
                     if (t > clip.duration) {
                         clip.duration = t;
@@ -1814,7 +2083,8 @@ inline void sample_anim_into_poses(const GltfAnimClip& clip,
             continue;
         }
         const usize comp = (ch.path == "rotation") ? 4u : 3u;
-        if (ch.values.size() < ch.times.size() * comp) {
+        if (ch.values.size() < ch.times.size() * comp ||
+            !std::is_sorted(ch.times.begin(), ch.times.end())) {
             continue;
         }
 
@@ -1866,6 +2136,7 @@ inline void sample_anim_into_poses(const GltfAnimClip& clip,
 
 inline u32 compute_world_and_skin_matrices(const GltfScene& scene,
                                            const GltfSkin& skin,
+                                           i32 mesh_node_idx,
                                            const std::vector<NodePose>& poses,
                                            std::vector<gpu::Mat4>& out_bones) {
     const usize node_count = scene.nodes.size();
@@ -1905,6 +2176,11 @@ inline u32 compute_world_and_skin_matrices(const GltfScene& scene,
         }
     }
 
+    gpu::Mat4 inv_mesh_world = mat4_identity();
+    if (mesh_node_idx >= 0 && static_cast<usize>(mesh_node_idx) < node_count) {
+        (void)mat4_inverse(world[static_cast<usize>(mesh_node_idx)], inv_mesh_world);
+    }
+
     const u32 bone_count = static_cast<u32>(
         std::min<usize>(skin.joint_nodes.size(), static_cast<usize>(gpu::kMaxBones)));
     out_bones.resize(bone_count);
@@ -1916,9 +2192,24 @@ inline u32 compute_world_and_skin_matrices(const GltfScene& scene,
             (static_cast<usize>(j) < skin.inverse_bind_matrices.size())
                 ? skin.inverse_bind_matrices[j]
                 : mat4_identity();
-        out_bones[j] = mat4_multiply(ibm, world_m);
+        out_bones[j] = mat4_multiply(mat4_multiply(ibm, world_m), inv_mesh_world);
     }
     return bone_count;
+}
+
+inline i32 find_skin_mesh_node(const GltfScene& scene, u32 skin_idx) noexcept {
+    i32 fallback = -1;
+    for (usize i = 0u; i < scene.nodes.size(); ++i) {
+        if (scene.nodes[i].skin_idx == static_cast<i32>(skin_idx)) {
+            if (scene.nodes[i].mesh_idx >= 0) {
+                return static_cast<i32>(i);
+            }
+            if (fallback < 0) {
+                fallback = static_cast<i32>(i);
+            }
+        }
+    }
+    return fallback;
 }
 
 }  // namespace detail
@@ -1943,7 +2234,8 @@ inline u32 evaluate_skin_matrices(const GltfScene& scene,
     if (static_cast<usize>(anim_idx) < scene.animations.size()) {
         detail::sample_anim_into_poses(scene.animations[anim_idx], time_sec, loop, poses);
     }
-    return detail::compute_world_and_skin_matrices(scene, skin, poses, out_bones);
+    return detail::compute_world_and_skin_matrices(
+        scene, skin, detail::find_skin_mesh_node(scene, skin_idx), poses, out_bones);
 }
 
 inline u32 blend_skin_matrices(const GltfScene& scene,
@@ -1999,7 +2291,8 @@ inline u32 blend_skin_matrices(const GltfScene& scene,
         }
     }
 
-    return detail::compute_world_and_skin_matrices(scene, skin, blended, out_bones);
+    return detail::compute_world_and_skin_matrices(
+        scene, skin, detail::find_skin_mesh_node(scene, skin_idx), blended, out_bones);
 }
 
 // ============================================================================

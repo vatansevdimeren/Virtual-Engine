@@ -19,18 +19,71 @@ int ah_tick_vehicle_sim(GeaiHostContext* ctx) {
     s->elapsed_sec += dt;
     ++s->tick_count;
 
-    // Build a lightweight 4-quad canyon corridor NavMesh on the first tick (ABI v4.9).
-    if (s->tick_count == 1u && ctx->nav_3d_clear && ctx->nav_3d_add_poly) {
-        ctx->nav_3d_clear(ctx->render_user);
+    // Build an obstacle-aware canyon NavMesh grid on tick 1 or after a snapshot restore
+    // leaves the host NavMesh empty (ABI v4.9).
+    if (ctx->nav_3d_clear && ctx->nav_3d_add_poly) {
+        constexpr int kNavGrid = 8;
         constexpr float kHalf = 36.0f;
-        const float q0[12] = { -kHalf, 0.0f, -kHalf,  0.0f, 0.0f, -kHalf,  0.0f, 0.0f, 0.0f,   -kHalf, 0.0f, 0.0f };
-        const float q1[12] = {  0.0f,  0.0f, -kHalf,  kHalf, 0.0f, -kHalf, kHalf, 0.0f, 0.0f,    0.0f, 0.0f, 0.0f };
-        const float q2[12] = { -kHalf, 0.0f,  0.0f,   0.0f, 0.0f,  0.0f,   0.0f, 0.0f, kHalf,  -kHalf, 0.0f, kHalf };
-        const float q3[12] = {  0.0f,  0.0f,  0.0f,   kHalf, 0.0f,  0.0f,  kHalf, 0.0f, kHalf,   0.0f, 0.0f, kHalf };
-        (void)ctx->nav_3d_add_poly(ctx->render_user, q0, 4u);
-        (void)ctx->nav_3d_add_poly(ctx->render_user, q1, 4u);
-        (void)ctx->nav_3d_add_poly(ctx->render_user, q2, 4u);
-        (void)ctx->nav_3d_add_poly(ctx->render_user, q3, 4u);
+        constexpr float kCell = (kHalf * 2.0f) / static_cast<float>(kNavGrid);
+        constexpr float kOasisX = 0.0f;
+        constexpr float kOasisZ = -1.5f;
+        constexpr float kOasisBlockR = 7.0f;
+
+        auto cell_is_blocked = [&](int gx, int gz) noexcept -> bool {
+            const float cx = -kHalf + (static_cast<float>(gx) + 0.5f) * kCell;
+            const float cz = -kHalf + (static_cast<float>(gz) + 0.5f) * kCell;
+            const float odx = cx - kOasisX;
+            const float odz = cz - kOasisZ;
+            if (odx * odx + odz * odz < kOasisBlockR * kOasisBlockR) {
+                return true;
+            }
+            for (uint32_t i = 0u; i < kBoulderCount; ++i) {
+                const float br = s->boulders[i].radius + 2.2f;
+                const float bdx = cx - s->boulders[i].x;
+                const float bdz = cz - s->boulders[i].z;
+                if (bdx * bdx + bdz * bdz < br * br) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        bool need_nav_rebuild = (s->tick_count == 1u);
+        if (!need_nav_rebuild && ctx->nav_3d_find_path) {
+            float probe_pts[6]{};
+            for (int gz = 0; gz < kNavGrid && !need_nav_rebuild; ++gz) {
+                for (int gx = 0; gx < kNavGrid; ++gx) {
+                    if (!cell_is_blocked(gx, gz)) {
+                        const float px = -kHalf + (static_cast<float>(gx) + 0.5f) * kCell;
+                        const float pz = -kHalf + (static_cast<float>(gz) + 0.5f) * kCell;
+                        if (ctx->nav_3d_find_path(ctx->render_user, px, 0.0f, pz, px, 0.0f, pz, probe_pts, 2u) == 0u) {
+                            need_nav_rebuild = true;
+                        }
+                        gz = kNavGrid;
+                        break;
+                    }
+                }
+            }
+        }
+        if (need_nav_rebuild) {
+            ctx->nav_3d_clear(ctx->render_user);
+            for (int gz = 0; gz < kNavGrid; ++gz) {
+                for (int gx = 0; gx < kNavGrid; ++gx) {
+                    if (cell_is_blocked(gx, gz)) continue;
+                    const float x0 = -kHalf + static_cast<float>(gx) * kCell;
+                    const float z0 = -kHalf + static_cast<float>(gz) * kCell;
+                    const float x1 = x0 + kCell;
+                    const float z1 = z0 + kCell;
+                    const float quad[12] = {
+                        x0, 0.0f, z0,
+                        x1, 0.0f, z0,
+                        x1, 0.0f, z1,
+                        x0, 0.0f, z1,
+                    };
+                    (void)ctx->nav_3d_add_poly(ctx->render_user, quad, 4u);
+                }
+            }
+        }
     }
 
     if (s->beacon_flash > 0.0f) {

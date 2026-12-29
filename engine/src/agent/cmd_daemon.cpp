@@ -1,4 +1,5 @@
 #include "agent/agent_common.hpp"
+#include "agent/cmd_runtime_internal.hpp"
 #include "agent/host_bridge.hpp"
 
 #include "geai/gpu_renderer.hpp"
@@ -54,6 +55,8 @@ struct DaemonSession {
         capture.textures.clear();
         capture.free_texture_slots.clear();
         capture.pending_destroy_gpu_textures.clear();
+        capture.texture_path_cache.clear();
+        capture.last_error.clear();
         capture.custom_meshes.clear();
         capture.skinned_meshes.clear();
         capture.glb_scenes.clear();
@@ -68,6 +71,8 @@ struct DaemonSession {
         capture.clear_b = 0.07f;
         capture.has_post_process_override = false;
         capture.post_process_override = geai::gpu::PostProcessConfig{};
+        capture.has_bloom_user_override = false;
+        capture.bloom_user_value = true;
         capture.has_shadow_config_override = false;
         capture.shadow_config_override = geai::gpu::ShadowConfig3D{};
         capture.has_fog_3d_override = false;
@@ -94,9 +99,13 @@ struct DaemonSession {
         capture.physics_3d = geai::physics3d::PhysicsWorld3D{};
         capture.physics_3d_arena.shutdown();
         capture.physics_3d_layers.clear();
+        capture.physics_3d_bodies.clear();
+        capture.nav_3d.clear();
+        capture.nav_3d_dirty = false;
         capture.input_map = geai::input::InputMap{};
         capture.has_input_map = false;
         capture.ui_prev_mouse_buttons = 0u;
+        capture.ui_active_button_id = 0u;
         capture.ui_active_slider_id = 0u;
         capture.ui_mouse_x = 0.0f;
         capture.ui_mouse_y = 0.0f;
@@ -351,29 +360,42 @@ int cmd_daemon(int /*argc*/, char** argv) {
         geai::json::Value req;
         geai::json::ParseError perr{};
         if (!geai::json::parse(trimmed, req, perr) || !req.is_object()) {
-            std::cout << "{\"ok\":false,\"error\":\"Invalid JSON request: "
+            std::cout << "{\"id\":null,\"ok\":false,\"error\":\"Invalid JSON request: "
                       << json_escape(perr.message) << "\"}\n" << std::flush;
             continue;
         }
 
+        const std::string req_id_json = format_req_id(req);
         const geai::json::Value* cmd_val = req.find("cmd");
         if (cmd_val == nullptr || !cmd_val->is_string() || cmd_val->as_string().empty()) {
-            std::cout << "{\"ok\":false,\"error\":\"Missing or invalid 'cmd' string\"}\n" << std::flush;
+            std::cout << "{\"id\":" << req_id_json
+                      << ",\"ok\":false,\"error\":\"Missing or invalid 'cmd' string\"}\n" << std::flush;
             continue;
         }
         const std::string_view cmd = cmd_val->as_string();
         if (cmd == "ping") {
-            std::cout << "{\"ok\":true,\"pong\":true,\"version\":\"10.0.0\"}\n" << std::flush;
+            std::cout << "{\"id\":" << req_id_json
+                      << ",\"ok\":true,\"pong\":true,\"version\":\"10.0.1\"}\n" << std::flush;
             continue;
         }
         if (cmd == "quit" || cmd == "exit") {
             session.close();
-            std::cout << "{\"ok\":true,\"bye\":true}\n" << std::flush;
+            std::cout << "{\"id\":" << req_id_json
+                      << ",\"ok\":true,\"bye\":true}\n" << std::flush;
             return 0;
         }
         if (cmd == "capabilities") {
-            (void)cmd_capabilities();
-            std::cout << std::flush;
+            std::string cap_json;
+            {
+                CoutCaptureGuard guard;
+                (void)cmd_capabilities();
+                cap_json = guard.take_trimmed();
+            }
+            if (!cap_json.empty() && cap_json.front() == '{') {
+                std::cout << "{\"id\":" << req_id_json << ',' << cap_json.substr(1u) << '\n' << std::flush;
+            } else {
+                std::cout << "{\"id\":" << req_id_json << ",\"ok\":true,\"result\":null}\n" << std::flush;
+            }
             continue;
         }
 
@@ -430,8 +452,7 @@ int cmd_daemon(int /*argc*/, char** argv) {
                     emit_session_error(id_json, cmd, "Failed to load style: " + err);
                     continue;
                 }
-                session.capture.art_style = geai::style::to_c_art_style(loaded_style);
-                session.capture.has_art_style = true;
+                apply_style_profile_to_capture(loaded_style, session.capture);
             }
 
             if (!session.orch.load_module(dll_val->as_string(), kModulePersistentBytes, err)) {
@@ -453,7 +474,7 @@ int cmd_daemon(int /*argc*/, char** argv) {
             session.capture.window_info.framebuffer_h = h;
 
             if (!pak_path.empty()) {
-                if (cb_mount_pak(&session.capture, pak_path.c_str()) != 0) {
+                if (host_mount_pak(session.capture, pak_path) != 0) {
                     session.close();
                     emit_session_error(id_json, cmd, "Failed to mount pak: " + pak_path);
                     continue;
@@ -628,11 +649,14 @@ int cmd_daemon(int /*argc*/, char** argv) {
                         session.capture.input_state.keys_pressed[vk] = (now != 0u && prev == 0u) ? 1u : 0u;
                         session.capture.input_state.keys[vk] = now;
                     }
+                } else if (!has_keys_field && i == 0u) {
+                    std::memset(session.capture.input_state.keys, 0, sizeof(session.capture.input_state.keys));
+                    std::memset(session.capture.input_state.keys_pressed, 0, sizeof(session.capture.input_state.keys_pressed));
                 } else {
                     std::memset(session.capture.input_state.keys_pressed, 0, sizeof(session.capture.input_state.keys_pressed));
                 }
-                session.capture.input_state.mouse_dx = mouse_dx;
-                session.capture.input_state.mouse_dy = mouse_dy;
+                session.capture.input_state.mouse_dx = (i == 0u) ? mouse_dx : 0.0f;
+                session.capture.input_state.mouse_dy = (i == 0u) ? mouse_dy : 0.0f;
                 session.capture.input_state.gamepad_buttons = gamepad_buttons;
                 session.capture.input_state.gamepad_lx = gamepad_lx;
                 session.capture.input_state.gamepad_ly = gamepad_ly;
@@ -648,6 +672,7 @@ int cmd_daemon(int /*argc*/, char** argv) {
                 }
 
                 session.capture.clear_frame();
+                clear_host_error(&session.capture);
                 session.capture.ui_prev_mouse_buttons = session.capture.ui_mouse_buttons;
                 session.capture.ui_mouse_x = (session.width > 0u)
                                                  ? (mouse_x * 640.0f / static_cast<f32>(session.width))

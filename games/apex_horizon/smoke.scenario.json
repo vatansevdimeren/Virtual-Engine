@@ -7,6 +7,7 @@
     { "start_tick": 121, "end_tick": 179, "actions": ["move_up", "move_right"] }
   ],
   "assertions": {
+    "min_meshes_3d": 10,
     "min_lights": 2,
     "min_sfx": 1,
     "max_anomalies": 0,

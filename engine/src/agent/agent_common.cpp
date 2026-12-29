@@ -4,6 +4,7 @@
 #include "geai/module_host.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -20,7 +21,6 @@
 #endif
 #include <windows.h>
 #else
-#include <cerrno>
 #include <fcntl.h>
 #include <unistd.h>
 #endif
@@ -99,12 +99,13 @@ void print_json_error(std::string_view message) {
 }
 
 bool parse_u32_arg(const char* text, u32& out_value) {
-    if (!text || text[0] == '\0' || text[0] == '-') {
+    if (!text || text[0] == '\0' || text[0] < '0' || text[0] > '9') {
         return false;
     }
     char* end = nullptr;
+    errno = 0;
     const unsigned long long parsed = std::strtoull(text, &end, 10);
-    if (end == text || *end != '\0' || parsed > 0xFFFFFFFFULL) {
+    if (errno == ERANGE || end == text || *end != '\0' || parsed > 0xFFFFFFFFULL) {
         return false;
     }
     out_value = static_cast<u32>(parsed);
@@ -112,13 +113,14 @@ bool parse_u32_arg(const char* text, u32& out_value) {
 }
 
 bool parse_u64_arg(const char* text, u64& out_value) {
-    if (!text || text[0] == '\0' || text[0] == '-') {
+    if (!text || text[0] == '\0' || text[0] < '0' || text[0] > '9') {
         return false;
     }
     char* end = nullptr;
+    errno = 0;
     const int base = (text[0] == '0' && (text[1] == 'x' || text[1] == 'X')) ? 16 : 10;
     const unsigned long long parsed = std::strtoull(text, &end, base);
-    if (end == text || *end != '\0') {
+    if (errno == ERANGE || end == text || *end != '\0') {
         return false;
     }
     out_value = static_cast<u64>(parsed);
@@ -304,6 +306,160 @@ bool is_safe_relative_path(std::string_view path) noexcept {
     return true;
 }
 
+bool is_safe_launcher_filename(std::string_view name) noexcept {
+    if (name.empty() || name.size() > 128u) {
+        return false;
+    }
+    if (name == "." || name == ".." || name.find("..") != std::string_view::npos) {
+        return false;
+    }
+    if (name.front() == '.' || name.back() == '.' || name.front() == '-') {
+        return false;
+    }
+    for (unsigned char ch : name) {
+        const bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                        (ch >= '0' && ch <= '9') || ch == '.' || ch == '_' || ch == '-';
+        if (!ok) {
+            return false;
+        }
+    }
+    const usize dot = name.find('.');
+    const std::string_view stem = (dot == std::string_view::npos) ? name : name.substr(0u, dot);
+    if (stem.empty() || is_windows_reserved_name(stem)) {
+        return false;
+    }
+    return true;
+}
+
+bool is_safe_workspace_dir_path(std::string_view path, std::string& out_error) {
+    out_error.clear();
+    if (path.empty() || path.size() > 512u) {
+        out_error = "Invalid game directory path: must be non-empty and at most 512 bytes";
+        return false;
+    }
+    for (char ch : path) {
+        if (static_cast<unsigned char>(ch) < 0x20u || ch == '\0') {
+            out_error = "Invalid game directory path: control characters are not allowed";
+            return false;
+        }
+    }
+    if (path.size() >= 2u &&
+        ((path[0] == '\\' && path[1] == '\\') || (path[0] == '/' && path[1] == '/'))) {
+        out_error = "Invalid game directory path: UNC and device paths are not allowed";
+        return false;
+    }
+
+    auto has_invalid_segment_chars = [](std::string_view seg) noexcept {
+        for (char c : seg) {
+            if (c == ':' || c == '*' || c == '?' || c == '"' ||
+                c == '<' || c == '>' || c == '|') {
+                return true;
+            }
+        }
+        return false;
+    };
+    auto segment_is_reserved = [](std::string_view seg) noexcept {
+        const usize dot = seg.find('.');
+        const std::string_view stem = (dot == std::string_view::npos) ? seg : seg.substr(0u, dot);
+        return is_windows_reserved_name(stem);
+    };
+
+    const fs::path target{std::string(path)};
+    for (const fs::path& part : target.relative_path()) {
+        const std::string seg = part.string();
+        if (seg.empty() || seg == ".") {
+            continue;
+        }
+        if (seg == "..") {
+            out_error = "Invalid game directory path: '..' traversal is not allowed";
+            return false;
+        }
+        if (seg.back() == '.' || seg.back() == ' ') {
+            out_error = "Invalid game directory path: segments must not end with '.' or space";
+            return false;
+        }
+        if (has_invalid_segment_chars(seg)) {
+            out_error = "Invalid game directory path: segment contains invalid characters";
+            return false;
+        }
+        if (segment_is_reserved(seg)) {
+            out_error = "Invalid game directory path: Windows reserved device names are not allowed";
+            return false;
+        }
+    }
+
+    std::error_code ec;
+    const fs::path cwd = fs::current_path(ec);
+    if (ec) {
+        out_error = "Failed to determine current working directory: " + ec.message();
+        return false;
+    }
+    const fs::path canon_cwd = fs::weakly_canonical(cwd, ec);
+    if (ec) {
+        out_error = "Failed to canonicalize current working directory: " + ec.message();
+        return false;
+    }
+    const fs::path abs_target = target.is_absolute() ? target : (cwd / target);
+    const fs::path canon_target = fs::weakly_canonical(abs_target, ec);
+    if (ec) {
+        out_error = "Failed to canonicalize game directory path: " + ec.message();
+        return false;
+    }
+
+    auto split_parts = [](const fs::path& p) {
+        std::vector<std::string> parts;
+        for (const fs::path& part : p) {
+            const std::string s = part.string();
+            if (!s.empty()) {
+                parts.push_back(s);
+            }
+        }
+        return parts;
+    };
+    auto parts_equal = [](std::string_view a, std::string_view b) noexcept {
+#if defined(_WIN32)
+        if (a.size() != b.size()) {
+            return false;
+        }
+        for (usize i = 0u; i < a.size(); ++i) {
+            unsigned char ca = static_cast<unsigned char>(a[i]);
+            unsigned char cb = static_cast<unsigned char>(b[i]);
+            if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca + ('a' - 'A'));
+            if (cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb + ('a' - 'A'));
+            if (ca != cb) {
+                return false;
+            }
+        }
+        return true;
+#else
+        return a == b;
+#endif
+    };
+
+    const std::vector<std::string> cwd_parts = split_parts(canon_cwd);
+    const std::vector<std::string> target_parts = split_parts(canon_target);
+
+    if (target_parts.size() <= cwd_parts.size()) {
+        out_error = "Invalid game directory path: must be a subdirectory inside the current workspace";
+        return false;
+    }
+    for (usize i = 0u; i < cwd_parts.size(); ++i) {
+        if (!parts_equal(cwd_parts[i], target_parts[i])) {
+            out_error = "Invalid game directory path: escapes the current workspace directory";
+            return false;
+        }
+    }
+    for (usize i = cwd_parts.size(); i < target_parts.size(); ++i) {
+        const std::string_view seg = target_parts[i];
+        if (seg == ".." || seg.back() == '.' || seg.back() == ' ' || segment_is_reserved(seg)) {
+            out_error = "Invalid game directory path: resolved path contains a forbidden segment";
+            return false;
+        }
+    }
+
+    return true;
+}
+
 std::string normalize_slashes(std::string path) {
     std::replace(path.begin(), path.end(), '\\', '/');
     return path;
@@ -311,7 +467,7 @@ std::string normalize_slashes(std::string path) {
 
 void print_usage() {
     std::cout
-        << "geai_agent - GameEngineForAI v10.0.0 (ABI v4.11) CLI-First Agent Processor & Live DX11 Host\n"
+        << "geai_agent - GameEngineForAI v10.0.1 (ABI v5.0) CLI-First Agent Processor & Live DX11 Host\n"
         << "\n"
         << "Usage:\n"
         << "  geai_agent capabilities\n"
@@ -319,9 +475,9 @@ void print_usage() {
         << "  geai_agent style-init <out.style.json> [--preset tactical_clean|pixel_art|noir|cozy_pastel|retro_crt|cyberpunk|custom]\n"
         << "  geai_agent asset-gen <out.png> --kind <hd_hero|hd_enemy|hd_orb|hd_tile|hd_crate|brick|metal|wood|grass|water|grid|hero_sheet|enemy_sheet>\n"
         << "                                   [--vector-json <recipe.json>] [--size N] [--style <file.json|preset>] [--seed S]\n"
-        << "  geai_agent asset-gen-3d <out.glb> --kind <crate|barrel|pillar|tree|rock|arch|sword|shield|chest|tower|wall|stairs|car|spaceship|robot|humanoid>\n"
-        << "                                   [--scale S] [--color #RRGGBB] [--seed N]\n"
-        << "  geai_agent sfx-gen <out.wav> --kind <laser|explosion|hit|pickup|jump|footstep|ui_click|alarm|engine_loop|ambient_wind>\n"
+        << "  geai_agent asset-gen-3d <out.glb> --kind <pillar|crate|tree|rock|building|vehicle|sword|character>\n"
+        << "                                   [--color #RRGGBB] [--scale S] [--metallic M] [--roughness R]\n"
+        << "  geai_agent sfx-gen <out.wav> --kind <laser|explosion|jump|coin|hit|footstep|engine|ambient>\n"
         << "                                   [--duration S] [--seed N]\n"
         << "  geai_agent audit-visual <image.png> [--frames N] [--style <file.json|preset>]\n"
         << "  geai_agent new-game <game_dir> --name <game_name> [--template topdown|platformer|fps3d|racing3d] [--style <preset>]\n"
@@ -330,7 +486,7 @@ void print_usage() {
         << "  geai_agent scene-patch <scene.json> <patch.json> [--out <out.json>]\n"
         << "  geai_agent asset-verify <assets.manifest.json> [--repo-root <dir>]\n"
         << "  geai_agent asset-cook <in.png> <out.png> [--tolerance N] [--no-remove-bg] [--no-crop] [--width W] [--height H] [--pixel-art]\n"
-        << "  geai_agent asset-cook-3d <in.obj|in.glb> <out.glb> [--scale S] [--center] [--recompute-normals]\n"
+        << "  geai_agent asset-cook-3d <in.glb> --out <dir>\n"
         << "  geai_agent qa-gate <dll_path> --manifests <dir> --scenario <file.json> [--style <preset|file>] [--out strip.png]\n"
         << "  geai_agent playtest-bot <dll_path> [--persona explorer|combat|speedrunner] [--ticks N] [--seed S] [--visual-audit] [--style <file.json|preset>] [--out heatmap.json]\n"
         << "  geai_agent package <dll_path> --out <dir> [--assets <dir>] [--name <game_name>]\n"
@@ -494,6 +650,8 @@ bool run_determinism_check(const std::vector<std::string>& dll_paths,
         check_ctx.tick = t;
         check_ctx.dt = 1.0f / 60.0f;
         check_buf.clear_frame();
+        clear_host_error(&check_buf);
+        sync_input_state_from_buttons(check_buf, check_ctx.buttons, check_ctx.prev_buttons);
         check_buf.ui_prev_mouse_buttons = check_buf.ui_mouse_buttons;
         check_buf.ui_mouse_buttons = check_ctx.mouse_buttons;
         check_buf.ui_buttons_mask = check_ctx.buttons;

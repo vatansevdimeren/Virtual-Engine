@@ -284,6 +284,14 @@ static_assert(std::is_trivially_copyable_v<Capsule>, "Capsule must be trivially 
 
 inline constexpr u32 kInvalidBody = 0xFFFFFFFFu;
 
+struct BodyHandle3D {
+    u32 index = kInvalidBody;
+    u32 generation = 0u;
+
+    constexpr bool is_valid() const noexcept { return index != kInvalidBody; }
+    constexpr bool operator==(const BodyHandle3D&) const noexcept = default;
+};
+
 enum class ShapeType : u8 {
     AABB = 0,
     Sphere = 1,
@@ -366,11 +374,12 @@ public:
         is_trigger_ = arena.alloc_array<u8>(n);
         active_ = arena.alloc_array<u8>(n);
         free_list_ = arena.alloc_array<u32>(n);
+        generation_ = arena.alloc_array<u32>(n);
 
         if (!pos_x_ || !pos_y_ || !pos_z_ || !vel_x_ || !vel_y_ || !vel_z_ ||
             !hx_ || !hy_ || !hz_ || !radius_ || !height_ || !inv_mass_ ||
             !restitution_ || !friction_ || !layer_mask_ || !collide_mask_ ||
-            !shape_ || !is_static_ || !is_trigger_ || !active_ || !free_list_) {
+            !shape_ || !is_static_ || !is_trigger_ || !active_ || !free_list_ || !generation_) {
             capacity_ = 0u;
             high_water_ = 0u;
             active_count_ = 0u;
@@ -379,6 +388,7 @@ public:
         }
 
         std::memset(active_, 0, n);
+        std::memset(generation_, 0, n * sizeof(u32));
         capacity_ = max_bodies;
         high_water_ = 0u;
         active_count_ = 0u;
@@ -428,12 +438,43 @@ public:
             return;
         }
         active_[id] = 0u;
+        ++generation_[id];
         free_list_[free_count_++] = id;
         --active_count_;
     }
 
     bool is_active(u32 id) const noexcept {
         return id < high_water_ && active_[id] != 0u;
+    }
+
+    // Generational handle API (prevents ABA / stale-ID aliasing across slot reuse).
+    // Raw slot add_body()/remove_body() remain supported for callers that index dense layers.
+    u32 body_generation(u32 id) const noexcept {
+        return (id < high_water_ && generation_ != nullptr) ? generation_[id] : 0u;
+    }
+
+    BodyHandle3D make_handle(u32 id) const noexcept {
+        if (!is_active(id)) {
+            return BodyHandle3D{};
+        }
+        return BodyHandle3D{id, generation_[id]};
+    }
+
+    BodyHandle3D add_body_handle(const BodyDesc3D& desc) noexcept {
+        const u32 id = add_body(desc);
+        return (id == kInvalidBody) ? BodyHandle3D{} : BodyHandle3D{id, generation_[id]};
+    }
+
+    bool is_handle_active(BodyHandle3D h) const noexcept {
+        return h.index < high_water_ && active_[h.index] != 0u && generation_[h.index] == h.generation;
+    }
+
+    bool remove_body_handle(BodyHandle3D h) noexcept {
+        if (!is_handle_active(h)) {
+            return false;
+        }
+        remove_body(h.index);
+        return true;
     }
 
     u32 capacity() const noexcept { return capacity_; }
@@ -492,7 +533,8 @@ public:
              Vec3 gravity,
              Contact3D* out_contacts,
              u32 max_contacts) noexcept {
-        if (capacity_ == 0u || active_count_ == 0u || dt <= 0.0f) {
+        if (capacity_ == 0u || active_count_ == 0u || !std::isfinite(dt) || dt <= 0.0f ||
+            !std::isfinite(gravity.x) || !std::isfinite(gravity.y) || !std::isfinite(gravity.z)) {
             return 0u;
         }
 
@@ -523,15 +565,26 @@ public:
             ++n_active;
         }
 
-        // Allocate temporary solver contact buffer in scratch.
+        // Allocate temporary solver contact buffer in scratch, reserving alignment slack
+        // (up to 64 bytes per allocation) so all arrays fit cleanly.
+        constexpr usize kAlignSlack = 3u * kCacheLineSize;
         const usize remaining = scratch.remaining_bytes();
-        const usize max_solver_cap_usize = remaining / (sizeof(Contact3D) + sizeof(u32));
+        const usize per_contact_bytes = sizeof(Contact3D) + sizeof(u32) + sizeof(f32);
+        const usize usable = (remaining > kAlignSlack) ? (remaining - kAlignSlack) : 0u;
+        const usize max_solver_cap_usize = usable / per_contact_bytes;
         const u32 solver_cap =
             max_solver_cap_usize > 4096u ? 4096u : static_cast<u32>(max_solver_cap_usize);
         Contact3D* solver_contacts =
             solver_cap > 0u ? scratch.alloc_array<Contact3D>(solver_cap) : nullptr;
         u32* solver_out_idx =
             solver_cap > 0u ? scratch.alloc_array<u32>(solver_cap) : nullptr;
+        f32* solver_accum_jt =
+            solver_cap > 0u ? scratch.alloc_array<f32>(solver_cap) : nullptr;
+        if (!solver_contacts || !solver_out_idx || !solver_accum_jt) {
+            solver_contacts = nullptr;
+            solver_out_idx = nullptr;
+            solver_accum_jt = nullptr;
+        }
         u32 solver_count = 0u;
         u32 out_count = 0u;
 
@@ -578,28 +631,29 @@ public:
                 }
 
                 if (solver_contacts != nullptr && solver_out_idx != nullptr &&
-                    solver_count < solver_cap) {
+                    solver_accum_jt != nullptr && solver_count < solver_cap) {
                     solver_contacts[solver_count] = c;
                     solver_out_idx[solver_count] = recorded_idx;
+                    solver_accum_jt[solver_count] = 0.0f;
                     ++solver_count;
                 } else {
-                    f32 imp = 0.0f;
-                    resolve_velocity_contact(c, imp);
+                    f32 accum_jt = 0.0f;
+                    resolve_velocity_contact(c, true, accum_jt);
                     resolve_position_contact(c);
                     if (recorded_idx != kInvalidBody && out_contacts != nullptr) {
-                        out_contacts[recorded_idx].impulse = imp;
+                        out_contacts[recorded_idx].impulse = c.impulse;
                     }
                 }
             }
         }
 
         // Iterative impulse + Coulomb friction solver (deterministic fixed iteration count).
+        // Restitution is applied only on iteration 0 so resting contacts never bounce.
         constexpr u32 kSolverIterations = 4u;
         for (u32 iter = 0u; iter < kSolverIterations; ++iter) {
+            const bool apply_restitution = (iter == 0u);
             for (u32 k = 0u; k < solver_count; ++k) {
-                f32 imp = 0.0f;
-                resolve_velocity_contact(solver_contacts[k], imp);
-                solver_contacts[k].impulse += imp;
+                resolve_velocity_contact(solver_contacts[k], apply_restitution, solver_accum_jt[k]);
             }
         }
 
@@ -621,8 +675,14 @@ public:
                          u32 layer_mask = 0xFFFFFFFFu,
                          u32 ignore_body = kInvalidBody) const noexcept {
         RaycastHit3D best{};
+        if (capacity_ == 0u ||
+            !std::isfinite(origin.x) || !std::isfinite(origin.y) || !std::isfinite(origin.z) ||
+            !std::isfinite(dir.x) || !std::isfinite(dir.y) || !std::isfinite(dir.z) ||
+            !std::isfinite(max_dist) || max_dist < 0.0f) {
+            return best;
+        }
         const f32 dir_len_sq = dir.length_sq();
-        if (capacity_ == 0u || dir_len_sq <= 1e-12f || max_dist < 0.0f) {
+        if (!std::isfinite(dir_len_sq) || dir_len_sq <= 1e-12f) {
             return best;
         }
         const Vec3 d = dir * (1.0f / std::sqrt(dir_len_sq));
@@ -837,6 +897,7 @@ public:
             h = fnv1a_64_value(h, shape_[id]);
             h = fnv1a_64_value(h, is_static_[id]);
             h = fnv1a_64_value(h, is_trigger_[id]);
+            h = fnv1a_64_value(h, generation_[id]);
         }
         return h;
     }
@@ -1202,8 +1263,38 @@ private:
         } else if (seg_lo > box.max.y) {
             y_closest = seg_lo;
         } else if (seg_lo <= box.min.y && seg_hi >= box.max.y) {
-            const f32 box_cy = (box.min.y + box.max.y) * 0.5f;
-            y_closest = (cap.center.y >= box_cy) ? box.max.y : box.min.y;
+            const bool inside_xz =
+                cap.center.x >= box.min.x && cap.center.x <= box.max.x &&
+                cap.center.z >= box.min.z && cap.center.z <= box.max.z;
+            if (inside_xz) {
+                // Segment spans entire box Y and center lies inside box XZ footprint:
+                // choose minimum penetration exit among all 6 faces (normal points cap -> box).
+                const f32 pen_px = cap.radius + (box.max.x - cap.center.x);
+                const f32 pen_nx = cap.radius + (cap.center.x - box.min.x);
+                const f32 pen_py = cap.radius + (box.max.y - seg_lo);
+                const f32 pen_ny = cap.radius + (seg_hi - box.min.y);
+                const f32 pen_pz = cap.radius + (box.max.z - cap.center.z);
+                const f32 pen_nz = cap.radius + (cap.center.z - box.min.z);
+
+                f32 min_pen = pen_px;
+                Vec3 n{-1.0f, 0.0f, 0.0f};
+                if (pen_nx < min_pen) { min_pen = pen_nx; n = {1.0f, 0.0f, 0.0f}; }
+                if (pen_py < min_pen) { min_pen = pen_py; n = {0.0f, -1.0f, 0.0f}; }
+                if (pen_ny < min_pen) { min_pen = pen_ny; n = {0.0f, 1.0f, 0.0f}; }
+                if (pen_pz < min_pen) { min_pen = pen_pz; n = {0.0f, 0.0f, -1.0f}; }
+                if (pen_nz < min_pen) { min_pen = pen_nz; n = {0.0f, 0.0f, 1.0f}; }
+
+                out_normal = n;
+                out_pen = min_pen;
+                out_point = {
+                    clamp_f32(cap.center.x, box.min.x, box.max.x),
+                    clamp_f32(cap.center.y, box.min.y, box.max.y),
+                    clamp_f32(cap.center.z, box.min.z, box.max.z),
+                };
+                return true;
+            }
+            // Outside box XZ: any Y in [box.min.y, box.max.y] gives the exact horizontal closest point.
+            y_closest = (box.min.y + box.max.y) * 0.5f;
         } else {
             const f32 ov_lo = seg_lo > box.min.y ? seg_lo : box.min.y;
             const f32 ov_hi = seg_hi < box.max.y ? seg_hi : box.max.y;
@@ -1214,14 +1305,13 @@ private:
             box, out_normal, out_point, out_pen);
     }
 
-    void resolve_velocity_contact(const Contact3D& c, f32& out_impulse) noexcept {
+    void resolve_velocity_contact(Contact3D& c, bool apply_restitution, f32& accum_jt) noexcept {
         const u32 a = c.body_a;
         const u32 b = c.body_b;
         const f32 ima = inv_mass_[a];
         const f32 imb = inv_mass_[b];
         const f32 im_sum = ima + imb;
         if (im_sum <= 0.0f) {
-            out_impulse = 0.0f;
             return;
         }
 
@@ -1229,24 +1319,29 @@ private:
         const Vec3 vb{vel_x_[b], vel_y_[b], vel_z_[b]};
         const Vec3 rv = vb - va;
         const f32 vel_along_n = rv.dot(c.normal);
-        if (vel_along_n >= 0.0f) {
-            out_impulse = 0.0f;
+        if (vel_along_n < 0.0f) {
+            const f32 raw_e = restitution_[a] > restitution_[b] ? restitution_[a] : restitution_[b];
+            const f32 e = (apply_restitution && -vel_along_n >= 0.05f) ? raw_e : 0.0f;
+            const f32 dj = -(1.0f + e) * vel_along_n / im_sum;
+            const f32 prev_j = c.impulse;
+            const f32 new_j = (prev_j + dj > 0.0f) ? (prev_j + dj) : 0.0f;
+            const f32 applied_j = new_j - prev_j;
+            c.impulse = new_j;
+
+            const Vec3 imp_n = c.normal * applied_j;
+            vel_x_[a] -= imp_n.x * ima;
+            vel_y_[a] -= imp_n.y * ima;
+            vel_z_[a] -= imp_n.z * ima;
+            vel_x_[b] += imp_n.x * imb;
+            vel_y_[b] += imp_n.y * imb;
+            vel_z_[b] += imp_n.z * imb;
+        }
+
+        if (c.impulse <= 0.0f) {
             return;
         }
 
-        const f32 raw_e = restitution_[a] > restitution_[b] ? restitution_[a] : restitution_[b];
-        const f32 e = (-vel_along_n < 0.05f) ? 0.0f : raw_e;
-        const f32 j = -(1.0f + e) * vel_along_n / im_sum;
-
-        const Vec3 imp_n = c.normal * j;
-        vel_x_[a] -= imp_n.x * ima;
-        vel_y_[a] -= imp_n.y * ima;
-        vel_z_[a] -= imp_n.z * ima;
-        vel_x_[b] += imp_n.x * imb;
-        vel_y_[b] += imp_n.y * imb;
-        vel_z_[b] += imp_n.z * imb;
-
-        // Coulomb friction impulse.
+        // Coulomb friction impulse clamped to total accumulated normal impulse.
         const Vec3 rv_after{
             vel_x_[b] - vel_x_[a],
             vel_y_[b] - vel_y_[a],
@@ -1257,9 +1352,13 @@ private:
         if (t_len_sq > 1e-12f) {
             const Vec3 t_dir = tangent * (1.0f / std::sqrt(t_len_sq));
             const f32 mu = std::sqrt(friction_[a] * friction_[b]);
-            const f32 max_jt = j * mu;
-            const f32 jt = clamp_f32(-rv_after.dot(t_dir) / im_sum, -max_jt, max_jt);
-            const Vec3 imp_t = t_dir * jt;
+            const f32 max_jt = c.impulse * mu;
+            const f32 djt = -rv_after.dot(t_dir) / im_sum;
+            const f32 new_jt = clamp_f32(accum_jt + djt, -max_jt, max_jt);
+            const f32 applied_jt = new_jt - accum_jt;
+            accum_jt = new_jt;
+
+            const Vec3 imp_t = t_dir * applied_jt;
             vel_x_[a] -= imp_t.x * ima;
             vel_y_[a] -= imp_t.y * ima;
             vel_z_[a] -= imp_t.z * ima;
@@ -1267,8 +1366,6 @@ private:
             vel_y_[b] += imp_t.y * imb;
             vel_z_[b] += imp_t.z * imb;
         }
-
-        out_impulse = j;
     }
 
     void resolve_position_contact(const Contact3D& c) noexcept {
@@ -1302,9 +1399,16 @@ private:
                             const AABB3& box,
                             f32& out_t,
                             Vec3& out_normal) noexcept {
+        if (!std::isfinite(origin.x) || !std::isfinite(origin.y) || !std::isfinite(origin.z) ||
+            !std::isfinite(dir.x) || !std::isfinite(dir.y) || !std::isfinite(dir.z) ||
+            !std::isfinite(max_dist) || max_dist < 0.0f) {
+            return false;
+        }
+
         f32 tmin = 0.0f;
         f32 tmax = max_dist;
         Vec3 hit_n{0.0f, 1.0f, 0.0f};
+        bool hit_face_set = false;
 
         const f32 o[3] = {origin.x, origin.y, origin.z};
         const f32 d[3] = {dir.x, dir.y, dir.z};
@@ -1312,14 +1416,20 @@ private:
         const f32 bmax[3] = {box.max.x, box.max.y, box.max.z};
 
         for (u32 axis = 0u; axis < 3u; ++axis) {
+            if (!std::isfinite(bmin[axis]) || !std::isfinite(bmax[axis])) {
+                return false;
+            }
             if (std::fabs(d[axis]) < 1e-8f) {
-                if (o[axis] < bmin[axis] || o[axis] > bmax[axis]) {
+                if (!(o[axis] >= bmin[axis] && o[axis] <= bmax[axis])) {
                     return false;
                 }
             } else {
                 const f32 inv_d = 1.0f / d[axis];
                 f32 t1 = (bmin[axis] - o[axis]) * inv_d;
                 f32 t2 = (bmax[axis] - o[axis]) * inv_d;
+                if (!std::isfinite(t1) || !std::isfinite(t2)) {
+                    return false;
+                }
                 f32 sign = -1.0f;
                 if (t1 > t2) {
                     const f32 tmp = t1;
@@ -1329,6 +1439,7 @@ private:
                 }
                 if (t1 > tmin) {
                     tmin = t1;
+                    hit_face_set = true;
                     hit_n = {
                         axis == 0u ? sign : 0.0f,
                         axis == 1u ? sign : 0.0f,
@@ -1338,10 +1449,21 @@ private:
                 if (t2 < tmax) {
                     tmax = t2;
                 }
-                if (tmin > tmax) {
+                if (!(tmin <= tmax)) {
                     return false;
                 }
             }
+        }
+
+        if (!hit_face_set) {
+            // Origin is inside the AABB: return outward normal of the nearest face.
+            f32 min_d = o[0] - bmin[0];
+            hit_n = {-1.0f, 0.0f, 0.0f};
+            if (bmax[0] - o[0] < min_d) { min_d = bmax[0] - o[0]; hit_n = {1.0f, 0.0f, 0.0f}; }
+            if (o[1] - bmin[1] < min_d) { min_d = o[1] - bmin[1]; hit_n = {0.0f, -1.0f, 0.0f}; }
+            if (bmax[1] - o[1] < min_d) { min_d = bmax[1] - o[1]; hit_n = {0.0f, 1.0f, 0.0f}; }
+            if (o[2] - bmin[2] < min_d) { min_d = o[2] - bmin[2]; hit_n = {0.0f, 0.0f, -1.0f}; }
+            if (bmax[2] - o[2] < min_d) { hit_n = {0.0f, 0.0f, 1.0f}; }
         }
 
         out_t = tmin;
@@ -1472,6 +1594,7 @@ private:
     u8* is_trigger_ = nullptr;
     u8* active_ = nullptr;
     u32* free_list_ = nullptr;
+    u32* generation_ = nullptr;
 
     u32 capacity_ = 0u;
     u32 high_water_ = 0u;

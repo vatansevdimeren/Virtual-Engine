@@ -2,9 +2,13 @@
 
 #include "geai/gpu_renderer.hpp"
 #include "geai/sprite_atlas.hpp"
+#include "../engine/src/render/font_atlas.hpp"
 
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -841,8 +845,9 @@ f 1/1 2/2 3/3 4/4
     std::string err;
     CHECK(geai::gpu::load_obj_mesh(obj_uv, 1.0f, 1.0f, 1.0f, uv_v, uv_i, err));
     CHECK(uv_v.size() == 6u);
-    CHECK(std::fabs(uv_v[0].u - 0.0f) < 1e-5f && std::fabs(uv_v[0].v - 1.0f) < 1e-5f);
-    CHECK(std::fabs(uv_v[2].u - 1.0f) < 1e-5f && std::fabs(uv_v[2].v - 0.0f) < 1e-5f);
+    // V is flipped for DirectX top-left UV origin (v_dx = 1.0 - v_obj); (0,1,2) winding preserved.
+    CHECK(std::fabs(uv_v[0].u - 0.0f) < 1e-5f && std::fabs(uv_v[0].v - 0.0f) < 1e-5f);
+    CHECK(std::fabs(uv_v[2].u - 1.0f) < 1e-5f && std::fabs(uv_v[2].v - 1.0f) < 1e-5f);
 
     // 4. GPU render: model_matrix + texture + Fog3D + draw_3d_debug_box
     constexpr geai::u32 kW = 160u;
@@ -1771,6 +1776,342 @@ void test_utf8_text_and_shadow_viewport_regressions() {
 
     renderer.shutdown();
 }
+
+void test_renderer_audit_regressions_14_to_19() {
+    constexpr geai::u32 kW = 160u;
+    constexpr geai::u32 kH = 90u;
+
+    geai::gpu::Dx11Renderer renderer;
+    geai::gpu::GpuConfig cfg{};
+    cfg.width = kW;
+    cfg.height = kH;
+    cfg.headless = true;
+
+    std::string err;
+    CHECK(renderer.init(cfg, err));
+    if (!renderer.is_initialized()) {
+        return;
+    }
+
+    geai::gpu::PostProcessConfig pp{};
+    pp.enable_bloom = false;
+    pp.vignette = 0.0f;
+    pp.ssao_strength = 0.0f;
+    renderer.set_post_process(pp);
+
+    auto pixel_at = [&](const std::vector<geai::u8>& rgb, geai::u32 x, geai::u32 y) -> const geai::u8* {
+        return rgb.data() + (static_cast<geai::usize>(y) * kW + x) * 3u;
+    };
+
+    const geai::gpu::Camera3D cam{
+        {0.0f, 0.0f, -5.0f},
+        {0.0f, 0.0f, 0.0f},
+        {0.0f, 1.0f, 0.0f},
+        60.0f,
+        0.1f,
+        200.0f,
+    };
+    const geai::gpu::MeshVertex3D quad[4] = {
+        {-2.0f, -2.0f, 0.0f,  0.0f, 0.0f, -1.0f,  1.0f, 1.0f, 1.0f, 1.0f,  0.0f, 1.0f},
+        {-2.0f,  2.0f, 0.0f,  0.0f, 0.0f, -1.0f,  1.0f, 1.0f, 1.0f, 1.0f,  0.0f, 0.0f},
+        { 2.0f,  2.0f, 0.0f,  0.0f, 0.0f, -1.0f,  1.0f, 1.0f, 1.0f, 1.0f,  1.0f, 0.0f},
+        { 2.0f, -2.0f, 0.0f,  0.0f, 0.0f, -1.0f,  1.0f, 1.0f, 1.0f, 1.0f,  1.0f, 1.0f},
+    };
+    const geai::u32 quad_idx[6] = {0u, 1u, 2u, 0u, 2u, 3u};
+    std::vector<geai::u8> rgb;
+
+    // #15: Backface point-light and spot-light specular must be suppressed (ndl == 0).
+    {
+        geai::gpu::Material3D shiny{};
+        shiny.roughness = 0.25f;
+        shiny.metallic = 1.0f;
+        const geai::gpu::PointLight3D back_pt = {{0.0f, 0.0f, 1.5f}, 12.0f, 1.0f, 0.0f, 0.0f, 8.0f};
+        geai::gpu::SpotLight3D back_spot{};
+        back_spot.pos = {0.0f, 0.0f, 2.0f};
+        back_spot.dir = {0.0f, 0.0f, -1.0f};
+        back_spot.range = 12.0f;
+        back_spot.r = 0.0f; back_spot.g = 1.0f; back_spot.b = 0.0f;
+        back_spot.intensity = 8.0f;
+
+        renderer.begin_frame(0.0f, 0.0f, 0.0f);
+        renderer.draw_3d_mesh_pbr(cam, quad, 4u, quad_idx, 6u, shiny, {0.0f, 0.0f, 1.0f}, nullptr, 0u);
+        std::vector<geai::u8> rgb_base;
+        CHECK(renderer.readback_rgb24(rgb_base));
+
+        renderer.begin_frame(0.0f, 0.0f, 0.0f);
+        renderer.add_spot_light_3d(back_spot);
+        renderer.draw_3d_mesh_pbr(cam, quad, 4u, quad_idx, 6u, shiny, {0.0f, 0.0f, 1.0f}, &back_pt, 1u);
+        CHECK(renderer.readback_rgb24(rgb));
+
+        const geai::u8* base_mid = pixel_at(rgb_base, kW / 2u, kH / 2u);
+        const geai::u8* back_mid = pixel_at(rgb, kW / 2u, kH / 2u);
+        // Backface specular must not add bright red/green spike over the unlit metallic base.
+        CHECK(std::abs(static_cast<int>(back_mid[0]) - static_cast<int>(base_mid[0])) <= 4);
+        CHECK(std::abs(static_cast<int>(back_mid[1]) - static_cast<int>(base_mid[1])) <= 4);
+    }
+
+    // #16: Skinned zero-weight fallback defaults to bone 0 weight 1; non-uniform bone scale uses adjugate-transpose.
+    {
+        geai::gpu::SkinnedVertex3D sk[4]{};
+        for (int i = 0; i < 4; ++i) {
+            sk[i].px = quad[i].px; sk[i].py = quad[i].py; sk[i].pz = quad[i].pz;
+            sk[i].nx = 0.0f; sk[i].ny = 0.0f; sk[i].nz = -1.0f;
+            sk[i].r = 0.0f; sk[i].g = 1.0f; sk[i].b = 0.0f; sk[i].a = 1.0f;
+            sk[i].bone_idx[0] = 3u;
+            sk[i].bone_weight[0] = 0.0f;
+            sk[i].bone_weight[1] = 0.0f;
+            sk[i].bone_weight[2] = 0.0f;
+            sk[i].bone_weight[3] = 0.0f;
+        }
+        geai::gpu::Mat4 bones[4]{};
+        bones[0] = geai::gpu::Mat4::identity();
+        bones[1] = geai::gpu::Mat4::identity();
+        bones[2] = geai::gpu::Mat4::identity();
+        bones[3] = geai::gpu::Mat4::translation(100.0f, 0.0f, 0.0f);
+        geai::gpu::Material3D em{};
+        em.roughness = 0.95f;
+        em.metallic = 0.0f;
+        em.emissive = 0.5f;
+        renderer.begin_frame(0.0f, 0.0f, 0.0f);
+        renderer.draw_3d_mesh_skinned(cam, sk, 4u, quad_idx, 6u, bones, 4u, em, {0.0f, 0.0f, -1.0f});
+        CHECK(renderer.readback_rgb24(rgb));
+        const geai::u8* skin_mid = pixel_at(rgb, kW / 2u, kH / 2u);
+        CHECK(skin_mid[1] > 180u && skin_mid[1] > skin_mid[0] + 100);
+
+        // Non-uniform bone scale (4, 1, 1) with normal (0.707, 0.707, 0): true normal becomes ~(0.24, 0.97, 0) (G > R).
+        for (int i = 0; i < 4; ++i) {
+            sk[i].nx = 0.70710678f; sk[i].ny = 0.70710678f; sk[i].nz = 0.0f;
+            sk[i].bone_idx[0] = 0u;
+            sk[i].bone_weight[0] = 1.0f;
+        }
+        bones[0] = geai::gpu::Mat4::scale(4.0f, 1.0f, 1.0f);
+        renderer.set_debug_view_mode(geai::gpu::DebugViewMode::WorldNormal);
+        renderer.begin_frame(0.0f, 0.0f, 0.0f);
+        renderer.draw_3d_mesh_skinned(cam, sk, 4u, quad_idx, 6u, bones, 1u, geai::gpu::Material3D{});
+        CHECK(renderer.readback_rgb24(rgb));
+        const geai::u8* wn_mid = pixel_at(rgb, kW / 2u, kH / 2u);
+        CHECK(wn_mid[1] > wn_mid[0] + 40);
+        renderer.set_debug_view_mode(geai::gpu::DebugViewMode::Lit);
+    }
+
+    // #17: Single-gamma sRGB decode on 2D sprite texture & PBR dielectric (no contact AO darkening below y=0).
+    {
+        const geai::u8 mid_gray[4] = {128u, 128u, 128u, 255u};
+        const geai::u32 gray_tex = renderer.create_texture_rgba8(1u, 1u, mid_gray, true);
+        CHECK(gray_tex != 0u);
+        const geai::gpu::Camera2D cam2d{0.0f, 0.0f, 10.0f, 10.0f};
+        geai::gpu::Quad2D q{};
+        q.w = 10.0f; q.h = 10.0f;
+        q.texture_id = gray_tex;
+        renderer.begin_frame(0.0f, 0.0f, 0.0f);
+        renderer.draw_2d_scene(cam2d, &q, 1u, nullptr, 0u, 1.0f);
+        CHECK(renderer.readback_rgb24(rgb));
+        const geai::u8* gpx = pixel_at(rgb, kW / 2u, kH / 2u);
+        // Without sRGB decode, 128/255 double-encoded would land near ~197; with single-gamma it lands near ~134.
+        CHECK(gpx[0] > 90u && gpx[0] < 165u);
+        renderer.destroy_texture(gray_tex);
+
+        geai::gpu::Material3D matte{};
+        matte.roughness = 0.9f;
+        matte.metallic = 0.0f;
+        const geai::gpu::Camera3D low_cam{{0.0f, -5.0f, -5.0f}, {0.0f, -5.0f, 0.0f}, {0.0f, 1.0f, 0.0f}};
+        const geai::gpu::Camera3D hi_cam{{0.0f, 5.0f, -5.0f}, {0.0f, 5.0f, 0.0f}, {0.0f, 1.0f, 0.0f}};
+        const geai::gpu::Mat4 low_m = geai::gpu::Mat4::translation(0.0f, -5.0f, 0.0f);
+        const geai::gpu::Mat4 hi_m = geai::gpu::Mat4::translation(0.0f, 5.0f, 0.0f);
+        renderer.begin_frame(0.0f, 0.0f, 0.0f);
+        renderer.draw_3d_mesh_pbr(low_cam, quad, 4u, quad_idx, 6u, matte, {0.0f, 0.0f, -1.0f}, nullptr, 0u, &low_m);
+        std::vector<geai::u8> rgb_low;
+        CHECK(renderer.readback_rgb24(rgb_low));
+        renderer.begin_frame(0.0f, 0.0f, 0.0f);
+        renderer.draw_3d_mesh_pbr(hi_cam, quad, 4u, quad_idx, 6u, matte, {0.0f, 0.0f, -1.0f}, nullptr, 0u, &hi_m);
+        std::vector<geai::u8> rgb_hi;
+        CHECK(renderer.readback_rgb24(rgb_hi));
+        const geai::u8* low_mid = pixel_at(rgb_low, kW / 2u, kH / 2u);
+        const geai::u8* hi_mid = pixel_at(rgb_hi, kW / 2u, kH / 2u);
+        CHECK(std::abs(static_cast<int>(low_mid[0]) - static_cast<int>(hi_mid[0])) <= 2);
+    }
+
+    // #18: Height fog starts strictly at fog.start and reaches 1.0 at fog.end even at high elevation.
+    {
+        geai::gpu::Fog3D fog{};
+        fog.enabled = true;
+        fog.start = 10.0f;
+        fog.end = 20.0f;
+        fog.r = 0.0f; fog.g = 0.1f; fog.b = 1.0f;
+        renderer.set_fog_3d(fog);
+
+        const geai::gpu::MeshVertex3D red_quad[4] = {
+            {-4.0f, -4.0f, 0.0f,  0.0f, 0.0f, -1.0f,  1.0f, 0.0f, 0.0f, 1.0f,  0.0f, 1.0f},
+            {-4.0f,  4.0f, 0.0f,  0.0f, 0.0f, -1.0f,  1.0f, 0.0f, 0.0f, 1.0f,  0.0f, 0.0f},
+            { 4.0f,  4.0f, 0.0f,  0.0f, 0.0f, -1.0f,  1.0f, 0.0f, 0.0f, 1.0f,  1.0f, 0.0f},
+            { 4.0f, -4.0f, 0.0f,  0.0f, 0.0f, -1.0f,  1.0f, 0.0f, 0.0f, 1.0f,  1.0f, 1.0f},
+        };
+        geai::gpu::Material3D em{};
+        em.emissive = 1.0f;
+
+        // Distance 8 < fog.start (10): exact zero fog leak compared to fog disabled.
+        const geai::gpu::Camera3D near_cam{{0.0f, 0.0f, -8.0f}, {0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}};
+        geai::gpu::Fog3D fog_off{};
+        fog_off.enabled = false;
+        renderer.set_fog_3d(fog_off);
+        renderer.begin_frame(0.0f, 0.0f, 0.0f);
+        renderer.draw_3d_mesh_pbr(near_cam, red_quad, 4u, quad_idx, 6u, em, {0.0f, 0.0f, -1.0f});
+        std::vector<geai::u8> rgb_near_off;
+        CHECK(renderer.readback_rgb24(rgb_near_off));
+
+        renderer.set_fog_3d(fog);
+        renderer.begin_frame(0.0f, 0.0f, 0.0f);
+        renderer.draw_3d_mesh_pbr(near_cam, red_quad, 4u, quad_idx, 6u, em, {0.0f, 0.0f, -1.0f});
+        CHECK(renderer.readback_rgb24(rgb));
+        const geai::u8* near_off_mid = pixel_at(rgb_near_off, kW / 2u, kH / 2u);
+        const geai::u8* near_mid = pixel_at(rgb, kW / 2u, kH / 2u);
+        CHECK(near_mid[0] > 180u);
+        CHECK(std::abs(static_cast<int>(near_mid[0]) - static_cast<int>(near_off_mid[0])) <= 1);
+        CHECK(std::abs(static_cast<int>(near_mid[1]) - static_cast<int>(near_off_mid[1])) <= 1);
+        CHECK(std::abs(static_cast<int>(near_mid[2]) - static_cast<int>(near_off_mid[2])) <= 1);
+
+        // Distance 25 > fog.end (20) at high Y=100: full fog (1.0), so red channel must be completely gone.
+        const geai::gpu::Mat4 high_m = geai::gpu::Mat4::translation(0.0f, 100.0f, 0.0f);
+        const geai::gpu::Camera3D far_high_cam{{0.0f, 100.0f, -25.0f}, {0.0f, 100.0f, 0.0f}, {0.0f, 1.0f, 0.0f}};
+        renderer.begin_frame(0.0f, 0.0f, 0.0f);
+        renderer.draw_3d_mesh_pbr(far_high_cam, red_quad, 4u, quad_idx, 6u, em, {0.0f, 0.0f, -1.0f}, nullptr, 0u, &high_m);
+        CHECK(renderer.readback_rgb24(rgb));
+        const geai::u8* far_mid = pixel_at(rgb, kW / 2u, kH / 2u);
+        CHECK(far_mid[2] > 180u && far_mid[0] < 35u);
+
+        fog.enabled = false;
+        renderer.set_fog_3d(fog);
+    }
+
+    // #19: AlphaMode3D::Opaque ignores low alpha (binds opaque_blend_state and outputs alpha=1.0).
+    {
+        const geai::gpu::MeshVertex3D low_a_red[4] = {
+            {-2.0f, -2.0f, 0.0f,  0.0f, 0.0f, -1.0f,  1.0f, 0.0f, 0.0f, 0.05f,  0.0f, 1.0f},
+            {-2.0f,  2.0f, 0.0f,  0.0f, 0.0f, -1.0f,  1.0f, 0.0f, 0.0f, 0.05f,  0.0f, 0.0f},
+            { 2.0f,  2.0f, 0.0f,  0.0f, 0.0f, -1.0f,  1.0f, 0.0f, 0.0f, 0.05f,  1.0f, 0.0f},
+            { 2.0f, -2.0f, 0.0f,  0.0f, 0.0f, -1.0f,  1.0f, 0.0f, 0.0f, 0.05f,  1.0f, 1.0f},
+        };
+        geai::gpu::Material3D opaque_mat{};
+        opaque_mat.alpha_mode = geai::gpu::AlphaMode3D::Opaque;
+        opaque_mat.emissive = 1.0f;
+        renderer.begin_frame(0.0f, 0.0f, 0.0f);
+        renderer.draw_3d_mesh_pbr(cam, low_a_red, 4u, quad_idx, 6u, opaque_mat, {0.0f, 0.0f, -1.0f});
+        std::vector<geai::u8> rgb_on_black;
+        CHECK(renderer.readback_rgb24(rgb_on_black));
+
+        renderer.begin_frame(0.0f, 0.0f, 1.0f);
+        renderer.draw_3d_mesh_pbr(cam, low_a_red, 4u, quad_idx, 6u, opaque_mat, {0.0f, 0.0f, -1.0f});
+        CHECK(renderer.readback_rgb24(rgb));
+        const geai::u8* omid_blk = pixel_at(rgb_on_black, kW / 2u, kH / 2u);
+        const geai::u8* omid = pixel_at(rgb, kW / 2u, kH / 2u);
+        CHECK(omid[0] > 180u);
+        CHECK(std::abs(static_cast<int>(omid[0]) - static_cast<int>(omid_blk[0])) <= 1);
+        CHECK(std::abs(static_cast<int>(omid[1]) - static_cast<int>(omid_blk[1])) <= 1);
+        CHECK(std::abs(static_cast<int>(omid[2]) - static_cast<int>(omid_blk[2])) <= 1);
+    }
+
+    // #19: Shadow frustum expands far_z to cover dist + ortho_half_size * 2.0f.
+    {
+        std::vector<geai::gpu::MeshVertex3D> floor_v, cube_v;
+        std::vector<geai::u32> floor_i, cube_i;
+        geai::gpu::build_plane_mesh(20.0f, 20.0f, 0.9f, 0.9f, 0.9f, floor_v, floor_i);
+        geai::gpu::build_cube_mesh(3.0f, 0.2f, 0.2f, 0.2f, cube_v, cube_i);
+        geai::gpu::ShadowConfig3D scfg{};
+        scfg.enabled = true;
+        scfg.light_dir = {0.0f, 1.0f, 0.0f};
+        scfg.focus_pos = {0.0f, 0.0f, 0.0f};
+        scfg.ortho_half_size = 50.0f;
+        scfg.far_z = 20.0f;  // Intentionally smaller than dist (80) + 100
+        scfg.strength = 0.85f;
+        const geai::gpu::Mat4 caster_m = geai::gpu::Mat4::translation(0.0f, 3.0f, 0.0f);
+        const geai::gpu::Camera3D top_cam{{0.0f, 10.0f, -0.01f}, {0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}};
+        geai::gpu::Material3D floor_mat{};
+        floor_mat.roughness = 0.9f;
+        floor_mat.metallic = 0.0f;
+
+        renderer.begin_frame(0.0f, 0.0f, 0.0f);
+        renderer.begin_shadow_pass(scfg);
+        renderer.draw_shadow_caster(cube_v.data(), static_cast<geai::u32>(cube_v.size()),
+                                    cube_i.data(), static_cast<geai::u32>(cube_i.size()), &caster_m);
+        renderer.end_shadow_pass();
+        renderer.draw_3d_mesh_pbr(top_cam, floor_v.data(), static_cast<geai::u32>(floor_v.size()),
+                                  floor_i.data(), static_cast<geai::u32>(floor_i.size()),
+                                  floor_mat, scfg.light_dir);
+        CHECK(renderer.readback_rgb24(rgb));
+        const geai::u8* sh_mid = pixel_at(rgb, kW / 2u, kH / 2u);
+        const geai::u8* sh_lit = pixel_at(rgb, 15u, kH / 2u);
+        CHECK((sh_lit[0] + sh_lit[1] + sh_lit[2]) > (sh_mid[0] + sh_mid[1] + sh_mid[2]) + 80);
+    }
+
+    // #19: Interleaved HUD rect/text submission order preserved.
+    {
+        renderer.begin_frame(0.0f, 0.0f, 0.0f);
+        renderer.draw_text_screen(10.0f, 10.0f, 2.0f, 1.0f, 0.0f, 0.0f, 1.0f, "####");
+        renderer.draw_ui_rect_screen(8.0f, 8.0f, 60.0f, 26.0f, 0.0f, 0.0f, 1.0f, 1.0f);
+        renderer.draw_ui_rect_screen(8.0f, 40.0f, 60.0f, 26.0f, 0.0f, 1.0f, 0.0f, 1.0f);
+        renderer.draw_text_screen(10.0f, 44.0f, 2.0f, 1.0f, 1.0f, 0.0f, 1.0f, "##");
+        renderer.end_frame();
+        CHECK(renderer.readback_rgb24(rgb));
+
+        // Top box drawn AFTER red text -> every pixel must be pure blue (no red text leaking on top).
+        for (geai::u32 y = 10u; y < 30u; ++y) {
+            for (geai::u32 x = 10u; x < 64u; ++x) {
+                const geai::u8* p = pixel_at(rgb, x, y);
+                CHECK(p[2] > 200u && p[0] < 15u);
+            }
+        }
+        // Bottom text drawn AFTER green box -> must contain yellow pixels (high R & G).
+        geai::u32 yellow_px = 0u;
+        for (geai::u32 y = 42u; y < 64u; ++y) {
+            for (geai::u32 x = 10u; x < 64u; ++x) {
+                const geai::u8* p = pixel_at(rgb, x, y);
+                if (p[0] > 180u && p[1] > 180u && p[2] < 40u) {
+                    ++yellow_px;
+                }
+            }
+        }
+        CHECK(yellow_px > 10u);
+    }
+
+    // #19: measure_text & wrap_text use kGlyphH / atlas.line_height scale normalization matching draw_pending_hud.
+    {
+        geai::gpu::detail::FontAtlas atlas;
+        CHECK(geai::gpu::detail::build_default_font_atlas(atlas, 30));
+        geai::f32 w1 = 0.0f, h1 = 0.0f;
+        geai::gpu::detail::measure_text(atlas, "ABCD", 1.0f, w1, h1);
+        const geai::f32 expected_h = static_cast<geai::f32>(geai::gpu::detail::kGlyphH + 2u);
+        CHECK(std::fabs(h1 - expected_h) < 1e-4f);
+        CHECK(w1 > 10.0f && w1 < 40.0f);
+        const auto wrapped = geai::gpu::detail::wrap_text(atlas, "ABCD EFGH", 1.0f, w1 + 2.0f);
+        CHECK(wrapped.size() == 2u);
+    }
+
+    // #19: neon_crypt.hlsl compiles under both ps_5_0 and ps_4_0 and honors PostProcessV2 bindings.
+    {
+        const std::filesystem::path shader_path =
+            std::filesystem::path(__FILE__).parent_path().parent_path() / "games" / "neon_crypt" / "shaders" / "neon_crypt.hlsl";
+        std::ifstream ifs(shader_path);
+        CHECK(ifs.good());
+        if (ifs.good()) {
+            std::ostringstream oss;
+            oss << ifs.rdbuf();
+            const std::string src = oss.str();
+            CHECK(geai::gpu::Dx11Renderer::validate_hlsl_source(src, "main", "ps_4_0", err));
+            CHECK(renderer.compile_custom_post_shader(src, err));
+            renderer.reset_default_post_shader();
+        }
+    }
+
+    // #19: Invalid resize rejected cleanly while renderer remains valid, and resize after begin_frame closes active timer.
+    renderer.begin_frame(0.0f, 0.0f, 0.0f);
+    CHECK(!renderer.resize(0u, 0u, err));
+    CHECK(renderer.is_initialized());
+    CHECK(renderer.resize(200u, 120u, err));
+    CHECK(renderer.is_initialized());
+    CHECK(renderer.width() == 200u && renderer.height() == 120u);
+
+    renderer.shutdown();
+}
 #endif
 
 }  // namespace
@@ -1796,6 +2137,7 @@ int main() {
     test_v6_skinned_shadows_emissive_decals_and_billboards();
     test_phase4_aaa_rendering_completeness();
     test_utf8_text_and_shadow_viewport_regressions();
+    test_renderer_audit_regressions_14_to_19();
 #else
     geai::gpu::Dx11Renderer renderer;
     geai::gpu::GpuConfig cfg{};

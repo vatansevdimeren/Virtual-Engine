@@ -1,4 +1,6 @@
-# Virtual Engine (GameEngineForAI) — Master Engine Architecture Blueprint (v2.3)
+# Virtual Engine (GameEngineForAI) — Master Engine Architecture Blueprint (v2.3 Baseline, Updated for v10.0.1 / ABI v5.0)
+
+> **Status Note:** The 28-row matrix below captures the v2.3 architecture baseline. As of **v10.0.1 / ABI v5.0** (`77` headers, `83` nullable `GeaiHostContext` callbacks, `29` `geai_agent` commands), the engine also ships `.gpak` VFS, full glTF 2.0 PBR v2/skinning/animation crossfade, 3D capsule character controller, live 3D NavMesh & screen-to-ray picking, 2-level HDR Bloom, 16 GGX spot lights, 3-wave Gerstner water, SSAO, Set-of-Mark (`--som`), `1×3` `--multi-cam`, `playtest-bot`, `build-game`, stateful `session_*` JSON-RPC daemon, and `tools/package_release.ps1`. See [CHANGELOG.md](../CHANGELOG.md) and [AI_CONTEXT.md](../AI_CONTEXT.md) for current details.
 
 > **Mission:** Deliver every core subsystem of a modern AAA/indie game engine (Unreal / Unity / Godot / Bevy) re-engineered from first principles for **bare-metal C++20 performance, bit-exact determinism, zero third-party dependencies, and 15–40 parallel AI coding agents**.
 

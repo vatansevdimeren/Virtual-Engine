@@ -575,7 +575,7 @@ int ah_tick_world_render(GeaiHostContext* ctx) {
             GeaiEntityMeta bmeta{};
             bmeta.entity_id = 100u + i;
             bmeta.name = (i == s->target_beacon_idx) ? "Target Beacon" : "Canyon Beacon";
-            bmeta.tag = "target";
+            bmeta.tag = "checkpoint";
             bmeta.x = b.x;
             bmeta.y = b.y + bob;
             bmeta.z = b.z;

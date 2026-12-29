@@ -1,6 +1,6 @@
-# GameEngineForAI — TypeScript / Node.js / Bun Client (v9.0.0)
+# GameEngineForAI — TypeScript / Node.js / Bun Client (v10.0.1)
 
-Zero-dependency TypeScript bindings for **Virtual Engine v9.0.0** / ABI v4.9 (`examples/typescript/geai.ts`).
+Zero-dependency TypeScript bindings for **Virtual Engine v10.0.1** / gameplay module **ABI v5.0** (`examples/typescript/geai.ts`).
 
 ## Features
 
