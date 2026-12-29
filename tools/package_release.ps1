@@ -3,10 +3,11 @@
     Packages a portable, zero-dependency Windows x64 release bundle of GameEngineForAI.
 .DESCRIPTION
     Copies statically linked release binaries (geai_agent.exe, geai_studio.exe, geai_cli.exe),
-    shared C ABI runtime (geai.dll), showcase gameplay DLLs (neon_crypt.dll, cyber_arena.dll,
-    apex_horizon.dll), games/ (blueprints, manifests, scenarios, shaders, assets), examples/ SDKs,
-    .agents/skills/virtual-engine/SKILL.md, tools/install.ps1, AI_CONTEXT.md, AGENTS.md,
-    key docs/*.md guides, README.md, and LICENSE into dist\GameEngineForAI-win64.zip.
+    shared C ABI runtime (geai.dll, geai.lib), showcase gameplay DLLs (neon_crypt.dll, cyber_arena.dll,
+    apex_horizon.dll), engine headers (engine/include/geai/), games/ (blueprints, manifests, scenarios,
+    shaders, assets, showcase sources), examples/ SDKs, .agents/skills/virtual-engine/SKILL.md,
+    tools/install.ps1, AI_CONTEXT.md, AGENTS.md, CHANGELOG.md, key docs/*.md guides, README.md, and
+    LICENSE into dist\GameEngineForAI-win64.zip.
     Strictly local (never uploads).
 #>
 param(
@@ -54,6 +55,7 @@ $Binaries = @(
     "geai_studio.exe",
     "geai_cli.exe",
     "geai.dll",
+    "geai.lib",
     "neon_crypt.dll",
     "cyber_arena.dll",
     "apex_horizon.dll"
@@ -78,11 +80,19 @@ foreach ($bin in $Binaries) {
     Copy-Item -LiteralPath $src -Destination (Join-Path $StageDir $bin) -Force
 }
 
-foreach ($doc in @("README.md", "AGENTS.md", "AI_CONTEXT.md", "LICENSE")) {
+foreach ($doc in @("README.md", "AGENTS.md", "AI_CONTEXT.md", "CHANGELOG.md", "LICENSE")) {
     $src = Join-Path $RepoRoot $doc
     if (Test-Path -LiteralPath $src -PathType Leaf) {
         Copy-Item -LiteralPath $src -Destination (Join-Path $StageDir $doc) -Force
     }
+}
+
+# Copy public engine C/C++ headers so packaged users can build gameplay DLLs with build-game
+$HeadersSrc = Join-Path $RepoRoot "engine\include\geai"
+if (Test-Path -LiteralPath $HeadersSrc -PathType Container) {
+    $HeadersOut = Join-Path $StageDir "engine\include\geai"
+    New-Item -ItemType Directory -Force -Path $HeadersOut | Out-Null
+    Copy-Item -Path (Join-Path $HeadersSrc "*") -Destination $HeadersOut -Recurse -Force
 }
 
 # Copy Windows CLI installer script
@@ -117,7 +127,7 @@ foreach ($gf in $GameFiles) {
     Copy-Item -LiteralPath $gf.FullName -Destination (Join-Path $GamesOut $gf.Name) -Force
 }
 
-# Copy showcase game manifests, scenarios, shaders, and assets
+# Copy showcase game manifests, scenarios, shaders, assets, and module/system sources
 foreach ($showcase in @("neon_crypt", "cyber_arena", "apex_horizon")) {
     $ShowcaseSrc = Join-Path $RepoRoot "games\$showcase"
     if (-not (Test-Path -LiteralPath $ShowcaseSrc -PathType Container)) { continue }
@@ -128,7 +138,14 @@ foreach ($showcase in @("neon_crypt", "cyber_arena", "apex_horizon")) {
         Copy-Item -LiteralPath $scenario.FullName -Destination (Join-Path $ShowcaseOut $scenario.Name) -Force
     }
 
-    foreach ($sub in @("manifests", "shaders", "assets")) {
+    foreach ($srcFile in (Get-ChildItem -Path $ShowcaseSrc -Filter "*_module.cpp" -File -ErrorAction SilentlyContinue)) {
+        Copy-Item -LiteralPath $srcFile.FullName -Destination (Join-Path $ShowcaseOut $srcFile.Name) -Force
+    }
+    foreach ($hdrFile in (Get-ChildItem -Path $ShowcaseSrc -Filter "*_state.hpp" -File -ErrorAction SilentlyContinue)) {
+        Copy-Item -LiteralPath $hdrFile.FullName -Destination (Join-Path $ShowcaseOut $hdrFile.Name) -Force
+    }
+
+    foreach ($sub in @("manifests", "shaders", "assets", "systems")) {
         $SubSrc = Join-Path $ShowcaseSrc $sub
         if (Test-Path -LiteralPath $SubSrc -PathType Container) {
             Copy-Item -LiteralPath $SubSrc -Destination (Join-Path $ShowcaseOut $sub) -Recurse -Force

@@ -2,6 +2,52 @@
 
 All notable changes to **GameEngineForAI** are documented in this file.
 
+## [10.0.1] - 2026-12-29
+
+### Fixed — Audit Hardening, Security Fixes, Build/CI/SDK Fixes & ABI v5.0 Sync
+- **Upstream v10.0.1 Bugfix Pass**: Resolved 18 audited bugs across HLSL shaders, ABI callbacks, showcase games, QA CLI, SDKs (`--trace <file>` in Python/TS, expanded `ModuleRunAsync` flags in C#), CI (`cyber_arena` golden parity), and release workflow (`arch: x64`).
+- **Security Audit Remediation (Findings 1–7)**: Hardened `gltf.hpp`, `pak_archive.hpp`, `http_winhttp.cpp`, `agent_common.cpp`, `cmd_assets.cpp`, `host_bridge_assets.cpp`, `host_bridge_audio_io.cpp`, and `examples/csharp/GeaiNative.cs`; added `test_agent_cli_security` regression suite.
+- **SRP Modularization**: Split 4 largest C++ monoliths into focused single-responsibility modules (`dx11_renderer*`, `host_bridge*`, `cmd_runtime*`, `cmd_assets*`).
+- **Build, CI, SDK & Docs Fixes**:
+  - `debug-asan`: stripped `/RTC1` under MSVC ASan, added `debug-asan` test preset & CI matrix entry, linked `geai_sanitizers` to all 5 gameplay/test DLLs, guarded custom CRT/operator overrides under `__SANITIZE_ADDRESS__`.
+  - Release & CRT: kept `geai.dll` static CRT (`/MT`/`/MTd`) consistently regardless of `GEAI_BUILD_TESTS`, gated DX11-only CTests under `if(WIN32)`, added explicit `ole32`/`windowscodecs` (Win32) and `Threads::Threads`/`${CMAKE_DL_LIBS}` (POSIX) link libs, expanded `tools/package_release.ps1` (`geai.lib`, `engine/include/geai/`, showcase `*_module.cpp` / `*_state.hpp` / `systems/*.cpp`, `CHANGELOG.md`), and hardened `release.yml` (timeout, ZIP verification, `workflow_dispatch` artifact upload).
+  - Tests & CI: enabled leak checking & hard DX11 init failure in `test_v62_glb_vfs`, added `min_meshes_3d` to `apex_horizon`/`cyber_arena` smoke scenarios, added `permissions: contents: read` and 120-tick `playtest-bot --visual-audit` smoke to `ci.yml`.
+  - SDKs: `geai.py` (stderr drain thread, pipe cleanup, `RenderConfig` support, removed `assert`), `geai_gym.py` (exception-safe `reset(seed=...)`), `geai.ts` (`pak` option, JSON-RPC `id` response correlation, `try/finally` in `quit()`), `GeaiAgentClient.cs` (kill process tree on caller cancellation, async stderr drain, stale `_process` disposal, `SemaphoreSlim` `SendAsync` lock).
+  - Docs synced to **v10.0.1 / ABI v5.0** (`GEAI_MODULE_API_VERSION == 5`, `struct_size`, `abi_minor`, `GEAI_HOST_HAS`, 83 callbacks, 77 headers, `1×3` multi-cam, `session_*` daemon commands, `golden_hills.json`).
+
+## [10.0.0] - 2026-12-29
+
+### Added — ABI v4.11, DX11 3D Spot Lights, 2-Level HDR Bloom & Skinned `cyber_arena`
+- **ABI v4.11 Host Callbacks**: `emit_spot_light_3d` (`GeaiSpotLight3D`, up to 16 Cook-Torrance GGX cone lights with inner/outer falloff), `physics_3d_add_capsule`, `character_3d_move_and_slide` (`GeaiCharMoveResult3D`: gravity, wall-sliding, ceiling stop, auto step-up), and `blend_glb_animations` (smooth bone-matrix crossfade with 3×3 orthonormalization).
+- **DX11 Renderer v10.0**: 2-level multi-mip HDR Bloom pyramid (half-res + quarter-res ping-pong Gaussian/Kawase composite) and 3D spot-light shading.
+- **Showcase Upgrade**: Upgraded `cyber_arena` to an articulated 6-bone GPU-skinned cyber-mech hero (`emit_mesh_3d_skinned_pbr_v2`), capsule character controller, and dynamic arena spotlights.
+
+## [9.1.0] - 2026-12-29
+
+### Fixed — Runtime/QA Fixes, Full Polyglot SDK Parity & Installer
+- Fixed 7 audited runtime/QA bugs.
+- Achieved full C# (`GeaiAgentClient.cs`), TypeScript (`geai.ts`), and Python (`geai.py`) CLI/daemon SDK parity, added `tools/install.ps1` PATH installer, and expanded CI visual QA checks.
+
+## [9.0.0] - 2026-12-28
+
+### Added — ABI v4.10, `get_last_error`, Live Entity Inspector, DX11 Shaders & ASan Preset
+- **ABI v4.10**: Added structured `get_last_error` host callback and expanded deduplicated `pixel_art`-aware texture cache to 1024 slots.
+- **DX11 Renderer v9.0**: Upgraded Gerstner water, height+exponential atmospheric fog, `ddx`/`ddy` normal-reconstructed SSAO, and 9-tap bloom.
+- **Tooling & QA**: Added `playtest-bot` coverage heatmap export, F2 live **Entity Inspector** with live hot-reload, C# `GeaiAgentClient.cs`, `apex_horizon` 3D NavMesh integration, `debug-asan` CMake preset, and CI Visual QA workflow.
+
+## [8.1.0] - 2026-12-28
+
+### Added — ABI v4.8/v4.9, Mipmaps/16× Aniso, Alpha Sort, Rotated PCF Shadows & 3D NavMesh
+- **ABI v4.8**: Added `emit_mesh_3d_skinned_pbr_v2` for GPU-skinned PBR v2 meshes.
+- **ABI v4.9**: Added live 3D NavMesh (`nav_3d_clear`, `nav_3d_add_poly`, `nav_3d_find_path`), sphere/remove 3D physics callbacks (`physics_3d_add_sphere`, `physics_3d_remove_body`), and 3D screen-to-ray picking (`camera_screen_to_ray_3d`).
+- **DX11 Renderer v8.1**: Full mipmaps + 16× anisotropic filtering, back-to-front alpha 3D sort, camera-prioritized 64 dynamic lights, zero-alloc frame path, rotated Gaussian PCF soft shadows, and GPU timestamp profiling.
+
+## [8.0.0] - 2026-12-28
+
+### Added — ABI v4.7, `build-game`, Closed-Loop `playtest-bot`, RL Gym & Release Workflow
+- **ABI v4.7**: Dynamic 3D rigid-body physics callbacks (`physics_3d_add_dynamic_box`, `physics_3d_step`, `physics_3d_get_body_pos`, `physics_3d_set_body_vel`).
+- **CLI, QA & RL**: Added `geai_agent build-game`, closed-loop persona-driven `playtest-bot`, stateful `session_*` JSON-RPC daemon REPL, English blueprint suite, `examples/python/geai_gym.py` (`GeaiVectorEnv`), and `.github/workflows/release.yml` (followed by `v8.0.1` template/daemon/2D-bot fixes).
+
 ## [7.0.0] - 2026-12-27
 
 ### Added — Phases 1–6 Runtime ABI v4.5/v4.6, AI-Vision Inspection, Procedural 3D/SFX & 109 CTests

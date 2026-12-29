@@ -1,4 +1,6 @@
-# Virtual Engine v5.0 — AAA Gap Analysis & Architecture Brainstorm Log
+# Virtual Engine v5.0 — AAA Gap Analysis & Architecture Brainstorm Log (Historical)
+
+> **Historical Log (v5.0.0):** Captures the v4.0 → v5.0 transition. For current **v10.0.1 / ABI v5.0** capabilities (77 headers, 83 callbacks, 29 CLI commands), see [CHANGELOG.md](../CHANGELOG.md) and [AI_CONTEXT.md](../AI_CONTEXT.md).
 
 > Research-backed comparison against modern AAA engines (Unreal Engine 5, Frostbite, id Tech, Decima, Godot 4) + concrete implementation log.
 

@@ -1,6 +1,6 @@
-# Playing & Building Games from Python (Virtual Engine v9.0.0)
+# Playing & Building Games from Python (Virtual Engine v10.0.1)
 
-`geai.py` provides zero-dependency Python 3.8+ bindings for GameEngineForAI (`Virtual Engine v9.0.0`, ABI v4.9, **29 `geai_agent` commands**):
+`geai.py` provides zero-dependency Python 3.8+ bindings for GameEngineForAI (`Virtual Engine v10.0.1`, gameplay module **ABI v5.0**, pure C11 runtime `engine_api.h`, **29 `geai_agent` commands**):
 
 - **`World` & `Game`**: `ctypes` wrappers around `geai.dll` (`engine/include/geai/engine_api.h`), including batched multi-threaded stepping (`step_world_batch`, `step_game_batch`).
 - **`AgentClient`**: Zero-dependency subprocess wrapper for the 29 `geai_agent` CLI commands (`capabilities`, `new-game`, `build-game`, `scaffold`, `style-init`, `asset-gen`, `asset-gen-3d`, `asset-cook`, `asset-cook-3d`, `sfx-gen`, `verify-conflicts`, `module-run`, `qa-gate`, `playtest-bot`, `package`, etc.).

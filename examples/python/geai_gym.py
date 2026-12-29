@@ -138,13 +138,19 @@ class GeaiVectorEnv:
             raise RuntimeError("GeaiVectorEnv is closed")
 
         if seed is not None:
-            self.base_seed = int(seed)
+            new_seed = int(seed)
+            new_games: List[geai.Game] = []
+            try:
+                for i in range(self.num_envs):
+                    new_games.append(geai.Game(self.blueprint, seed=new_seed + i))
+            except Exception:
+                for game in new_games:
+                    game.close()
+                raise
             for game in self._games:
                 game.close()
-            self._games = [
-                geai.Game(self.blueprint, seed=self.base_seed + i)
-                for i in range(self.num_envs)
-            ]
+            self._games = new_games
+            self.base_seed = new_seed
         else:
             for game in self._games:
                 game.restart()
