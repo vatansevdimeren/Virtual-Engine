@@ -4,8 +4,8 @@
 
 | Version | Supported |
 | :--- | :--- |
-| `1.0.x` | Yes |
-| `< 1.0.0` | No |
+| `10.0.x` | Yes |
+| `< 10.0.0` | No |
 
 ## Security Architecture & Trust Boundaries
 
@@ -18,11 +18,11 @@ GameEngineForAI is designed as a **zero-dependency, local-first C++20 game engin
    - `geai.config.json` is listed in `.gitignore` and never combines a file-provided `base_url` with an environment API key.
 2. **Gameplay DLL Trust Boundary (`geai_module`):**
    - Loading a compiled `.dll` via `geai_agent module-run` executes native machine code by design. Only load gameplay DLLs compiled from trusted source code.
-   - Atomic hot-reload validates ABI version (`GEAI_MODULE_API_VERSION == 4`), manifest contracts, and `on_hot_reload` status before swapping live handles.
-3. **Path & Input Hardening (`conflict_checker`, `geai_agent`, `dx11_renderer`):**
+   - Atomic hot-reload validates ABI version (`GEAI_MODULE_API_VERSION == 5`, `struct_size`, `abi_minor`), manifest contracts, and `on_hot_reload` status before swapping live handles.
+3. **Path & Input Hardening (`conflict_checker`, `geai_agent`, `dx11_renderer`, `pak_archive`, `gltf`):**
    - Manifest `owned_files` paths reject absolute paths, drive letters, UNC paths, and `..` directory traversal escapes.
+   - Host asset callbacks enforce `asset_root` sandboxing, and `.gpak` / `.glb` / `.wav` / replay (`GEAIINP1`) / `.obj` / PNG parsers enforce strict decompression, size, and integer-overflow bounds before allocation.
    - `geai_agent scaffold` restricts system names to safe identifier characters (`[a-zA-Z0-9_-]`) to prevent path traversal.
-   - Binary replay files (`GEAIINP1`), `.obj` meshes, PNG images, and C ABI buffers enforce strict size and integer-overflow bounds before allocation.
 
 ## Reporting a Vulnerability
 
