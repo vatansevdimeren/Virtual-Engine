@@ -1,6 +1,7 @@
 #include "agent/cmd_runtime_internal.hpp"
 #include "agent/context_window.hpp"
 
+#include "geai/trace_export.hpp"
 #include "geai/ui.hpp"
 
 #include <algorithm>
@@ -195,6 +196,8 @@ bool parse_module_run_args(int argc, char** argv, ModuleRunOptions& opts) {
             opts.export_wav_path = argv[++i];
         } else if (arg == "--trace" && i + 1 < argc) {
             opts.trace_path = argv[++i];
+        } else if (arg == "--trace-out" && i + 1 < argc) {
+            opts.trace_out_path = argv[++i];
         } else if (arg == "--pak" && i + 1 < argc) {
             opts.pak_paths.emplace_back(argv[++i]);
         } else if (arg == "--debug") {
@@ -439,6 +442,7 @@ void print_headless_result_json(const ModuleRunOptions& opts,
                                 const ProfileStats& prof,
                                 f32 gpu_frame_ms,
                                 bool used_warp,
+                                usize trace_events,
                                 bool overall_ok) {
     std::cout << "{\"ok\":" << (overall_ok ? "true" : "false")
               << ",\"modules\":[";
@@ -503,8 +507,12 @@ void print_headless_result_json(const ModuleRunOptions& opts,
                   << "}";
     }
     std::cout << ",\"gpu_frame_ms\":" << format_double(static_cast<double>(gpu_frame_ms))
-              << ",\"used_warp\":" << (used_warp ? "true" : "false")
-              << ",\"out\":\"" << json_escape(opts.out_path) << "\""
+              << ",\"used_warp\":" << (used_warp ? "true" : "false");
+    if (!opts.trace_out_path.empty()) {
+        std::cout << ",\"trace_out\":\"" << json_escape(opts.trace_out_path) << "\""
+                  << ",\"trace_events\":" << trace_events;
+    }
+    std::cout << ",\"out\":\"" << json_escape(opts.out_path) << "\""
               << "}\n";
 }
 
@@ -577,6 +585,14 @@ int run_module_headless(ModuleRunOptions& opts,
     std::vector<SomMark> last_som_marks;
     std::vector<double> tick_times_us;
     tick_times_us.reserve(opts.ticks);
+    geai::trace::ChromeTraceWriter trace_writer;
+    const auto trace_origin = std::chrono::steady_clock::now();
+    if (!opts.trace_out_path.empty()) {
+        trace_writer.reserve(static_cast<usize>(opts.ticks) + static_cast<usize>(capture_count) * 4u + 4u);
+        trace_writer.add_metadata(1u, 1u, "process_name", "VirtualEngine");
+        trace_writer.add_metadata(1u, 1u, "thread_name", "Simulation");
+        trace_writer.add_metadata(1u, 2u, "thread_name", "RenderGPU");
+    }
     std::vector<GeaiInputRecord> recorded_inputs;
     if (!opts.record_inputs_path.empty()) {
         recorded_inputs.reserve(opts.ticks);
@@ -617,6 +633,11 @@ int run_module_headless(ModuleRunOptions& opts,
         const auto t1 = std::chrono::steady_clock::now();
         const double us = std::chrono::duration<double, std::micro>(t1 - t0).count();
         tick_times_us.push_back(us);
+        if (!opts.trace_out_path.empty()) {
+            const u64 start_us = static_cast<u64>(
+                std::chrono::duration<double, std::micro>(t0 - trace_origin).count());
+            trace_writer.add_complete("sim_tick", "sim", start_us, static_cast<u64>(us), 1u, 1u);
+        }
 
         if (rc != 0) {
             capture.mixer = nullptr;
@@ -634,6 +655,7 @@ int run_module_headless(ModuleRunOptions& opts,
 
         if (next_capture < capture_ticks.size() && t == capture_ticks[next_capture]) {
             auto capture_panel = [&](bool collect_som) -> bool {
+                const auto r0 = std::chrono::steady_clock::now();
                 render_captured_frame(
                     renderer,
                     capture,
@@ -675,6 +697,24 @@ int run_module_headless(ModuleRunOptions& opts,
 
                 if (!renderer.readback_rgb24(rgb24)) {
                     return false;
+                }
+                const auto r1 = std::chrono::steady_clock::now();
+                if (!opts.trace_out_path.empty()) {
+                    const u64 r_start_us = static_cast<u64>(
+                        std::chrono::duration<double, std::micro>(r0 - trace_origin).count());
+                    const u64 r_dur_us = static_cast<u64>(
+                        std::chrono::duration<double, std::micro>(r1 - r0).count());
+                    const u64 r_end_us = r_start_us + r_dur_us;
+                    trace_writer.add_complete("render_frame", "gpu", r_start_us, r_dur_us, 1u, 2u);
+                    trace_writer.add_counter("gpu_frame_ms", "gpu", r_end_us, "ms",
+                                             static_cast<double>(renderer.last_gpu_frame_ms()), 1u, 2u);
+                    const double meshes_3d = static_cast<double>(
+                        capture.meshes_3d.size() + capture.meshes_3d_pbr.size() +
+                        capture.meshes_3d_pbr_v2.size() + capture.skinned_meshes_3d.size());
+                    trace_writer.add_counter("meshes_3d", "render", r_end_us, "count", meshes_3d, 1u, 2u);
+                    const double lights_3d = static_cast<double>(
+                        capture.lights_3d.size() + capture.spot_lights_3d.size());
+                    trace_writer.add_counter("lights_3d", "render", r_end_us, "count", lights_3d, 1u, 2u);
                 }
                 strip.push_frame(rgb24.data());
                 return true;
@@ -766,6 +806,16 @@ int run_module_headless(ModuleRunOptions& opts,
         tf << orchestrator.export_chrome_trace_json();
     }
 
+    if (!opts.trace_out_path.empty()) {
+        std::string trace_err;
+        if (!trace_writer.write_file(opts.trace_out_path, trace_err)) {
+            renderer.shutdown();
+            orchestrator.unload_all(&ctx);
+            print_json_error(trace_err);
+            return 1;
+        }
+    }
+
     if (!opts.som_json_path.empty()) {
         std::ofstream sf(opts.som_json_path, std::ios::binary | std::ios::trunc);
         if (!sf) {
@@ -817,7 +867,7 @@ int run_module_headless(ModuleRunOptions& opts,
         opts, systems_scheduled, strip.frame_count(), capture, state_hash,
         deterministic, det_error, snapshot_verified, snapshot_error,
         export_wav, wav_pcm.size() / 2u, last_som_marks.size(),
-        prof, gpu_frame_ms, used_warp, overall_ok);
+        prof, gpu_frame_ms, used_warp, trace_writer.event_count(), overall_ok);
 
     return overall_ok ? 0 : 1;
 }

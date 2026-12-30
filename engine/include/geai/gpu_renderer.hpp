@@ -130,6 +130,7 @@ struct PostProcessConfig {
     f32 temperature = 0.0f;          // -1.0 (cool) .. +1.0 (warm)
     f32 chromatic_aberration = 0.0f; // 0.0 .. 1.0 radial lens CA
     f32 film_grain = 0.0f;           // 0.0 .. 1.0 cinema grain
+    f32 sharpen_strength = 0.22f;    // 0.0 .. 1.0 Contrast Adaptive Sharpening (CAS)
 };
 
 struct TextDraw {

@@ -1172,7 +1172,7 @@ cbuffer PostCB : register(b0) {
     float4 params0; // time_sec, exposure, bloom_intensity, vignette
     float4 params1; // inv_width, inv_height, bloom_threshold, enable_bloom
     float4 params2; // ssao_strength, saturation, contrast, temperature
-    float4 params3; // chromatic_aberration, film_grain, debug_bypass, pad1
+    float4 params3; // chromatic_aberration, film_grain, debug_bypass, sharpen_strength
     float4 params4; // cam_near_z, cam_far_z, pad2, pad3
 };
 
@@ -1288,12 +1288,32 @@ float3 sample_scene_fxaa(float2 uv, float2 inv_res) {
     return (luma_b < luma_min || luma_b > luma_max) ? rgb_a : rgb_b;
 }
 
+float3 apply_cas_sharpen(float3 center, float2 uv, float2 inv_res, float strength) {
+    float3 n = g_scene_tex.SampleLevel(g_linear_clamp, uv + float2(0.0f, -inv_res.y), 0.0f).rgb;
+    float3 s = g_scene_tex.SampleLevel(g_linear_clamp, uv + float2(0.0f,  inv_res.y), 0.0f).rgb;
+    float3 e = g_scene_tex.SampleLevel(g_linear_clamp, uv + float2( inv_res.x, 0.0f), 0.0f).rgb;
+    float3 w = g_scene_tex.SampleLevel(g_linear_clamp, uv + float2(-inv_res.x, 0.0f), 0.0f).rgb;
+
+    float3 mn = min(center, min(min(n, s), min(e, w)));
+    float3 mx = max(center, max(max(n, s), max(e, w)));
+    float3 inv_mx = 1.0f / max(mx, float3(1e-4f, 1e-4f, 1e-4f));
+    float3 amp = saturate(min(mn, 2.0f - mx) * inv_mx);
+    amp = sqrt(max(amp, float3(0.0f, 0.0f, 0.0f)));
+    float3 weight = amp * (-0.125f * strength);
+    float3 rcp_w = 1.0f / (1.0f + 4.0f * weight);
+    float3 out_c = (center + (n + s + e + w) * weight) * rcp_w;
+    return max(out_c, float3(0.0f, 0.0f, 0.0f));
+}
+
 float4 main(PSIn input) : SV_TARGET {
     if (params3.z > 0.5f) {
         return float4(saturate(g_scene_tex.SampleLevel(g_linear_clamp, input.uv, 0.0f).rgb), 1.0f);
     }
 
     float3 hdr = sample_scene_fxaa(input.uv, params1.xy);
+    if (params3.w > 0.001f) {
+        hdr = apply_cas_sharpen(hdr, input.uv, params1.xy, params3.w);
+    }
     float2 centered = input.uv - float2(0.5f, 0.5f);
 
     // Optional radial Chromatic Aberration preserving FXAA anti-aliasing across shifted channels

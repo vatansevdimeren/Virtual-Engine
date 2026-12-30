@@ -1436,6 +1436,7 @@ void Dx11Renderer::end_frame() {
     pcb.chromatic_aberration = impl_->post_cfg.chromatic_aberration;
     pcb.film_grain = impl_->post_cfg.film_grain;
     pcb.pad0 = debug_bypass ? 1.0f : 0.0f;
+    pcb.sharpen_strength = debug_bypass ? 0.0f : std::clamp(impl_->post_cfg.sharpen_strength, 0.0f, 1.0f);
     pcb.cam_near_z = impl_->last_cam_near_z;
     pcb.cam_far_z = impl_->last_cam_far_z;
 

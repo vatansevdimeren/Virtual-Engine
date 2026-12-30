@@ -352,11 +352,11 @@ struct alignas(16) PostCB {
     f32 contrast = 1.0f;
     f32 temperature = 0.0f;
 
-    // params3: chromatic_aberration, film_grain, debug_bypass, pad1
+    // params3: chromatic_aberration, film_grain, debug_bypass, sharpen_strength
     f32 chromatic_aberration = 0.0f;
     f32 film_grain = 0.0f;
     f32 pad0 = 0.0f;
-    f32 pad1 = 0.0f;
+    f32 sharpen_strength = 0.22f;
 
     // params4: cam_near_z, cam_far_z, pad2, pad3
     f32 cam_near_z = 0.1f;

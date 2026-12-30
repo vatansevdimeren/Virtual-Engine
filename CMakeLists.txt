@@ -264,6 +264,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/games/apex_horizon/apex_horizon_module.cp
     set_target_properties(apex_horizon PROPERTIES PREFIX "")
 endif()
 
+
 # ============================================================================
 # Studio: geai_studio (interview, build, play, live changes)
 # ============================================================================
@@ -433,6 +434,7 @@ if(GEAI_BUILD_TESTS)
     geai_add_test(test_resource_cache "tests/test_resource_cache.cpp")
     geai_add_test(test_prefab "tests/test_prefab.cpp")
     geai_add_test(test_audio_3d "tests/test_audio_3d.cpp")
+    geai_add_test(test_trace_export "tests/test_trace_export.cpp")
     geai_add_test(test_navmesh_3d "tests/test_navmesh_3d.cpp")
     geai_add_test(test_ai_tactical "tests/test_ai_tactical.cpp")
     geai_add_test(test_world_streaming "tests/test_world_streaming.cpp")
