@@ -34,10 +34,10 @@ void test_abi_v53_contract(const std::filesystem::path& tmp_dir) {
     geai::agent::init_host_context(ctx, capture);
 
     static_assert(GEAI_MODULE_API_VERSION == 5u, "Expected ABI major version 5");
-    static_assert(GEAI_MODULE_ABI_MINOR == 3u, "Expected ABI minor version 3");
+    static_assert(GEAI_MODULE_ABI_MINOR >= 3u, "Expected ABI minor version >= 3");
 
     CHECK(ctx.api_version == 5u);
-    CHECK(ctx.abi_minor == 3u);
+    CHECK(ctx.abi_minor >= 3u);
     CHECK(ctx.struct_size >= static_cast<uint32_t>(sizeof(GeaiHostContext)));
 
     // Verify all 14 new ABI v5.3 callbacks pass GEAI_HOST_HAS and are non-null.

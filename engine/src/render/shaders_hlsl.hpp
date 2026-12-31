@@ -558,6 +558,9 @@ cbuffer MeshCB : register(b0) {
     float4 sky_zenith_col;   // rgb = sky zenith IBL color, w = pad
     float4 sky_horizon_col;  // rgb = sky horizon IBL color, w = pad
     float4 sky_ground_col;   // rgb = sky ground IBL color, w = pad
+    row_major float4x4 shadow_vp_c1;
+    row_major float4x4 shadow_vp_c2;
+    float4 cascade_meta;     // x = active_cascades (1 or 3), y = inv_atlas_w, z = half_c0, w = half_c1
 };
 
 cbuffer SpotLightsCB : register(b3) {
@@ -622,13 +625,60 @@ float3 perturb_normal(float3 n, float3 world_pos, float2 uv, float normal_scale)
     return safe_normalize(mul(map_n, tbn), n);
 }
 
-float sample_shadow_pcf(float4 shadow_pos, float bias, float strength, float inv_res) {
-    float3 proj = shadow_pos.xyz / max(shadow_pos.w, 0.0001f);
-    float2 uv = float2(proj.x * 0.5f + 0.5f, -proj.y * 0.5f + 0.5f);
-    if (uv.x < 0.0f || uv.x > 1.0f || uv.y < 0.0f || uv.y > 1.0f || proj.z < 0.0f || proj.z > 1.0f) {
+float sample_shadow_pcf(float4 shadow_pos_c0, float3 world_pos, float bias, float strength, float inv_res) {
+    float inv_atlas_w = max(cascade_meta.y, 1e-5f);
+    bool use_csm = (cascade_meta.x > 1.5f);
+
+    float3 chosen_proj = float3(0.0f, 0.0f, 0.0f);
+    float tile_u_min = 0.0f;
+    float tile_u_max = 1.0f;
+    float bias_scale = 1.0f;
+    bool found = false;
+
+    if (!use_csm) {
+        chosen_proj = shadow_pos_c0.xyz / max(shadow_pos_c0.w, 0.0001f);
+        found = (abs(chosen_proj.x) <= 1.0f && abs(chosen_proj.y) <= 1.0f &&
+                 chosen_proj.z >= 0.0f && chosen_proj.z <= 1.0f);
+    } else {
+        float4 sp1 = mul(float4(world_pos, 1.0f), shadow_vp_c1);
+        float4 sp2 = mul(float4(world_pos, 1.0f), shadow_vp_c2);
+        float3 p0 = shadow_pos_c0.xyz / max(shadow_pos_c0.w, 0.0001f);
+        float3 p1 = sp1.xyz / max(sp1.w, 0.0001f);
+        float3 p2 = sp2.xyz / max(sp2.w, 0.0001f);
+
+        if (abs(p0.x) < 0.96f && abs(p0.y) < 0.96f && p0.z > 0.01f && p0.z < 0.99f) {
+            chosen_proj = p0;
+            tile_u_min = 0.0f;
+            tile_u_max = 1.0f / 3.0f;
+            bias_scale = 1.0f;
+            found = true;
+        } else if (abs(p1.x) < 0.96f && abs(p1.y) < 0.96f && p1.z > 0.01f && p1.z < 0.99f) {
+            chosen_proj = p1;
+            tile_u_min = 1.0f / 3.0f;
+            tile_u_max = 2.0f / 3.0f;
+            bias_scale = 1.6f;
+            found = true;
+        } else if (abs(p2.x) < 0.96f && abs(p2.y) < 0.96f && p2.z > 0.01f && p2.z < 0.99f) {
+            chosen_proj = p2;
+            tile_u_min = 2.0f / 3.0f;
+            tile_u_max = 1.0f;
+            bias_scale = 2.5f;
+            found = true;
+        }
+    }
+
+    if (!found) {
         return 1.0f;
     }
-    // Rotated 9-tap Gaussian-weighted PCF kernel (~26.57 deg) for smooth penumbra edges under ps_4_0.
+
+    float2 local_uv = float2(chosen_proj.x * 0.5f + 0.5f, -chosen_proj.y * 0.5f + 0.5f);
+    float2 uv = float2(lerp(tile_u_min, tile_u_max, local_uv.x), local_uv.y);
+    float clamp_u_min = tile_u_min + inv_atlas_w * 0.5f;
+    float clamp_u_max = tile_u_max - inv_atlas_w * 0.5f;
+    float clamp_v_min = inv_res * 0.5f;
+    float clamp_v_max = 1.0f - inv_res * 0.5f;
+
+    // Rotated 9-tap Gaussian-weighted PCF kernel (~26.57 deg) clamped strictly inside the cascade tile.
     static const float2 kRotOffsets[9] = {
         float2(-0.447214f, -1.341641f), float2( 0.447214f, -0.894427f), float2( 1.341641f, -0.447214f),
         float2(-0.894427f, -0.447214f), float2( 0.0f,       0.0f     ), float2( 0.894427f,  0.447214f),
@@ -639,14 +689,17 @@ float sample_shadow_pcf(float4 shadow_pos, float bias, float strength, float inv
         2.0f / 16.0f, 4.0f / 16.0f, 2.0f / 16.0f,
         1.0f / 16.0f, 2.0f / 16.0f, 1.0f / 16.0f
     };
-    float depth = proj.z - bias;
-    float spread = inv_res * 1.35f;
+    float depth = chosen_proj.z - (bias * bias_scale);
+    float2 spread_uv = float2(inv_atlas_w * 1.35f, inv_res * 1.35f);
     float vis = 0.0f;
     [unroll]
     for (int i = 0; i < 9; ++i) {
-        vis += g_shadow_tex.SampleCmpLevelZero(g_shadow_samp, uv + kRotOffsets[i] * spread, depth) * kWeights[i];
+        float2 tap = uv + kRotOffsets[i] * spread_uv;
+        tap.x = clamp(tap.x, clamp_u_min, clamp_u_max);
+        tap.y = clamp(tap.y, clamp_v_min, clamp_v_max);
+        vis += g_shadow_tex.SampleCmpLevelZero(g_shadow_samp, tap, depth) * kWeights[i];
     }
-    float edge_dist = min(min(uv.x, 1.0f - uv.x), min(uv.y, 1.0f - uv.y));
+    float edge_dist = min(min(local_uv.x, 1.0f - local_uv.x), min(local_uv.y, 1.0f - local_uv.y));
     float edge_fade = smoothstep(0.0f, 0.04f, edge_dist);
     vis = lerp(1.0f, vis, edge_fade);
     return lerp(1.0f - strength, 1.0f, vis);
@@ -734,7 +787,7 @@ float4 main(PSIn input) : SV_TARGET {
             float slope_tan = clamp(sqrt(max(1.0f - ndl * ndl, 0.0f)) / max(ndl, 0.18f), 0.0f, 3.5f);
             float base_bias = max(shadow_params.y, shadow_params.w * 0.35f);
             float slope_bias = base_bias * (1.0f + slope_tan * 1.25f);
-            shadow = sample_shadow_pcf(input.shadow_pos, slope_bias, shadow_params.z, shadow_params.w);
+            shadow = sample_shadow_pcf(input.shadow_pos, input.world_pos, slope_bias, shadow_params.z, shadow_params.w);
         }
 
         float3 ibl_amb = sample_sky_ibl(n) * (ambient * 2.0f);
@@ -821,7 +874,7 @@ float4 main(PSIn input) : SV_TARGET {
             float slope_tan = clamp(sqrt(max(1.0f - ndl * ndl, 0.0f)) / max(ndl, 0.18f), 0.0f, 3.5f);
             float base_bias = max(shadow_params.y, shadow_params.w * 0.35f);
             float slope_bias = base_bias * (1.0f + slope_tan * 1.25f);
-            shadow = sample_shadow_pcf(input.shadow_pos, slope_bias, shadow_params.z, shadow_params.w);
+            shadow = sample_shadow_pcf(input.shadow_pos, input.world_pos, slope_bias, shadow_params.z, shadow_params.w);
         }
 
         // Hemisphere sky/horizon/ground ambient IBL modulated by material AO and energy conservation.
@@ -1330,6 +1383,8 @@ cbuffer PostCB : register(b0) {
     float4 params2; // ssao_strength, saturation, contrast, temperature
     float4 params3; // chromatic_aberration, film_grain, debug_bypass, sharpen_strength
     float4 params4; // cam_near_z, cam_far_z, pad2, pad3
+    float4 params5; // tonemap_mode, dof_focus_dist, dof_aperture, god_rays_intensity
+    float4 params6; // sun_screen_x, sun_screen_y, sun_visible, sun_pad
 };
 
 Texture2D g_scene_tex   : register(t0);
@@ -1351,6 +1406,60 @@ float3 tonemap_aces(float3 x) {
     const float d = 0.59f;
     const float e = 0.14f;
     return saturate((x * (a * x + b)) / (x * (c * x + d) + e));
+}
+
+float3 agx_default_contrast_approx(float3 x) {
+    float3 x2 = x * x;
+    float3 x4 = x2 * x2;
+    return + 15.5f    * x4 * x2
+           - 40.14f   * x4 * x
+           + 31.96f   * x4
+           - 6.868f   * x2 * x
+           + 0.4298f  * x2
+           + 0.1191f  * x
+           - 0.00232f;
+}
+
+float3 tonemap_agx(float3 color) {
+    // Preserve exact black so clear pixels stay strictly 0.0.
+    float is_nonzero = step(1e-6f, max(max(color.r, color.g), color.b));
+    if (is_nonzero < 0.5f) {
+        return float3(0.0f, 0.0f, 0.0f);
+    }
+
+    static const float3x3 kAgxInset = float3x3(
+        0.842479062253094f,  0.0423282422610123f, 0.0423756549057051f,
+        0.0784335999999992f, 0.878468636469772f,  0.0784336f,
+        0.0792237451477643f, 0.0791661274605434f, 0.879142973793104f
+    );
+    static const float3x3 kAgxOutset = float3x3(
+         1.19687900512017f,   -0.0528968517574562f, -0.0529716355144438f,
+        -0.0980208811401368f,  1.15190312990417f,   -0.0980434501171241f,
+        -0.0990297440797205f, -0.0989611768448433f,  1.15107367264116f
+    );
+
+    const float min_ev = -12.47393f;
+    const float max_ev = 4.026069f;
+
+    float3 val = mul(kAgxInset, max(color, 1e-6f));
+    val = clamp(log2(max(val, 1e-6f)), min_ev, max_ev);
+    val = (val - min_ev) / (max_ev - min_ev);
+    val = agx_default_contrast_approx(val);
+    val = mul(kAgxOutset, val);
+    val = pow(max(val, 0.0f), float3(2.2f, 2.2f, 2.2f));
+    return saturate(val) * is_nonzero;
+}
+
+float3 tonemap_neutral(float3 x) {
+    float peak = max(max(x.r, x.g), x.b);
+    float is_nonzero = step(1e-6f, peak);
+    const float start_compression = 0.8f - 0.04f;
+    const float desaturation = 0.15f;
+    float d = 1.0f - start_compression;
+    float new_peak = (peak < start_compression) ? peak : (1.0f - d * d / (peak + d - start_compression));
+    float3 c = x * (new_peak / max(peak, 1e-6f));
+    float g = 1.0f - 1.0f / (desaturation * max(peak - new_peak, 0.0f) + 1.0f);
+    return saturate(lerp(c, float3(new_peak, new_peak, new_peak), g)) * is_nonzero;
 }
 
 float linearize_depth(float d, float near_z, float far_z) {
@@ -1484,7 +1593,53 @@ float4 main(PSIn input) : SV_TARGET {
     float near_z = max(params4.x, 0.001f);
     float far_z = max(params4.y, near_z + 0.1f);
     float ssao = compute_depth_ssao(input.uv, params1.xy, params2.x, near_z, far_z);
+
+    // Optional Depth-of-Field (8-tap disc bokeh based on linearized depth vs focus distance)
+    if (params5.y > 0.01f && params5.z > 0.001f) {
+        float center_d = g_depth_tex.SampleLevel(g_point_clamp, input.uv, 0.0f).r;
+        float lin_d = linearize_depth(center_d, near_z, far_z);
+        float focus_range = max(params5.y * 0.45f, 1.5f);
+        float coc = saturate(abs(lin_d - params5.y) / focus_range) * params5.z;
+        if (coc > 0.01f) {
+            static const float2 kBokehDisc[8] = {
+                float2( 1.0f,    0.0f   ), float2(-1.0f,    0.0f   ),
+                float2( 0.0f,    1.0f   ), float2( 0.0f,   -1.0f   ),
+                float2( 0.7071f, 0.7071f), float2(-0.7071f, 0.7071f),
+                float2( 0.7071f,-0.7071f), float2(-0.7071f,-0.7071f),
+            };
+            float radius_px = coc * 5.0f;
+            float3 blur_accum = hdr;
+            [unroll]
+            for (int b = 0; b < 8; ++b) {
+                float2 tap_uv = saturate(input.uv + kBokehDisc[b] * params1.xy * radius_px);
+                blur_accum += g_scene_tex.SampleLevel(g_linear_clamp, tap_uv, 0.0f).rgb;
+            }
+            hdr = lerp(hdr, blur_accum * (1.0f / 9.0f), saturate(coc * 1.15f));
+        }
+    }
+
     hdr *= ssao;
+
+    // Optional radial sun shafts (God-Rays) marching 12 taps toward projected sun position.
+    if (params5.w > 0.001f && params6.z > 0.01f) {
+        float2 delta_uv = (input.uv - params6.xy) * (0.72f / 12.0f);
+        float2 sample_uv = input.uv;
+        float illumination_decay = 1.0f;
+        float3 shafts = float3(0.0f, 0.0f, 0.0f);
+        [unroll]
+        for (int r = 0; r < 12; ++r) {
+            sample_uv -= delta_uv;
+            float2 clamped_uv = saturate(sample_uv);
+            float tap_d = g_depth_tex.SampleLevel(g_point_clamp, clamped_uv, 0.0f).r;
+            float sky_mask = smoothstep(0.92f, 0.999f, tap_d);
+            float3 tap_col = g_scene_tex.SampleLevel(g_linear_clamp, clamped_uv, 0.0f).rgb;
+            float tap_luma = dot(tap_col, float3(0.2126f, 0.7152f, 0.0722f));
+            float bright = saturate(tap_luma - 0.35f) * sky_mask;
+            shafts += tap_col * (bright * illumination_decay);
+            illumination_decay *= 0.88f;
+        }
+        hdr += shafts * float3(1.0f, 0.92f, 0.76f) * (params5.w * params6.z * 0.22f);
+    }
 
     // 2-level multi-mip bloom: half-res crisp core glow + quarter-res wide cinematic halo.
     float3 bloom_half = g_bloom_tex.Sample(g_linear_clamp, input.uv).rgb;
@@ -1502,7 +1657,14 @@ float4 main(PSIn input) : SV_TARGET {
     float vig = 1.0f - saturate(dot(centered, centered) * params0.w * 1.8f);
     color *= vig;
 
-    color = tonemap_aces(max(color, 0.0f));
+    float3 tm_in = max(color, 0.0f);
+    if (params5.x > 1.5f) {
+        color = tonemap_neutral(tm_in);
+    } else if (params5.x > 0.5f) {
+        color = tonemap_agx(tm_in);
+    } else {
+        color = tonemap_aces(tm_in);
+    }
 
     // Saturation & Contrast grading
     float luma = dot(color, float3(0.2126f, 0.7152f, 0.0722f));

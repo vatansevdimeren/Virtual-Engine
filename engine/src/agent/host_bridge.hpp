@@ -59,6 +59,7 @@ struct HostBodyMeta {
     geai::physics3d::ShapeType shape = geai::physics3d::ShapeType::AABB;
     f32 radius = 0.0f;
     f32 half_height = 0.0f;
+    u8 is_static = 0u;
 };
 
 struct BuiltinMesh3D {
@@ -237,6 +238,34 @@ struct ReverbZone3D {
     f32 wet_mix = 0.0f;
 };
 
+// Persistent 3D particle simulation state (ABI v5.4)
+inline constexpr u32 kMaxParticleEmitters3D = 64u;
+inline constexpr u32 kMaxLiveParticles3D = 2048u;
+
+struct Particle3DItem {
+    f32 px = 0.0f, py = 0.0f, pz = 0.0f;
+    f32 vx = 0.0f, vy = 0.0f, vz = 0.0f;
+    f32 rx = 0.0f, ry = 0.0f, rz = 0.0f;
+    f32 avx = 0.0f, avy = 0.0f, avz = 0.0f;
+    f32 age = 0.0f;
+    f32 max_life = 1.0f;
+    f32 size_start = 0.5f;
+    f32 size_end = 0.1f;
+    f32 gravity_y = 0.0f;
+    f32 start_r = 1.0f, start_g = 1.0f, start_b = 1.0f, start_a = 1.0f;
+    f32 end_r = 1.0f, end_g = 1.0f, end_b = 1.0f, end_a = 0.0f;
+    u32 texture_id = 0u;
+    u32 blend_mode = 0u;
+    u32 mesh_id = 0xFFFFFFFFu;
+};
+
+struct ParticleEmitter3DSlot {
+    bool active = false;
+    GeaiParticleEmitter3DDesc desc{};
+    f32 emit_accum = 0.0f;
+    u32 rng_state = 0x9E3779B9u;
+};
+
 struct FrameCaptureBuffer {
     std::vector<geai::gpu::Quad2D> quads;
     std::vector<geai::gpu::PointLight2D> lights;
@@ -291,6 +320,8 @@ struct FrameCaptureBuffer {
     f32 clear_b = 0.07f;
     bool has_post_process_override = false;
     geai::gpu::PostProcessConfig post_process_override{};
+    bool has_post_v3_override = false;
+    GeaiPostProcessV3 post_v3_override{};
     bool has_sharpen_override = false;
     f32 sharpen_override = 0.22f;
     bool has_bloom_user_override = false;
@@ -331,6 +362,9 @@ struct FrameCaptureBuffer {
     geai::physics3d::PhysicsWorld3D physics_3d;
     std::vector<u32> physics_3d_layers;
     std::vector<HostBodyMeta> physics_3d_bodies;
+    bool physics_3d_debug_draw = false;
+    std::vector<ParticleEmitter3DSlot> particle_emitters_3d;  // 1-based handles, cap 64
+    std::vector<Particle3DItem> particles_3d;                 // cap 2048 live particles
     // v4.9 Dynamic 3D NavMesh
     geai::nav3d::NavMesh3D nav_3d;
     bool nav_3d_dirty = false;
@@ -389,6 +423,8 @@ struct FrameCaptureBuffer {
         has_camera_3d = false;
         has_viewport_3d = false;
         vp3d_x = vp3d_y = vp3d_w = vp3d_h = 0u;
+        has_post_v3_override = false;
+        post_v3_override = GeaiPostProcessV3{};
         culled_3d_count = 0u;
     }
 };
@@ -644,6 +680,17 @@ int cb_physics_3d_add_torque(void* user, uint32_t body_id, float tx, float ty, f
 void cb_emit_sfx_material_3d(void* user, uint32_t material_kind, float x, float y, float z, float intensity, float pitch);
 uint32_t cb_audio_3d_add_reverb_zone(void* user, float cx, float cy, float cz, float radius, float room_size, float damping, float wet_mix);
 void cb_audio_3d_clear_reverb_zones(void* user);
+/* ABI v5.4 callbacks */
+void cb_set_post_process_v3(void* user, const GeaiPostProcessV3* cfg);
+int cb_physics_3d_set_terrain(void* user, uint32_t terrain_id);
+int cb_physics_3d_set_body_flags(void* user, uint32_t body_id, uint32_t is_kinematic, uint32_t enable_ccd, float gravity_scale);
+uint32_t cb_physics_3d_add_joint_ex(void* user, const GeaiPhysicsJoint3DEx* joint);
+void cb_physics_3d_debug_draw(void* user, uint32_t enabled);
+uint32_t cb_particle_3d_create_emitter(void* user, const GeaiParticleEmitter3DDesc* desc);
+int cb_particle_3d_update_emitter(void* user, uint32_t emitter_id, float x, float y, float z, float dir_x, float dir_y, float dir_z, float emit_rate);
+int cb_particle_3d_burst(void* user, uint32_t emitter_id, uint32_t count);
+void cb_particle_3d_step(void* user, float dt);
+int cb_particle_3d_destroy_emitter(void* user, uint32_t emitter_id);
 
 void mix_wav_clips_into_pcm(FrameCaptureBuffer& capture, std::span<i16> stereo_pcm) noexcept;
 

@@ -8,7 +8,7 @@ extern "C" {
 #endif
 
 #define GEAI_MODULE_API_VERSION 5u
-#define GEAI_MODULE_ABI_MINOR 3u
+#define GEAI_MODULE_ABI_MINOR 4u
 
 #define GEAI_HOST_HAS(ctx, field) \
     ((ctx) != NULL && (size_t)((ctx)->struct_size) >= (offsetof(GeaiHostContext, field) + sizeof((ctx)->field)))
@@ -667,6 +667,65 @@ typedef enum GeaiMaterialSfxKind {
     GEAI_MAT_SFX_SPLASH = 5
 } GeaiMaterialSfxKind;
 
+/* Cinematic post-process tonemapping operators (ABI v5.4) */
+typedef enum GeaiTonemapMode {
+    GEAI_TONEMAP_ACES    = 0,
+    GEAI_TONEMAP_AGX     = 1,
+    GEAI_TONEMAP_NEUTRAL = 2
+} GeaiTonemapMode;
+
+/* Extended post-processing v3: AgX tonemapping, Depth-of-Field & Sun Shafts (ABI v5.4) */
+typedef struct GeaiPostProcessV3 {
+    uint32_t tonemap_mode;      /* GeaiTonemapMode: 0=ACES, 1=AgX, 2=Neutral */
+    float sharpen_strength;     /* 0.0..1.0 CAS */
+    float dof_focus_dist;       /* World-space focus distance (<= 0 disables DoF) */
+    float dof_aperture;         /* 0.0..1.0 bokeh blur strength */
+    float god_rays_intensity;   /* 0.0..1.0 radial volumetric sun shafts */
+} GeaiPostProcessV3;
+
+/* Extended 3D Physics joint kinds (ABI v5.4: adds Fixed, Hinge, Slider) */
+typedef enum GeaiPhysicsJointKindEx {
+    GEAI_JOINT_EX_DISTANCE = 0,
+    GEAI_JOINT_EX_SPRING   = 1,
+    GEAI_JOINT_EX_FIXED    = 2,
+    GEAI_JOINT_EX_HINGE    = 3,
+    GEAI_JOINT_EX_SLIDER   = 4
+} GeaiPhysicsJointKindEx;
+
+/* Extended 3D Physics joint descriptor with axis, limits & motor (ABI v5.4) */
+typedef struct GeaiPhysicsJoint3DEx {
+    uint32_t body_a;
+    uint32_t body_b;
+    float anchor_a_x, anchor_a_y, anchor_a_z;
+    float anchor_b_x, anchor_b_y, anchor_b_z;
+    float axis_x, axis_y, axis_z; /* Hinge rotation axis or Slider translation axis */
+    float min_limit;              /* Radians (Hinge) or meters (Slider); min > max = free */
+    float max_limit;
+    float motor_speed;            /* Target rad/s (Hinge) or m/s (Slider) */
+    float max_motor_force;
+    float rest_length;            /* Used by Distance / Spring */
+    float stiffness;
+    float damping;
+    uint32_t kind;                /* GeaiPhysicsJointKindEx */
+} GeaiPhysicsJoint3DEx;
+
+/* Persistent 3D particle emitter descriptor (ABI v5.4) */
+typedef struct GeaiParticleEmitter3DDesc {
+    float x, y, z;
+    float dir_x, dir_y, dir_z;
+    float spread_rad;
+    float speed_min, speed_max;
+    float life_min, life_max;
+    float size_start, size_end;
+    float gravity_y;
+    float start_r, start_g, start_b, start_a;
+    float end_r, end_g, end_b, end_a;
+    float emit_rate;      /* Particles per second (0 = burst-only) */
+    uint32_t texture_id;
+    uint32_t blend_mode;  /* GeaiBlendMode: 0=alpha, 1=additive */
+    uint32_t mesh_id;     /* 0xFFFFFFFFu = billboard particle; otherwise 3D spinning mesh debris */
+} GeaiParticleEmitter3DDesc;
+
 typedef struct GeaiHostContext {
     uint32_t api_version;
     uint32_t struct_size;
@@ -881,6 +940,17 @@ typedef struct GeaiHostContext {
     void (*emit_sfx_material_3d)(void* user, uint32_t material_kind, float x, float y, float z, float intensity, float pitch);
     uint32_t (*audio_3d_add_reverb_zone)(void* user, float cx, float cy, float cz, float radius, float room_size, float damping, float wet_mix);
     void (*audio_3d_clear_reverb_zones)(void* user);
+    /* v5.4 PostProcessV3 (AgX/DoF/GodRays), Physics Terrain/CCD/Kinematic/JointEx/DebugDraw & Persistent 3D Particle Emitters (append-only, all nullable). */
+    void (*set_post_process_v3)(void* user, const GeaiPostProcessV3* cfg);
+    int (*physics_3d_set_terrain)(void* user, uint32_t terrain_id);
+    int (*physics_3d_set_body_flags)(void* user, uint32_t body_id, uint32_t is_kinematic, uint32_t enable_ccd, float gravity_scale);
+    uint32_t (*physics_3d_add_joint_ex)(void* user, const GeaiPhysicsJoint3DEx* joint);
+    void (*physics_3d_debug_draw)(void* user, uint32_t enabled);
+    uint32_t (*particle_3d_create_emitter)(void* user, const GeaiParticleEmitter3DDesc* desc);
+    int (*particle_3d_update_emitter)(void* user, uint32_t emitter_id, float x, float y, float z, float dir_x, float dir_y, float dir_z, float emit_rate);
+    int (*particle_3d_burst)(void* user, uint32_t emitter_id, uint32_t count);
+    void (*particle_3d_step)(void* user, float dt);
+    int (*particle_3d_destroy_emitter)(void* user, uint32_t emitter_id);
 } GeaiHostContext;
 
 /* ============================================================================

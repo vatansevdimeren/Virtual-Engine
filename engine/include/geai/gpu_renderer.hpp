@@ -122,6 +122,12 @@ struct SpotLight3D {
     f32 intensity = 2.0f;
 };
 
+enum class TonemapMode : u32 {
+    Aces    = 0u,
+    Agx     = 1u,
+    Neutral = 2u
+};
+
 struct PostProcessConfig {
     bool enable_bloom = true;
     f32 bloom_threshold = 0.85f;
@@ -137,6 +143,11 @@ struct PostProcessConfig {
     f32 chromatic_aberration = 0.0f; // 0.0 .. 1.0 radial lens CA
     f32 film_grain = 0.0f;           // 0.0 .. 1.0 cinema grain
     f32 sharpen_strength = 0.22f;    // 0.0 .. 1.0 Contrast Adaptive Sharpening (CAS)
+    // AAA v10.4 AgX Tonemapping, Depth-of-Field & Volumetric Sun Shafts
+    TonemapMode tonemap_mode = TonemapMode::Aces;
+    f32 dof_focus_dist = 0.0f;       // World-space focus distance (<= 0 disables DoF)
+    f32 dof_aperture = 0.0f;         // 0.0 .. 1.0 bokeh blur strength
+    f32 god_rays_intensity = 0.0f;   // 0.0 .. 1.0 radial sun shafts
 };
 
 struct TextDraw {
@@ -241,6 +252,7 @@ struct ShadowConfig3D {
     f32 far_z = 120.0f;
     f32 bias = 0.0025f;
     f32 strength = 0.72f;
+    u32 cascade_count = 3u;          // 1 = single shadow map, 3 = 3-cascade CSM atlas
 };
 
 struct MeshInstance3D {

@@ -58,7 +58,11 @@ static_assert(offsetof(MeshVertex3D, u) == 40, "MeshVertex3D::u offset");
 inline constexpr f32 kPi = 3.14159265358979323846f;
 inline constexpr u32 kMaxRenderTargetDim = 16384u;
 inline constexpr u64 kMaxTextureBytes = 256ULL * 1024ULL * 1024ULL;
-inline constexpr u32 kShadowMapSize = 2048u;
+inline constexpr u32 kShadowCascadeCount = 3u;
+inline constexpr u32 kShadowCascadeSize = 1024u;
+inline constexpr u32 kShadowAtlasWidth = kShadowCascadeSize * kShadowCascadeCount;
+inline constexpr u32 kShadowAtlasHeight = kShadowCascadeSize;
+inline constexpr u32 kShadowMapSize = kShadowCascadeSize;
 
 // ============================================================================
 // Left-Handed Vector / Matrix Helpers (Shared Across 3D & Light Passes)
@@ -318,6 +322,13 @@ struct alignas(16) MeshCB {
     f32 sky_ground_g = 0.10f;
     f32 sky_ground_b = 0.12f;
     f32 sky_ground_pad = 0.0f;
+    // 3-cascade directional shadow atlas metadata (cascade 0 reuses light_view_proj)
+    Mat4 shadow_vp_c1{};
+    Mat4 shadow_vp_c2{};
+    f32 active_cascades = 1.0f;
+    f32 inv_shadow_atlas_w = 1.0f / static_cast<f32>(kShadowAtlasWidth);
+    f32 shadow_half_c0 = 32.0f;
+    f32 shadow_half_c1 = 32.0f;
 };
 static_assert(sizeof(MeshCB) % 16 == 0, "MeshCB must be 16-byte aligned");
 
@@ -403,7 +414,20 @@ struct alignas(16) PostCB {
     f32 cam_far_z = 200.0f;
     f32 pad2 = 0.0f;
     f32 pad3 = 0.0f;
+
+    // params5: tonemap_mode, dof_focus_dist, dof_aperture, god_rays_intensity
+    f32 tonemap_mode = 0.0f;
+    f32 dof_focus_dist = 0.0f;
+    f32 dof_aperture = 0.0f;
+    f32 god_rays_intensity = 0.0f;
+
+    // params6: sun_screen_x, sun_screen_y, sun_visible, sun_pad
+    f32 sun_screen_x = 0.5f;
+    f32 sun_screen_y = 0.5f;
+    f32 sun_visible = 0.0f;
+    f32 sun_pad = 0.0f;
 };
+static_assert(sizeof(PostCB) % 16 == 0, "PostCB must be 16-byte aligned");
 
 struct alignas(16) BonePaletteCB {
     Mat4 bones[kMaxBones]{};
@@ -558,6 +582,9 @@ struct Dx11Renderer::Impl {
     DebugViewMode debug_view_mode = DebugViewMode::Lit;
     bool wireframe_3d = false;
     Mat4 light_view_proj = Mat4::identity();
+    Mat4 shadow_vp_cascades[kShadowCascadeCount] = {Mat4::identity(), Mat4::identity(), Mat4::identity()};
+    f32 shadow_cascade_half_sizes[kShadowCascadeCount] = {32.0f, 32.0f, 32.0f};
+    u32 active_shadow_cascades = 1u;
     bool shadow_map_valid = false;
     std::vector<SpotLight3D> spot_lights_3d;
     std::vector<TextDraw> pending_texts;
@@ -567,6 +594,9 @@ struct Dx11Renderer::Impl {
     std::vector<HudCmd> pending_hud_cmds;
     f32 last_cam_near_z = 0.1f;
     f32 last_cam_far_z = 200.0f;
+    Mat4 last_cam_view_proj = Mat4::identity();
+    Vec3 last_cam_pos{};
+    bool has_last_3d_cam = false;
 
 #if GEAI_PLATFORM_WINDOWS
     // Core D3D11 device & swap chain
@@ -778,6 +808,28 @@ struct Dx11Renderer::Impl {
             cb.sky_ground_g = 0.10f;
             cb.sky_ground_b = 0.12f;
         }
+    }
+
+    void populate_shadow_cb(MeshCB& cb) const noexcept {
+        cb.light_view_proj = shadow_vp_cascades[0];
+        cb.shadow_vp_c1 = shadow_vp_cascades[1];
+        cb.shadow_vp_c2 = shadow_vp_cascades[2];
+        cb.shadow_enabled = shadow_map_valid ? 1.0f : 0.0f;
+        cb.shadow_bias = shadow_cfg.bias;
+        cb.shadow_strength = shadow_cfg.strength;
+        cb.inv_shadow_res = 1.0f / static_cast<f32>(kShadowCascadeSize);
+        cb.active_cascades = static_cast<f32>(active_shadow_cascades);
+        cb.inv_shadow_atlas_w = 1.0f / static_cast<f32>(kShadowAtlasWidth);
+        cb.shadow_half_c0 = shadow_cascade_half_sizes[0];
+        cb.shadow_half_c1 = shadow_cascade_half_sizes[1];
+    }
+
+    void record_last_3d_camera(const Camera3D& cam, const Mat4& view_proj) noexcept {
+        last_cam_near_z = std::max(cam.near_z, 0.001f);
+        last_cam_far_z = std::max(cam.far_z, last_cam_near_z + 0.1f);
+        last_cam_view_proj = view_proj;
+        last_cam_pos = cam.pos;
+        has_last_3d_cam = true;
     }
 
     void unbind_ps_srvs() {

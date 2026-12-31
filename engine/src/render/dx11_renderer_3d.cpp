@@ -169,7 +169,6 @@ void Dx11Renderer::Impl::draw_3d_mesh_instanced_internal(const Camera3D& cam,
     MeshCB mesh_cb_data{};
     mesh_cb_data.model = Mat4::identity();
     mesh_cb_data.view_proj = Mat4::multiply(view, proj);
-    mesh_cb_data.light_view_proj = light_view_proj;
     mesh_cb_data.light_dir_x = light_dir_norm.x;
     mesh_cb_data.light_dir_y = light_dir_norm.y;
     mesh_cb_data.light_dir_z = light_dir_norm.z;
@@ -196,13 +195,9 @@ void Dx11Renderer::Impl::draw_3d_mesh_instanced_internal(const Camera3D& cam,
     mesh_cb_data.pbr_normal_scale = material.normal_scale;
     mesh_cb_data.has_normal_map = is_texture_valid(material.normal_tex_id) ? 1.0f : 0.0f;
     mesh_cb_data.has_orm_map = is_texture_valid(material.orm_tex_id) ? 1.0f : 0.0f;
-    mesh_cb_data.shadow_enabled = shadow_map_valid ? 1.0f : 0.0f;
-    mesh_cb_data.shadow_bias = shadow_cfg.bias;
-    mesh_cb_data.shadow_strength = shadow_cfg.strength;
-    mesh_cb_data.inv_shadow_res = 1.0f / static_cast<f32>(kShadowMapSize);
+    populate_shadow_cb(mesh_cb_data);
     mesh_cb_data.has_emissive_map = is_texture_valid(material.emissive_tex_id) ? 1.0f : 0.0f;
-    last_cam_near_z = std::max(cam.near_z, 0.001f);
-    last_cam_far_z = std::max(cam.far_z, last_cam_near_z + 0.1f);
+    record_last_3d_camera(cam, mesh_cb_data.view_proj);
     mesh_cb_data.alpha_cutoff = (material.alpha_mode == AlphaMode3D::Mask) ? material.alpha_cutoff : -1.0f;
     mesh_cb_data.debug_view_mode = static_cast<f32>(static_cast<u32>(debug_view_mode));
     mesh_cb_data.pbr_alpha_mode = static_cast<f32>(static_cast<u32>(material.alpha_mode));
@@ -292,6 +287,9 @@ void Dx11Renderer::draw_skybox_3d(const Camera3D& cam) {
     const Vec3 right = safe_right_axis(cam.up, fwd);
     const Vec3 up = vec3_cross(fwd, right);
     const f32 aspect = static_cast<f32>(std::max(impl_->vp_width, 1u)) / static_cast<f32>(std::max(impl_->vp_height, 1u));
+    const Mat4 sky_view = mat4_look_at_lh(cam.pos, cam.target, cam.up);
+    const Mat4 sky_proj = mat4_perspective_fov_lh(cam.fov_deg, aspect, cam.near_z, cam.far_z);
+    impl_->record_last_3d_camera(cam, Mat4::multiply(sky_view, sky_proj));
     const f32 tan_half = std::tan(cam.fov_deg * (kPi / 360.0f));
     const Vec3 sun = vec3_normalize(impl_->skybox_3d.sun_dir);
     const bool has_env = impl_->is_texture_valid(impl_->skybox_3d.env_tex_id);
@@ -347,43 +345,60 @@ void Dx11Renderer::begin_shadow_pass(const ShadowConfig3D& cfg) {
     impl_->shadow_cfg = cfg;
     if (!cfg.enabled) {
         impl_->shadow_map_valid = false;
+        impl_->active_shadow_cascades = 1u;
         return;
     }
 
+    const u32 cascade_count = (cfg.cascade_count <= 1u) ? 1u : kShadowCascadeCount;
     const Vec3 ldir = vec3_normalize(cfg.light_dir);
-    const f32 half_size = std::max(cfg.ortho_half_size, 0.5f);
-    const f32 dist = std::max(half_size * 1.6f, 20.0f);
-    const f32 near_z = std::max(cfg.near_z, 0.1f);
-    const f32 far_z = std::max(cfg.far_z, dist + half_size * 2.0f);
+    const f32 base_ortho = std::max(cfg.ortho_half_size, 1.0f);
+    const f32 half_sizes[kShadowCascadeCount] = {
+        (cascade_count == 1u) ? base_ortho : std::max(base_ortho * 0.28f, 1.0f),
+        std::max(base_ortho * 0.72f, 1.0f),
+        std::max(base_ortho * 1.80f, 1.0f),
+    };
+
     const Vec3 up = (std::fabs(ldir.y) > 0.98f) ? Vec3{0.0f, 0.0f, 1.0f} : Vec3{0.0f, 1.0f, 0.0f};
     const Vec3 z_axis = vec3_normalize({-ldir.x, -ldir.y, -ldir.z});
     const Vec3 x_axis = safe_right_axis(up, z_axis);
     const Vec3 y_axis = vec3_cross(z_axis, x_axis);
-    const f32 world_units_per_texel = (half_size * 2.0f) / static_cast<f32>(kShadowMapSize);
-    const f32 fx = std::floor(vec3_dot(cfg.focus_pos, x_axis) / world_units_per_texel) * world_units_per_texel;
-    const f32 fy = std::floor(vec3_dot(cfg.focus_pos, y_axis) / world_units_per_texel) * world_units_per_texel;
-    const f32 fz = vec3_dot(cfg.focus_pos, z_axis);
-    const Vec3 snapped_focus{
-        x_axis.x * fx + y_axis.x * fy + z_axis.x * fz,
-        x_axis.y * fx + y_axis.y * fy + z_axis.y * fz,
-        x_axis.z * fx + y_axis.z * fy + z_axis.z * fz,
-    };
-    const Vec3 light_pos{
-        snapped_focus.x + ldir.x * dist,
-        snapped_focus.y + ldir.y * dist,
-        snapped_focus.z + ldir.z * dist,
-    };
-    const Mat4 lview = mat4_look_at_lh(light_pos, snapped_focus, up);
-    const Mat4 lproj = mat4_ortho_lh(half_size * 2.0f, half_size * 2.0f, near_z, far_z);
-    impl_->light_view_proj = Mat4::multiply(lview, lproj);
+
+    for (u32 c = 0u; c < kShadowCascadeCount; ++c) {
+        const f32 half_size = half_sizes[(c < cascade_count) ? c : (cascade_count - 1u)];
+        const f32 dist = std::max(half_size * 1.6f, 20.0f);
+        const f32 near_z = std::max(cfg.near_z, 0.1f);
+        const f32 far_z = std::max(cfg.far_z, dist + half_size * 2.0f);
+        const f32 tile_res = static_cast<f32>((cascade_count == 1u) ? kShadowAtlasWidth : kShadowCascadeSize);
+        const f32 world_units_per_texel = (half_size * 2.0f) / tile_res;
+        const f32 fx = std::floor(vec3_dot(cfg.focus_pos, x_axis) / world_units_per_texel) * world_units_per_texel;
+        const f32 fy = std::floor(vec3_dot(cfg.focus_pos, y_axis) / world_units_per_texel) * world_units_per_texel;
+        const f32 fz = vec3_dot(cfg.focus_pos, z_axis);
+        const Vec3 snapped_focus{
+            x_axis.x * fx + y_axis.x * fy + z_axis.x * fz,
+            x_axis.y * fx + y_axis.y * fy + z_axis.y * fz,
+            x_axis.z * fx + y_axis.z * fy + z_axis.z * fz,
+        };
+        const Vec3 light_pos{
+            snapped_focus.x + ldir.x * dist,
+            snapped_focus.y + ldir.y * dist,
+            snapped_focus.z + ldir.z * dist,
+        };
+        const Mat4 lview = mat4_look_at_lh(light_pos, snapped_focus, up);
+        const Mat4 lproj = mat4_ortho_lh(half_size * 2.0f, half_size * 2.0f, near_z, far_z);
+        impl_->shadow_vp_cascades[c] = Mat4::multiply(lview, lproj);
+        impl_->shadow_cascade_half_sizes[c] = half_size;
+    }
+
+    impl_->light_view_proj = impl_->shadow_vp_cascades[0];
+    impl_->active_shadow_cascades = cascade_count;
     impl_->shadow_map_valid = true;
 
     impl_->context->OMSetRenderTargets(0u, nullptr, impl_->shadow_dsv.Get());
     impl_->context->ClearDepthStencilView(impl_->shadow_dsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0u);
 
     D3D11_VIEWPORT svp{};
-    svp.Width = static_cast<f32>(kShadowMapSize);
-    svp.Height = static_cast<f32>(kShadowMapSize);
+    svp.Width = static_cast<f32>(kShadowAtlasWidth);
+    svp.Height = static_cast<f32>(kShadowAtlasHeight);
     svp.MinDepth = 0.0f;
     svp.MaxDepth = 1.0f;
     impl_->context->RSSetViewports(1u, &svp);
@@ -417,13 +432,6 @@ void Dx11Renderer::draw_shadow_caster(const MeshVertex3D* verts,
     std::memcpy(mapped.pData, indices, ib_bytes);
     impl_->context->Unmap(impl_->mesh_ib.Get(), 0u);
 
-    MeshCB cb{};
-    cb.model = (model_matrix != nullptr) ? *model_matrix : Mat4::identity();
-    cb.light_view_proj = impl_->light_view_proj;
-    if (FAILED(impl_->context->Map(impl_->mesh_cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) return;
-    std::memcpy(mapped.pData, &cb, sizeof(cb));
-    impl_->context->Unmap(impl_->mesh_cb.Get(), 0u);
-
     const UINT stride = sizeof(MeshVertex3D);
     const UINT offset = 0u;
     ID3D11Buffer* vbs[1] = {impl_->mesh_vb.Get()};
@@ -435,7 +443,25 @@ void Dx11Renderer::draw_shadow_caster(const MeshVertex3D* verts,
     impl_->context->VSSetConstantBuffers(0u, 1u, cbs);
     impl_->context->VSSetShader(impl_->shadow_vs.Get(), nullptr, 0u);
     impl_->context->PSSetShader(nullptr, nullptr, 0u);
-    impl_->context->DrawIndexed(index_count, 0u, 0);
+
+    MeshCB cb{};
+    cb.model = (model_matrix != nullptr) ? *model_matrix : Mat4::identity();
+    for (u32 cascade_idx = 0u; cascade_idx < impl_->active_shadow_cascades; ++cascade_idx) {
+        D3D11_VIEWPORT tile_vp{};
+        tile_vp.TopLeftX = static_cast<f32>(cascade_idx * kShadowCascadeSize);
+        tile_vp.TopLeftY = 0.0f;
+        tile_vp.Width = static_cast<f32>((impl_->active_shadow_cascades == 1u) ? kShadowAtlasWidth : kShadowCascadeSize);
+        tile_vp.Height = static_cast<f32>(kShadowCascadeSize);
+        tile_vp.MinDepth = 0.0f;
+        tile_vp.MaxDepth = 1.0f;
+        impl_->context->RSSetViewports(1u, &tile_vp);
+
+        cb.light_view_proj = impl_->shadow_vp_cascades[cascade_idx];
+        if (FAILED(impl_->context->Map(impl_->mesh_cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) return;
+        std::memcpy(mapped.pData, &cb, sizeof(cb));
+        impl_->context->Unmap(impl_->mesh_cb.Get(), 0u);
+        impl_->context->DrawIndexed(index_count, 0u, 0);
+    }
 }
 
 void Dx11Renderer::draw_shadow_caster_instanced(const MeshVertex3D* verts,
@@ -471,13 +497,6 @@ void Dx11Renderer::draw_shadow_caster_instanced(const MeshVertex3D* verts,
     std::memcpy(mapped.pData, instances, inst_bytes);
     impl_->context->Unmap(impl_->mesh_inst_vb.Get(), 0u);
 
-    MeshCB cb{};
-    cb.model = Mat4::identity();
-    cb.light_view_proj = impl_->light_view_proj;
-    if (FAILED(impl_->context->Map(impl_->mesh_cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) return;
-    std::memcpy(mapped.pData, &cb, sizeof(cb));
-    impl_->context->Unmap(impl_->mesh_cb.Get(), 0u);
-
     const UINT strides[2] = {sizeof(MeshVertex3D), sizeof(MeshInstance3D)};
     const UINT offsets[2] = {0u, 0u};
     ID3D11Buffer* vbs[2] = {impl_->mesh_vb.Get(), impl_->mesh_inst_vb.Get()};
@@ -489,7 +508,25 @@ void Dx11Renderer::draw_shadow_caster_instanced(const MeshVertex3D* verts,
     impl_->context->VSSetConstantBuffers(0u, 1u, cbs);
     impl_->context->VSSetShader(impl_->shadow_inst_vs.Get(), nullptr, 0u);
     impl_->context->PSSetShader(nullptr, nullptr, 0u);
-    impl_->context->DrawIndexedInstanced(index_count, instance_count, 0u, 0, 0u);
+
+    MeshCB cb{};
+    cb.model = Mat4::identity();
+    for (u32 cascade_idx = 0u; cascade_idx < impl_->active_shadow_cascades; ++cascade_idx) {
+        D3D11_VIEWPORT tile_vp{};
+        tile_vp.TopLeftX = static_cast<f32>(cascade_idx * kShadowCascadeSize);
+        tile_vp.TopLeftY = 0.0f;
+        tile_vp.Width = static_cast<f32>((impl_->active_shadow_cascades == 1u) ? kShadowAtlasWidth : kShadowCascadeSize);
+        tile_vp.Height = static_cast<f32>(kShadowCascadeSize);
+        tile_vp.MinDepth = 0.0f;
+        tile_vp.MaxDepth = 1.0f;
+        impl_->context->RSSetViewports(1u, &tile_vp);
+
+        cb.light_view_proj = impl_->shadow_vp_cascades[cascade_idx];
+        if (FAILED(impl_->context->Map(impl_->mesh_cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) return;
+        std::memcpy(mapped.pData, &cb, sizeof(cb));
+        impl_->context->Unmap(impl_->mesh_cb.Get(), 0u);
+        impl_->context->DrawIndexedInstanced(index_count, instance_count, 0u, 0, 0u);
+    }
 }
 
 void Dx11Renderer::draw_shadow_caster_skinned(const SkinnedVertex3D* verts,
@@ -529,13 +566,6 @@ void Dx11Renderer::draw_shadow_caster_skinned(const SkinnedVertex3D* verts,
     std::memcpy(mapped.pData, &bcb, sizeof(bcb));
     impl_->context->Unmap(impl_->bone_cb.Get(), 0u);
 
-    MeshCB cb{};
-    cb.model = (model_matrix != nullptr) ? *model_matrix : Mat4::identity();
-    cb.light_view_proj = impl_->light_view_proj;
-    if (FAILED(impl_->context->Map(impl_->mesh_cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) return;
-    std::memcpy(mapped.pData, &cb, sizeof(cb));
-    impl_->context->Unmap(impl_->mesh_cb.Get(), 0u);
-
     const UINT stride = sizeof(SkinnedVertex3D);
     const UINT offset = 0u;
     ID3D11Buffer* vbs[1] = {impl_->mesh_skinned_vb.Get()};
@@ -547,7 +577,25 @@ void Dx11Renderer::draw_shadow_caster_skinned(const SkinnedVertex3D* verts,
     impl_->context->VSSetConstantBuffers(0u, 2u, vs_cbs);
     impl_->context->VSSetShader(impl_->shadow_skinned_vs.Get(), nullptr, 0u);
     impl_->context->PSSetShader(nullptr, nullptr, 0u);
-    impl_->context->DrawIndexed(index_count, 0u, 0);
+
+    MeshCB cb{};
+    cb.model = (model_matrix != nullptr) ? *model_matrix : Mat4::identity();
+    for (u32 cascade_idx = 0u; cascade_idx < impl_->active_shadow_cascades; ++cascade_idx) {
+        D3D11_VIEWPORT tile_vp{};
+        tile_vp.TopLeftX = static_cast<f32>(cascade_idx * kShadowCascadeSize);
+        tile_vp.TopLeftY = 0.0f;
+        tile_vp.Width = static_cast<f32>((impl_->active_shadow_cascades == 1u) ? kShadowAtlasWidth : kShadowCascadeSize);
+        tile_vp.Height = static_cast<f32>(kShadowCascadeSize);
+        tile_vp.MinDepth = 0.0f;
+        tile_vp.MaxDepth = 1.0f;
+        impl_->context->RSSetViewports(1u, &tile_vp);
+
+        cb.light_view_proj = impl_->shadow_vp_cascades[cascade_idx];
+        if (FAILED(impl_->context->Map(impl_->mesh_cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) return;
+        std::memcpy(mapped.pData, &cb, sizeof(cb));
+        impl_->context->Unmap(impl_->mesh_cb.Get(), 0u);
+        impl_->context->DrawIndexed(index_count, 0u, 0);
+    }
 }
 
 void Dx11Renderer::end_shadow_pass() {
@@ -617,10 +665,10 @@ void Dx11Renderer::draw_3d_mesh_pbr(const Camera3D& cam,
     impl_->context->Unmap(impl_->mesh_ib.Get(), 0u);
 
     const f32 aspect = static_cast<f32>(std::max(impl_->vp_width, 1u)) / static_cast<f32>(std::max(impl_->vp_height, 1u));
-    impl_->last_cam_near_z = std::max(cam.near_z, 0.001f);
-    impl_->last_cam_far_z = std::max(cam.far_z, impl_->last_cam_near_z + 0.1f);
     const Mat4 view = mat4_look_at_lh(cam.pos, cam.target, cam.up);
     const Mat4 proj = mat4_perspective_fov_lh(cam.fov_deg, aspect, cam.near_z, cam.far_z);
+    const Mat4 view_proj = Mat4::multiply(view, proj);
+    impl_->record_last_3d_camera(cam, view_proj);
     const Vec3 light_dir_norm = impl_->dir_light_cfg.enabled
                                     ? vec3_normalize(impl_->dir_light_cfg.dir)
                                     : vec3_normalize(light_dir);
@@ -628,8 +676,7 @@ void Dx11Renderer::draw_3d_mesh_pbr(const Camera3D& cam,
 
     MeshCB mesh_cb_data{};
     mesh_cb_data.model = (model_matrix != nullptr) ? *model_matrix : Mat4::identity();
-    mesh_cb_data.view_proj = Mat4::multiply(view, proj);
-    mesh_cb_data.light_view_proj = impl_->light_view_proj;
+    mesh_cb_data.view_proj = view_proj;
     mesh_cb_data.light_dir_x = light_dir_norm.x;
     mesh_cb_data.light_dir_y = light_dir_norm.y;
     mesh_cb_data.light_dir_z = light_dir_norm.z;
@@ -656,10 +703,7 @@ void Dx11Renderer::draw_3d_mesh_pbr(const Camera3D& cam,
     mesh_cb_data.pbr_normal_scale = material.normal_scale;
     mesh_cb_data.has_normal_map = impl_->is_texture_valid(material.normal_tex_id) ? 1.0f : 0.0f;
     mesh_cb_data.has_orm_map = impl_->is_texture_valid(material.orm_tex_id) ? 1.0f : 0.0f;
-    mesh_cb_data.shadow_enabled = impl_->shadow_map_valid ? 1.0f : 0.0f;
-    mesh_cb_data.shadow_bias = impl_->shadow_cfg.bias;
-    mesh_cb_data.shadow_strength = impl_->shadow_cfg.strength;
-    mesh_cb_data.inv_shadow_res = 1.0f / static_cast<f32>(kShadowMapSize);
+    impl_->populate_shadow_cb(mesh_cb_data);
     mesh_cb_data.has_emissive_map = impl_->is_texture_valid(material.emissive_tex_id) ? 1.0f : 0.0f;
     mesh_cb_data.alpha_cutoff = (material.alpha_mode == AlphaMode3D::Mask) ? material.alpha_cutoff : -1.0f;
     mesh_cb_data.debug_view_mode = static_cast<f32>(static_cast<u32>(impl_->debug_view_mode));
@@ -824,10 +868,10 @@ void Dx11Renderer::draw_3d_mesh_skinned(const Camera3D& cam,
     impl_->context->Unmap(impl_->bone_cb.Get(), 0u);
 
     const f32 aspect = static_cast<f32>(std::max(impl_->vp_width, 1u)) / static_cast<f32>(std::max(impl_->vp_height, 1u));
-    impl_->last_cam_near_z = std::max(cam.near_z, 0.001f);
-    impl_->last_cam_far_z = std::max(cam.far_z, impl_->last_cam_near_z + 0.1f);
     const Mat4 view = mat4_look_at_lh(cam.pos, cam.target, cam.up);
     const Mat4 proj = mat4_perspective_fov_lh(cam.fov_deg, aspect, cam.near_z, cam.far_z);
+    const Mat4 view_proj = Mat4::multiply(view, proj);
+    impl_->record_last_3d_camera(cam, view_proj);
     const Vec3 light_dir_norm = impl_->dir_light_cfg.enabled
                                     ? vec3_normalize(impl_->dir_light_cfg.dir)
                                     : vec3_normalize(light_dir);
@@ -835,8 +879,7 @@ void Dx11Renderer::draw_3d_mesh_skinned(const Camera3D& cam,
 
     MeshCB mesh_cb_data{};
     mesh_cb_data.model = (model_matrix != nullptr) ? *model_matrix : Mat4::identity();
-    mesh_cb_data.view_proj = Mat4::multiply(view, proj);
-    mesh_cb_data.light_view_proj = impl_->light_view_proj;
+    mesh_cb_data.view_proj = view_proj;
     mesh_cb_data.light_dir_x = light_dir_norm.x; mesh_cb_data.light_dir_y = light_dir_norm.y; mesh_cb_data.light_dir_z = light_dir_norm.z;
     mesh_cb_data.ambient = impl_->dir_light_cfg.enabled ? std::max(impl_->dir_light_cfg.ambient, 0.0f) : 0.22f;
     if (impl_->dir_light_cfg.enabled) {
@@ -856,10 +899,7 @@ void Dx11Renderer::draw_3d_mesh_skinned(const Camera3D& cam,
     mesh_cb_data.pbr_normal_scale = material.normal_scale;
     mesh_cb_data.has_normal_map = impl_->is_texture_valid(material.normal_tex_id) ? 1.0f : 0.0f;
     mesh_cb_data.has_orm_map = impl_->is_texture_valid(material.orm_tex_id) ? 1.0f : 0.0f;
-    mesh_cb_data.shadow_enabled = impl_->shadow_map_valid ? 1.0f : 0.0f;
-    mesh_cb_data.shadow_bias = impl_->shadow_cfg.bias;
-    mesh_cb_data.shadow_strength = impl_->shadow_cfg.strength;
-    mesh_cb_data.inv_shadow_res = 1.0f / static_cast<f32>(kShadowMapSize);
+    impl_->populate_shadow_cb(mesh_cb_data);
     mesh_cb_data.has_emissive_map = impl_->is_texture_valid(material.emissive_tex_id) ? 1.0f : 0.0f;
     mesh_cb_data.alpha_cutoff = (material.alpha_mode == AlphaMode3D::Mask) ? material.alpha_cutoff : -1.0f;
     mesh_cb_data.debug_view_mode = static_cast<f32>(static_cast<u32>(impl_->debug_view_mode));

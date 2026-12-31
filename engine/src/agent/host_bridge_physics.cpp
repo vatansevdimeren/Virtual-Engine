@@ -161,7 +161,7 @@ uint32_t cb_physics_3d_add_box(void* user,
     const u32 id = buf->physics_3d.add_body(desc);
     if (id != geai::physics3d::kInvalidBody && id < buf->physics_3d_layers.size()) {
         buf->physics_3d_layers[id] = desc.layer_mask;
-        buf->physics_3d_bodies[id] = HostBodyMeta{desc.shape, 0.0f, 0.0f};
+        buf->physics_3d_bodies[id] = HostBodyMeta{desc.shape, 0.0f, 0.0f, desc.is_static};
         clear_host_error(buf);
     } else if (id == geai::physics3d::kInvalidBody) {
         set_host_error(buf, "physics_3d_add_box: physics body capacity reached");
@@ -207,7 +207,7 @@ uint32_t cb_physics_3d_add_dynamic_box(void* user,
     const u32 id = buf->physics_3d.add_body(desc);
     if (id != geai::physics3d::kInvalidBody && id < buf->physics_3d_layers.size()) {
         buf->physics_3d_layers[id] = desc.layer_mask;
-        buf->physics_3d_bodies[id] = HostBodyMeta{desc.shape, 0.0f, 0.0f};
+        buf->physics_3d_bodies[id] = HostBodyMeta{desc.shape, 0.0f, 0.0f, desc.is_static};
         clear_host_error(buf);
     } else if (id == geai::physics3d::kInvalidBody) {
         set_host_error(buf, "physics_3d_add_dynamic_box: physics body capacity reached");
@@ -254,7 +254,7 @@ uint32_t cb_physics_3d_add_sphere(void* user,
     const u32 id = buf->physics_3d.add_body(desc);
     if (id != geai::physics3d::kInvalidBody && id < buf->physics_3d_layers.size()) {
         buf->physics_3d_layers[id] = desc.layer_mask;
-        buf->physics_3d_bodies[id] = HostBodyMeta{desc.shape, r, 0.0f};
+        buf->physics_3d_bodies[id] = HostBodyMeta{desc.shape, r, 0.0f, desc.is_static};
         clear_host_error(buf);
     } else if (id == geai::physics3d::kInvalidBody) {
         set_host_error(buf, "physics_3d_add_sphere: physics body capacity reached");
@@ -304,7 +304,7 @@ uint32_t cb_physics_3d_add_capsule(void* user,
     const u32 id = buf->physics_3d.add_body(desc);
     if (id != geai::physics3d::kInvalidBody && id < buf->physics_3d_layers.size()) {
         buf->physics_3d_layers[id] = desc.layer_mask;
-        buf->physics_3d_bodies[id] = HostBodyMeta{desc.shape, r, hh};
+        buf->physics_3d_bodies[id] = HostBodyMeta{desc.shape, r, hh, desc.is_static};
         clear_host_error(buf);
     } else if (id == geai::physics3d::kInvalidBody) {
         set_host_error(buf, "physics_3d_add_capsule: physics body capacity reached");
@@ -1470,6 +1470,132 @@ int cb_physics_3d_add_torque(void* user,
     }
     clear_host_error(buf);
     return 1;
+}
+
+// ============================================================================
+// ABI v5.4 Terrain Binding, Body Flags (Kinematic/CCD/Gravity), JointEx & Debug Draw
+// ============================================================================
+
+int cb_physics_3d_set_terrain(void* user, uint32_t terrain_id) {
+    if (!user) {
+        return 0;
+    }
+    auto* frame_buffer = static_cast<FrameCaptureBuffer*>(user);
+    if (terrain_id == 0u) {
+        if (frame_buffer->physics_3d.capacity() > 0u) {
+            frame_buffer->physics_3d.clear_terrain_heightmap();
+        }
+        clear_host_error(frame_buffer);
+        return 1;
+    }
+    if (terrain_id > frame_buffer->terrains_3d.size()) {
+        record_anomaly(frame_buffer, "physics_3d_set_terrain", "terrain_id out of range");
+        set_host_error(frame_buffer, "physics_3d_set_terrain: terrain_id out of range");
+        return 0;
+    }
+    const geai::terrain::TerrainGrid& grid = frame_buffer->terrains_3d[terrain_id - 1u];
+    if (!grid.is_valid() || grid.heights().empty()) {
+        record_anomaly(frame_buffer, "physics_3d_set_terrain", "terrain grid is invalid or empty");
+        set_host_error(frame_buffer, "physics_3d_set_terrain: terrain grid is invalid or empty");
+        return 0;
+    }
+    if (!ensure_physics_3d_initialized(frame_buffer)) {
+        set_host_error(frame_buffer, "physics_3d_set_terrain: failed to initialize physics world");
+        return 0;
+    }
+    frame_buffer->physics_3d.set_terrain_heightmap(
+        grid.heights().data(), grid.grid_x(), grid.grid_z(), grid.cell_size());
+    clear_host_error(frame_buffer);
+    return 1;
+}
+
+int cb_physics_3d_set_body_flags(void* user,
+                                 uint32_t body_id,
+                                 uint32_t is_kinematic,
+                                 uint32_t enable_ccd,
+                                 float gravity_scale) {
+    if (!user) {
+        return 0;
+    }
+    auto* frame_buffer = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(gravity_scale)) {
+        record_anomaly(frame_buffer, "physics_3d_set_body_flags", "non-finite gravity_scale");
+        set_host_error(frame_buffer, "physics_3d_set_body_flags: non-finite gravity_scale");
+        return 0;
+    }
+    if (frame_buffer->physics_3d.capacity() == 0u || !frame_buffer->physics_3d.is_active(body_id)) {
+        set_host_error(frame_buffer, "physics_3d_set_body_flags: invalid or inactive body id");
+        return 0;
+    }
+    frame_buffer->physics_3d.set_body_flags(
+        body_id, is_kinematic != 0u, enable_ccd != 0u, gravity_scale);
+    clear_host_error(frame_buffer);
+    return 1;
+}
+
+uint32_t cb_physics_3d_add_joint_ex(void* user, const GeaiPhysicsJoint3DEx* joint) {
+    if (!user) {
+        return 0xFFFFFFFFu;
+    }
+    auto* frame_buffer = static_cast<FrameCaptureBuffer*>(user);
+    if (!joint) {
+        record_anomaly(frame_buffer, "physics_3d_add_joint_ex", "null joint descriptor");
+        set_host_error(frame_buffer, "physics_3d_add_joint_ex: null joint descriptor");
+        return 0xFFFFFFFFu;
+    }
+    if (!finite_f32(joint->anchor_a_x) || !finite_f32(joint->anchor_a_y) || !finite_f32(joint->anchor_a_z) ||
+        !finite_f32(joint->anchor_b_x) || !finite_f32(joint->anchor_b_y) || !finite_f32(joint->anchor_b_z) ||
+        !finite_f32(joint->axis_x) || !finite_f32(joint->axis_y) || !finite_f32(joint->axis_z) ||
+        !finite_f32(joint->min_limit) || !finite_f32(joint->max_limit) ||
+        !finite_f32(joint->motor_speed) || !finite_f32(joint->max_motor_force) ||
+        !finite_f32(joint->rest_length) || !finite_f32(joint->stiffness) || !finite_f32(joint->damping) ||
+        joint->rest_length < 0.0f || joint->stiffness < 0.0f || joint->damping < 0.0f ||
+        joint->max_motor_force < 0.0f || joint->kind > 4u) {
+        record_anomaly(frame_buffer, "physics_3d_add_joint_ex", "invalid or non-finite extended joint parameters");
+        set_host_error(frame_buffer, "physics_3d_add_joint_ex: invalid or non-finite extended joint parameters");
+        return 0xFFFFFFFFu;
+    }
+    if (frame_buffer->physics_3d.capacity() == 0u) {
+        set_host_error(frame_buffer, "physics_3d_add_joint_ex: physics world not initialized");
+        return 0xFFFFFFFFu;
+    }
+    geai::physics3d::Joint3D desc{};
+    desc.id = 0u;
+    desc.body_a = joint->body_a;
+    desc.body_b = joint->body_b;
+    desc.anchor_a[0] = joint->anchor_a_x;
+    desc.anchor_a[1] = joint->anchor_a_y;
+    desc.anchor_a[2] = joint->anchor_a_z;
+    desc.anchor_b[0] = joint->anchor_b_x;
+    desc.anchor_b[1] = joint->anchor_b_y;
+    desc.anchor_b[2] = joint->anchor_b_z;
+    desc.axis[0] = joint->axis_x;
+    desc.axis[1] = joint->axis_y;
+    desc.axis[2] = joint->axis_z;
+    desc.min_limit = joint->min_limit;
+    desc.max_limit = joint->max_limit;
+    desc.motor_speed = joint->motor_speed;
+    desc.max_motor_force = joint->max_motor_force;
+    desc.rest_length = joint->rest_length;
+    desc.stiffness = joint->stiffness;
+    desc.damping = joint->damping;
+    desc.kind = joint->kind;
+    desc.active = 1u;
+    const u32 joint_id = frame_buffer->physics_3d.add_joint(desc);
+    if (joint_id == 0u || joint_id == 0xFFFFFFFFu) {
+        set_host_error(frame_buffer, "physics_3d_add_joint_ex: joint limit reached or invalid body ids");
+    } else {
+        clear_host_error(frame_buffer);
+    }
+    return joint_id;
+}
+
+void cb_physics_3d_debug_draw(void* user, uint32_t enabled) {
+    if (!user) {
+        return;
+    }
+    auto* frame_buffer = static_cast<FrameCaptureBuffer*>(user);
+    frame_buffer->physics_3d_debug_draw = (enabled != 0u);
 }
 
 }  // namespace geai::agent
