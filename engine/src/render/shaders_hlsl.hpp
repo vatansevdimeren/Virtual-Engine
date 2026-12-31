@@ -573,14 +573,21 @@ cbuffer SpotLightsCB : register(b3) {
     } spot_lights[16];
 };
 
-Texture2D g_mesh_tex     : register(t0);
-Texture2D g_normal_tex   : register(t1);
-Texture2D g_orm_tex      : register(t2);
-Texture2D g_shadow_tex   : register(t3);
-Texture2D g_emissive_tex : register(t4);
-SamplerState g_mesh_samp : register(s0);
+cbuffer V105Extra3DCB : register(b4) {
+    float4 toon_outline_color;     // rgb = custom toon ink color, w = pad
+    row_major float4x4 spot_shadow_vp;
+    float4 spot_shadow_params;     // x = enabled (0/1), y = inv_res, z = bias, w = pad
+};
+
+Texture2D g_mesh_tex        : register(t0);
+Texture2D g_normal_tex      : register(t1);
+Texture2D g_orm_tex         : register(t2);
+Texture2D g_shadow_tex      : register(t3);
+Texture2D g_emissive_tex    : register(t4);
+Texture2D g_spot_shadow_tex : register(t5);
+SamplerState g_mesh_samp    : register(s0);
 SamplerComparisonState g_shadow_samp : register(s1);
-SamplerState g_pbr_samp  : register(s2);
+SamplerState g_pbr_samp     : register(s2);
 
 struct PSIn {
     float4 sv_pos     : SV_POSITION;
@@ -705,6 +712,35 @@ float sample_shadow_pcf(float4 shadow_pos_c0, float3 world_pos, float bias, floa
     return lerp(1.0f - strength, 1.0f, vis);
 }
 
+float sample_spot_shadow_pcf(float3 world_pos, float ndl) {
+    if (spot_shadow_params.x < 0.5f) {
+        return 1.0f;
+    }
+    float4 sp = mul(float4(world_pos, 1.0f), spot_shadow_vp);
+    if (sp.w <= 0.0001f) {
+        return 1.0f;
+    }
+    float3 proj = sp.xyz / sp.w;
+    float2 uv = float2(proj.x * 0.5f + 0.5f, -proj.y * 0.5f + 0.5f);
+    if (uv.x < 0.0f || uv.x > 1.0f || uv.y < 0.0f || uv.y > 1.0f ||
+        proj.z < 0.0f || proj.z > 1.0f) {
+        return 1.0f;
+    }
+    float inv_res = max(spot_shadow_params.y, 1e-5f);
+    float slope_tan = clamp(sqrt(max(1.0f - ndl * ndl, 0.0f)) / max(ndl, 0.18f), 0.0f, 3.5f);
+    float depth = proj.z - spot_shadow_params.z * (1.0f + slope_tan * 0.85f);
+    float vis = 0.0f;
+    [unroll]
+    for (int y = -1; y <= 1; ++y) {
+        [unroll]
+        for (int x = -1; x <= 1; ++x) {
+            float2 tap = clamp(uv + float2((float)x, (float)y) * inv_res, inv_res * 0.5f, 1.0f - inv_res * 0.5f);
+            vis += g_spot_shadow_tex.SampleCmpLevelZero(g_shadow_samp, tap, depth);
+        }
+    }
+    return vis * (1.0f / 9.0f);
+}
+
 float3 ggx_spec(float3 n, float3 v, float3 l, float roughness, float3 f0) {
     float3 hv = l + v;
     float hv_len = length(hv);
@@ -761,8 +797,8 @@ float4 main(PSIn input) : SV_TARGET {
     float3 lit = float3(0.0f, 0.0f, 0.0f);
 )HLSL" R"HLSL(
     if (shading_params.z > 0.0f) {
-        // Inverted-hull back-face toon outline pass (ink silhouette, fog-aware).
-        lit = float3(0.03f, 0.025f, 0.035f);
+        // Inverted-hull back-face toon outline pass (custom ink silhouette, fog-aware).
+        lit = toon_outline_color.rgb;
     } else if (shading_params.x > 1.5f) {
         // Unlit shading mode: output linear albedo + emissive directly.
         lit = base.rgb + emissive_rgb;
@@ -840,8 +876,11 @@ float4 main(PSIn input) : SV_TARGET {
                 continue;
             }
             float sl_ndl = max(dot(n, sl_dir), 0.0f);
-            float sl_band = (sl_ndl > 0.55f) ? 1.0f : ((sl_ndl > 0.18f) ? 0.62f : 0.22f);
-            float contrib = spot_lights[s].intensity_pad.x * att * cone;
+            float sl_shadow = (s == 0u && spot_shadow_params.x > 0.5f)
+                ? sample_spot_shadow_pcf(input.world_pos, sl_ndl)
+                : 1.0f;
+            float sl_band = (sl_ndl * sl_shadow > 0.55f) ? 1.0f : ((sl_ndl * sl_shadow > 0.18f) ? 0.62f : 0.22f);
+            float contrib = spot_lights[s].intensity_pad.x * att * cone * sl_shadow;
             toon_accum += spot_lights[s].color_outer.rgb * (contrib * sl_band);
         }
 
@@ -851,7 +890,7 @@ float4 main(PSIn input) : SV_TARGET {
                           shadow * 0.35f;
         float rim_scale = (shading_params.y > 0.0f) ? shading_params.y : 0.65f;
         float rim = (1.0f - smoothstep(0.18f, 0.34f, ndv)) * saturate(rim_scale);
-        float3 ink_color = float3(0.03f, 0.025f, 0.035f);
+        float3 ink_color = toon_outline_color.rgb;
         lit = lerp(base.rgb * toon_accum + float3(toon_spec, toon_spec, toon_spec) + emissive_rgb, ink_color, rim);
     } else {
         float roughness = clamp(fog_range_pbr.z, 0.08f, 0.98f);
@@ -947,8 +986,11 @@ float4 main(PSIn input) : SV_TARGET {
                 continue;
             }
             float sl_ndl = max(dot(n, sl_dir), 0.0f);
+            float sl_shadow = (s == 0u && spot_shadow_params.x > 0.5f)
+                ? sample_spot_shadow_pcf(input.world_pos, sl_ndl)
+                : 1.0f;
             float3 sl_spec = ggx_spec(n, view_dir, sl_dir, roughness, f0) * (sl_ndl * 0.55f);
-            float contrib = spot_lights[s].intensity_pad.x * att * cone;
+            float contrib = spot_lights[s].intensity_pad.x * att * cone * sl_shadow;
             light_accum += spot_lights[s].color_outer.rgb * (contrib * (0.18f + 0.82f * sl_ndl) * diffuse_scale);
             spec_accum += spot_lights[s].color_outer.rgb * contrib * sl_spec;
         }
@@ -1387,6 +1429,11 @@ cbuffer PostCB : register(b0) {
     float4 params6; // sun_screen_x, sun_screen_y, sun_visible, sun_pad
 };
 
+cbuffer V105PostCB : register(b2) {
+    float4 ssr_params; // x = ssr_intensity, y = ssr_max_distance, z = ssr_thickness, w = ssr_roughness_fade
+    float4 ssr_proj;   // x = proj_x_scale, y = proj_y_scale, z = aspect, w = valid_3d_cam
+};
+
 Texture2D g_scene_tex   : register(t0);
 Texture2D g_bloom_tex   : register(t1);
 Texture2D g_depth_tex   : register(t2);
@@ -1515,6 +1562,82 @@ float compute_depth_ssao(float2 uv, float2 inv_res, float strength, float near_z
     return clamp(ao, 0.35f, 1.0f);
 }
 
+float3 compute_ssr(float2 uv, float3 hdr, float near_z, float far_z) {
+    // Reconstruct view-space position & screen-space normal outside non-uniform branches for ps_4_0.
+    float d0 = g_depth_tex.SampleLevel(g_point_clamp, uv, 0.0f).r;
+    float lin_d = linearize_depth(d0, near_z, far_z);
+    float px_scale = max(abs(ssr_proj.x), 0.01f);
+    float py_scale = max(abs(ssr_proj.y), 0.01f);
+    float2 ndc0 = float2(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f);
+    float3 view_pos = float3(ndc0.x * lin_d / px_scale, ndc0.y * lin_d / py_scale, lin_d);
+    float3 dp_dx = ddx(view_pos);
+    float3 dp_dy = ddy(view_pos);
+    float3 view_n = safe_normalize_post(cross(dp_dx, dp_dy), float3(0.0f, 0.0f, -1.0f));
+
+    if (ssr_params.x <= 0.001f || ssr_proj.w < 0.5f || d0 >= 0.9995f) {
+        return hdr;
+    }
+
+    float3 view_dir = safe_normalize_post(view_pos, float3(0.0f, 0.0f, 1.0f));
+    if (dot(view_n, view_dir) > 0.0f) {
+        view_n = -view_n;
+    }
+    float3 refl_dir = reflect(view_dir, view_n);
+    if (refl_dir.z <= -0.95f) {
+        return hdr;
+    }
+
+    float max_dist = max(ssr_params.y, 0.5f);
+    float step_len = max_dist * (1.0f / 16.0f);
+    float thickness = max(ssr_params.z, 0.01f);
+    float3 march_pos = view_pos + view_n * max(0.04f, lin_d * 0.004f);
+
+    bool hit = false;
+    float2 hit_uv = float2(0.0f, 0.0f);
+    float hit_frac = 0.0f;
+    [loop]
+    for (int i = 0; i < 16; ++i) {
+        march_pos += refl_dir * step_len;
+        if (march_pos.z <= near_z) {
+            break;
+        }
+        float2 ndc_p = float2((march_pos.x * px_scale) / march_pos.z,
+                              (march_pos.y * py_scale) / march_pos.z);
+        float2 uv_p = float2(ndc_p.x * 0.5f + 0.5f, 0.5f - ndc_p.y * 0.5f);
+        if (uv_p.x < 0.0f || uv_p.x > 1.0f || uv_p.y < 0.0f || uv_p.y > 1.0f) {
+            break;
+        }
+        float ds = g_depth_tex.SampleLevel(g_point_clamp, uv_p, 0.0f).r;
+        if (ds >= 0.9995f) {
+            continue;
+        }
+        float scene_z = linearize_depth(ds, near_z, far_z);
+        float dz = march_pos.z - scene_z;
+        if (dz > 0.0f && dz < thickness) {
+            hit = true;
+            hit_uv = uv_p;
+            hit_frac = (float)(i + 1) * (1.0f / 16.0f);
+            break;
+        }
+    }
+
+    if (!hit) {
+        return hdr;
+    }
+
+    float edge_dist = min(min(hit_uv.x, 1.0f - hit_uv.x), min(hit_uv.y, 1.0f - hit_uv.y));
+    float edge_fade = smoothstep(0.0f, 0.08f, edge_dist);
+    float ndv = saturate(-dot(view_dir, view_n));
+    float omndv = 1.0f - ndv;
+    float omndv2 = omndv * omndv;
+    float fresnel = 0.04f + 0.96f * (omndv2 * omndv2 * omndv);
+    float rough_fade = lerp(1.0f, saturate(1.0f - ndv * 0.45f), saturate(ssr_params.w));
+    float dist_fade = 1.0f - hit_frac * 0.5f;
+    float weight = saturate(edge_fade * fresnel * rough_fade * dist_fade * ssr_params.x);
+    float3 refl_col = g_scene_tex.SampleLevel(g_linear_clamp, hit_uv, 0.0f).rgb;
+    return lerp(hdr, refl_col, weight);
+}
+)HLSL" R"HLSL(
 float3 sample_scene_fxaa(float2 uv, float2 inv_res) {
     float3 rgb_m  = g_scene_tex.SampleLevel(g_linear_clamp, uv, 0.0f).rgb;
     float3 rgb_nw = g_scene_tex.SampleLevel(g_linear_clamp, uv + float2(-inv_res.x, -inv_res.y), 0.0f).rgb;
@@ -1593,6 +1716,9 @@ float4 main(PSIn input) : SV_TARGET {
     float near_z = max(params4.x, 0.001f);
     float far_z = max(params4.y, near_z + 0.1f);
     float ssao = compute_depth_ssao(input.uv, params1.xy, params2.x, near_z, far_z);
+
+    // Screen-Space Reflections (HDR pre-tonemap blend)
+    hdr = compute_ssr(input.uv, hdr, near_z, far_z);
 
     // Optional Depth-of-Field (8-tap disc bokeh based on linearized depth vs focus distance)
     if (params5.y > 0.01f && params5.z > 0.001f) {

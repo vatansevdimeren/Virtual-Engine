@@ -148,6 +148,15 @@ struct PostProcessConfig {
     f32 dof_focus_dist = 0.0f;       // World-space focus distance (<= 0 disables DoF)
     f32 dof_aperture = 0.0f;         // 0.0 .. 1.0 bokeh blur strength
     f32 god_rays_intensity = 0.0f;   // 0.0 .. 1.0 radial sun shafts
+    // AAA v10.5 Screen-Space Reflections, Primary Spot-Light Shadow Map & Custom Toon Ink Color
+    f32 ssr_intensity = 0.0f;        // 0.0 .. 1.0 screen-space reflection blend
+    f32 ssr_max_distance = 18.0f;    // View-space march distance
+    f32 ssr_thickness = 0.08f;       // Depth hit thickness threshold
+    f32 ssr_roughness_fade = 0.65f;  // Grazing/roughness fade factor
+    f32 toon_outline_r = 0.03f;      // Custom inverted-hull toon outline ink R
+    f32 toon_outline_g = 0.025f;     // Custom inverted-hull toon outline ink G
+    f32 toon_outline_b = 0.035f;     // Custom inverted-hull toon outline ink B
+    bool spot_shadow_enabled = false;// 1024x1024 shadow map for primary spotlight (spot_lights[0])
 };
 
 struct TextDraw {
@@ -738,8 +747,10 @@ public:
     bool readback_rgb24(std::vector<u8>& out_rgb24);
     bool save_png(const std::string& path_utf8);
 
-private:
+    // Opaque pImpl forward-declaration (defined privately in engine/src/render/dx11_internal.hpp).
     struct Impl;
+
+private:
     std::unique_ptr<Impl> impl_;
 };
 

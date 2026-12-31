@@ -1,5 +1,10 @@
 #include "dx11_internal.hpp"
 
+#if GEAI_PLATFORM_WINDOWS
+    #include <mutex>
+    #include <unordered_map>
+#endif
+
 // ============================================================================
 // DirectX 11 Hardware Renderer — Frame Pipeline Overview
 // ============================================================================
@@ -132,6 +137,274 @@ void Dx11Renderer::set_wireframe_3d(bool enabled) {
 }
 
 #if GEAI_PLATFORM_WINDOWS
+
+// ============================================================================
+// Virtual Engine v10.5.0 GPU Extras (Toon Ink, Spot Shadow Map & SSR)
+// ============================================================================
+// Kept local to the renderer translation units so dx11_internal.hpp stays intact.
+
+namespace detail::v105 {
+
+inline constexpr u32 kSpotShadowMapSize = 1024u;
+
+struct alignas(16) Extra3DCB {
+    f32 toon_outline_r = 0.03f;
+    f32 toon_outline_g = 0.025f;
+    f32 toon_outline_b = 0.035f;
+    f32 toon_outline_pad = 0.0f;
+    Mat4 spot_shadow_vp = Mat4::identity();
+    f32 spot_shadow_enabled = 0.0f;
+    f32 spot_shadow_inv_res = 1.0f / static_cast<f32>(kSpotShadowMapSize);
+    f32 spot_shadow_bias = 0.0025f;
+    f32 spot_shadow_pad = 0.0f;
+};
+static_assert(sizeof(Extra3DCB) % 16 == 0, "Extra3DCB must be 16-byte aligned");
+
+struct alignas(16) PostCB {
+    f32 ssr_intensity = 0.0f;
+    f32 ssr_max_distance = 18.0f;
+    f32 ssr_thickness = 0.08f;
+    f32 ssr_roughness_fade = 0.65f;
+    f32 proj_x = 1.0f;
+    f32 proj_y = 1.73205f;
+    f32 proj_aspect = 1.77778f;
+    f32 proj_valid = 0.0f;
+};
+static_assert(sizeof(PostCB) % 16 == 0, "v105::PostCB must be 16-byte aligned");
+
+struct State {
+    ComPtr<ID3D11Texture2D> spot_shadow_tex;
+    ComPtr<ID3D11DepthStencilView> spot_shadow_dsv;
+    ComPtr<ID3D11ShaderResourceView> spot_shadow_srv;
+    ComPtr<ID3D11Buffer> extra_3d_cb;
+    ComPtr<ID3D11Buffer> extra_post_cb;
+    Mat4 spot_shadow_vp = Mat4::identity();
+    bool spot_shadow_active = false;
+    bool spot_shadow_valid = false;
+    f32 proj_x = 1.0f;
+    f32 proj_y = 1.73205f;
+    f32 proj_aspect = 1.77778f;
+    bool proj_valid = false;
+};
+
+static std::mutex& state_mutex() {
+    static std::mutex mtx;
+    return mtx;
+}
+
+static std::unordered_map<const Dx11Renderer::Impl*, State>& state_map() {
+    static std::unordered_map<const Dx11Renderer::Impl*, State> map;
+    return map;
+}
+
+bool init_resources(Dx11Renderer::Impl* impl, std::string& out_error) {
+    if (!impl || !impl->device) {
+        return false;
+    }
+
+    State st{};
+
+    D3D11_TEXTURE2D_DESC smd{};
+    smd.Width = kSpotShadowMapSize;
+    smd.Height = kSpotShadowMapSize;
+    smd.MipLevels = 1u;
+    smd.ArraySize = 1u;
+    smd.Format = DXGI_FORMAT_R32_TYPELESS;
+    smd.SampleDesc.Count = 1u;
+    smd.Usage = D3D11_USAGE_DEFAULT;
+    smd.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
+
+    D3D11_DEPTH_STENCIL_VIEW_DESC dsvd{};
+    dsvd.Format = DXGI_FORMAT_D32_FLOAT;
+    dsvd.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC srvd{};
+    srvd.Format = DXGI_FORMAT_R32_FLOAT;
+    srvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    srvd.Texture2D.MipLevels = 1u;
+
+    if (FAILED(impl->device->CreateTexture2D(&smd, nullptr, st.spot_shadow_tex.GetAddressOf())) ||
+        FAILED(impl->device->CreateDepthStencilView(st.spot_shadow_tex.Get(), &dsvd, st.spot_shadow_dsv.GetAddressOf())) ||
+        FAILED(impl->device->CreateShaderResourceView(st.spot_shadow_tex.Get(), &srvd, st.spot_shadow_srv.GetAddressOf()))) {
+        out_error = "Failed to create 1024x1024 primary spotlight shadow map resources.";
+        return false;
+    }
+
+    D3D11_BUFFER_DESC cb_desc{};
+    cb_desc.Usage = D3D11_USAGE_DYNAMIC;
+    cb_desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    cb_desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+
+    cb_desc.ByteWidth = static_cast<UINT>(sizeof(Extra3DCB));
+    if (FAILED(impl->device->CreateBuffer(&cb_desc, nullptr, st.extra_3d_cb.GetAddressOf()))) {
+        out_error = "Failed to create v10.5 extra 3D constant buffer.";
+        return false;
+    }
+
+    cb_desc.ByteWidth = static_cast<UINT>(sizeof(PostCB));
+    if (FAILED(impl->device->CreateBuffer(&cb_desc, nullptr, st.extra_post_cb.GetAddressOf()))) {
+        out_error = "Failed to create v10.5 post-process SSR constant buffer.";
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lock(state_mutex());
+    state_map()[impl] = std::move(st);
+    return true;
+}
+
+void release(const Dx11Renderer::Impl* impl) {
+    if (!impl) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(state_mutex());
+    state_map().erase(impl);
+}
+
+void reset_frame(const Dx11Renderer::Impl* impl) {
+    std::lock_guard<std::mutex> lock(state_mutex());
+    auto it = state_map().find(impl);
+    if (it != state_map().end()) {
+        it->second.spot_shadow_active = false;
+        it->second.spot_shadow_valid = false;
+        it->second.proj_valid = false;
+    }
+}
+
+void record_proj(const Dx11Renderer::Impl* impl, const Mat4& proj, f32 aspect) {
+    std::lock_guard<std::mutex> lock(state_mutex());
+    auto it = state_map().find(impl);
+    if (it != state_map().end()) {
+        it->second.proj_x = proj.m[0];
+        it->second.proj_y = proj.m[5];
+        it->second.proj_aspect = aspect;
+        it->second.proj_valid = (std::fabs(proj.m[0]) > 1e-4f && std::fabs(proj.m[5]) > 1e-4f);
+    }
+}
+
+bool begin_spot_shadow(Dx11Renderer::Impl* impl, const SpotLight3D& spot) {
+    if (!impl || !impl->context) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(state_mutex());
+    auto it = state_map().find(impl);
+    if (it == state_map().end() || !it->second.spot_shadow_dsv) {
+        return false;
+    }
+    State& st = it->second;
+    const Vec3 dir = vec3_normalize(spot.dir);
+    const f32 outer_cos = std::clamp(spot.outer_cos, -0.999f, 0.999f);
+    const f32 outer_angle_deg = std::acos(outer_cos) * (180.0f / kPi);
+    const f32 fov_deg = std::clamp(2.0f * outer_angle_deg, 10.0f, 150.0f);
+    const f32 near_z = 0.15f;
+    const f32 far_z = std::max(spot.range, 2.0f);
+    const Vec3 target{spot.pos.x + dir.x, spot.pos.y + dir.y, spot.pos.z + dir.z};
+    const Vec3 up = (std::fabs(dir.y) > 0.98f) ? Vec3{0.0f, 0.0f, 1.0f} : Vec3{0.0f, 1.0f, 0.0f};
+    const Mat4 view = mat4_look_at_lh(spot.pos, target, up);
+    const Mat4 proj = mat4_perspective_fov_lh(fov_deg, 1.0f, near_z, far_z);
+    st.spot_shadow_vp = Mat4::multiply(view, proj);
+    st.spot_shadow_active = true;
+    st.spot_shadow_valid = true;
+
+    impl->context->ClearDepthStencilView(st.spot_shadow_dsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0u);
+    return true;
+}
+
+void disable_spot_shadow(const Dx11Renderer::Impl* impl) {
+    std::lock_guard<std::mutex> lock(state_mutex());
+    auto it = state_map().find(impl);
+    if (it != state_map().end()) {
+        it->second.spot_shadow_active = false;
+        it->second.spot_shadow_valid = false;
+    }
+}
+
+ID3D11DepthStencilView* get_spot_shadow_dsv(const Dx11Renderer::Impl* impl, Mat4& out_vp) {
+    std::lock_guard<std::mutex> lock(state_mutex());
+    auto it = state_map().find(impl);
+    if (it == state_map().end() || !it->second.spot_shadow_active || !it->second.spot_shadow_dsv) {
+        return nullptr;
+    }
+    out_vp = it->second.spot_shadow_vp;
+    return it->second.spot_shadow_dsv.Get();
+}
+
+void bind_3d_extras(Dx11Renderer::Impl* impl) {
+    if (!impl || !impl->context) {
+        return;
+    }
+    ID3D11Buffer* cb = nullptr;
+    ID3D11ShaderResourceView* spot_srv = nullptr;
+    Extra3DCB data{};
+    data.toon_outline_r = impl->post_cfg.toon_outline_r;
+    data.toon_outline_g = impl->post_cfg.toon_outline_g;
+    data.toon_outline_b = impl->post_cfg.toon_outline_b;
+    data.spot_shadow_inv_res = 1.0f / static_cast<f32>(kSpotShadowMapSize);
+    data.spot_shadow_bias = std::max(impl->shadow_cfg.bias, 0.0015f);
+    {
+        std::lock_guard<std::mutex> lock(state_mutex());
+        auto it = state_map().find(impl);
+        if (it == state_map().end()) {
+            return;
+        }
+        cb = it->second.extra_3d_cb.Get();
+        if (it->second.spot_shadow_valid && impl->post_cfg.spot_shadow_enabled && it->second.spot_shadow_srv) {
+            data.spot_shadow_vp = it->second.spot_shadow_vp;
+            data.spot_shadow_enabled = 1.0f;
+            spot_srv = it->second.spot_shadow_srv.Get();
+        }
+    }
+    if (cb) {
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (SUCCEEDED(impl->context->Map(cb, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
+            std::memcpy(mapped.pData, &data, sizeof(data));
+            impl->context->Unmap(cb, 0u);
+        }
+        impl->context->PSSetConstantBuffers(4u, 1u, &cb);
+    }
+    impl->context->PSSetShaderResources(5u, 1u, &spot_srv);
+}
+
+void unbind_spot_shadow_srv(Dx11Renderer::Impl* impl) {
+    if (!impl || !impl->context) {
+        return;
+    }
+    ID3D11ShaderResourceView* null_srv = nullptr;
+    impl->context->PSSetShaderResources(5u, 1u, &null_srv);
+}
+
+void bind_post_extras(Dx11Renderer::Impl* impl, bool debug_bypass) {
+    if (!impl || !impl->context) {
+        return;
+    }
+    ID3D11Buffer* cb = nullptr;
+    PostCB data{};
+    data.ssr_intensity = debug_bypass ? 0.0f : std::clamp(impl->post_cfg.ssr_intensity, 0.0f, 1.0f);
+    data.ssr_max_distance = std::max(impl->post_cfg.ssr_max_distance, 0.5f);
+    data.ssr_thickness = std::max(impl->post_cfg.ssr_thickness, 0.01f);
+    data.ssr_roughness_fade = std::clamp(impl->post_cfg.ssr_roughness_fade, 0.0f, 1.0f);
+    {
+        std::lock_guard<std::mutex> lock(state_mutex());
+        auto it = state_map().find(impl);
+        if (it == state_map().end()) {
+            return;
+        }
+        cb = it->second.extra_post_cb.Get();
+        data.proj_x = it->second.proj_x;
+        data.proj_y = it->second.proj_y;
+        data.proj_aspect = it->second.proj_aspect;
+        data.proj_valid = it->second.proj_valid ? 1.0f : 0.0f;
+    }
+    if (cb) {
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (SUCCEEDED(impl->context->Map(cb, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
+            std::memcpy(mapped.pData, &data, sizeof(data));
+            impl->context->Unmap(cb, 0u);
+        }
+        impl->context->PSSetConstantBuffers(2u, 1u, &cb);
+    }
+}
+
+}  // namespace detail::v105
 
 // ============================================================================
 // Dx11Renderer::Impl — Render Target Management & Teardown
@@ -316,6 +589,7 @@ bool Dx11Renderer::Impl::create_size_dependent_targets(u32 w, u32 h, std::string
 }
 
 void Dx11Renderer::Impl::reset() {
+    detail::v105::release(this);
     for (u32 i = 0u; i < kGpuTimerRingSize; ++i) {
         query_ts_end[i].Reset();
         query_ts_begin[i].Reset();
@@ -1280,6 +1554,11 @@ bool Dx11Renderer::init(const GpuConfig& config, std::string& out_error) {
         impl_->query_frame_count = 0u;
     }
 
+    if (!detail::v105::init_resources(impl_.get(), out_error)) {
+        impl_->reset();
+        return false;
+    }
+
     impl_->initialized = true;
     impl_->frame_finalized = true;
     return true;
@@ -1375,6 +1654,8 @@ void Dx11Renderer::begin_frame(f32 clear_r, f32 clear_g, f32 clear_b) {
         return;
     }
     impl_->unbind_ps_srvs();
+    detail::v105::unbind_spot_shadow_srv(impl_.get());
+    detail::v105::reset_frame(impl_.get());
     impl_->spot_lights_3d.clear();
     impl_->pending_texts.clear();
     impl_->pending_ui_rects.clear();
@@ -1468,6 +1749,7 @@ void Dx11Renderer::end_frame() {
 
     auto* ctx = impl_->context.Get();
     impl_->unbind_ps_srvs();
+    detail::v105::unbind_spot_shadow_srv(impl_.get());
 
     const bool debug_bypass = (impl_->debug_view_mode == DebugViewMode::Depth ||
                                impl_->debug_view_mode == DebugViewMode::WorldNormal);
@@ -1662,6 +1944,7 @@ void Dx11Renderer::end_frame() {
     };
     ctx->PSSetShaderResources(0u, 4u, comp_srvs);
     ctx->PSSetSamplers(0u, 2u, comp_samps);
+    detail::v105::bind_post_extras(impl_.get(), debug_bypass);
     ctx->PSSetShader(
         (impl_->custom_post_ps && !debug_bypass) ? impl_->custom_post_ps.Get() : impl_->default_post_ps.Get(),
         nullptr,

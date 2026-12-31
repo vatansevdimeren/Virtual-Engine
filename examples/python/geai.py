@@ -587,7 +587,7 @@ def step_game_batch(games, buttons=None, ticks=1):
 
 
 # ============================================================================
-# CLI Agent & Persistent JSON-RPC Daemon Clients (v6.1, stdlib only)
+# CLI Agent & Persistent JSON-RPC Daemon Clients (v10.5.0 / ABI v5.5, stdlib only)
 # ============================================================================
 
 def _find_agent_exe():
@@ -614,7 +614,7 @@ def _try_parse_json(text):
 
 
 class AgentClient:
-    """Zero-dependency subprocess wrapper for `geai_agent` CLI commands (v6.1)."""
+    """Zero-dependency subprocess wrapper for `geai_agent` CLI commands (v10.5.0 / ABI v5.5)."""
 
     def __init__(self, agent_path=None, cwd=None, timeout=60.0):
         self.agent_path = str(agent_path) if agent_path is not None else str(_find_agent_exe())
@@ -667,6 +667,11 @@ class AgentClient:
         som_json=None,
         multi_cam=False,
         debug_view=None,
+        window=False,
+        context_window=False,
+        record_inputs=None,
+        replay_inputs=None,
+        export_wav=None,
         out=None,
     ):
         dll_list = [dlls] if isinstance(dlls, (str, os.PathLike)) else list(dlls)
@@ -711,6 +716,16 @@ class AgentClient:
             args.append("--multi-cam")
         if debug_view is not None:
             args += ["--debug-view", str(debug_view)]
+        if window:
+            args.append("--window")
+        if context_window:
+            args.append("--context-window")
+        if record_inputs is not None:
+            args += ["--record-inputs", str(record_inputs)]
+        if replay_inputs is not None:
+            args += ["--replay-inputs", str(replay_inputs)]
+        if export_wav is not None:
+            args += ["--export-wav", str(export_wav)]
         if out is not None:
             args += ["--out", str(out)]
         return self.run(args)

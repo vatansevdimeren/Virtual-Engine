@@ -17,9 +17,11 @@
 // `host_bridge_audio_io.cpp` owns audio, window control, saves, UI widgets, and input maps.
 // ============================================================================
 
+#include "geai/atmosphere.hpp"
 #include "geai/audio.hpp"
 #include "geai/audio_3d.hpp"
 #include "geai/audio_dsp.hpp"
+#include "geai/camera_i18n.hpp"
 #include "geai/gltf.hpp"
 #include "geai/gpu_renderer.hpp"
 #include "geai/ik_solver.hpp"
@@ -31,6 +33,7 @@
 #include "geai/splines_triggers.hpp"
 #include "geai/terrain.hpp"
 #include "geai/types.hpp"
+#include "geai/vehicle.hpp"
 #include "geai/wav_loader.hpp"
 
 #include <atomic>
@@ -266,6 +269,23 @@ struct ParticleEmitter3DSlot {
     u32 rng_state = 0x9E3779B9u;
 };
 
+// Persistent 4-Wheel Vehicle3D, CameraRig3D, Atmosphere & Audio Bus DSP state (ABI v5.5)
+inline constexpr u32 kMaxVehicles3D = 32u;
+inline constexpr u32 kMaxCameraRigs3D = 16u;
+inline constexpr u32 kMaxAudioBuses = 4u;
+
+struct Vehicle3DSlot {
+    bool active = false;
+    geai::vehicle::VehicleBody body{};
+};
+
+struct CameraRig3DSlot {
+    bool active = false;
+    geai::cam::CameraRig3D rig{};
+    f32 base_fov_deg = 60.0f;
+    f32 fov_kick_deg = 0.0f;
+};
+
 struct FrameCaptureBuffer {
     std::vector<geai::gpu::Quad2D> quads;
     std::vector<geai::gpu::PointLight2D> lights;
@@ -322,6 +342,14 @@ struct FrameCaptureBuffer {
     geai::gpu::PostProcessConfig post_process_override{};
     bool has_post_v3_override = false;
     GeaiPostProcessV3 post_v3_override{};
+    bool has_post_v4_override = false;
+    GeaiPostProcessV4 post_v4_override{};
+    std::vector<Vehicle3DSlot> vehicles_3d;            // 1-based handles, cap 32
+    std::vector<CameraRig3DSlot> camera_rigs_3d;       // 1-based handles, cap 16
+    geai::atmo::AtmosphereController atmosphere_3d{};
+    geai::PCG32 atmosphere_rng{0xA7405EEDULL};
+    geai::audio::dsp::BiquadFilter bus_lowpass[kMaxAudioBuses]{};
+    bool bus_lowpass_enabled[kMaxAudioBuses]{};
     bool has_sharpen_override = false;
     f32 sharpen_override = 0.22f;
     bool has_bloom_user_override = false;
@@ -425,6 +453,8 @@ struct FrameCaptureBuffer {
         vp3d_x = vp3d_y = vp3d_w = vp3d_h = 0u;
         has_post_v3_override = false;
         post_v3_override = GeaiPostProcessV3{};
+        has_post_v4_override = false;
+        post_v4_override = GeaiPostProcessV4{};
         culled_3d_count = 0u;
     }
 };
@@ -691,6 +721,19 @@ int cb_particle_3d_update_emitter(void* user, uint32_t emitter_id, float x, floa
 int cb_particle_3d_burst(void* user, uint32_t emitter_id, uint32_t count);
 void cb_particle_3d_step(void* user, float dt);
 int cb_particle_3d_destroy_emitter(void* user, uint32_t emitter_id);
+/* ABI v5.5 callbacks */
+void cb_set_post_process_v4(void* user, const GeaiPostProcessV4* cfg);
+uint32_t cb_vehicle_3d_create(void* user, const GeaiVehicleConfig3D* cfg, float start_x, float start_y, float start_z, float start_yaw);
+int cb_vehicle_3d_step(void* user, uint32_t vehicle_id, const GeaiVehicleInput3D* input, float dt, uint32_t terrain_id, GeaiVehicleState3D* out_state);
+int cb_vehicle_3d_get_state(void* user, uint32_t vehicle_id, GeaiVehicleState3D* out_state);
+int cb_vehicle_3d_destroy(void* user, uint32_t vehicle_id);
+uint32_t cb_camera_rig_3d_create(void* user, const GeaiCameraRig3DConfig* cfg);
+int cb_camera_rig_3d_update(void* user, uint32_t rig_id, float target_x, float target_y, float target_z, float desired_yaw, float desired_pitch, float desired_dist, float dt, uint32_t apply_to_camera, GeaiCameraRig3DState* out_state);
+int cb_camera_rig_3d_add_trauma(void* user, uint32_t rig_id, float trauma, float fov_kick_deg);
+int cb_camera_rig_3d_destroy(void* user, uint32_t rig_id);
+int cb_ik_solve_fabrik_3d(void* user, float* io_xyz_joints, uint32_t joint_count, float target_x, float target_y, float target_z, uint32_t max_iters, float tolerance);
+int cb_set_time_of_day_3d(void* user, const GeaiTimeOfDay3D* tod, GeaiAtmosphereOut3D* out_atmo);
+void cb_audio_set_bus_lowpass(void* user, uint32_t bus_id, float cutoff_hz, float resonance_q);
 
 void mix_wav_clips_into_pcm(FrameCaptureBuffer& capture, std::span<i16> stereo_pcm) noexcept;
 

@@ -1598,4 +1598,231 @@ void cb_physics_3d_debug_draw(void* user, uint32_t enabled) {
     frame_buffer->physics_3d_debug_draw = (enabled != 0u);
 }
 
+// ============================================================================
+// ABI v5.5 4-Wheel Raycast Vehicle3D & FABRIK Multi-Bone IK Callbacks
+// ============================================================================
+
+namespace {
+
+void fill_vehicle_state(const geai::vehicle::VehicleBody& body, GeaiVehicleState3D* out_state) noexcept {
+    if (!out_state) {
+        return;
+    }
+    out_state->x = body.pos.x;
+    out_state->y = body.pos.y;
+    out_state->z = body.pos.z;
+    out_state->vx = body.vel.x;
+    out_state->vy = body.vel.y;
+    out_state->vz = body.vel.z;
+    out_state->yaw = body.yaw;
+    out_state->pitch = body.pitch;
+    out_state->roll = body.roll;
+    out_state->speed_mps = body.speed_mps;
+    out_state->rpm = body.rpm;
+    out_state->gear = body.gear;
+    out_state->slip_angle_rad = body.slip_angle_rad;
+    out_state->nitro_remaining = body.nitro_remaining;
+    for (usize i = 0u; i < 4u; ++i) {
+        out_state->wheel_compression[i] = body.wheel_compression[i];
+    }
+    out_state->wheels_grounded = body.wheels_grounded;
+}
+
+}  // namespace
+
+uint32_t cb_vehicle_3d_create(void* user,
+                              const GeaiVehicleConfig3D* cfg,
+                              float start_x, float start_y, float start_z,
+                              float start_yaw) {
+    if (!user) {
+        return 0u;
+    }
+    auto* frame_buffer = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(start_x) || !finite_f32(start_y) || !finite_f32(start_z) || !finite_f32(start_yaw)) {
+        record_anomaly(frame_buffer, "vehicle_3d_create", "non-finite start pose");
+        set_host_error(frame_buffer, "vehicle_3d_create: non-finite start pose");
+        return 0u;
+    }
+
+    u32 slot_idx = 0xFFFFFFFFu;
+    for (u32 i = 0u; i < static_cast<u32>(frame_buffer->vehicles_3d.size()); ++i) {
+        if (!frame_buffer->vehicles_3d[i].active) {
+            slot_idx = i;
+            break;
+        }
+    }
+    if (slot_idx == 0xFFFFFFFFu) {
+        if (frame_buffer->vehicles_3d.size() >= kMaxVehicles3D) {
+            set_host_error(frame_buffer, "vehicle_3d_create: vehicle slot limit (32) reached");
+            return 0u;
+        }
+        slot_idx = static_cast<u32>(frame_buffer->vehicles_3d.size());
+        frame_buffer->vehicles_3d.emplace_back();
+    }
+
+    geai::vehicle::VehicleConfig vcfg{};
+    if (cfg != nullptr) {
+        auto apply_pos = [](f32 src, f32& dst) noexcept {
+            if (std::isfinite(src) && src > 0.0f) {
+                dst = src;
+            }
+        };
+        apply_pos(cfg->mass, vcfg.mass);
+        apply_pos(cfg->wheelbase, vcfg.wheelbase);
+        apply_pos(cfg->track_width, vcfg.track_width);
+        apply_pos(cfg->max_engine_force, vcfg.max_engine_force);
+        apply_pos(cfg->brake_force, vcfg.brake_force);
+        apply_pos(cfg->max_steer_rad, vcfg.max_steer_rad);
+        apply_pos(cfg->drag_coeff, vcfg.drag_coeff);
+        apply_pos(cfg->downforce_coeff, vcfg.downforce_coeff);
+        apply_pos(cfg->lateral_grip, vcfg.lateral_grip);
+        apply_pos(cfg->drift_grip, vcfg.drift_grip);
+        apply_pos(cfg->suspension_rest, vcfg.suspension_rest);
+        apply_pos(cfg->suspension_stiffness, vcfg.suspension_stiffness);
+        apply_pos(cfg->suspension_damping, vcfg.suspension_damping);
+        apply_pos(cfg->redline_rpm, vcfg.redline_rpm);
+        apply_pos(cfg->nitro_force, vcfg.nitro_force);
+        apply_pos(cfg->nitro_capacity, vcfg.nitro_capacity);
+    }
+
+    Vehicle3DSlot slot{};
+    slot.active = true;
+    slot.body = geai::vehicle::VehicleBody(vcfg);
+    slot.body.reset({start_x, start_y, start_z}, start_yaw);
+    frame_buffer->vehicles_3d[slot_idx] = slot;
+    clear_host_error(frame_buffer);
+    return slot_idx + 1u;
+}
+
+int cb_vehicle_3d_step(void* user,
+                       uint32_t vehicle_id,
+                       const GeaiVehicleInput3D* input,
+                       float dt,
+                       uint32_t terrain_id,
+                       GeaiVehicleState3D* out_state) {
+    if (!user || vehicle_id == 0u) {
+        return 0;
+    }
+    auto* frame_buffer = static_cast<FrameCaptureBuffer*>(user);
+    if (vehicle_id > frame_buffer->vehicles_3d.size() || !frame_buffer->vehicles_3d[vehicle_id - 1u].active) {
+        set_host_error(frame_buffer, "vehicle_3d_step: invalid or inactive vehicle_id");
+        return 0;
+    }
+    if (!finite_f32(dt) || dt < 0.0f) {
+        record_anomaly(frame_buffer, "vehicle_3d_step", "invalid or non-finite dt");
+        set_host_error(frame_buffer, "vehicle_3d_step: invalid or non-finite dt");
+        return 0;
+    }
+
+    geai::vehicle::VehicleInput vin{};
+    if (input != nullptr) {
+        if (!finite_f32(input->throttle) || !finite_f32(input->steer) || !finite_f32(input->brake)) {
+            record_anomaly(frame_buffer, "vehicle_3d_step", "non-finite vehicle input");
+            set_host_error(frame_buffer, "vehicle_3d_step: non-finite vehicle input");
+            return 0;
+        }
+        vin.throttle = input->throttle;
+        vin.steer = input->steer;
+        vin.brake = input->brake;
+        vin.handbrake = (input->handbrake != 0u);
+        vin.nitro = (input->nitro != 0u);
+    }
+
+    auto& body = frame_buffer->vehicles_3d[vehicle_id - 1u].body;
+    if (terrain_id != 0u && terrain_id <= frame_buffer->terrains_3d.size()) {
+        const geai::terrain::TerrainGrid& grid = frame_buffer->terrains_3d[terrain_id - 1u];
+        if (grid.is_valid()) {
+            body.step(vin, dt, [&grid](f32 wx, f32 wz) noexcept -> f32 {
+                return grid.sample_height(wx, wz);
+            });
+        } else {
+            body.step(vin, dt);
+        }
+    } else {
+        body.step(vin, dt);
+    }
+
+    fill_vehicle_state(body, out_state);
+    clear_host_error(frame_buffer);
+    return 1;
+}
+
+int cb_vehicle_3d_get_state(void* user, uint32_t vehicle_id, GeaiVehicleState3D* out_state) {
+    if (!user || vehicle_id == 0u || !out_state) {
+        return 0;
+    }
+    auto* frame_buffer = static_cast<FrameCaptureBuffer*>(user);
+    if (vehicle_id > frame_buffer->vehicles_3d.size() || !frame_buffer->vehicles_3d[vehicle_id - 1u].active) {
+        set_host_error(frame_buffer, "vehicle_3d_get_state: invalid or inactive vehicle_id");
+        return 0;
+    }
+    fill_vehicle_state(frame_buffer->vehicles_3d[vehicle_id - 1u].body, out_state);
+    clear_host_error(frame_buffer);
+    return 1;
+}
+
+int cb_vehicle_3d_destroy(void* user, uint32_t vehicle_id) {
+    if (!user || vehicle_id == 0u) {
+        return 0;
+    }
+    auto* frame_buffer = static_cast<FrameCaptureBuffer*>(user);
+    if (vehicle_id > frame_buffer->vehicles_3d.size() || !frame_buffer->vehicles_3d[vehicle_id - 1u].active) {
+        return 0;
+    }
+    frame_buffer->vehicles_3d[vehicle_id - 1u] = Vehicle3DSlot{};
+    return 1;
+}
+
+int cb_ik_solve_fabrik_3d(void* user,
+                          float* io_xyz_joints,
+                          uint32_t joint_count,
+                          float target_x, float target_y, float target_z,
+                          uint32_t max_iters,
+                          float tolerance) {
+    if (!user || !io_xyz_joints) {
+        return 0;
+    }
+    auto* frame_buffer = static_cast<FrameCaptureBuffer*>(user);
+    if (joint_count < 2u || joint_count > geai::ik::FabrikChain::kMaxJoints) {
+        record_anomaly(frame_buffer, "ik_solve_fabrik_3d", "joint_count out of range [2..32]");
+        set_host_error(frame_buffer, "ik_solve_fabrik_3d: joint_count out of range [2..32]");
+        return 0;
+    }
+    if (!finite_f32(target_x) || !finite_f32(target_y) || !finite_f32(target_z)) {
+        record_anomaly(frame_buffer, "ik_solve_fabrik_3d", "non-finite FABRIK target");
+        set_host_error(frame_buffer, "ik_solve_fabrik_3d: non-finite target");
+        return 0;
+    }
+
+    geai::ik::Vec3 positions[geai::ik::FabrikChain::kMaxJoints]{};
+    for (u32 i = 0u; i < joint_count; ++i) {
+        const f32 x = io_xyz_joints[i * 3u + 0u];
+        const f32 y = io_xyz_joints[i * 3u + 1u];
+        const f32 z = io_xyz_joints[i * 3u + 2u];
+        if (!finite_f32(x) || !finite_f32(y) || !finite_f32(z)) {
+            record_anomaly(frame_buffer, "ik_solve_fabrik_3d", "non-finite joint coordinate");
+            set_host_error(frame_buffer, "ik_solve_fabrik_3d: non-finite joint coordinate");
+            return 0;
+        }
+        positions[i] = {x, y, z};
+    }
+
+    geai::ik::FabrikChain chain{};
+    if (!chain.init(positions, joint_count)) {
+        set_host_error(frame_buffer, "ik_solve_fabrik_3d: degenerate segment lengths");
+        return 0;
+    }
+    const u32 iters = (max_iters > 0u) ? max_iters : 16u;
+    const f32 tol = (finite_f32(tolerance) && tolerance > 0.0f) ? tolerance : 1e-3f;
+    (void)chain.solve({target_x, target_y, target_z}, iters, tol);
+
+    for (u32 i = 0u; i < joint_count; ++i) {
+        io_xyz_joints[i * 3u + 0u] = chain.joints[i].x;
+        io_xyz_joints[i * 3u + 1u] = chain.joints[i].y;
+        io_xyz_joints[i * 3u + 2u] = chain.joints[i].z;
+    }
+    clear_host_error(frame_buffer);
+    return 1;
+}
+
 }  // namespace geai::agent

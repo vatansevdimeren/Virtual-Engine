@@ -1,4 +1,4 @@
-// Zero-dependency C# (.NET 8+) client for Virtual Engine v10.0.1 (`geai_agent`).
+// Zero-dependency C# (.NET 8+) client for Virtual Engine v10.5.0 / ABI v5.5 (`geai_agent`).
 // Uses only System.Diagnostics.Process and System.Text.Json.
 
 #nullable enable
@@ -27,7 +27,7 @@ public sealed record GeaiCommandResult(
 }
 
 /// <summary>
-/// Zero-dependency subprocess wrapper for <c>geai_agent</c> CLI commands (Virtual Engine v10.0.1).
+/// Zero-dependency subprocess wrapper for <c>geai_agent</c> CLI commands (Virtual Engine v10.5.0 / ABI v5.5).
 /// </summary>
 public sealed class GeaiAgentClient
 {

@@ -325,7 +325,8 @@ void mix_wav_clips_into_pcm(FrameCaptureBuffer& capture, std::span<i16> stereo_p
     }
     std::scoped_lock lock(capture.audio_mutex);
     const bool has_wav = (capture.wav_mixer.active_voices() > 0u);
-    if (!has_wav && !capture.live_reverb_enabled) {
+    const bool has_master_lowpass = capture.bus_lowpass_enabled[0u];
+    if (!has_wav && !capture.live_reverb_enabled && !has_master_lowpass) {
         return;
     }
     const f32 vol = std::clamp(capture.master_volume.load(std::memory_order_relaxed), 0.0f, 1.0f);
@@ -348,13 +349,18 @@ void mix_wav_clips_into_pcm(FrameCaptureBuffer& capture, std::span<i16> stereo_p
                 }
             }
         }
-        if (capture.live_reverb_enabled) {
+        if (capture.live_reverb_enabled || has_master_lowpass) {
             f32 fbuf[1024]{};
             const usize frames = aligned / 2u;
             for (usize i = 0u; i < aligned; ++i) {
                 fbuf[i] = static_cast<f32>(stereo_pcm[offset + i]) / 32768.0f;
             }
-            capture.live_reverb.process_stereo(fbuf, frames);
+            if (capture.live_reverb_enabled) {
+                capture.live_reverb.process_stereo(fbuf, frames);
+            }
+            if (has_master_lowpass) {
+                capture.bus_lowpass[0u].process_stereo(fbuf, frames);
+            }
             for (usize i = 0u; i < aligned; ++i) {
                 stereo_pcm[offset + i] = static_cast<i16>(std::clamp(fbuf[i] * 32767.0f, -32768.0f, 32767.0f));
             }
@@ -596,6 +602,30 @@ void cb_set_audio_bus_volume(void* user, uint32_t bus_id, float volume) {
     auto* buf = static_cast<FrameCaptureBuffer*>(user);
     std::scoped_lock lock(buf->audio_mutex);
     buf->wav_mixer.set_bus_volume(bus_id, std::clamp(volume, 0.0f, 2.0f));
+}
+
+void cb_audio_set_bus_lowpass(void* user, uint32_t bus_id, float cutoff_hz, float resonance_q) {
+    if (!user) {
+        return;
+    }
+    auto* frame_buffer = static_cast<FrameCaptureBuffer*>(user);
+    if (bus_id >= kMaxAudioBuses) {
+        record_anomaly(frame_buffer, "audio_set_bus_lowpass", "bus_id out of range [0..3]");
+        return;
+    }
+    if (!finite_f32(cutoff_hz) || !finite_f32(resonance_q)) {
+        record_anomaly(frame_buffer, "audio_set_bus_lowpass", "non-finite cutoff_hz or resonance_q");
+        return;
+    }
+    std::scoped_lock lock(frame_buffer->audio_mutex);
+    if (cutoff_hz <= 0.0f || cutoff_hz >= 19500.0f) {
+        frame_buffer->bus_lowpass_enabled[bus_id] = false;
+        frame_buffer->bus_lowpass[bus_id].reset();
+    } else {
+        const f32 q = (resonance_q > 0.0f) ? resonance_q : 0.70710678f;
+        frame_buffer->bus_lowpass[bus_id].configure(geai::audio::dsp::FilterType::LowPass, cutoff_hz, q);
+        frame_buffer->bus_lowpass_enabled[bus_id] = true;
+    }
 }
 
 // ============================================================================

@@ -1,10 +1,12 @@
 #include "geai/studio.hpp"
 
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <system_error>
+#include <thread>
 #include <utility>
 
 #if defined(_WIN32)
@@ -95,13 +97,20 @@ bool write_text_file(const std::string& path, std::string_view text) {
         return false;
     }
     std::error_code ec;
-    std::filesystem::rename(temporary, to_path(path), ec);
-    if (ec) {
-        std::error_code ignored;
-        std::filesystem::remove(temporary, ignored);
-        return false;
+    const std::filesystem::path target = to_path(path);
+    for (u32 attempt = 0; attempt < 5u; ++attempt) {
+        ec.clear();
+        std::filesystem::rename(temporary, target, ec);
+        if (!ec) {
+            return true;
+        }
+        if (attempt + 1u < 5u) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
     }
-    return true;
+    std::error_code ignored;
+    std::filesystem::remove(temporary, ignored);
+    return false;
 }
 
 WriteResult write_new_text_file(const std::string& path, std::string_view text) {
