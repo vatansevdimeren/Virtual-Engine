@@ -1,5 +1,22 @@
 #pragma once
 
+// ============================================================================
+// File Purpose & Data-Flow Overview: host_bridge.hpp
+// ============================================================================
+// Declares the shared `FrameCaptureBuffer` state and all ABI v5.3 host
+// callback entry points (`cb_*`) that bridge hot-reloadable gameplay DLLs to
+// the engine's concrete subsystems:
+//   - Gameplay DLL  --[GeaiHostContext callbacks]--> FrameCaptureBuffer
+//   - FrameCaptureBuffer --[render_captured_frame]--> Dx11Renderer (2D/3D/UI)
+//   - FrameCaptureBuffer --[cb_physics_3d_*]--------> PhysicsWorld3D
+//   - FrameCaptureBuffer --[mix_wav_clips_into_pcm]-> AudioOutput / Mixer
+//
+// `host_bridge.cpp` implements rendering/camera callbacks and frame flushing.
+// `host_bridge_assets.cpp` owns meshes, textures, .gpak VFS, GLB, terrain, and splines.
+// `host_bridge_physics.cpp` owns 3D rigid bodies, raycasts, character controller, NavMesh, and IK.
+// `host_bridge_audio_io.cpp` owns audio, window control, saves, UI widgets, and input maps.
+// ============================================================================
+
 #include "geai/audio.hpp"
 #include "geai/audio_3d.hpp"
 #include "geai/audio_dsp.hpp"
@@ -241,15 +258,18 @@ struct FrameCaptureBuffer {
     std::vector<geai::gpu::PointLight3D> lights_3d;
     std::vector<geai::gpu::SpotLight3D> spot_lights_3d;
     std::vector<CapturedEntityMeta> entities_meta;
-    std::vector<DeferredTexture> textures;             // 1-based handles returned to DLLs
+    std::vector<DeferredTexture> textures;             // 1-based handles returned to DLLs (0 = none/invalid)
     std::vector<u32> free_texture_slots;
-    std::vector<u32> pending_destroy_gpu_textures;
+    std::vector<u32> pending_destroy_gpu_textures;     // Flushed on the DX11 render thread in render_captured_frame
     std::unordered_map<std::string, u32> texture_path_cache;
     std::string last_error;
-    std::vector<BuiltinMesh3D> custom_meshes;          // 100-based handles returned to DLLs
+    // 100-based handles separate custom/procedural/loaded meshes from built-in primitives (0..7).
+    std::vector<BuiltinMesh3D> custom_meshes;
     std::vector<CustomSkinnedMesh3D> skinned_meshes;   // 1-based handles returned to DLLs
     std::vector<geai::gltf::GltfScene> glb_scenes;     // 1-based handles returned by load_glb_scene
     std::vector<std::unique_ptr<geai::pak::PakReader>> mounted_paks;
+    // Protects live audio voices, WAV clips, Mixer, and reverb state accessed concurrently
+    // by gameplay callbacks and the WASAPI audio thread (`mix_wav_clips_into_pcm`).
     mutable std::mutex audio_mutex;
     std::atomic<f32> master_volume{1.0f};
     geai::audio::wav::SampleMixer wav_mixer;
@@ -377,26 +397,26 @@ inline bool finite_f32(f32 v) noexcept {
     return std::isfinite(v);
 }
 
-inline void set_host_error(FrameCaptureBuffer* buf, std::string_view msg) {
-    if (buf) {
-        buf->last_error.assign(msg.data(), msg.size());
+inline void set_host_error(FrameCaptureBuffer* frame_buffer, std::string_view msg) {
+    if (frame_buffer) {
+        frame_buffer->last_error.assign(msg.data(), msg.size());
     }
 }
 
-inline void clear_host_error(FrameCaptureBuffer* buf) noexcept {
-    if (buf) {
-        buf->last_error.clear();
+inline void clear_host_error(FrameCaptureBuffer* frame_buffer) noexcept {
+    if (frame_buffer) {
+        frame_buffer->last_error.clear();
     }
 }
 
-inline void record_anomaly(FrameCaptureBuffer* buf, const char* callback, const char* reason) {
-    if (!buf) {
+inline void record_anomaly(FrameCaptureBuffer* frame_buffer, const char* callback, const char* reason) {
+    if (!frame_buffer) {
         return;
     }
-    ++buf->anomalies;
-    if (buf->anomaly_log.size() < 64u) {
-        buf->anomaly_log.push_back(AnomalyRecord{
-            buf->current_tick,
+    ++frame_buffer->anomalies;
+    if (frame_buffer->anomaly_log.size() < 64u) {
+        frame_buffer->anomaly_log.push_back(AnomalyRecord{
+            frame_buffer->current_tick,
             callback ? std::string(callback) : std::string(),
             reason ? std::string(reason) : std::string(),
         });
@@ -420,7 +440,7 @@ inline void sync_input_state_from_buttons(FrameCaptureBuffer& capture,
     sync_key(0x10u, (buttons & GEAI_BTN_DASH) != 0u, (prev_buttons & GEAI_BTN_DASH) != 0u);
 }
 
-bool resolve_sandboxed_asset_path(const FrameCaptureBuffer& buf,
+bool resolve_sandboxed_asset_path(const FrameCaptureBuffer& frame_buffer,
                                   std::string_view raw_path,
                                   std::filesystem::path& out_disk_path,
                                   std::string& out_error);
@@ -428,7 +448,7 @@ bool resolve_sandboxed_asset_path(const FrameCaptureBuffer& buf,
 int host_mount_pak(FrameCaptureBuffer& capture, const std::string& pak_path_utf8);
 int host_load_input_map(FrameCaptureBuffer& capture, const std::string& json_path_utf8);
 
-bool try_read_mounted_pak(const FrameCaptureBuffer& buf,
+bool try_read_mounted_pak(const FrameCaptureBuffer& frame_buffer,
                           const char* vpath,
                           std::vector<u8>& out_bytes);
 
