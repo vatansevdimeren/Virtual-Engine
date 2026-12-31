@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-// Cyber Arena 3D — Shared POD Persistent State & Math Helpers (Module ABI v4)
+// Cyber Arena 3D — Shared POD Persistent State & Math Helpers (Module ABI v5.6)
 // ============================================================================
 // Pure C++20, zero heap allocations, zero mutable globals, zero dependencies.
 // Entire state lives inside ctx->persistent_state and survives hot-reloads.

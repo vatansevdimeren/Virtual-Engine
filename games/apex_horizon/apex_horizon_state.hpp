@@ -2,7 +2,7 @@
 // ============================================================================
 // Apex Horizon 3D — Shared POD Persistent State & Terrain/Math Helpers
 // ============================================================================
-// ABI v4.2 Showcase: 3D procedural terrain, 4-wheel off-road rover, directional
+// ABI v5.6 Showcase: 3D procedural terrain, 4-wheel off-road rover, directional
 // shadows, procedural golden-hour skybox, PBR materials, GPU-instanced props,
 // 3D billboard particles, and HD HUD.
 //

@@ -1,5 +1,5 @@
 // ============================================================================
-// Cyber Arena 3D — Hot-Reloadable 3D Action Arena C++20 Module (ABI v4)
+// Cyber Arena 3D — Hot-Reloadable 3D Action Arena C++20 Module (ABI v5.6)
 // ============================================================================
 // Rules:
 // - Pure C++20, zero third-party dependencies, zero mutable global state.
@@ -97,7 +97,7 @@ static int mod_on_init(GeaiHostContext* ctx) {
         return -1;
     }
     init_fresh_state(s);
-    log_line(ctx, "cyber_arena: initialized ABI v4 3D action arena state");
+    log_line(ctx, "cyber_arena: initialized ABI v5.6 3D action arena state");
     return 0;
 }
 

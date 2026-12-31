@@ -546,9 +546,143 @@ void cb_emit_mesh_3d_pbr_v3(void* user, const GeaiMesh3DMaterialExt* mesh) {
     draw.uv_scale_y = (mesh->uv_scale_y == 0.0f) ? 1.0f : mesh->uv_scale_y;
     draw.uv_offset_x = mesh->uv_offset_x;
     draw.uv_offset_y = mesh->uv_offset_y;
-    draw.shading_mode = std::min<u32>(mesh->shading_mode, 2u);
+    draw.shading_mode = std::min<u32>(mesh->shading_mode, 4u);
     draw.outline_width = std::max(mesh->outline_width, 0.0f);
     buf->meshes_3d_pbr_v3.push_back(draw);
+}
+
+// ============================================================================
+// ABI v5.6 Mesh LOD Groups + Automatic Frustum Culling
+// ============================================================================
+
+uint32_t cb_mesh_lod_group_create(void* user, const GeaiMeshLodGroup3D* desc) {
+    if (!user || !desc) {
+        return 0u;
+    }
+    auto* frame_buffer = static_cast<FrameCaptureBuffer*>(user);
+    if (desc->lod_count < 1u || desc->lod_count > 4u) {
+        record_anomaly(frame_buffer, "mesh_lod_group_create", "lod_count out of range [1..4]");
+        set_host_error(frame_buffer, "mesh_lod_group_create: lod_count out of range [1..4]");
+        return 0u;
+    }
+    if (!finite_f32(desc->hysteresis) || desc->hysteresis < 0.0f) {
+        record_anomaly(frame_buffer, "mesh_lod_group_create", "invalid hysteresis");
+        set_host_error(frame_buffer, "mesh_lod_group_create: invalid hysteresis");
+        return 0u;
+    }
+    for (u32 i = 0u; i < desc->lod_count; ++i) {
+        if (!finite_f32(desc->lod_distances[i]) || desc->lod_distances[i] < 0.0f) {
+            record_anomaly(frame_buffer, "mesh_lod_group_create", "invalid lod_distances");
+            set_host_error(frame_buffer, "mesh_lod_group_create: invalid lod_distances");
+            return 0u;
+        }
+    }
+
+    u32 slot_idx = 0xFFFFFFFFu;
+    for (u32 i = 0u; i < static_cast<u32>(frame_buffer->mesh_lod_groups_3d.size()); ++i) {
+        if (!frame_buffer->mesh_lod_groups_3d[i].active) {
+            slot_idx = i;
+            break;
+        }
+    }
+    if (slot_idx == 0xFFFFFFFFu) {
+        if (frame_buffer->mesh_lod_groups_3d.size() >= kMaxMeshLodGroups3D) {
+            set_host_error(frame_buffer, "mesh_lod_group_create: LOD group limit (64) reached");
+            return 0u;
+        }
+        slot_idx = static_cast<u32>(frame_buffer->mesh_lod_groups_3d.size());
+        frame_buffer->mesh_lod_groups_3d.emplace_back();
+    }
+
+    MeshLodGroup3DSlot slot{};
+    slot.active = true;
+    slot.prev_lod = 0u;
+    slot.thresholds.lod_count = desc->lod_count;
+    slot.thresholds.hysteresis = (desc->hysteresis > 0.0f) ? desc->hysteresis : 1.5f;
+    for (u32 i = 0u; i < 4u; ++i) {
+        slot.lod_mesh_ids[i] = desc->lod_mesh_ids[i];
+        slot.thresholds.dist[i] = (i < desc->lod_count) ? desc->lod_distances[i] : 1e9f;
+    }
+    frame_buffer->mesh_lod_groups_3d[slot_idx] = slot;
+    clear_host_error(frame_buffer);
+    return slot_idx + 1u;
+}
+
+int cb_emit_mesh_3d_lod(void* user,
+                        uint32_t lod_group_id,
+                        const GeaiMesh3DMaterialExt* mesh,
+                        float bounding_radius,
+                        uint32_t* out_selected_lod) {
+    if (!user || !mesh || lod_group_id == 0u) {
+        return 0;
+    }
+    auto* frame_buffer = static_cast<FrameCaptureBuffer*>(user);
+    if (lod_group_id > frame_buffer->mesh_lod_groups_3d.size() ||
+        !frame_buffer->mesh_lod_groups_3d[lod_group_id - 1u].active) {
+        set_host_error(frame_buffer, "emit_mesh_3d_lod: invalid or inactive lod_group_id");
+        return 0;
+    }
+    if (!finite_f32(bounding_radius)) {
+        record_anomaly(frame_buffer, "emit_mesh_3d_lod", "non-finite bounding_radius");
+        return 0;
+    }
+    const f32 wx = mesh->base.model_mat4[12];
+    const f32 wy = mesh->base.model_mat4[13];
+    const f32 wz = mesh->base.model_mat4[14];
+    if (!finite_f32(wx) || !finite_f32(wy) || !finite_f32(wz)) {
+        record_anomaly(frame_buffer, "emit_mesh_3d_lod", "non-finite mesh world position");
+        return 0;
+    }
+
+    MeshLodGroup3DSlot& slot = frame_buffer->mesh_lod_groups_3d[lod_group_id - 1u];
+    u32 selected_lod = slot.prev_lod;
+
+    if (frame_buffer->has_camera_3d) {
+        const f32 fb_w = (frame_buffer->window_info.framebuffer_w > 0u && frame_buffer->window_info.framebuffer_h > 0u)
+                             ? static_cast<f32>(frame_buffer->window_info.framebuffer_w)
+                             : 640.0f;
+        const f32 fb_h = (frame_buffer->window_info.framebuffer_w > 0u && frame_buffer->window_info.framebuffer_h > 0u)
+                             ? static_cast<f32>(frame_buffer->window_info.framebuffer_h)
+                             : 360.0f;
+        const f32 aspect = (fb_h > 0.0f) ? (fb_w / fb_h) : std::max(frame_buffer->target_aspect, 0.1f);
+        f32 view_proj[16]{};
+        compute_camera_view_proj_lh(frame_buffer->camera_3d, aspect, view_proj);
+        const geai::world_stream::Frustum3D frustum = geai::world_stream::extract_frustum_lh(view_proj);
+        const f32 safe_radius = std::max(bounding_radius, 0.25f);
+        if (!geai::world_stream::test_sphere(frustum, wx, wy, wz, safe_radius)) {
+            ++frame_buffer->culled_3d_count;
+            return 0;
+        }
+        const f32 dx = wx - frame_buffer->camera_3d.pos.x;
+        const f32 dy = wy - frame_buffer->camera_3d.pos.y;
+        const f32 dz = wz - frame_buffer->camera_3d.pos.z;
+        const f32 dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+        selected_lod = geai::world_stream::select_lod(dist, slot.prev_lod, slot.thresholds);
+        slot.prev_lod = selected_lod;
+    } else {
+        selected_lod = std::min<u32>(slot.prev_lod, std::max<u32>(slot.thresholds.lod_count, 1u) - 1u);
+    }
+
+    GeaiMesh3DMaterialExt resolved = *mesh;
+    resolved.base.mesh_id = slot.lod_mesh_ids[selected_lod];
+    cb_emit_mesh_3d_pbr_v3(user, &resolved);
+    if (out_selected_lod != nullptr) {
+        *out_selected_lod = selected_lod;
+    }
+    return 1;
+}
+
+int cb_mesh_lod_group_destroy(void* user, uint32_t lod_group_id) {
+    if (!user || lod_group_id == 0u) {
+        return 0;
+    }
+    auto* frame_buffer = static_cast<FrameCaptureBuffer*>(user);
+    if (lod_group_id > frame_buffer->mesh_lod_groups_3d.size() ||
+        !frame_buffer->mesh_lod_groups_3d[lod_group_id - 1u].active) {
+        return 0;
+    }
+    frame_buffer->mesh_lod_groups_3d[lod_group_id - 1u] = MeshLodGroup3DSlot{};
+    return 1;
 }
 
 void cb_emit_mesh_3d_skinned(void* user, const GeaiSkinnedMesh3DInstance* inst) {
@@ -1154,8 +1288,81 @@ int cb_set_time_of_day_3d(void* user, const GeaiTimeOfDay3D* tod, GeaiAtmosphere
     return 1;
 }
 
-// ============================================================================
-// Persistent 3D Particle Emitter System (ABI v5.4)
+int cb_step_atmosphere_3d(void* user,
+                          float dt,
+                          float day_length_sec,
+                          uint32_t target_weather,
+                          float weather_blend_sec,
+                          uint32_t apply_to_scene,
+                          GeaiAtmosphereOut3D* out_atmo) {
+    if (!user) {
+        return 0;
+    }
+    auto* frame_buffer = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(dt) || !finite_f32(day_length_sec) || !finite_f32(weather_blend_sec) || dt < 0.0f) {
+        record_anomaly(frame_buffer, "step_atmosphere_3d", "invalid or non-finite atmosphere step arguments");
+        set_host_error(frame_buffer, "step_atmosphere_3d: invalid or non-finite arguments");
+        return 0;
+    }
+    if (day_length_sec >= 0.0f) {
+        frame_buffer->atmosphere_3d.set_day_length_seconds(day_length_sec);
+    }
+    const u32 clamped_weather_idx = std::min<u32>(target_weather, geai::atmo::kWeatherTypeCount - 1u);
+    const auto clamped_weather = static_cast<geai::atmo::WeatherType>(clamped_weather_idx);
+    if (frame_buffer->atmosphere_3d.target_weather() != clamped_weather) {
+        const f32 blend_sec = std::max(weather_blend_sec, 0.0f);
+        frame_buffer->atmosphere_3d.set_weather(clamped_weather, blend_sec);
+    }
+    const geai::atmo::AtmosphereSnapshot snap =
+        frame_buffer->atmosphere_3d.update(dt, frame_buffer->atmosphere_rng);
+    frame_buffer->env_time_sec += std::max(0.0f, dt);
+
+    if (apply_to_scene != 0u) {
+        frame_buffer->skybox_3d_override.enabled = true;
+        frame_buffer->skybox_3d_override.zenith_r = snap.zenith_r;
+        frame_buffer->skybox_3d_override.zenith_g = snap.zenith_g;
+        frame_buffer->skybox_3d_override.zenith_b = snap.zenith_b;
+        frame_buffer->skybox_3d_override.horizon_r = snap.horizon_r;
+        frame_buffer->skybox_3d_override.horizon_g = snap.horizon_g;
+        frame_buffer->skybox_3d_override.horizon_b = snap.horizon_b;
+        frame_buffer->skybox_3d_override.sun_dir = snap.sun_dir;
+        frame_buffer->skybox_3d_override.sun_r = snap.sun_r;
+        frame_buffer->skybox_3d_override.sun_g = snap.sun_g;
+        frame_buffer->skybox_3d_override.sun_b = snap.sun_b;
+        frame_buffer->skybox_3d_override.sun_intensity = snap.sun_intensity;
+        frame_buffer->has_skybox_3d_override = true;
+
+        frame_buffer->dir_light_3d_override.enabled = true;
+        frame_buffer->dir_light_3d_override.dir = {-snap.sun_dir.x, -snap.sun_dir.y, -snap.sun_dir.z};
+        frame_buffer->dir_light_3d_override.r = snap.sun_r;
+        frame_buffer->dir_light_3d_override.g = snap.sun_g;
+        frame_buffer->dir_light_3d_override.b = snap.sun_b;
+        frame_buffer->dir_light_3d_override.intensity = snap.sun_intensity;
+        frame_buffer->dir_light_3d_override.ambient = std::clamp(snap.ambient_intensity, 0.0f, 1.0f);
+        frame_buffer->has_dir_light_3d_override = true;
+
+        frame_buffer->fog_3d_override = snap.fog;
+        frame_buffer->has_fog_3d_override = true;
+    }
+
+    if (out_atmo != nullptr) {
+        out_atmo->sun_dir_x = snap.sun_dir.x;
+        out_atmo->sun_dir_y = snap.sun_dir.y;
+        out_atmo->sun_dir_z = snap.sun_dir.z;
+        out_atmo->sun_r = snap.sun_r;
+        out_atmo->sun_g = snap.sun_g;
+        out_atmo->sun_b = snap.sun_b;
+        out_atmo->sun_intensity = snap.sun_intensity;
+        out_atmo->ambient_intensity = snap.ambient_intensity;
+        out_atmo->wind_x = snap.wind_vel.x;
+        out_atmo->wind_y = snap.wind_vel.y;
+        out_atmo->wind_z = snap.wind_vel.z;
+        out_atmo->precipitation = snap.precipitation_intensity;
+        out_atmo->lightning_flash = snap.lightning_flash;
+    }
+    clear_host_error(frame_buffer);
+    return 1;
+}
 // ============================================================================
 
 namespace {
@@ -2058,6 +2265,23 @@ void init_host_context(GeaiHostContext& ctx, FrameCaptureBuffer& capture) noexce
     ctx.ik_solve_fabrik_3d = &cb_ik_solve_fabrik_3d;
     ctx.set_time_of_day_3d = &cb_set_time_of_day_3d;
     ctx.audio_set_bus_lowpass = &cb_audio_set_bus_lowpass;
+    /* ABI v5.6 callbacks */
+    ctx.mesh_lod_group_create = &cb_mesh_lod_group_create;
+    ctx.emit_mesh_3d_lod = &cb_emit_mesh_3d_lod;
+    ctx.mesh_lod_group_destroy = &cb_mesh_lod_group_destroy;
+    ctx.verlet_chain_3d_create = &cb_verlet_chain_3d_create;
+    ctx.verlet_chain_3d_set_pin = &cb_verlet_chain_3d_set_pin;
+    ctx.verlet_chain_3d_step = &cb_verlet_chain_3d_step;
+    ctx.verlet_chain_3d_destroy = &cb_verlet_chain_3d_destroy;
+    ctx.step_atmosphere_3d = &cb_step_atmosphere_3d;
+    ctx.net_udp_bind = &cb_net_udp_bind;
+    ctx.net_udp_send = &cb_net_udp_send;
+    ctx.net_udp_recv = &cb_net_udp_recv;
+    ctx.net_udp_close = &cb_net_udp_close;
+    ctx.net_rollback_create = &cb_net_rollback_create;
+    ctx.net_rollback_submit_input = &cb_net_rollback_submit_input;
+    ctx.net_rollback_step = &cb_net_rollback_step;
+    ctx.net_rollback_destroy = &cb_net_rollback_destroy;
 }
 
 // ============================================================================
@@ -2464,6 +2688,17 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
                             (capture.has_skybox_3d_override && capture.skybox_3d_override.enabled);
 
     pp.time_sec = sim_time_sec;
+    pp.env_time_sec = (capture.env_time_sec > 0.0f) ? capture.env_time_sec : sim_time_sec;
+    {
+        const geai::atmo::AtmosphereSnapshot& atmo_snap = capture.atmosphere_3d.snapshot();
+        const f32 wind_mag = std::sqrt(atmo_snap.wind_vel.x * atmo_snap.wind_vel.x +
+                                       atmo_snap.wind_vel.z * atmo_snap.wind_vel.z);
+        if (wind_mag > 1e-4f) {
+            pp.wind_dir_x = atmo_snap.wind_vel.x / wind_mag;
+            pp.wind_dir_z = atmo_snap.wind_vel.z / wind_mag;
+            pp.wind_strength = std::clamp(wind_mag * 0.12f, 0.0f, 5.0f);
+        }
+    }
     if (auto_3d_bloom && has_any_3d && !capture.has_post_process_override) {
         pp.enable_bloom = true;
     }
@@ -2972,7 +3207,7 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
                 mat.uv_scale_y = item->uv_scale_y;
                 mat.uv_offset_x = item->uv_offset_x;
                 mat.uv_offset_y = item->uv_offset_y;
-                mat.shading_mode = static_cast<geai::gpu::ShadingMode3D>(std::min<u32>(item->shading_mode, 2u));
+                mat.shading_mode = static_cast<geai::gpu::ShadingMode3D>(std::min<u32>(item->shading_mode, 4u));
                 mat.outline_width = std::max(item->outline_width, 0.0f);
 
                 geai::gpu::Mat4 model{};

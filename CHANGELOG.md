@@ -2,6 +2,27 @@
 
 All notable changes to **GameEngineForAI** are documented in this file.
 
+## [11.0.0] - 2027-01-01
+
+### Added — ABI v5.6 (166 Host Callbacks, 16 New), Mesh LOD + Frustum Culling, Verlet 3D, Dynamic Atmosphere Stepping, UDP/Rollback Netcode, Foliage & Terrain Splat Shaders & 240 CTests
+- **Mesh LOD Groups + Automatic Frustum Culling (ABI v5.6)**:
+  - Added `mesh_lod_group_create`, `emit_mesh_3d_lod` (Gribb-Hartmann frustum sphere cull + distance-hysteresis LOD selection), and `mesh_lod_group_destroy`.
+- **Verlet Cloth / Rope / Chain 3D (ABI v5.6)**:
+  - Added `verlet_chain_3d_create`, `verlet_chain_3d_set_pin`, `verlet_chain_3d_step`, and `verlet_chain_3d_destroy`.
+- **Dynamic Atmosphere Stepping (ABI v5.6)**:
+  - Added `step_atmosphere_3d` (advances 24h day/night clock, weather crossfades, wind gusts, lightning, and feeds wind parameters to foliage shaders).
+- **Non-Blocking UDP Peer + Deterministic Rollback Netcode (ABI v5.6)**:
+  - Added `net_udp_bind`, `net_udp_send`, `net_udp_recv`, `net_udp_close`, `net_rollback_create`, `net_rollback_submit_input`, `net_rollback_step`, and `net_rollback_destroy`.
+- **DX11 Shading Modes v11.0.0**:
+  - `GEAI_SHADING_FOLIAGE` (3): GPU vertex wind sway driven by world time/wind vector + sun-backlit subsurface translucency.
+  - `GEAI_SHADING_TERRAIN_SPLAT` (4): height/slope-based procedural triplanar rock, grass/soil, and high-altitude snow splatting in a single pass.
+
+### Fixed — DSP Isolation, Capabilities & Docs Parity
+- **Per-Bus Low-Pass DSP**: `audio_set_bus_lowpass` now filters SFX (1), Music (2), and Ambient (3) buses independently before summing into Master (0).
+- **`geai_agent capabilities`**: Now reports `11.0.0` / `5.6` with all 32 CLI commands and all 166 ABI v5.6 callbacks.
+- **SDK & Showcase Sync**: Synced `examples/{python,typescript,csharp}/README.md` and `games/{apex_horizon,cyber_arena,neon_crypt}` to `v11.0.0 / ABI v5.6`.
+- **Tests**: **120 Debug + 120 Release = 240 CTests** (including `test_abi_v56`), zero warnings, zero CRT memory leaks, zero third-party dependencies.
+
 ## [10.5.0] - 2026-12-31
 
 ### Added — ABI v5.5 (150 Host Callbacks, 12 New), SSR, Spot-Light Shadows, Vehicle Physics, Camera Rig, FABRIK IK, Dynamic Atmosphere, Bus Low-Pass DSP & 238 CTests

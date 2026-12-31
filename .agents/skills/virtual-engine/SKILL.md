@@ -3,11 +3,11 @@ name: virtual-engine
 description: >-
   Build, iterate, visually audit, and ship deterministic 2D/2.5D/3D C++20 games
   with Virtual Engine (GameEngineForAI) using its zero-MCP CLI (geai_agent),
-  hot-reloadable multi-DLL ABI v5.5 runtime, DirectX 11 headless vision QA,
+  hot-reloadable multi-DLL ABI v5.6 runtime, DirectX 11 headless vision QA,
   and conflict-free parallel sub-agent swarm protocol.
 metadata:
-  version: "10.5.0"
-  abi: "5.5"
+  version: "11.0.0"
+  abi: "5.6"
   repository: "https://github.com/vatansevdimeren/Virtual-Engine"
   license: "MIT"
 ---
@@ -32,7 +32,7 @@ Virtual Engine is a zero-dependency, bare-metal C++20 / DirectX 11 game engine e
    ```powershell
    .\build\release\geai_agent.exe capabilities
    ```
-2. **Scaffold a new non-slop game** with art direction contract (`style.json`), ABI v5.5 module, manifest, and smoke scenario (supports `keys`, `mouse_x/y`, `lmb`/`rmb`):
+2. **Scaffold a new non-slop game** with art direction contract (`style.json`), ABI v5.6 module, manifest, and smoke scenario (supports `keys`, `mouse_x/y`, `lmb`/`rmb`):
    ```powershell
    .\build\release\geai_agent.exe new-game games\my_game --name my_game --template topdown --style tactical_clean
    ```
@@ -90,24 +90,23 @@ Virtual Engine is a zero-dependency, bare-metal C++20 / DirectX 11 game engine e
   .\build\release\geai_agent.exe package games\my_game\build\Release\my_game.dll --out dist\my_game
   ```
 
-## Runtime & RL Highlights (v10.5.0 / ABI v5.5)
+## Runtime & RL Highlights (v11.0.0 / ABI v5.6)
 
-- **ABI v5.5 Host Callbacks (150 total, `GEAI_MODULE_API_VERSION == 5u`, `GEAI_MODULE_ABI_MINOR == 5u`)**:
-  - **Post-Process v4 (v5.5)**: `set_post_process_v4` (`GeaiPostProcessV4`: **Screen-Space Reflections (SSR)**, **1024×1024 Primary Spot-Light Shadow Map** with 3×3 PCF, and customizable **Toon Outline Ink Color**).
-  - **4-Wheel Raycast Vehicle Physics (v5.5)**: `vehicle_3d_create`, `vehicle_3d_step` (native terrain heightmap integration), `vehicle_3d_get_state`, `vehicle_3d_destroy`.
-  - **Cinemachine-Style 3D Camera Rig (v5.5)**: `camera_rig_3d_create`, `camera_rig_3d_update` (spring-damper follow/orbit, roll tilt, auto camera sync), `camera_rig_3d_add_trauma` (quadratic shake + FOV kick), `camera_rig_3d_destroy`.
-  - **Multi-Bone Chain IK (v5.5)**: `ik_solve_fabrik_3d` (FABRIK solver, up to 32 joints).
-  - **Dynamic Atmosphere & Weather (v5.5)**: `set_time_of_day_3d` (`GeaiTimeOfDay3D` / `GeaiAtmosphereOut3D` — 24h solar arc + 7 weather presets auto-syncing `Skybox3D`, `DirectionalLight3D`, and `Fog3D`).
-  - **Audio Bus DSP (v5.5)**: `audio_set_bus_lowpass` (per-bus Biquad low-pass filter for underwater/occlusion muffling).
+- **ABI v5.6 Host Callbacks (166 total, `GEAI_MODULE_API_VERSION == 5u`, `GEAI_MODULE_ABI_MINOR == 6u`, +16 new)**:
+  - **Mesh LOD Groups + Automatic Frustum Culling (v5.6)**: `mesh_lod_group_create`, `emit_mesh_3d_lod` (Gribb-Hartmann frustum sphere cull + distance-hysteresis LOD selection), `mesh_lod_group_destroy`.
+  - **Verlet Cloth / Rope / Chain 3D (v5.6)**: `verlet_chain_3d_create`, `verlet_chain_3d_set_pin`, `verlet_chain_3d_step`, `verlet_chain_3d_destroy`.
+  - **Dynamic Atmosphere Stepping (v5.6)**: `step_atmosphere_3d` (advances 24h day/night clock, weather crossfades, wind gusts, lightning, and feeds wind parameters to foliage shaders).
+  - **Non-Blocking UDP Peer + Deterministic Rollback Netcode (v5.6)**: `net_udp_bind`, `net_udp_send`, `net_udp_recv`, `net_udp_close`, `net_rollback_create`, `net_rollback_submit_input`, `net_rollback_step`, `net_rollback_destroy`.
+  - **Prior ABI v5.5**: `set_post_process_v4` (`GeaiPostProcessV4`: **SSR**, **1024×1024 Primary Spot-Light Shadow Map** with 3×3 PCF, customizable **Toon Outline Ink Color**), `vehicle_3d_create`/`step`/`get_state`/`destroy`, `camera_rig_3d_create`/`update`/`add_trauma`/`destroy`, `ik_solve_fabrik_3d`, `set_time_of_day_3d`, `audio_set_bus_lowpass` (now filters SFX (1), Music (2), and Ambient (3) buses independently before summing into Master (0)).
   - **Prior ABI v5.4**: `set_post_process_v3` (**AgX / ACES / Neutral** `GeaiTonemapMode`, 8-tap bokeh **Depth-of-Field**, 12-tap radial **Volumetric Sun Shafts**), `physics_3d_set_terrain`, `physics_3d_set_body_flags`, `physics_3d_add_joint_ex` (**Fixed / Hinge / Slider**), `physics_3d_debug_draw`, and persistent **3D particle emitters** (`particle_3d_create_emitter`/`update_emitter`/`burst`/`step`/`destroy_emitter`).
   - **Prior ABI v5.3**: `set_viewport_3d`, `create_terrain_3d`, `terrain_3d_sample_height`, `spline_3d_create`/`sample`/`destroy`, `ik_solve_two_bone_3d`, `physics_3d_get_body_vel`, `physics_3d_set_body_pos`, `physics_3d_add_force`, `physics_3d_add_torque`, `emit_sfx_material_3d`, `audio_3d_add_reverb_zone`, `audio_3d_clear_reverb_zones`.
   - **Prior ABI v5.2**: 4 built-in primitives (`GEAI_MESH_CONE=4`, `CAPSULE=5`, `TORUS=6`, `WEDGE=7`), `update_mesh_3d`, `emit_mesh_3d_instanced` (+ shadow casters), `set_directional_light_3d`, `emit_billboard_3d_ex`, `emit_decal_3d_ex`, `emit_trail_3d`, OBB-aware 15-axis SAT (`physics_3d_set_body_material`, `physics_3d_set_body_filter`, `physics_3d_add_joint`/`remove_joint`, `physics_3d_raycast_all`, `physics_3d_sphere_cast`), `camera_is_aabb_visible_3d`, `camera_spring_arm_3d`, `emit_ui_rounded_rect`, `emit_ui_circle`, `update_wav_voice_3d_ex`, and `set_post_process_sharpen` (CAS).
   - **Prior ABI v5.1**: `world_to_screen_3d`, `emit_mesh_3d_pbr_v3`, `measure_text`, `emit_text_ex`, `emit_ui_image`, rigid-body `rot`/`ang_vel`, `apply_impulse_at_point`, `sleeping`, `poll_contacts`.
   - **Prior ABI v4.7–v5.0**: `get_last_error`, `emit_spot_light_3d` (16 GGX cone lights), `physics_3d_add_capsule`, `character_3d_move_and_slide`, `blend_glb_animations`, `emit_mesh_3d_skinned_pbr_v2`, `camera_screen_to_ray_3d`, and `nav_3d_*`.
-- **DX11 AAA Visual Upgrades (v10.5.0)**: **3-Cascade Directional Shadow Map Atlas (`3072×1024`, `ShadowConfig3D::cascade_count`, texel-snapped nested cascades with per-tile 3×3 PCF)**, **1024×1024 Primary Spot-Light Shadow Map** (3×3 PCF), **`set_post_process_v4`** (**Screen-Space Reflections (SSR)** + customizable **Toon Outline Ink Color**), **`set_post_process_v3`** (**AgX / ACES / Neutral** tonemapping, 8-tap bokeh DoF, 12-tap radial Volumetric Sun Shafts), hemisphere sky/horizon/ground IBL + Fresnel specular sky reflection in `kMesh3DPS`, true inverted-hull back-face toon outline pass, and upgraded 3-wave Gerstner water shader. Also includes 1024-slot `pixel_art`-aware texture cache, height+exponential atmospheric fog, `ddx`/`ddy` normal-reconstructed SSAO, **2-level multi-mip HDR Bloom pyramid** + **CAS**, automatic mipmaps, 16× anisotropic filtering, back-to-front alpha sorting, and GPU timing queries.
+- **DX11 AAA Visual Upgrades (v11.0.0)**: **`GEAI_SHADING_FOLIAGE` (3)** (GPU vertex wind sway driven by world time/wind vector + sun-backlit subsurface translucency) and **`GEAI_SHADING_TERRAIN_SPLAT` (4)** (height/slope-based procedural triplanar rock, grass/soil, and high-altitude snow splatting in a single pass), plus **3-Cascade Directional Shadow Map Atlas (`3072×1024`, `ShadowConfig3D::cascade_count`, texel-snapped nested cascades with per-tile 3×3 PCF)**, **1024×1024 Primary Spot-Light Shadow Map** (3×3 PCF), **`set_post_process_v4`** (**Screen-Space Reflections (SSR)** + customizable **Toon Outline Ink Color**), **`set_post_process_v3`** (**AgX / ACES / Neutral** tonemapping, 8-tap bokeh DoF, 12-tap radial Volumetric Sun Shafts), hemisphere sky/horizon/ground IBL + Fresnel specular sky reflection in `kMesh3DPS`, true inverted-hull back-face toon outline pass, and upgraded 3-wave Gerstner water shader. Also includes 1024-slot `pixel_art`-aware texture cache, height+exponential atmospheric fog, `ddx`/`ddy` normal-reconstructed SSAO, **2-level multi-mip HDR Bloom pyramid** + **CAS**, automatic mipmaps, 16× anisotropic filtering, back-to-front alpha sorting, and GPU timing queries.
 - **Phase A Tooling (v10.2.0+)**: Contrast Adaptive Sharpening (`PostProcessConfig::sharpen_strength`), Chrome Trace export (`geai/trace_export.hpp`, `--trace-out <file.json>` on `module-run`/`benchmark`), declarative 3D levels (`geai/level_3d.hpp`, `level3d-validate`, `level3d-preview`, `level3d-patch`), and procedural 3D mesh recipes with turntable previews (`geai/procedural_mesh_3d.hpp`, `asset-gen-3d --mesh-json --preview-out --size`).
-- **QA, DX & Polyglot SDKs**: `geai_agent capabilities` reports `10.5.0` / `5.5` with all 32 CLI commands and 150 ABI v5.5 callbacks; structured `anomaly_details` (`tick`, `callback`, `reason`) in `module-run`/`qa-gate`/`test-scenario`, full keyboard/mouse (`keys`, `mouse_x/y`, `lmb`/`rmb`) in `smoke.scenario.json`, auto MSVC `vcvars64.bat` detection in `build-game`, `playtest-bot --visual-audit --out heatmap.json`, `tools/install.ps1` PATH installer, `debug-asan` CMake preset, atomic Windows rename retry in `geai_studio_lib` (`files.cpp`) + isolated temp dir in `test_studio`, and Python (`geai.py`, with `module_run()` parity for `window`, `context_window`, `record_inputs`, `replay_inputs`, `export_wav`), TypeScript (`geai.ts`), and C# (`GeaiAgentClient.cs`, version comments synced) SDKs.
-- **Showcases, Live Window & Hot-Reload**: `cyber_arena` features an articulated 6-bone GPU-skinned cyber-mech hero (`emit_mesh_3d_skinned_pbr_v2`), capsule character controller, and dynamic arena spotlights. F2 **Entity Inspector** (`context_window.cpp`) plus live hot-reload for DLL, HLSL, `style.json`, and `input_map.json`.
+- **QA, DX & Polyglot SDKs**: `geai_agent capabilities` reports `11.0.0` / `5.6` with all 32 CLI commands and 166 ABI v5.6 callbacks; **240/240 CTests** (120 Debug + 120 Release, including `test_abi_v56`); structured `anomaly_details` (`tick`, `callback`, `reason`) in `module-run`/`qa-gate`/`test-scenario`, full keyboard/mouse (`keys`, `mouse_x/y`, `lmb`/`rmb`) in `smoke.scenario.json`, auto MSVC `vcvars64.bat` detection in `build-game`, `playtest-bot --visual-audit --out heatmap.json`, `tools/install.ps1` PATH installer, `debug-asan` CMake preset, atomic Windows rename retry in `geai_studio_lib` (`files.cpp`) + isolated temp dir in `test_studio`, and Python (`geai.py`), TypeScript (`geai.ts`), and C# (`GeaiAgentClient.cs`) SDKs (`examples/{python,typescript,csharp}/README.md` synced to `v11.0.0 / ABI v5.6`).
+- **Showcases, Live Window & Hot-Reload**: `games/{apex_horizon,cyber_arena,neon_crypt}` synced to `v11.0.0 / ABI v5.6`. `cyber_arena` features an articulated 6-bone GPU-skinned cyber-mech hero (`emit_mesh_3d_skinned_pbr_v2`), capsule character controller, and dynamic arena spotlights. F2 **Entity Inspector** (`context_window.cpp`) plus live hot-reload for DLL, HLSL, `style.json`, and `input_map.json`.
 
 ## Common Mistakes
 

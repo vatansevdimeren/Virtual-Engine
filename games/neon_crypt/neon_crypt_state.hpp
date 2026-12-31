@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-// Neon Crypt — Shared POD Persistent State & Helpers (Module ABI v4)
+// Neon Crypt — Shared POD Persistent State & Helpers (Module ABI v5.6)
 // ============================================================================
 // Pure C++20, zero heap allocations, zero mutable globals, zero dependencies.
 // Entire state lives inside ctx->persistent_state and survives hot-reloads.

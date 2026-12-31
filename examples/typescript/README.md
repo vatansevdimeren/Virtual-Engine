@@ -1,10 +1,10 @@
-# GameEngineForAI — TypeScript / Node.js / Bun Client (v10.0.1)
+# GameEngineForAI — TypeScript / Node.js / Bun Client (v11.0.0)
 
-Zero-dependency TypeScript bindings for **Virtual Engine v10.0.1** / gameplay module **ABI v5.0** (`examples/typescript/geai.ts`).
+Zero-dependency TypeScript bindings for **Virtual Engine v11.0.0** / gameplay module **ABI v5.6** (`examples/typescript/geai.ts`).
 
 ## Features
 
-- **`GeaiClient`**: Persistent `child_process` driver for `geai_cli.exe --repl` (JSON-lines protocol) and all **29 `geai_agent.exe` commands** (`capabilities`, `daemon`, `new-game`, `build-game`, `scaffold`, `style-init`, `asset-gen`, `asset-gen-3d`, `asset-cook`, `asset-cook-3d`, `sfx-gen`, `verify-conflicts`, `module-run`, `qa-gate`, `playtest-bot`, `package`, `render-3d-demo`, `check-shader`, `diff-png`, `inspect-dll`, `benchmark`, etc.).
+- **`GeaiClient`**: Persistent `child_process` driver for `geai_cli.exe --repl` (JSON-lines protocol) and all **32 `geai_agent.exe` commands** (`capabilities`, `daemon`, `new-game`, `build-game`, `scaffold`, `style-init`, `asset-gen`, `asset-gen-3d`, `asset-cook`, `asset-cook-3d`, `sfx-gen`, `verify-conflicts`, `module-run`, `qa-gate`, `playtest-bot`, `package`, `render-3d-demo`, `check-shader`, `diff-png`, `inspect-dll`, `benchmark`, etc.).
 - **`GeaiDaemonClient`**: Persistent newline-delimited JSON-RPC client for `geai_agent.exe daemon` (`ping`, `exec`, `session_open`, `session_step`, `session_inspect`, `session_screenshot`, `session_snapshot_save`, `session_snapshot_restore`, `session_close`, `quit`) with zero cold-start overhead.
 - **BigInt-safe JSON (`parseGeaiJson`)**: Preserves 64-bit `EntityId` and `tick` values as `bigint` so JavaScript `Number` precision loss never corrupts entity handles.
 - **Direct FFI Table (`GEAI_FFI_SYMBOLS`)**: Complete C ABI signature declarations matching `engine/include/geai/engine_api.h` (including `geai_api_version`, `geai_world_step_batch`, and `geai_game_step_batch`) for `bun:ffi` or Node FFI loaders (`geai.dll` / `libgeai.so`).

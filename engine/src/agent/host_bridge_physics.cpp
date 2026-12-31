@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <vector>
 
 namespace geai::agent {
@@ -1822,6 +1823,417 @@ int cb_ik_solve_fabrik_3d(void* user,
         io_xyz_joints[i * 3u + 2u] = chain.joints[i].z;
     }
     clear_host_error(frame_buffer);
+    return 1;
+}
+
+// ============================================================================
+// ABI v5.6 Verlet Cloth / Rope / Chain 3D Callbacks
+// ============================================================================
+
+uint32_t cb_verlet_chain_3d_create(void* user,
+                                   const float* xyz_nodes,
+                                   uint32_t node_count,
+                                   float gravity_y,
+                                   float damping,
+                                   uint32_t iterations) {
+    if (!user || !xyz_nodes) {
+        return 0u;
+    }
+    auto* frame_buffer = static_cast<FrameCaptureBuffer*>(user);
+    if (node_count < 2u || node_count > geai::joints::VerletChainT<128u>::kMaxNodes) {
+        record_anomaly(frame_buffer, "verlet_chain_3d_create", "node_count out of range [2..128]");
+        set_host_error(frame_buffer, "verlet_chain_3d_create: node_count out of range [2..128]");
+        return 0u;
+    }
+    if (!finite_f32(gravity_y) || !finite_f32(damping)) {
+        record_anomaly(frame_buffer, "verlet_chain_3d_create", "non-finite gravity_y or damping");
+        set_host_error(frame_buffer, "verlet_chain_3d_create: non-finite gravity_y or damping");
+        return 0u;
+    }
+    for (u32 i = 0u; i < node_count * 3u; ++i) {
+        if (!finite_f32(xyz_nodes[i])) {
+            record_anomaly(frame_buffer, "verlet_chain_3d_create", "non-finite node coordinate");
+            set_host_error(frame_buffer, "verlet_chain_3d_create: non-finite node coordinate");
+            return 0u;
+        }
+    }
+
+    u32 slot_idx = 0xFFFFFFFFu;
+    for (u32 i = 0u; i < static_cast<u32>(frame_buffer->verlet_chains_3d.size()); ++i) {
+        if (!frame_buffer->verlet_chains_3d[i].active) {
+            slot_idx = i;
+            break;
+        }
+    }
+    if (slot_idx == 0xFFFFFFFFu) {
+        if (frame_buffer->verlet_chains_3d.size() >= kMaxVerletChains3D) {
+            set_host_error(frame_buffer, "verlet_chain_3d_create: chain limit (32) reached");
+            return 0u;
+        }
+        slot_idx = static_cast<u32>(frame_buffer->verlet_chains_3d.size());
+        frame_buffer->verlet_chains_3d.emplace_back();
+    }
+
+    const geai::gpu::Vec3 start_pos{xyz_nodes[0], xyz_nodes[1], xyz_nodes[2]};
+    const geai::gpu::Vec3 next_pos{xyz_nodes[3], xyz_nodes[4], xyz_nodes[5]};
+    const f32 dx = next_pos.x - start_pos.x;
+    const f32 dy = next_pos.y - start_pos.y;
+    const f32 dz = next_pos.z - start_pos.z;
+    const f32 seg_len_raw = std::sqrt(dx * dx + dy * dy + dz * dz);
+    const f32 seg_len = (seg_len_raw > 1e-4f) ? seg_len_raw : 0.25f;
+    const geai::gpu::Vec3 dir = (seg_len_raw > 1e-4f)
+                                    ? geai::gpu::Vec3{dx / seg_len_raw, dy / seg_len_raw, dz / seg_len_raw}
+                                    : geai::gpu::Vec3{0.0f, -1.0f, 0.0f};
+
+    VerletChain3DSlot slot{};
+    slot.active = true;
+    if (!slot.chain.init(node_count, start_pos, dir, seg_len, false, false)) {
+        set_host_error(frame_buffer, "verlet_chain_3d_create: chain initialization failed");
+        return 0u;
+    }
+    for (u32 i = 0u; i < node_count; ++i) {
+        slot.chain.set_node_position(
+            i, {xyz_nodes[i * 3u + 0u], xyz_nodes[i * 3u + 1u], xyz_nodes[i * 3u + 2u]}, true);
+    }
+    slot.chain.gravity = {0.0f, gravity_y, 0.0f};
+    slot.chain.damping = std::clamp(damping, 0.0f, 1.0f);
+    slot.chain.constraint_iterations = (iterations > 0u) ? std::min<u32>(iterations, 64u) : 8u;
+    frame_buffer->verlet_chains_3d[slot_idx] = slot;
+    clear_host_error(frame_buffer);
+    return slot_idx + 1u;
+}
+
+int cb_verlet_chain_3d_set_pin(void* user,
+                               uint32_t chain_id,
+                               uint32_t node_index,
+                               uint32_t pinned,
+                               float x, float y, float z) {
+    if (!user || chain_id == 0u) {
+        return 0;
+    }
+    auto* frame_buffer = static_cast<FrameCaptureBuffer*>(user);
+    if (chain_id > frame_buffer->verlet_chains_3d.size() ||
+        !frame_buffer->verlet_chains_3d[chain_id - 1u].active) {
+        set_host_error(frame_buffer, "verlet_chain_3d_set_pin: invalid or inactive chain_id");
+        return 0;
+    }
+    auto& chain = frame_buffer->verlet_chains_3d[chain_id - 1u].chain;
+    if (node_index >= chain.node_count) {
+        set_host_error(frame_buffer, "verlet_chain_3d_set_pin: node_index out of range");
+        return 0;
+    }
+    if (pinned != 0u && (!finite_f32(x) || !finite_f32(y) || !finite_f32(z))) {
+        record_anomaly(frame_buffer, "verlet_chain_3d_set_pin", "non-finite pin position");
+        return 0;
+    }
+    chain.set_pinned(node_index, pinned != 0u);
+    if (pinned != 0u) {
+        chain.set_node_position(node_index, {x, y, z}, true);
+    }
+    clear_host_error(frame_buffer);
+    return 1;
+}
+
+int cb_verlet_chain_3d_step(void* user,
+                            uint32_t chain_id,
+                            float dt,
+                            float* out_xyz_nodes,
+                            uint32_t max_nodes) {
+    if (!user || chain_id == 0u) {
+        return 0;
+    }
+    auto* frame_buffer = static_cast<FrameCaptureBuffer*>(user);
+    if (chain_id > frame_buffer->verlet_chains_3d.size() ||
+        !frame_buffer->verlet_chains_3d[chain_id - 1u].active) {
+        set_host_error(frame_buffer, "verlet_chain_3d_step: invalid or inactive chain_id");
+        return 0;
+    }
+    if (!finite_f32(dt) || dt < 0.0f) {
+        record_anomaly(frame_buffer, "verlet_chain_3d_step", "invalid or non-finite dt");
+        return 0;
+    }
+    auto& chain = frame_buffer->verlet_chains_3d[chain_id - 1u].chain;
+    chain.step(dt);
+    if (out_xyz_nodes != nullptr && max_nodes > 0u) {
+        const u32 count = std::min<u32>(max_nodes, static_cast<u32>(chain.node_count));
+        for (u32 i = 0u; i < count; ++i) {
+            out_xyz_nodes[i * 3u + 0u] = chain.nodes[i].pos.x;
+            out_xyz_nodes[i * 3u + 1u] = chain.nodes[i].pos.y;
+            out_xyz_nodes[i * 3u + 2u] = chain.nodes[i].pos.z;
+        }
+    }
+    clear_host_error(frame_buffer);
+    return 1;
+}
+
+int cb_verlet_chain_3d_destroy(void* user, uint32_t chain_id) {
+    if (!user || chain_id == 0u) {
+        return 0;
+    }
+    auto* frame_buffer = static_cast<FrameCaptureBuffer*>(user);
+    if (chain_id > frame_buffer->verlet_chains_3d.size() ||
+        !frame_buffer->verlet_chains_3d[chain_id - 1u].active) {
+        return 0;
+    }
+    frame_buffer->verlet_chains_3d[chain_id - 1u] = VerletChain3DSlot{};
+    return 1;
+}
+
+// ============================================================================
+// ABI v5.6 Non-Blocking UDP Peer Socket & Deterministic Rollback Netcode
+// ============================================================================
+
+uint32_t cb_net_udp_bind(void* user, uint16_t port) {
+    if (!user) {
+        return 0u;
+    }
+    auto* frame_buffer = static_cast<FrameCaptureBuffer*>(user);
+    for (u32 i = 0u; i < kMaxUdpSockets; ++i) {
+        if (!frame_buffer->udp_sockets[i].active) {
+            if (!frame_buffer->udp_sockets[i].socket.bind(port, true)) {
+                set_host_error(frame_buffer, "net_udp_bind: failed to bind UDP socket");
+                return 0u;
+            }
+            frame_buffer->udp_sockets[i].active = true;
+            clear_host_error(frame_buffer);
+            return i + 1u;
+        }
+    }
+    set_host_error(frame_buffer, "net_udp_bind: UDP socket limit (16) reached");
+    return 0u;
+}
+
+int cb_net_udp_send(void* user,
+                    uint32_t socket_id,
+                    const char* ipv4,
+                    uint16_t port,
+                    uint8_t msg_type,
+                    uint32_t seq,
+                    const void* payload,
+                    uint32_t payload_bytes) {
+    if (!user || socket_id == 0u || socket_id > kMaxUdpSockets) {
+        return 0;
+    }
+    auto* frame_buffer = static_cast<FrameCaptureBuffer*>(user);
+    UdpSocketSlot& slot = frame_buffer->udp_sockets[socket_id - 1u];
+    if (!slot.active || !slot.socket.is_open()) {
+        set_host_error(frame_buffer, "net_udp_send: invalid or closed socket_id");
+        return 0;
+    }
+    if (payload_bytes > 0u && payload == nullptr) {
+        set_host_error(frame_buffer, "net_udp_send: null payload with non-zero size");
+        return 0;
+    }
+    if (payload_bytes > geai::net::udp::kMaxPayloadBytes) {
+        set_host_error(frame_buffer, "net_udp_send: payload exceeds max UDP payload size");
+        return 0;
+    }
+
+    geai::net::udp::UdpEndpoint endpoint = geai::net::udp::UdpEndpoint::loopback(port);
+    if (ipv4 != nullptr && ipv4[0] != '\0') {
+        const auto parsed = geai::net::udp::UdpEndpoint::parse_ipv4(ipv4);
+        if (!parsed.has_value()) {
+            set_host_error(frame_buffer, "net_udp_send: invalid IPv4 address");
+            return 0;
+        }
+        endpoint.ipv4_host_order = *parsed;
+    }
+
+    const std::span<const u8> payload_span =
+        (payload_bytes > 0u)
+            ? std::span<const u8>(static_cast<const u8*>(payload), payload_bytes)
+            : std::span<const u8>{};
+    const bool ok = slot.socket.send_packet(
+        endpoint, seq, 0u, static_cast<u16>(msg_type), payload_span);
+    if (ok) {
+        clear_host_error(frame_buffer);
+        return 1;
+    }
+    set_host_error(frame_buffer, "net_udp_send: sendto failed");
+    return 0;
+}
+
+int cb_net_udp_recv(void* user,
+                    uint32_t socket_id,
+                    GeaiNetPacketOut* out_packet,
+                    void* out_payload,
+                    uint32_t max_payload_bytes) {
+    if (!user || socket_id == 0u || socket_id > kMaxUdpSockets) {
+        return -1;
+    }
+    auto* frame_buffer = static_cast<FrameCaptureBuffer*>(user);
+    UdpSocketSlot& slot = frame_buffer->udp_sockets[socket_id - 1u];
+    if (!slot.active || !slot.socket.is_open()) {
+        return -1;
+    }
+
+    geai::net::udp::UdpEndpoint from{};
+    geai::net::udp::PacketHeader hdr{};
+    std::vector<u8> payload_vec;
+    if (!slot.socket.recv_packet(from, hdr, payload_vec)) {
+        return 0;
+    }
+    if (out_packet != nullptr) {
+        out_packet->sender_ipv4 = from.ipv4_host_order;
+        out_packet->sender_port = from.port;
+        out_packet->msg_type = static_cast<u8>(hdr.flags & 0xFFu);
+        out_packet->reserved = 0u;
+        out_packet->seq = hdr.seq;
+        out_packet->payload_bytes = static_cast<u32>(payload_vec.size());
+    }
+    if (out_payload != nullptr && max_payload_bytes > 0u && !payload_vec.empty()) {
+        const usize copy_len = std::min<usize>(max_payload_bytes, payload_vec.size());
+        std::memcpy(out_payload, payload_vec.data(), copy_len);
+    }
+    return 1;
+}
+
+int cb_net_udp_close(void* user, uint32_t socket_id) {
+    if (!user || socket_id == 0u || socket_id > kMaxUdpSockets) {
+        return 0;
+    }
+    auto* frame_buffer = static_cast<FrameCaptureBuffer*>(user);
+    UdpSocketSlot& slot = frame_buffer->udp_sockets[socket_id - 1u];
+    if (!slot.active) {
+        return 0;
+    }
+    slot.socket.close();
+    slot.active = false;
+    return 1;
+}
+
+uint32_t cb_net_rollback_create(void* user,
+                                uint32_t player_count,
+                                uint32_t input_delay,
+                                uint32_t max_rollback_frames) {
+    if (!user) {
+        return 0u;
+    }
+    auto* frame_buffer = static_cast<FrameCaptureBuffer*>(user);
+    for (u32 i = 0u; i < kMaxRollbackSessions; ++i) {
+        RollbackSessionSlot& slot = frame_buffer->rollback_sessions[i];
+        if (!slot.active) {
+            geai::netcode::RollbackConfig cfg{};
+            cfg.player_count = player_count;
+            cfg.input_delay = input_delay;
+            cfg.max_rollback_frames = max_rollback_frames;
+
+            slot.sim_hash = kFnv1aOffsetBasis64;
+            slot.sim_ticks = 0u;
+            slot.session = std::make_unique<geai::netcode::RollbackSession>(
+                cfg,
+                [&slot](std::vector<u8>& out_payload) {
+                    out_payload.resize(sizeof(u64) + sizeof(u32));
+                    std::memcpy(out_payload.data(), &slot.sim_hash, sizeof(u64));
+                    std::memcpy(out_payload.data() + sizeof(u64), &slot.sim_ticks, sizeof(u32));
+                },
+                [&slot](const std::vector<u8>& payload) {
+                    if (payload.size() >= sizeof(u64) + sizeof(u32)) {
+                        std::memcpy(&slot.sim_hash, payload.data(), sizeof(u64));
+                        std::memcpy(&slot.sim_ticks, payload.data() + sizeof(u64), sizeof(u32));
+                    }
+                },
+                [&slot](u32 frame, const std::vector<geai::netcode::NetInputFrame>& inputs) {
+                    u64 h = slot.sim_hash ^ static_cast<u64>(frame);
+                    for (const auto& inp : inputs) {
+                        h = (h ^ static_cast<u64>(inp.buttons_mask)) * kFnv1aPrime64;
+                        h = (h ^ static_cast<u64>(static_cast<u16>(inp.axis_x))) * kFnv1aPrime64;
+                        h = (h ^ static_cast<u64>(static_cast<u16>(inp.axis_y))) * kFnv1aPrime64;
+                    }
+                    slot.sim_hash = h;
+                    ++slot.sim_ticks;
+                });
+            slot.active = true;
+            clear_host_error(frame_buffer);
+            return i + 1u;
+        }
+    }
+    set_host_error(frame_buffer, "net_rollback_create: session limit (8) reached");
+    return 0u;
+}
+
+int cb_net_rollback_submit_input(void* user,
+                                 uint32_t session_id,
+                                 uint32_t frame,
+                                 uint32_t player_id,
+                                 uint32_t buttons_mask,
+                                 float axis_x,
+                                 float axis_y,
+                                 uint32_t is_remote) {
+    if (!user || session_id == 0u || session_id > kMaxRollbackSessions) {
+        return 0;
+    }
+    auto* frame_buffer = static_cast<FrameCaptureBuffer*>(user);
+    RollbackSessionSlot& slot = frame_buffer->rollback_sessions[session_id - 1u];
+    if (!slot.active || !slot.session) {
+        set_host_error(frame_buffer, "net_rollback_submit_input: invalid or inactive session_id");
+        return 0;
+    }
+    if (!finite_f32(axis_x) || !finite_f32(axis_y)) {
+        record_anomaly(frame_buffer, "net_rollback_submit_input", "non-finite axis input");
+        return 0;
+    }
+    if (player_id >= slot.session->config().player_count) {
+        set_host_error(frame_buffer, "net_rollback_submit_input: player_id out of range");
+        return 0;
+    }
+    geai::netcode::NetInputFrame inp{};
+    inp.frame = frame;
+    inp.player_id = player_id;
+    inp.buttons_mask = buttons_mask;
+    inp.axis_x = static_cast<i16>(std::lround(std::clamp(axis_x, -1.0f, 1.0f) * 32767.0f));
+    inp.axis_y = static_cast<i16>(std::lround(std::clamp(axis_y, -1.0f, 1.0f) * 32767.0f));
+
+    if (is_remote == 0u) {
+        (void)slot.session->submit_local_input(player_id, inp);
+    } else {
+        (void)slot.session->receive_remote_input(inp);
+    }
+    clear_host_error(frame_buffer);
+    return 1;
+}
+
+int cb_net_rollback_step(void* user,
+                         uint32_t session_id,
+                         uint32_t* out_frame,
+                         uint32_t* out_rollbacks,
+                         uint32_t* out_desyncs) {
+    if (!user || session_id == 0u || session_id > kMaxRollbackSessions) {
+        return 0;
+    }
+    auto* frame_buffer = static_cast<FrameCaptureBuffer*>(user);
+    RollbackSessionSlot& slot = frame_buffer->rollback_sessions[session_id - 1u];
+    if (!slot.active || !slot.session) {
+        set_host_error(frame_buffer, "net_rollback_step: invalid or inactive session_id");
+        return 0;
+    }
+    slot.session->step_frame();
+    if (out_frame != nullptr) {
+        *out_frame = slot.session->current_frame();
+    }
+    if (out_rollbacks != nullptr) {
+        *out_rollbacks = static_cast<u32>(slot.session->rollback_count());
+    }
+    if (out_desyncs != nullptr) {
+        *out_desyncs = static_cast<u32>(slot.session->desync_count());
+    }
+    clear_host_error(frame_buffer);
+    return 1;
+}
+
+int cb_net_rollback_destroy(void* user, uint32_t session_id) {
+    if (!user || session_id == 0u || session_id > kMaxRollbackSessions) {
+        return 0;
+    }
+    auto* frame_buffer = static_cast<FrameCaptureBuffer*>(user);
+    RollbackSessionSlot& slot = frame_buffer->rollback_sessions[session_id - 1u];
+    if (!slot.active) {
+        return 0;
+    }
+    slot.session.reset();
+    slot.sim_hash = kFnv1aOffsetBasis64;
+    slot.sim_ticks = 0u;
+    slot.active = false;
     return 1;
 }
 

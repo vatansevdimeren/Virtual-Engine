@@ -38,6 +38,8 @@ enum class ShadingMode3D : u32 {
     Pbr = 0u,
     Toon = 1u,
     Unlit = 2u,
+    Foliage = 3u,
+    TerrainSplat = 4u,
 };
 
 enum class DebugViewMode : u32 {
@@ -157,6 +159,11 @@ struct PostProcessConfig {
     f32 toon_outline_g = 0.025f;     // Custom inverted-hull toon outline ink G
     f32 toon_outline_b = 0.035f;     // Custom inverted-hull toon outline ink B
     bool spot_shadow_enabled = false;// 1024x1024 shadow map for primary spotlight (spot_lights[0])
+    // AAA v11.0 Foliage Wind Animation & Environment Parameters
+    f32 env_time_sec = 0.0f;         // Elapsed world time in seconds for foliage wind sway
+    f32 wind_strength = 0.35f;       // Foliage wind sway amplitude [0..5]
+    f32 wind_dir_x = 1.0f;           // Wind direction X
+    f32 wind_dir_z = 0.35f;          // Wind direction Z
 };
 
 struct TextDraw {

@@ -157,7 +157,12 @@ struct alignas(16) Extra3DCB {
     f32 spot_shadow_inv_res = 1.0f / static_cast<f32>(kSpotShadowMapSize);
     f32 spot_shadow_bias = 0.0025f;
     f32 spot_shadow_pad = 0.0f;
+    f32 env_time_sec = 0.0f;
+    f32 wind_strength = 0.35f;
+    f32 wind_dir_x = 1.0f;
+    f32 wind_dir_z = 0.35f;
 };
+static_assert(sizeof(Extra3DCB) == 112, "Extra3DCB must be 112 bytes");
 static_assert(sizeof(Extra3DCB) % 16 == 0, "Extra3DCB must be 16-byte aligned");
 
 struct alignas(16) PostCB {
@@ -340,6 +345,10 @@ void bind_3d_extras(Dx11Renderer::Impl* impl) {
     data.toon_outline_b = impl->post_cfg.toon_outline_b;
     data.spot_shadow_inv_res = 1.0f / static_cast<f32>(kSpotShadowMapSize);
     data.spot_shadow_bias = std::max(impl->shadow_cfg.bias, 0.0015f);
+    data.env_time_sec = impl->post_cfg.env_time_sec;
+    data.wind_strength = impl->post_cfg.wind_strength;
+    data.wind_dir_x = impl->post_cfg.wind_dir_x;
+    data.wind_dir_z = impl->post_cfg.wind_dir_z;
     {
         std::lock_guard<std::mutex> lock(state_mutex());
         auto it = state_map().find(impl);
@@ -359,6 +368,7 @@ void bind_3d_extras(Dx11Renderer::Impl* impl) {
             std::memcpy(mapped.pData, &data, sizeof(data));
             impl->context->Unmap(cb, 0u);
         }
+        impl->context->VSSetConstantBuffers(4u, 1u, &cb);
         impl->context->PSSetConstantBuffers(4u, 1u, &cb);
     }
     impl->context->PSSetShaderResources(5u, 1u, &spot_srv);

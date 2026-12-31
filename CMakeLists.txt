@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 
 project(GameEngineForAI
-    VERSION 10.5.0
+    VERSION 11.0.0
     DESCRIPTION "Bare-Metal C++20 AI-First Deterministic Game Engine"
     LANGUAGES C CXX
 )
@@ -233,7 +233,7 @@ if(GEAI_BUILD_CLI AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/main_agent.
     target_include_directories(geai_agent PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/engine/src")
     target_link_libraries(geai_agent PRIVATE geai_core geai_platform geai_module geai_gpu geai_build_options)
     if(WIN32)
-        target_link_libraries(geai_agent PRIVATE user32 gdi32)
+        target_link_libraries(geai_agent PRIVATE user32 gdi32 ws2_32)
     endif()
     if(MSVC)
         target_sources(geai_agent PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/geai_cli.manifest")
@@ -368,7 +368,7 @@ if(GEAI_BUILD_TESTS)
                 ${GEAI_HOST_BRIDGE_SOURCES}
                 "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/agent_common.cpp")
             target_include_directories(test_v62_glb_vfs PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/engine/src")
-            target_link_libraries(test_v62_glb_vfs PRIVATE geai_core geai_gpu geai_platform geai_module geai_build_options)
+            target_link_libraries(test_v62_glb_vfs PRIVATE geai_core geai_gpu geai_platform geai_module ws2_32 geai_build_options)
             add_test(NAME test_v62_glb_vfs COMMAND test_v62_glb_vfs)
             set_tests_properties(test_v62_glb_vfs PROPERTIES FAIL_REGULAR_EXPRESSION "Detected memory leaks")
         endif()
@@ -379,7 +379,7 @@ if(GEAI_BUILD_TESTS)
                 ${GEAI_HOST_BRIDGE_SOURCES}
                 "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/agent_common.cpp")
             target_include_directories(test_v70_runtime_abi PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/engine/src")
-            target_link_libraries(test_v70_runtime_abi PRIVATE geai_core geai_gpu geai_platform geai_module geai_build_options)
+            target_link_libraries(test_v70_runtime_abi PRIVATE geai_core geai_gpu geai_platform geai_module ws2_32 geai_build_options)
             add_test(NAME test_v70_runtime_abi COMMAND test_v70_runtime_abi)
             set_tests_properties(test_v70_runtime_abi PROPERTIES FAIL_REGULAR_EXPRESSION "Detected memory leaks")
         endif()
@@ -390,7 +390,7 @@ if(GEAI_BUILD_TESTS)
                 ${GEAI_HOST_BRIDGE_SOURCES}
                 "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/agent_common.cpp")
             target_include_directories(test_v81_runtime PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/engine/src")
-            target_link_libraries(test_v81_runtime PRIVATE geai_core geai_gpu geai_platform geai_module geai_build_options)
+            target_link_libraries(test_v81_runtime PRIVATE geai_core geai_gpu geai_platform geai_module ws2_32 geai_build_options)
             add_test(NAME test_v81_runtime COMMAND test_v81_runtime)
             set_tests_properties(test_v81_runtime PROPERTIES FAIL_REGULAR_EXPRESSION "Detected memory leaks")
         endif()
@@ -401,7 +401,7 @@ if(GEAI_BUILD_TESTS)
                 ${GEAI_HOST_BRIDGE_SOURCES}
                 "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/agent_common.cpp")
             target_include_directories(test_abi_v52 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/engine/src")
-            target_link_libraries(test_abi_v52 PRIVATE geai_core geai_gpu geai_platform geai_module geai_build_options)
+            target_link_libraries(test_abi_v52 PRIVATE geai_core geai_gpu geai_platform geai_module ws2_32 geai_build_options)
             add_test(NAME test_abi_v52 COMMAND test_abi_v52)
             set_tests_properties(test_abi_v52 PROPERTIES FAIL_REGULAR_EXPRESSION "Detected memory leaks")
         endif()
@@ -412,7 +412,7 @@ if(GEAI_BUILD_TESTS)
                 ${GEAI_HOST_BRIDGE_SOURCES}
                 "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/agent_common.cpp")
             target_include_directories(test_abi_v53 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/engine/src")
-            target_link_libraries(test_abi_v53 PRIVATE geai_core geai_gpu geai_platform geai_module geai_build_options)
+            target_link_libraries(test_abi_v53 PRIVATE geai_core geai_gpu geai_platform geai_module ws2_32 geai_build_options)
             add_test(NAME test_abi_v53 COMMAND test_abi_v53)
             set_tests_properties(test_abi_v53 PROPERTIES FAIL_REGULAR_EXPRESSION "Detected memory leaks")
         endif()
@@ -423,7 +423,7 @@ if(GEAI_BUILD_TESTS)
                 ${GEAI_HOST_BRIDGE_SOURCES}
                 "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/agent_common.cpp")
             target_include_directories(test_abi_v54 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/engine/src")
-            target_link_libraries(test_abi_v54 PRIVATE geai_core geai_gpu geai_platform geai_module geai_build_options)
+            target_link_libraries(test_abi_v54 PRIVATE geai_core geai_gpu geai_platform geai_module ws2_32 geai_build_options)
             add_test(NAME test_abi_v54 COMMAND test_abi_v54)
             set_tests_properties(test_abi_v54 PROPERTIES FAIL_REGULAR_EXPRESSION "Detected memory leaks")
         endif()
@@ -434,9 +434,20 @@ if(GEAI_BUILD_TESTS)
                 ${GEAI_HOST_BRIDGE_SOURCES}
                 "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/agent_common.cpp")
             target_include_directories(test_abi_v55 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/engine/src")
-            target_link_libraries(test_abi_v55 PRIVATE geai_core geai_gpu geai_platform geai_module geai_build_options)
+            target_link_libraries(test_abi_v55 PRIVATE geai_core geai_gpu geai_platform geai_module ws2_32 geai_build_options)
             add_test(NAME test_abi_v55 COMMAND test_abi_v55)
             set_tests_properties(test_abi_v55 PROPERTIES FAIL_REGULAR_EXPRESSION "Detected memory leaks")
+        endif()
+
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_abi_v56.cpp")
+            add_executable(test_abi_v56
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_abi_v56.cpp"
+                ${GEAI_HOST_BRIDGE_SOURCES}
+                "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/agent_common.cpp")
+            target_include_directories(test_abi_v56 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/engine/src")
+            target_link_libraries(test_abi_v56 PRIVATE geai_core geai_gpu geai_platform geai_module ws2_32 geai_build_options)
+            add_test(NAME test_abi_v56 COMMAND test_abi_v56)
+            set_tests_properties(test_abi_v56 PROPERTIES FAIL_REGULAR_EXPRESSION "Detected memory leaks")
         endif()
     endif()
 

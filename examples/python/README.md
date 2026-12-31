@@ -1,9 +1,9 @@
-# Playing & Building Games from Python (Virtual Engine v10.0.1)
+# Playing & Building Games from Python (Virtual Engine v11.0.0)
 
-`geai.py` provides zero-dependency Python 3.8+ bindings for GameEngineForAI (`Virtual Engine v10.0.1`, gameplay module **ABI v5.0**, pure C11 runtime `engine_api.h`, **29 `geai_agent` commands**):
+`geai.py` provides zero-dependency Python 3.8+ bindings for GameEngineForAI (`Virtual Engine v11.0.0`, gameplay module **ABI v5.6**, pure C11 runtime `engine_api.h`, **32 `geai_agent` commands**):
 
 - **`World` & `Game`**: `ctypes` wrappers around `geai.dll` (`engine/include/geai/engine_api.h`), including batched multi-threaded stepping (`step_world_batch`, `step_game_batch`).
-- **`AgentClient`**: Zero-dependency subprocess wrapper for the 29 `geai_agent` CLI commands (`capabilities`, `new-game`, `build-game`, `scaffold`, `style-init`, `asset-gen`, `asset-gen-3d`, `asset-cook`, `asset-cook-3d`, `sfx-gen`, `verify-conflicts`, `module-run`, `qa-gate`, `playtest-bot`, `package`, etc.).
+- **`AgentClient`**: Zero-dependency subprocess wrapper for the 32 `geai_agent` CLI commands (`capabilities`, `new-game`, `build-game`, `scaffold`, `style-init`, `asset-gen`, `asset-gen-3d`, `asset-cook`, `asset-cook-3d`, `sfx-gen`, `verify-conflicts`, `module-run`, `qa-gate`, `playtest-bot`, `package`, etc.).
 - **`DaemonClient`**: Persistent newline-delimited JSON-RPC client for `geai_agent daemon` (`ping`, `exec`, `session_open`, `session_step`, `session_inspect`, `session_screenshot`, `session_snapshot_save`, `session_snapshot_restore`, `session_close`, `quit`) with zero cold-start overhead.
 - **`geai_gym.py` (`GeaiVectorEnv`)**: Gymnasium-style vectorized RL environment backed by `geai_game_step_batch()`.
 
@@ -33,7 +33,7 @@ with geai.Game.from_file("games/golden_hills.json", seed=7) as game:
 - `game.save(slot)` and `game.restore(slot)` enable instant deterministic rollback.
 - `geai.validate(blueprint)` checks a blueprint and returns structured diagnostics; `game.playtest()` runs automated reachability playtesting.
 
-## CLI Workflow (`AgentClient` — 29 Commands)
+## CLI Workflow (`AgentClient` — 32 Commands)
 
 ```python
 from geai import AgentClient
