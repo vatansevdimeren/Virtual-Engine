@@ -873,6 +873,288 @@ void cb_set_post_process_v3(void* user, const GeaiPostProcessV3* cfg) {
 }
 
 // ============================================================================
+// ABI v5.5 PostProcessV4, CameraRig3D & Time-of-Day / Atmosphere Callbacks
+// ============================================================================
+
+void cb_set_post_process_v4(void* user, const GeaiPostProcessV4* cfg) {
+    if (!user || !cfg) {
+        return;
+    }
+    auto* frame_buffer = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(cfg->base.sharpen_strength) || !finite_f32(cfg->base.dof_focus_dist) ||
+        !finite_f32(cfg->base.dof_aperture) || !finite_f32(cfg->base.god_rays_intensity) ||
+        !finite_f32(cfg->ssr_intensity) || !finite_f32(cfg->ssr_max_distance) ||
+        !finite_f32(cfg->ssr_thickness) || !finite_f32(cfg->ssr_roughness_fade) ||
+        !finite_f32(cfg->toon_outline_r) || !finite_f32(cfg->toon_outline_g) ||
+        !finite_f32(cfg->toon_outline_b)) {
+        record_anomaly(frame_buffer, "set_post_process_v4", "non-finite post-process v4 parameters");
+        return;
+    }
+    GeaiPostProcessV4 sanitized{};
+    sanitized.base.tonemap_mode = std::min<u32>(cfg->base.tonemap_mode, 2u);
+    sanitized.base.sharpen_strength = std::clamp(cfg->base.sharpen_strength, 0.0f, 1.0f);
+    sanitized.base.dof_focus_dist = std::max(cfg->base.dof_focus_dist, 0.0f);
+    sanitized.base.dof_aperture = std::clamp(cfg->base.dof_aperture, 0.0f, 1.0f);
+    sanitized.base.god_rays_intensity = std::clamp(cfg->base.god_rays_intensity, 0.0f, 1.0f);
+    sanitized.ssr_intensity = std::clamp(cfg->ssr_intensity, 0.0f, 1.0f);
+    sanitized.ssr_max_distance = (cfg->ssr_max_distance > 0.0f)
+                                     ? std::clamp(cfg->ssr_max_distance, 1.0f, 100.0f)
+                                     : 18.0f;
+    sanitized.ssr_thickness = (cfg->ssr_thickness > 0.0f)
+                                  ? std::clamp(cfg->ssr_thickness, 0.005f, 2.0f)
+                                  : 0.08f;
+    sanitized.ssr_roughness_fade = std::clamp(cfg->ssr_roughness_fade, 0.0f, 1.0f);
+    sanitized.toon_outline_r = std::clamp(cfg->toon_outline_r, 0.0f, 1.0f);
+    sanitized.toon_outline_g = std::clamp(cfg->toon_outline_g, 0.0f, 1.0f);
+    sanitized.toon_outline_b = std::clamp(cfg->toon_outline_b, 0.0f, 1.0f);
+    sanitized.spot_shadow_enabled = (cfg->spot_shadow_enabled != 0u) ? 1u : 0u;
+
+    frame_buffer->post_v3_override = sanitized.base;
+    frame_buffer->has_post_v3_override = true;
+    frame_buffer->post_v4_override = sanitized;
+    frame_buffer->has_post_v4_override = true;
+}
+
+uint32_t cb_camera_rig_3d_create(void* user, const GeaiCameraRig3DConfig* cfg) {
+    if (!user) {
+        return 0u;
+    }
+    auto* frame_buffer = static_cast<FrameCaptureBuffer*>(user);
+    u32 slot_idx = 0xFFFFFFFFu;
+    for (u32 i = 0u; i < static_cast<u32>(frame_buffer->camera_rigs_3d.size()); ++i) {
+        if (!frame_buffer->camera_rigs_3d[i].active) {
+            slot_idx = i;
+            break;
+        }
+    }
+    if (slot_idx == 0xFFFFFFFFu) {
+        if (frame_buffer->camera_rigs_3d.size() >= kMaxCameraRigs3D) {
+            set_host_error(frame_buffer, "camera_rig_3d_create: camera rig slot limit (16) reached");
+            return 0u;
+        }
+        slot_idx = static_cast<u32>(frame_buffer->camera_rigs_3d.size());
+        frame_buffer->camera_rigs_3d.emplace_back();
+    }
+
+    CameraRig3DSlot slot{};
+    slot.active = true;
+    slot.base_fov_deg = 60.0f;
+    slot.fov_kick_deg = 0.0f;
+    if (cfg != nullptr) {
+        auto& rig = slot.rig;
+        if (finite_f32(cfg->follow_stiffness) && cfg->follow_stiffness > 0.0f) {
+            rig.follow_stiffness = cfg->follow_stiffness;
+        }
+        if (finite_f32(cfg->follow_damping) && cfg->follow_damping > 0.0f) {
+            rig.follow_damping = cfg->follow_damping;
+        }
+        if (finite_f32(cfg->orbit_stiffness) && cfg->orbit_stiffness > 0.0f) {
+            rig.orbit_stiffness = cfg->orbit_stiffness;
+        }
+        if (finite_f32(cfg->orbit_damping) && cfg->orbit_damping > 0.0f) {
+            rig.orbit_damping = cfg->orbit_damping;
+        }
+        if (finite_f32(cfg->min_pitch) && finite_f32(cfg->max_pitch) && cfg->max_pitch > cfg->min_pitch) {
+            rig.min_pitch = std::clamp(cfg->min_pitch, -1.55f, 1.55f);
+            rig.max_pitch = std::clamp(cfg->max_pitch, -1.55f, 1.55f);
+        }
+        if (finite_f32(cfg->min_distance) && cfg->min_distance > 0.0f) {
+            rig.min_distance = cfg->min_distance;
+        }
+        if (finite_f32(cfg->max_distance) && cfg->max_distance > rig.min_distance) {
+            rig.max_distance = cfg->max_distance;
+        }
+        if (finite_f32(cfg->trauma_decay) && cfg->trauma_decay > 0.0f) {
+            rig.trauma_decay = cfg->trauma_decay;
+        }
+        if (finite_f32(cfg->max_shake_pos) && cfg->max_shake_pos > 0.0f) {
+            rig.max_shake_pos = cfg->max_shake_pos;
+        }
+        if (finite_f32(cfg->max_shake_roll_rad) && cfg->max_shake_roll_rad > 0.0f) {
+            rig.max_shake_roll_rad = cfg->max_shake_roll_rad;
+        }
+        if (finite_f32(cfg->base_fov_deg) && cfg->base_fov_deg >= 20.0f && cfg->base_fov_deg <= 120.0f) {
+            slot.base_fov_deg = cfg->base_fov_deg;
+        }
+    }
+    frame_buffer->camera_rigs_3d[slot_idx] = slot;
+    clear_host_error(frame_buffer);
+    return slot_idx + 1u;
+}
+
+int cb_camera_rig_3d_update(void* user,
+                            uint32_t rig_id,
+                            float target_x, float target_y, float target_z,
+                            float desired_yaw, float desired_pitch, float desired_dist,
+                            float dt,
+                            uint32_t apply_to_camera,
+                            GeaiCameraRig3DState* out_state) {
+    if (!user || rig_id == 0u) {
+        return 0;
+    }
+    auto* frame_buffer = static_cast<FrameCaptureBuffer*>(user);
+    if (rig_id > frame_buffer->camera_rigs_3d.size() || !frame_buffer->camera_rigs_3d[rig_id - 1u].active) {
+        set_host_error(frame_buffer, "camera_rig_3d_update: invalid or inactive rig_id");
+        return 0;
+    }
+    if (!finite_f32(target_x) || !finite_f32(target_y) || !finite_f32(target_z) ||
+        !finite_f32(desired_yaw) || !finite_f32(desired_pitch) || !finite_f32(desired_dist) ||
+        !finite_f32(dt) || dt < 0.0f) {
+        record_anomaly(frame_buffer, "camera_rig_3d_update", "invalid or non-finite camera rig update parameters");
+        set_host_error(frame_buffer, "camera_rig_3d_update: invalid or non-finite parameters");
+        return 0;
+    }
+
+    CameraRig3DSlot& slot = frame_buffer->camera_rigs_3d[rig_id - 1u];
+    const geai::cam::CameraPose3D pose = slot.rig.update(
+        {target_x, target_y, target_z}, desired_yaw, desired_pitch, desired_dist, dt);
+    slot.fov_kick_deg *= std::exp(-6.0f * std::min(dt, 0.25f));
+    if (std::fabs(slot.fov_kick_deg) < 1e-4f) {
+        slot.fov_kick_deg = 0.0f;
+    }
+    const f32 effective_fov = std::clamp(slot.base_fov_deg + slot.fov_kick_deg, 20.0f, 120.0f);
+
+    if (apply_to_camera != 0u) {
+        const f32 fx = pose.look_at.x - pose.pos.x;
+        const f32 fy = pose.look_at.y - pose.pos.y;
+        const f32 fz = pose.look_at.z - pose.pos.z;
+        const f32 flen = std::sqrt(fx * fx + fy * fy + fz * fz);
+        f32 ux = 0.0f;
+        f32 uy = 1.0f;
+        f32 uz = 0.0f;
+        if (flen > 1e-5f && std::fabs(pose.roll_rad) > 1e-6f) {
+            const f32 fdx = fx / flen;
+            const f32 fdy = fy / flen;
+            const f32 fdz = fz / flen;
+            // Rodrigues' rotation formula for world up (0, 1, 0) around forward axis by roll_rad.
+            const f32 cos_r = std::cos(pose.roll_rad);
+            const f32 sin_r = std::sin(pose.roll_rad);
+            const f32 dot_fu = fdy;
+            const f32 cross_x = -fdz;
+            const f32 cross_y = 0.0f;
+            const f32 cross_z = fdx;
+            ux = cross_x * sin_r + fdx * dot_fu * (1.0f - cos_r);
+            uy = cos_r + cross_y * sin_r + fdy * dot_fu * (1.0f - cos_r);
+            uz = cross_z * sin_r + fdz * dot_fu * (1.0f - cos_r);
+        }
+        frame_buffer->camera_3d.pos = {pose.pos.x, pose.pos.y, pose.pos.z};
+        frame_buffer->camera_3d.target = {pose.look_at.x, pose.look_at.y, pose.look_at.z};
+        frame_buffer->camera_3d.up = {ux, uy, uz};
+        frame_buffer->camera_3d.fov_deg = effective_fov;
+        frame_buffer->has_camera_3d = true;
+    }
+
+    if (out_state != nullptr) {
+        out_state->pos_x = pose.pos.x;
+        out_state->pos_y = pose.pos.y;
+        out_state->pos_z = pose.pos.z;
+        out_state->look_x = pose.look_at.x;
+        out_state->look_y = pose.look_at.y;
+        out_state->look_z = pose.look_at.z;
+        out_state->roll_rad = pose.roll_rad;
+        out_state->fov_deg = effective_fov;
+        out_state->trauma = slot.rig.trauma;
+    }
+    clear_host_error(frame_buffer);
+    return 1;
+}
+
+int cb_camera_rig_3d_add_trauma(void* user, uint32_t rig_id, float trauma, float fov_kick_deg) {
+    if (!user || rig_id == 0u) {
+        return 0;
+    }
+    auto* frame_buffer = static_cast<FrameCaptureBuffer*>(user);
+    if (rig_id > frame_buffer->camera_rigs_3d.size() || !frame_buffer->camera_rigs_3d[rig_id - 1u].active) {
+        set_host_error(frame_buffer, "camera_rig_3d_add_trauma: invalid or inactive rig_id");
+        return 0;
+    }
+    if (!finite_f32(trauma) || !finite_f32(fov_kick_deg)) {
+        record_anomaly(frame_buffer, "camera_rig_3d_add_trauma", "non-finite trauma or fov_kick_deg");
+        return 0;
+    }
+    CameraRig3DSlot& slot = frame_buffer->camera_rigs_3d[rig_id - 1u];
+    slot.rig.add_trauma(trauma);
+    slot.fov_kick_deg = std::clamp(slot.fov_kick_deg + fov_kick_deg, -30.0f, 35.0f);
+    clear_host_error(frame_buffer);
+    return 1;
+}
+
+int cb_camera_rig_3d_destroy(void* user, uint32_t rig_id) {
+    if (!user || rig_id == 0u) {
+        return 0;
+    }
+    auto* frame_buffer = static_cast<FrameCaptureBuffer*>(user);
+    if (rig_id > frame_buffer->camera_rigs_3d.size() || !frame_buffer->camera_rigs_3d[rig_id - 1u].active) {
+        return 0;
+    }
+    frame_buffer->camera_rigs_3d[rig_id - 1u] = CameraRig3DSlot{};
+    return 1;
+}
+
+int cb_set_time_of_day_3d(void* user, const GeaiTimeOfDay3D* tod, GeaiAtmosphereOut3D* out_atmo) {
+    if (!user || !tod) {
+        return 0;
+    }
+    auto* frame_buffer = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(tod->hour_of_day) || !finite_f32(tod->wind_angle_rad)) {
+        record_anomaly(frame_buffer, "set_time_of_day_3d", "non-finite hour_of_day or wind_angle_rad");
+        set_host_error(frame_buffer, "set_time_of_day_3d: non-finite input");
+        return 0;
+    }
+    const u32 clamped_weather = std::min<u32>(tod->weather_type, geai::atmo::kWeatherTypeCount - 1u);
+    frame_buffer->atmosphere_3d.set_time_of_day(tod->hour_of_day);
+    frame_buffer->atmosphere_3d.set_weather(static_cast<geai::atmo::WeatherType>(clamped_weather), 0.0f);
+    frame_buffer->atmosphere_3d.set_wind_direction(tod->wind_angle_rad);
+    const geai::atmo::AtmosphereSnapshot& snap = frame_buffer->atmosphere_3d.snapshot();
+
+    if (tod->apply_to_scene != 0u) {
+        frame_buffer->skybox_3d_override.enabled = true;
+        frame_buffer->skybox_3d_override.zenith_r = snap.zenith_r;
+        frame_buffer->skybox_3d_override.zenith_g = snap.zenith_g;
+        frame_buffer->skybox_3d_override.zenith_b = snap.zenith_b;
+        frame_buffer->skybox_3d_override.horizon_r = snap.horizon_r;
+        frame_buffer->skybox_3d_override.horizon_g = snap.horizon_g;
+        frame_buffer->skybox_3d_override.horizon_b = snap.horizon_b;
+        frame_buffer->skybox_3d_override.sun_dir = snap.sun_dir;
+        frame_buffer->skybox_3d_override.sun_r = snap.sun_r;
+        frame_buffer->skybox_3d_override.sun_g = snap.sun_g;
+        frame_buffer->skybox_3d_override.sun_b = snap.sun_b;
+        frame_buffer->skybox_3d_override.sun_intensity = snap.sun_intensity;
+        frame_buffer->has_skybox_3d_override = true;
+
+        frame_buffer->dir_light_3d_override.enabled = true;
+        frame_buffer->dir_light_3d_override.dir = {-snap.sun_dir.x, -snap.sun_dir.y, -snap.sun_dir.z};
+        frame_buffer->dir_light_3d_override.r = snap.sun_r;
+        frame_buffer->dir_light_3d_override.g = snap.sun_g;
+        frame_buffer->dir_light_3d_override.b = snap.sun_b;
+        frame_buffer->dir_light_3d_override.intensity = snap.sun_intensity;
+        frame_buffer->dir_light_3d_override.ambient = std::clamp(snap.ambient_intensity, 0.0f, 1.0f);
+        frame_buffer->has_dir_light_3d_override = true;
+
+        frame_buffer->fog_3d_override = snap.fog;
+        frame_buffer->has_fog_3d_override = true;
+    }
+
+    if (out_atmo != nullptr) {
+        out_atmo->sun_dir_x = snap.sun_dir.x;
+        out_atmo->sun_dir_y = snap.sun_dir.y;
+        out_atmo->sun_dir_z = snap.sun_dir.z;
+        out_atmo->sun_r = snap.sun_r;
+        out_atmo->sun_g = snap.sun_g;
+        out_atmo->sun_b = snap.sun_b;
+        out_atmo->sun_intensity = snap.sun_intensity;
+        out_atmo->ambient_intensity = snap.ambient_intensity;
+        out_atmo->wind_x = snap.wind_vel.x;
+        out_atmo->wind_y = snap.wind_vel.y;
+        out_atmo->wind_z = snap.wind_vel.z;
+        out_atmo->precipitation = snap.precipitation_intensity;
+        out_atmo->lightning_flash = snap.lightning_flash;
+    }
+    clear_host_error(frame_buffer);
+    return 1;
+}
+
+// ============================================================================
 // Persistent 3D Particle Emitter System (ABI v5.4)
 // ============================================================================
 
@@ -1763,6 +2045,19 @@ void init_host_context(GeaiHostContext& ctx, FrameCaptureBuffer& capture) noexce
     ctx.particle_3d_burst = &cb_particle_3d_burst;
     ctx.particle_3d_step = &cb_particle_3d_step;
     ctx.particle_3d_destroy_emitter = &cb_particle_3d_destroy_emitter;
+    /* ABI v5.5 callbacks */
+    ctx.set_post_process_v4 = &cb_set_post_process_v4;
+    ctx.vehicle_3d_create = &cb_vehicle_3d_create;
+    ctx.vehicle_3d_step = &cb_vehicle_3d_step;
+    ctx.vehicle_3d_get_state = &cb_vehicle_3d_get_state;
+    ctx.vehicle_3d_destroy = &cb_vehicle_3d_destroy;
+    ctx.camera_rig_3d_create = &cb_camera_rig_3d_create;
+    ctx.camera_rig_3d_update = &cb_camera_rig_3d_update;
+    ctx.camera_rig_3d_add_trauma = &cb_camera_rig_3d_add_trauma;
+    ctx.camera_rig_3d_destroy = &cb_camera_rig_3d_destroy;
+    ctx.ik_solve_fabrik_3d = &cb_ik_solve_fabrik_3d;
+    ctx.set_time_of_day_3d = &cb_set_time_of_day_3d;
+    ctx.audio_set_bus_lowpass = &cb_audio_set_bus_lowpass;
 }
 
 // ============================================================================
@@ -2185,6 +2480,17 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
         pp.dof_focus_dist = std::max(v3.dof_focus_dist, 0.0f);
         pp.dof_aperture = std::clamp(v3.dof_aperture, 0.0f, 1.0f);
         pp.god_rays_intensity = std::clamp(v3.god_rays_intensity, 0.0f, 1.0f);
+    }
+    if (capture.has_post_v4_override) {
+        const GeaiPostProcessV4& v4 = capture.post_v4_override;
+        pp.ssr_intensity = v4.ssr_intensity;
+        pp.ssr_max_distance = v4.ssr_max_distance;
+        pp.ssr_thickness = v4.ssr_thickness;
+        pp.ssr_roughness_fade = v4.ssr_roughness_fade;
+        pp.toon_outline_r = v4.toon_outline_r;
+        pp.toon_outline_g = v4.toon_outline_g;
+        pp.toon_outline_b = v4.toon_outline_b;
+        pp.spot_shadow_enabled = (v4.spot_shadow_enabled != 0u);
     }
     renderer.set_post_process(pp);
 

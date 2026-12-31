@@ -962,8 +962,20 @@ void test_sprite_import() {
 #if defined(_WIN32)
     // The whole way with real files.
     Terminal t;
-    const std::string game = "test_studio_sprite.json";
-    const std::string image = "test_studio_sprite.png";
+    const auto temp_dir = std::filesystem::temp_directory_path() /
+                          ("geai_test_studio_sprite_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::error_code dir_ec;
+    std::filesystem::create_directories(temp_dir, dir_ec);
+    struct TempDirGuard {
+        std::filesystem::path dir;
+        ~TempDirGuard() {
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
+    } temp_guard{temp_dir};
+    const std::string game = (temp_dir / "test_studio_sprite.json").string();
+    const std::string image = (temp_dir / "test_studio_sprite.png").string();
+    const std::string wide_image = (temp_dir / "test_studio_sprite_anim.png").string();
     std::string before;
     std::string after;
     const platform::Picture drawn = picture(12, 10, [](u32 x, u32 y) { return x > 2u && x < 9u && y > 1u ? 0xC08040FFu : 0xFFFFFFFFu; });
@@ -989,15 +1001,13 @@ void test_sprite_import() {
     for (usize i = 0; i < wide.size(); i += 7u) {
         wide[i] = 200u;
     }
-    CHECK(observer::write_png(image.c_str(), wide.data(), 40u, 4u));
+    CHECK(observer::write_png(wide_image.c_str(), wide.data(), 40u, 4u));
     t.output.clear();
-    CHECK(t.run({"sprite", game, "hero", image}) == 0 && contains(t.output, "Note:"));  // It would look squashed
-    CHECK(observer::write_png(image.c_str(), rgb.data(), 12u, 10u) && t.run({"sprite", game, "hero", image}) == 0);
+    CHECK(t.run({"sprite", game, "hero", wide_image}) == 0 && contains(t.output, "Note:"));  // It would look squashed
+    CHECK(t.run({"sprite", game, "hero", image}) == 0);
     game::Blueprint bp;
     game::Diagnostics d;
     CHECK(read_text_file(game, after) && game::load_blueprint(after, bp, d) && contains(after, "#c08040"));
-    std::remove(game.c_str());
-    std::remove(image.c_str());
 #endif
 }
 

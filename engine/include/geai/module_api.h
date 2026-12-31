@@ -8,7 +8,7 @@ extern "C" {
 #endif
 
 #define GEAI_MODULE_API_VERSION 5u
-#define GEAI_MODULE_ABI_MINOR 4u
+#define GEAI_MODULE_ABI_MINOR 5u
 
 #define GEAI_HOST_HAS(ctx, field) \
     ((ctx) != NULL && (size_t)((ctx)->struct_size) >= (offsetof(GeaiHostContext, field) + sizeof((ctx)->field)))
@@ -726,6 +726,114 @@ typedef struct GeaiParticleEmitter3DDesc {
     uint32_t mesh_id;     /* 0xFFFFFFFFu = billboard particle; otherwise 3D spinning mesh debris */
 } GeaiParticleEmitter3DDesc;
 
+/* Post-processing v4: PostProcessV3 + SSR, Spotlight Shadows & Custom Toon Ink Color (ABI v5.5) */
+typedef struct GeaiPostProcessV4 {
+    GeaiPostProcessV3 base;
+    float ssr_intensity;          /* [0..1] Screen-Space Reflections blend (0 = disabled). */
+    float ssr_max_distance;       /* Screen-space march distance in view units (default 18.0f). */
+    float ssr_thickness;          /* Depth-hit thickness threshold (default 0.08f). */
+    float ssr_roughness_fade;     /* Grazing/roughness fade factor [0..1] (default 0.65f). */
+    float toon_outline_r;         /* Inverted-hull toon outline ink color R (default 0.03f). */
+    float toon_outline_g;         /* Inverted-hull toon outline ink color G (default 0.025f). */
+    float toon_outline_b;         /* Inverted-hull toon outline ink color B (default 0.035f). */
+    uint32_t spot_shadow_enabled; /* 1 = primary spotlight casts real-time 1024x1024 shadow map. */
+} GeaiPostProcessV4;
+
+/* 4-Wheel Raycast Vehicle Configuration (ABI v5.5) */
+typedef struct GeaiVehicleConfig3D {
+    float mass;
+    float wheelbase;
+    float track_width;
+    float max_engine_force;
+    float brake_force;
+    float max_steer_rad;
+    float drag_coeff;
+    float downforce_coeff;
+    float lateral_grip;
+    float drift_grip;
+    float suspension_rest;
+    float suspension_stiffness;
+    float suspension_damping;
+    float redline_rpm;
+    float nitro_force;
+    float nitro_capacity;
+} GeaiVehicleConfig3D;
+
+/* 4-Wheel Vehicle Per-Tick Input (ABI v5.5) */
+typedef struct GeaiVehicleInput3D {
+    float throttle;     /* [-1..1] */
+    float steer;        /* [-1..1] (-1 = left, +1 = right) */
+    float brake;        /* [0..1] */
+    uint32_t handbrake; /* 0 or 1 */
+    uint32_t nitro;     /* 0 or 1 */
+} GeaiVehicleInput3D;
+
+/* 4-Wheel Vehicle Readback State (ABI v5.5) */
+typedef struct GeaiVehicleState3D {
+    float x, y, z;
+    float vx, vy, vz;
+    float yaw, pitch, roll;
+    float speed_mps;
+    float rpm;
+    int32_t gear;
+    float slip_angle_rad;
+    float nitro_remaining;
+    float wheel_compression[4]; /* FL, FR, RL, RR normalized [0..1] */
+    uint32_t wheels_grounded;
+} GeaiVehicleState3D;
+
+/* Cinemachine-Style 3D Camera Rig Configuration (ABI v5.5) */
+typedef struct GeaiCameraRig3DConfig {
+    float follow_stiffness;
+    float follow_damping;
+    float orbit_stiffness;
+    float orbit_damping;
+    float min_pitch;
+    float max_pitch;
+    float min_distance;
+    float max_distance;
+    float trauma_decay;
+    float max_shake_pos;
+    float max_shake_roll_rad;
+    float base_fov_deg;
+} GeaiCameraRig3DConfig;
+
+/* Cinemachine-Style 3D Camera Rig State (ABI v5.5) */
+typedef struct GeaiCameraRig3DState {
+    float pos_x, pos_y, pos_z;
+    float look_x, look_y, look_z;
+    float roll_rad;
+    float fov_deg;
+    float trauma;
+} GeaiCameraRig3DState;
+
+/* Time-of-Day & Weather Presets (ABI v5.5) */
+typedef enum GeaiWeatherType3D {
+    GEAI_WEATHER_CLEAR     = 0,
+    GEAI_WEATHER_OVERCAST  = 1,
+    GEAI_WEATHER_RAIN      = 2,
+    GEAI_WEATHER_STORM     = 3,
+    GEAI_WEATHER_SNOW      = 4,
+    GEAI_WEATHER_FOG       = 5,
+    GEAI_WEATHER_SANDSTORM = 6
+} GeaiWeatherType3D;
+
+typedef struct GeaiTimeOfDay3D {
+    float hour_of_day;       /* [0..24) */
+    uint32_t weather_type;   /* GeaiWeatherType3D */
+    float wind_angle_rad;    /* Base wind direction in radians */
+    uint32_t apply_to_scene; /* 1 = auto-sync Skybox3D, DirectionalLight3D, and Fog3D */
+} GeaiTimeOfDay3D;
+
+typedef struct GeaiAtmosphereOut3D {
+    float sun_dir_x, sun_dir_y, sun_dir_z;
+    float sun_r, sun_g, sun_b, sun_intensity;
+    float ambient_intensity;
+    float wind_x, wind_y, wind_z;
+    float precipitation;
+    float lightning_flash;
+} GeaiAtmosphereOut3D;
+
 typedef struct GeaiHostContext {
     uint32_t api_version;
     uint32_t struct_size;
@@ -951,6 +1059,19 @@ typedef struct GeaiHostContext {
     int (*particle_3d_burst)(void* user, uint32_t emitter_id, uint32_t count);
     void (*particle_3d_step)(void* user, float dt);
     int (*particle_3d_destroy_emitter)(void* user, uint32_t emitter_id);
+    /* v5.5 PostProcessV4 (SSR/SpotShadow/ToonInk), 4-Wheel Vehicle3D, Cinemachine CameraRig3D, FABRIK IK, TimeOfDay3D & Audio Bus Low-Pass DSP (append-only, all nullable). */
+    void (*set_post_process_v4)(void* user, const GeaiPostProcessV4* cfg);
+    uint32_t (*vehicle_3d_create)(void* user, const GeaiVehicleConfig3D* cfg, float start_x, float start_y, float start_z, float start_yaw);
+    int (*vehicle_3d_step)(void* user, uint32_t vehicle_id, const GeaiVehicleInput3D* input, float dt, uint32_t terrain_id, GeaiVehicleState3D* out_state);
+    int (*vehicle_3d_get_state)(void* user, uint32_t vehicle_id, GeaiVehicleState3D* out_state);
+    int (*vehicle_3d_destroy)(void* user, uint32_t vehicle_id);
+    uint32_t (*camera_rig_3d_create)(void* user, const GeaiCameraRig3DConfig* cfg);
+    int (*camera_rig_3d_update)(void* user, uint32_t rig_id, float target_x, float target_y, float target_z, float desired_yaw, float desired_pitch, float desired_dist, float dt, uint32_t apply_to_camera, GeaiCameraRig3DState* out_state);
+    int (*camera_rig_3d_add_trauma)(void* user, uint32_t rig_id, float trauma, float fov_kick_deg);
+    int (*camera_rig_3d_destroy)(void* user, uint32_t rig_id);
+    int (*ik_solve_fabrik_3d)(void* user, float* io_xyz_joints, uint32_t joint_count, float target_x, float target_y, float target_z, uint32_t max_iters, float tolerance);
+    int (*set_time_of_day_3d)(void* user, const GeaiTimeOfDay3D* tod, GeaiAtmosphereOut3D* out_atmo);
+    void (*audio_set_bus_lowpass)(void* user, uint32_t bus_id, float cutoff_hz, float resonance_q);
 } GeaiHostContext;
 
 /* ============================================================================

@@ -2,6 +2,28 @@
 
 All notable changes to **GameEngineForAI** are documented in this file.
 
+## [10.5.0] - 2026-12-31
+
+### Added — ABI v5.5 (150 Host Callbacks, 12 New), SSR, Spot-Light Shadows, Vehicle Physics, Camera Rig, FABRIK IK, Dynamic Atmosphere, Bus Low-Pass DSP & 238 CTests
+- **Post-Process v4, Screen-Space Reflections, Spot-Light Shadows & Toon Ink (`set_post_process_v4`, `GeaiPostProcessV4`)**:
+  - Added **Screen-Space Reflections (SSR)**, a **1024×1024 Primary Spot-Light Shadow Map** with 3×3 PCF, and customizable **Toon Outline Ink Color**.
+- **4-Wheel Raycast Vehicle Physics (ABI v5.5)**:
+  - Added `vehicle_3d_create`, `vehicle_3d_step` (with native terrain heightmap integration), `vehicle_3d_get_state`, and `vehicle_3d_destroy`.
+- **Cinemachine-Style 3D Camera Rig (ABI v5.5)**:
+  - Added `camera_rig_3d_create`, `camera_rig_3d_update` (spring-damper follow/orbit, roll tilt, auto camera sync), `camera_rig_3d_add_trauma` (quadratic shake + FOV kick), and `camera_rig_3d_destroy`.
+- **Multi-Bone Chain IK (ABI v5.5)**:
+  - Added `ik_solve_fabrik_3d` (FABRIK solver supporting up to 32 joints).
+- **Dynamic Atmosphere & Weather (ABI v5.5)**:
+  - Added `set_time_of_day_3d` (`GeaiTimeOfDay3D` / `GeaiAtmosphereOut3D` — 24h solar arc + 7 weather presets auto-syncing `Skybox3D`, `DirectionalLight3D`, and `Fog3D`).
+- **Audio Bus DSP (ABI v5.5)**:
+  - Added `audio_set_bus_lowpass` (per-bus Biquad low-pass filter for underwater and occlusion muffling).
+
+### Fixed — Parity & Reliability
+- **`geai_agent capabilities`**: Now reports `10.5.0` / `5.5` with all 32 CLI commands and all 150 ABI v5.5 callbacks.
+- **Polyglot SDK Parity**: Synced Python SDK (`examples/python/geai.py`) `module_run()` parity (`window`, `context_window`, `record_inputs`, `replay_inputs`, `export_wav`) and C# SDK version comments.
+- **Studio Parallel Test Stability**: Added atomic Windows file-rename retry in `geai_studio_lib` (`files.cpp`) and an isolated temp dir in `test_studio` eliminating parallel `-j 4` flakes.
+- **Tests**: **119 Debug + 119 Release = 238 CTests** (including `test_abi_v55`), zero warnings, zero CRT memory leaks, zero third-party dependencies.
+
 ## [10.4.0] - 2026-12-31
 
 ### Added — ABI v5.4 (138 Host Callbacks, 10 New), 3-Cascade CSM, AgX/DoF/Sun Shafts, Terrain Collider, Extended Joints, 3D Particle Emitters & 236 CTests
