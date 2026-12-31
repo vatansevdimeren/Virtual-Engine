@@ -1,10 +1,15 @@
+# Build & Packaging Outputs
 /build/
 /dist/
 /out/
 /.vs/
 /CMakeUserPresets.json
-*.ppm
-# May contain an API key
+*.pdb
+*.ilk
+*.exp
+*.user
+
+# Secrets & Local Configs
 geai.config.json
 .env
 .env.*
@@ -14,11 +19,17 @@ geai.config.json
 *.pfx
 *.secret
 secrets.json
+
+# Polyglot SDK & Tooling Caches
 __pycache__/
+*.pyc
+node_modules/
 examples/csharp/bin/
 examples/csharp/obj/
-# Saved values of games
+
+# Temporary Render, Trace & Studio Artifacts
+*.ppm
+*.trace.json
 *.kayit.json
-# Pictures and rescued files of the studio
 *_resim*.png
 *_kurtarma*.json
