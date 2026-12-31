@@ -298,6 +298,7 @@ void Dx11Renderer::Impl::reset() {
 
     rast_shadow.Reset();
     rast_wireframe.Reset();
+    rast_cull_front.Reset();
     rast_cull_back.Reset();
     rast_no_cull.Reset();
     depth_enabled_state.Reset();
@@ -1180,6 +1181,14 @@ bool Dx11Renderer::init(const GpuConfig& config, std::string& out_error) {
     rast.FrontCounterClockwise = FALSE;
     if (FAILED(impl_->device->CreateRasterizerState(&rast, impl_->rast_cull_back.GetAddressOf()))) {
         out_error = "Failed to create back-cull rasterizer state.";
+        impl_->reset();
+        return false;
+    }
+
+    rast.CullMode = D3D11_CULL_FRONT;
+    rast.FrontCounterClockwise = FALSE;
+    if (FAILED(impl_->device->CreateRasterizerState(&rast, impl_->rast_cull_front.GetAddressOf()))) {
+        out_error = "Failed to create front-cull rasterizer state.";
         impl_->reset();
         return false;
     }

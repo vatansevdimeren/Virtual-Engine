@@ -1321,4 +1321,154 @@ uint32_t cb_nav_3d_find_path(void* user,
     return count;
 }
 
+// ============================================================================
+// ABI v5.3 Two-Bone 3D IK & 3D Physics Forces / Vel / Pos
+// ============================================================================
+
+int cb_ik_solve_two_bone_3d(void* user,
+                            float root_x, float root_y, float root_z,
+                            float mid_x, float mid_y, float mid_z,
+                            float end_x, float end_y, float end_z,
+                            float target_x, float target_y, float target_z,
+                            float pole_x, float pole_y, float pole_z,
+                            GeaiTwoBoneIkResult3D* out_result) {
+    if (out_result) {
+        *out_result = GeaiTwoBoneIkResult3D{};
+    }
+    if (!user || !out_result) {
+        if (user) {
+            set_host_error(static_cast<FrameCaptureBuffer*>(user), "ik_solve_two_bone_3d: null out_result");
+        }
+        return 0;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(root_x) || !finite_f32(root_y) || !finite_f32(root_z) ||
+        !finite_f32(mid_x) || !finite_f32(mid_y) || !finite_f32(mid_z) ||
+        !finite_f32(end_x) || !finite_f32(end_y) || !finite_f32(end_z) ||
+        !finite_f32(target_x) || !finite_f32(target_y) || !finite_f32(target_z) ||
+        !finite_f32(pole_x) || !finite_f32(pole_y) || !finite_f32(pole_z)) {
+        record_anomaly(buf, "ik_solve_two_bone_3d", "non-finite IK input coordinates");
+        set_host_error(buf, "ik_solve_two_bone_3d: non-finite IK input coordinates");
+        return 0;
+    }
+    const geai::ik::TwoBoneIkResult res = geai::ik::solve_two_bone_ik(
+        {root_x, root_y, root_z},
+        {mid_x, mid_y, mid_z},
+        {end_x, end_y, end_z},
+        {target_x, target_y, target_z},
+        {pole_x, pole_y, pole_z});
+    out_result->mid_x = res.mid_pos.x;
+    out_result->mid_y = res.mid_pos.y;
+    out_result->mid_z = res.mid_pos.z;
+    out_result->end_x = res.end_pos.x;
+    out_result->end_y = res.end_pos.y;
+    out_result->end_z = res.end_pos.z;
+    out_result->root_qx = res.root_rot.x;
+    out_result->root_qy = res.root_rot.y;
+    out_result->root_qz = res.root_rot.z;
+    out_result->root_qw = res.root_rot.w;
+    out_result->mid_qx = res.mid_rot.x;
+    out_result->mid_qy = res.mid_rot.y;
+    out_result->mid_qz = res.mid_rot.z;
+    out_result->mid_qw = res.mid_rot.w;
+    out_result->reachable = res.reachable ? 1u : 0u;
+    clear_host_error(buf);
+    return 1;
+}
+
+int cb_physics_3d_get_body_vel(void* user,
+                               uint32_t body_id,
+                               float* out_vx, float* out_vy, float* out_vz) {
+    if (!user) {
+        return 0;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (buf->physics_3d.capacity() == 0u || !buf->physics_3d.is_active(body_id)) {
+        set_host_error(buf, "physics_3d_get_body_vel: invalid or inactive body id");
+        return 0;
+    }
+    const geai::physics3d::Vec3 vel = buf->physics_3d.velocity(body_id);
+    if (!finite_f32(vel.x) || !finite_f32(vel.y) || !finite_f32(vel.z)) {
+        record_anomaly(buf, "physics_3d_get_body_vel", "non-finite body velocity");
+        set_host_error(buf, "physics_3d_get_body_vel: non-finite body velocity");
+        return 0;
+    }
+    if (out_vx) *out_vx = vel.x;
+    if (out_vy) *out_vy = vel.y;
+    if (out_vz) *out_vz = vel.z;
+    clear_host_error(buf);
+    return 1;
+}
+
+int cb_physics_3d_set_body_pos(void* user,
+                               uint32_t body_id,
+                               float x, float y, float z) {
+    if (!user) {
+        return 0;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(x) || !finite_f32(y) || !finite_f32(z)) {
+        record_anomaly(buf, "physics_3d_set_body_pos", "non-finite position");
+        set_host_error(buf, "physics_3d_set_body_pos: non-finite position");
+        return 0;
+    }
+    if (buf->physics_3d.capacity() == 0u || !buf->physics_3d.is_active(body_id)) {
+        set_host_error(buf, "physics_3d_set_body_pos: invalid or inactive body id");
+        return 0;
+    }
+    buf->physics_3d.set_position(body_id, {x, y, z});
+    clear_host_error(buf);
+    return 1;
+}
+
+int cb_physics_3d_add_force(void* user,
+                            uint32_t body_id,
+                            float fx, float fy, float fz) {
+    if (!user) {
+        return 0;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(fx) || !finite_f32(fy) || !finite_f32(fz)) {
+        record_anomaly(buf, "physics_3d_add_force", "non-finite force vector");
+        set_host_error(buf, "physics_3d_add_force: non-finite force vector");
+        return 0;
+    }
+    if (buf->physics_3d.capacity() == 0u || !buf->physics_3d.is_active(body_id)) {
+        set_host_error(buf, "physics_3d_add_force: invalid or inactive body id");
+        return 0;
+    }
+    const bool ok = buf->physics_3d.add_force(body_id, fx, fy, fz);
+    if (!ok) {
+        set_host_error(buf, "physics_3d_add_force: static or invalid body");
+        return 0;
+    }
+    clear_host_error(buf);
+    return 1;
+}
+
+int cb_physics_3d_add_torque(void* user,
+                             uint32_t body_id,
+                             float tx, float ty, float tz) {
+    if (!user) {
+        return 0;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(tx) || !finite_f32(ty) || !finite_f32(tz)) {
+        record_anomaly(buf, "physics_3d_add_torque", "non-finite torque vector");
+        set_host_error(buf, "physics_3d_add_torque: non-finite torque vector");
+        return 0;
+    }
+    if (buf->physics_3d.capacity() == 0u || !buf->physics_3d.is_active(body_id)) {
+        set_host_error(buf, "physics_3d_add_torque: invalid or inactive body id");
+        return 0;
+    }
+    const bool ok = buf->physics_3d.add_torque(body_id, tx, ty, tz);
+    if (!ok) {
+        set_host_error(buf, "physics_3d_add_torque: static or invalid body");
+        return 0;
+    }
+    clear_host_error(buf);
+    return 1;
+}
+
 }  // namespace geai::agent

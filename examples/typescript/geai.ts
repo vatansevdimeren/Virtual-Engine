@@ -462,6 +462,7 @@ export interface GeaiModuleRunOptions {
   exportWav?: string;
   profile?: boolean;
   trace?: string;
+  traceOut?: string;
   som?: boolean;
   somJson?: string;
   multiCam?: boolean;
@@ -487,6 +488,21 @@ export interface GeaiAssetGen3dOptions {
   scale?: number;
   metallic?: number;
   roughness?: number;
+  meshJson?: string;
+  previewOut?: string;
+}
+
+export interface GeaiLevel3dPreviewOptions {
+  outPath: string;
+  multiCam?: boolean;
+  som?: boolean;
+  width?: number;
+  height?: number;
+  auditVisual?: boolean;
+}
+
+export interface GeaiBenchmarkOptions {
+  traceOut?: string;
 }
 
 export type GeaiSfxKind =
@@ -645,6 +661,8 @@ const SINGLE_PATH_COMMANDS = new Set([
   "scene-validate",
   "input-validate",
   "level-validate",
+  "level3d-validate",
+  "level3d-preview",
   "playtest-bot",
   "qa-gate",
   "package",
@@ -660,6 +678,7 @@ const SINGLE_PATH_COMMANDS = new Set([
 const TWO_PATH_COMMANDS = new Set([
   "asset-cook",
   "scene-patch",
+  "level3d-patch",
   "test-scenario",
   "diff-png",
 ]);
@@ -669,6 +688,9 @@ const PATH_VALUE_FLAGS = new Set([
   "--shader",
   "--pak",
   "--trace",
+  "--trace-out",
+  "--mesh-json",
+  "--preview-out",
   "--manifests",
   "--scenario",
   "--repo-root",
@@ -1074,6 +1096,51 @@ export class GeaiClient {
     return this.runAgent(["level-validate", levelPath]);
   }
 
+  level3dValidate(level3dPath: string): Promise<GeaiAgentResult> {
+    assertSafePositionalPath(level3dPath, "level3dPath");
+    return this.runAgent(["level3d-validate", level3dPath]);
+  }
+
+  level3dPreview(
+    level3dPath: string,
+    options: GeaiLevel3dPreviewOptions,
+  ): Promise<GeaiAgentResult> {
+    assertSafePositionalPath(level3dPath, "level3dPath");
+    assertSafePositionalPath(options.outPath, "outPath");
+    const args = ["level3d-preview", level3dPath, "--out", options.outPath];
+    if (options.multiCam) {
+      args.push("--multi-cam");
+    }
+    if (options.som) {
+      args.push("--som");
+    }
+    if (options.width !== undefined) {
+      args.push("--width", String(options.width));
+    }
+    if (options.height !== undefined) {
+      args.push("--height", String(options.height));
+    }
+    if (options.auditVisual) {
+      args.push("--audit-visual");
+    }
+    return this.runAgent(args);
+  }
+
+  level3dPatch(
+    level3dPath: string,
+    patchPath: string,
+    outPath?: string,
+  ): Promise<GeaiAgentResult> {
+    assertSafePositionalPath(level3dPath, "level3dPath");
+    assertSafePositionalPath(patchPath, "patchPath");
+    const args = ["level3d-patch", level3dPath, patchPath];
+    if (outPath !== undefined) {
+      assertSafePositionalPath(outPath, "outPath");
+      args.push("--out", outPath);
+    }
+    return this.runAgent(args);
+  }
+
   testScenario(dllPath: string, scenarioPath: string): Promise<GeaiAgentResult> {
     assertSafePositionalPath(dllPath, "dllPath");
     assertSafePositionalPath(scenarioPath, "scenarioPath");
@@ -1201,6 +1268,10 @@ export class GeaiClient {
       assertSafePositionalPath(options.trace, "trace");
       args.push("--trace", options.trace);
     }
+    if (options.traceOut !== undefined) {
+      assertSafePositionalPath(options.traceOut, "traceOut");
+      args.push("--trace-out", options.traceOut);
+    }
     if (options.som) {
       args.push("--som");
     }
@@ -1291,10 +1362,18 @@ export class GeaiClient {
     return this.runAgent(["inspect-dll", dllPath]);
   }
 
-  benchmark(dlls: string | readonly string[], ticks?: number): Promise<GeaiAgentResult> {
+  benchmark(
+    dlls: string | readonly string[],
+    ticks?: number,
+    options: GeaiBenchmarkOptions = {},
+  ): Promise<GeaiAgentResult> {
     const args = ["benchmark", ...normalizeDllList(dlls)];
     if (ticks !== undefined) {
       args.push("--ticks", String(ticks));
+    }
+    if (options.traceOut !== undefined) {
+      assertSafePositionalPath(options.traceOut, "traceOut");
+      args.push("--trace-out", options.traceOut);
     }
     return this.runAgent(args);
   }
@@ -1357,6 +1436,14 @@ export class GeaiClient {
     }
     if (options.roughness !== undefined) {
       args.push("--roughness", String(options.roughness));
+    }
+    if (options.meshJson !== undefined) {
+      assertSafePositionalPath(options.meshJson, "meshJson");
+      args.push("--mesh-json", options.meshJson);
+    }
+    if (options.previewOut !== undefined) {
+      assertSafePositionalPath(options.previewOut, "previewOut");
+      args.push("--preview-out", options.previewOut);
     }
     return this.runAgent(args);
   }

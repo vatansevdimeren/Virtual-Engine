@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 
 project(GameEngineForAI
-    VERSION 10.2.0
+    VERSION 10.3.0
     DESCRIPTION "Bare-Metal C++20 AI-First Deterministic Game Engine"
     LANGUAGES C CXX
 )
@@ -404,6 +404,17 @@ if(GEAI_BUILD_TESTS)
             target_link_libraries(test_abi_v52 PRIVATE geai_core geai_gpu geai_platform geai_module geai_build_options)
             add_test(NAME test_abi_v52 COMMAND test_abi_v52)
             set_tests_properties(test_abi_v52 PROPERTIES FAIL_REGULAR_EXPRESSION "Detected memory leaks")
+        endif()
+
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_abi_v53.cpp")
+            add_executable(test_abi_v53
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_abi_v53.cpp"
+                ${GEAI_HOST_BRIDGE_SOURCES}
+                "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/agent_common.cpp")
+            target_include_directories(test_abi_v53 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/engine/src")
+            target_link_libraries(test_abi_v53 PRIVATE geai_core geai_gpu geai_platform geai_module geai_build_options)
+            add_test(NAME test_abi_v53 COMMAND test_abi_v53)
+            set_tests_properties(test_abi_v53 PROPERTIES FAIL_REGULAR_EXPRESSION "Detected memory leaks")
         endif()
     endif()
 

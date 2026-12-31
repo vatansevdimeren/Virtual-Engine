@@ -8,7 +8,7 @@ extern "C" {
 #endif
 
 #define GEAI_MODULE_API_VERSION 5u
-#define GEAI_MODULE_ABI_MINOR 2u
+#define GEAI_MODULE_ABI_MINOR 3u
 
 #define GEAI_HOST_HAS(ctx, field) \
     ((ctx) != NULL && (size_t)((ctx)->struct_size) >= (offsetof(GeaiHostContext, field) + sizeof((ctx)->field)))
@@ -636,6 +636,37 @@ typedef struct GeaiUiRoundedRect {
     float br, bg, bb, ba;
 } GeaiUiRoundedRect;
 
+/* Procedural 3D heightmap terrain config (ABI v5.3) */
+typedef struct GeaiTerrainConfig3D {
+    uint32_t grid_x;
+    uint32_t grid_z;
+    float cell_size;
+    float max_height;
+    float noise_scale;
+    uint32_t octaves;
+    uint32_t seed;
+    uint32_t island_falloff;
+} GeaiTerrainConfig3D;
+
+/* Two-bone 3D Inverse Kinematics solver result (ABI v5.3) */
+typedef struct GeaiTwoBoneIkResult3D {
+    float mid_x, mid_y, mid_z;
+    float end_x, end_y, end_z;
+    float root_qx, root_qy, root_qz, root_qw;
+    float mid_qx, mid_qy, mid_qz, mid_qw;
+    uint32_t reachable;
+} GeaiTwoBoneIkResult3D;
+
+/* Procedural 3D material impact foley SFX kinds (ABI v5.3) */
+typedef enum GeaiMaterialSfxKind {
+    GEAI_MAT_SFX_WOOD   = 0,
+    GEAI_MAT_SFX_GLASS  = 1,
+    GEAI_MAT_SFX_METAL  = 2,
+    GEAI_MAT_SFX_STONE  = 3,
+    GEAI_MAT_SFX_BOUNCE = 4,
+    GEAI_MAT_SFX_SPLASH = 5
+} GeaiMaterialSfxKind;
+
 typedef struct GeaiHostContext {
     uint32_t api_version;
     uint32_t struct_size;
@@ -835,6 +866,21 @@ typedef struct GeaiHostContext {
     void (*emit_ui_circle)(void* user, float cx, float cy, float radius, float r, float g, float b, float a, float fill_fraction);
     int (*update_wav_voice_3d_ex)(void* user, uint32_t voice_id, float x, float y, float z, float vx, float vy, float vz, float occlusion);
     void (*set_post_process_sharpen)(void* user, float sharpen_strength);
+    /* v5.3 Multi-Viewport 3D, Procedural Terrain, 3D Splines, Two-Bone IK, Physics Forces/Pos/Vel, Material Foley SFX & 3D Reverb Zones (append-only, all nullable). */
+    void (*set_viewport_3d)(void* user, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+    uint32_t (*create_terrain_3d)(void* user, const GeaiTerrainConfig3D* cfg, uint32_t* out_mesh_id);
+    int (*terrain_3d_sample_height)(void* user, uint32_t terrain_id, float world_x, float world_z, float* out_y, float* out_nx, float* out_ny, float* out_nz);
+    uint32_t (*spline_3d_create)(void* user, const float* xyz_points, uint32_t point_count, uint32_t closed);
+    int (*spline_3d_sample)(void* user, uint32_t spline_id, float t, float* out_px, float* out_py, float* out_pz, float* out_tx, float* out_ty, float* out_tz);
+    int (*spline_3d_destroy)(void* user, uint32_t spline_id);
+    int (*ik_solve_two_bone_3d)(void* user, float root_x, float root_y, float root_z, float mid_x, float mid_y, float mid_z, float end_x, float end_y, float end_z, float target_x, float target_y, float target_z, float pole_x, float pole_y, float pole_z, GeaiTwoBoneIkResult3D* out_result);
+    int (*physics_3d_get_body_vel)(void* user, uint32_t body_id, float* out_vx, float* out_vy, float* out_vz);
+    int (*physics_3d_set_body_pos)(void* user, uint32_t body_id, float x, float y, float z);
+    int (*physics_3d_add_force)(void* user, uint32_t body_id, float fx, float fy, float fz);
+    int (*physics_3d_add_torque)(void* user, uint32_t body_id, float tx, float ty, float tz);
+    void (*emit_sfx_material_3d)(void* user, uint32_t material_kind, float x, float y, float z, float intensity, float pitch);
+    uint32_t (*audio_3d_add_reverb_zone)(void* user, float cx, float cy, float cz, float radius, float room_size, float damping, float wet_mix);
+    void (*audio_3d_clear_reverb_zones)(void* user);
 } GeaiHostContext;
 
 /* ============================================================================

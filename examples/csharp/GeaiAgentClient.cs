@@ -185,6 +185,7 @@ public sealed class GeaiAgentClient
         string? exportWav = null,
         bool profile = false,
         string? trace = null,
+        string? traceOut = null,
         bool som = false,
         string? somJson = null,
         bool multiCam = false,
@@ -210,6 +211,7 @@ public sealed class GeaiAgentClient
         if (!string.IsNullOrEmpty(exportWav)) { args.Add("--export-wav"); args.Add(exportWav); }
         if (profile) { args.Add("--profile"); }
         if (!string.IsNullOrEmpty(trace)) { args.Add("--trace"); args.Add(trace); }
+        if (!string.IsNullOrEmpty(traceOut)) { args.Add("--trace-out"); args.Add(traceOut); }
         if (som) { args.Add("--som"); }
         if (!string.IsNullOrEmpty(somJson)) { args.Add("--som-json"); args.Add(somJson); }
         if (multiCam) { args.Add("--multi-cam"); }
@@ -321,21 +323,25 @@ public sealed class GeaiAgentClient
     public Task<GeaiCommandResult> BenchmarkAsync(
         string dllPath,
         int? ticks = null,
+        string? traceOut = null,
         CancellationToken ct = default)
     {
         var args = new List<string> { "benchmark", dllPath };
         if (ticks.HasValue) { args.Add("--ticks"); args.Add(ticks.Value.ToString()); }
+        if (!string.IsNullOrEmpty(traceOut)) { args.Add("--trace-out"); args.Add(traceOut); }
         return RunAsync(args, cancellationToken: ct);
     }
 
     public Task<GeaiCommandResult> BenchmarkAsync(
         IReadOnlyList<string> dllPaths,
         int? ticks = null,
+        string? traceOut = null,
         CancellationToken ct = default)
     {
         var args = new List<string> { "benchmark" };
         args.AddRange(dllPaths);
         if (ticks.HasValue) { args.Add("--ticks"); args.Add(ticks.Value.ToString()); }
+        if (!string.IsNullOrEmpty(traceOut)) { args.Add("--trace-out"); args.Add(traceOut); }
         return RunAsync(args, cancellationToken: ct);
     }
 
@@ -378,6 +384,8 @@ public sealed class GeaiAgentClient
         double? scale = null,
         double? metallic = null,
         double? roughness = null,
+        string? meshJson = null,
+        string? previewOut = null,
         CancellationToken ct = default)
     {
         var args = new List<string> { "asset-gen-3d", outPath, "--kind", kind };
@@ -385,6 +393,8 @@ public sealed class GeaiAgentClient
         if (scale.HasValue) { args.Add("--scale"); args.Add(scale.Value.ToString(System.Globalization.CultureInfo.InvariantCulture)); }
         if (metallic.HasValue) { args.Add("--metallic"); args.Add(metallic.Value.ToString(System.Globalization.CultureInfo.InvariantCulture)); }
         if (roughness.HasValue) { args.Add("--roughness"); args.Add(roughness.Value.ToString(System.Globalization.CultureInfo.InvariantCulture)); }
+        if (!string.IsNullOrEmpty(meshJson)) { args.Add("--mesh-json"); args.Add(meshJson); }
+        if (!string.IsNullOrEmpty(previewOut)) { args.Add("--preview-out"); args.Add(previewOut); }
         return RunAsync(args, cancellationToken: ct);
     }
 
@@ -494,6 +504,41 @@ public sealed class GeaiAgentClient
         string levelPath,
         CancellationToken ct = default) =>
         RunAsync(["level-validate", levelPath], cancellationToken: ct);
+
+    public Task<GeaiCommandResult> Level3dValidateAsync(
+        string level3dPath,
+        CancellationToken ct = default) =>
+        RunAsync(["level3d-validate", level3dPath], cancellationToken: ct);
+
+    public Task<GeaiCommandResult> Level3dPreviewAsync(
+        string level3dPath,
+        string outPath,
+        bool multiCam = false,
+        bool som = false,
+        int? width = null,
+        int? height = null,
+        bool auditVisual = false,
+        CancellationToken ct = default)
+    {
+        var args = new List<string> { "level3d-preview", level3dPath, "--out", outPath };
+        if (multiCam) { args.Add("--multi-cam"); }
+        if (som) { args.Add("--som"); }
+        if (width.HasValue) { args.Add("--width"); args.Add(width.Value.ToString()); }
+        if (height.HasValue) { args.Add("--height"); args.Add(height.Value.ToString()); }
+        if (auditVisual) { args.Add("--audit-visual"); }
+        return RunAsync(args, cancellationToken: ct);
+    }
+
+    public Task<GeaiCommandResult> Level3dPatchAsync(
+        string level3dPath,
+        string patchPath,
+        string? outPath = null,
+        CancellationToken ct = default)
+    {
+        var args = new List<string> { "level3d-patch", level3dPath, patchPath };
+        if (!string.IsNullOrEmpty(outPath)) { args.Add("--out"); args.Add(outPath); }
+        return RunAsync(args, cancellationToken: ct);
+    }
 
     public Task<GeaiCommandResult> Render3dDemoAsync(
         string? outPath = null,

@@ -286,11 +286,14 @@ float3x3 adjugate_transpose_3x3(float3x3 m) {
 PSIn main(VSIn input) {
     PSIn o;
     float4 world = mul(float4(input.pos, 1.0f), model);
-    o.sv_pos = mul(world, view_proj);
-    o.world_pos = world.xyz;
     float3 wn = mul(input.normal, adjugate_transpose_3x3((float3x3)model));
     float wn_len = length(wn);
     o.normal = (wn_len > 1e-5f) ? (wn / wn_len) : float3(0.0f, 1.0f, 0.0f);
+    if (shading_params.z > 0.0f) {
+        world.xyz += o.normal * shading_params.z;
+    }
+    o.sv_pos = mul(world, view_proj);
+    o.world_pos = world.xyz;
     o.color = input.color;
     o.uv = input.uv;
     o.shadow_pos = mul(world, light_view_proj);
@@ -518,11 +521,14 @@ PSIn main(VSIn input) {
 
     PSIn o;
     float4 world = mul(skinned_pos, model);
-    o.sv_pos = mul(world, view_proj);
-    o.world_pos = world.xyz;
     float3 wn = mul(skinned_n, adjugate_transpose_3x3((float3x3)model));
     float wn_len = length(wn);
     o.normal = (wn_len > 1e-8f) ? (wn / wn_len) : float3(0.0f, 1.0f, 0.0f);
+    if (shading_params.z > 0.0f) {
+        world.xyz += o.normal * shading_params.z;
+    }
+    o.sv_pos = mul(world, view_proj);
+    o.world_pos = world.xyz;
     o.color = input.color;
     o.uv = input.uv;
     o.shadow_pos = mul(world, light_view_proj);
@@ -543,12 +549,15 @@ cbuffer MeshCB : register(b0) {
     float4 shadow_params;    // x = shadow_enabled, y = bias, z = strength, w = inv_shadow_res
     float4 pbr_extra2;       // x = has_emissive_map, y = alpha_cutoff (<0 disabled), z = debug_view_mode, w = alpha_mode
     float4 uv_xform;         // xy = uv_scale, zw = uv_offset
-    float4 shading_params;   // x = shading_mode (0=Pbr, 1=Toon, 2=Unlit), y = outline_width, zw = pad
+    float4 shading_params;   // x = shading_mode (0=Pbr, 1=Toon, 2=Unlit), y = outline_width, z = outline_extrude, w = pad
     struct {
         float4 pos_radius;
         float4 color_int;
     } point_lights[64];
     float4 dir_light_color;  // rgb = directional light color * intensity, w = pad
+    float4 sky_zenith_col;   // rgb = sky zenith IBL color, w = pad
+    float4 sky_horizon_col;  // rgb = sky horizon IBL color, w = pad
+    float4 sky_ground_col;   // rgb = sky ground IBL color, w = pad
 };
 
 cbuffer SpotLightsCB : register(b3) {
@@ -582,6 +591,12 @@ struct PSIn {
 float3 safe_normalize(float3 v, float3 fallback) {
     float len = length(v);
     return (len > 1e-5f) ? (v / len) : fallback;
+}
+
+float3 sample_sky_ibl(float3 dir) {
+    float3 lower = lerp(sky_ground_col.rgb, sky_horizon_col.rgb, saturate(dir.y + 1.0f));
+    float3 upper = lerp(sky_horizon_col.rgb, sky_zenith_col.rgb, saturate(dir.y));
+    return (dir.y >= 0.0f) ? upper : lower;
 }
 
 float3 srgb_to_linear(float3 c) {
@@ -692,7 +707,10 @@ float4 main(PSIn input) : SV_TARGET {
 
     float3 lit = float3(0.0f, 0.0f, 0.0f);
 )HLSL" R"HLSL(
-    if (shading_params.x > 1.5f) {
+    if (shading_params.z > 0.0f) {
+        // Inverted-hull back-face toon outline pass (ink silhouette, fog-aware).
+        lit = float3(0.03f, 0.025f, 0.035f);
+    } else if (shading_params.x > 1.5f) {
         // Unlit shading mode: output linear albedo + emissive directly.
         lit = base.rgb + emissive_rgb;
     } else if (shading_params.x > 0.5f) {
@@ -719,12 +737,10 @@ float4 main(PSIn input) : SV_TARGET {
             shadow = sample_shadow_pcf(input.shadow_pos, slope_bias, shadow_params.z, shadow_params.w);
         }
 
-        float sky_t = saturate(n.y * 0.5f + 0.5f);
-        float3 ground_amb = float3(ambient * 0.72f, ambient * 0.70f, ambient * 0.80f);
-        float3 sky_amb    = float3(ambient * 1.18f, ambient * 1.26f, ambient * 1.45f);
+        float3 ibl_amb = sample_sky_ibl(n) * (ambient * 2.0f);
         float key_lit = ndl * shadow;
         float toon_band = (key_lit > 0.55f) ? 1.0f : ((key_lit > 0.18f) ? 0.62f : 0.22f);
-        float3 toon_accum = lerp(ground_amb, sky_amb, sky_t) * tex_ao +
+        float3 toon_accum = ibl_amb * tex_ao +
                             dir_light_color.rgb * (toon_band * 0.90f);
 
         uint count = (uint)point_meta.x;
@@ -808,31 +824,30 @@ float4 main(PSIn input) : SV_TARGET {
             shadow = sample_shadow_pcf(input.shadow_pos, slope_bias, shadow_params.z, shadow_params.w);
         }
 
-        // Sky-to-ground hemisphere ambient modulated by material AO
-        float sky_t = saturate(n.y * 0.5f + 0.5f);
-        float3 ground_amb = float3(ambient * 0.65f, ambient * 0.62f, ambient * 0.72f);
-        float3 sky_amb    = float3(ambient * 1.15f, ambient * 1.25f, ambient * 1.48f);
+        // Hemisphere sky/horizon/ground ambient IBL modulated by material AO and energy conservation.
+        float3 ibl_diffuse = sample_sky_ibl(n) * (ambient * 2.0f);
         float diffuse_scale = 1.0f - metallic;
-        float3 light_accum = lerp(ground_amb, sky_amb, sky_t) * tex_ao +
+        float3 light_accum = ibl_diffuse * (diffuse_scale * tex_ao) +
                              dir_light_color.rgb * (ndl * 0.92f * diffuse_scale * shadow);
 
-        // Cook-Torrance GGX key specular + Procedural IBL Environment Reflection (Split-Sum Fresnel)
+        // Cook-Torrance GGX key specular + Fresnel sky/horizon/ground IBL reflection.
         float3 f0 = lerp(float3(0.04f, 0.04f, 0.04f), base.rgb, metallic);
         float3 spec_key = ggx_spec(n, view_dir, l, roughness, f0) *
                           dir_light_color.rgb * (ndl * (0.45f + metallic * 0.45f) * shadow);
         float ndv = saturate(dot(n, view_dir));
         float3 r_vec = reflect(-view_dir, n);
-        float r_sky = saturate(r_vec.y * 0.5f + 0.5f);
-        float3 env_sharp = lerp(ground_amb * 1.4f, sky_amb * 1.9f, pow(max(r_sky, 1e-5f), 0.65f));
-        float r_sun = pow(max(dot(r_vec, l), 1e-5f), lerp(64.0f, 4.0f, roughness)) * (1.0f - roughness * 0.7f);
-        float3 env_refl = lerp(env_sharp + float3(r_sun, r_sun * 0.95f, r_sun * 0.85f) * 0.65f,
-                               lerp(ground_amb, sky_amb, sky_t),
-                               roughness * roughness);
+        float smoothness = 1.0f - roughness;
+        float spec_gloss = smoothness * smoothness;
+        float3 env_sharp = sample_sky_ibl(r_vec);
+        float3 env_blur = sample_sky_ibl(n);
+        float r_sun = pow(max(dot(r_vec, l), 1e-5f), lerp(64.0f, 4.0f, roughness)) * spec_gloss;
+        float3 env_refl = lerp(env_blur, env_sharp, spec_gloss) +
+                          dir_light_color.rgb * (r_sun * 0.35f * shadow);
         float omndv = max(1.0f - ndv, 0.0f);
         float omndv2 = omndv * omndv;
         float f_ibl_t = omndv2 * omndv2 * omndv;
-        float3 f_ibl = f0 + (max(float3(1.0f - roughness, 1.0f - roughness, 1.0f - roughness), f0) - f0) * f_ibl_t;
-        float3 spec_accum = spec_key + env_refl * f_ibl * (0.55f + metallic * 0.65f);
+        float3 f_ibl = f0 + (max(float3(smoothness, smoothness, smoothness), f0) - f0) * f_ibl_t;
+        float3 spec_accum = spec_key + env_refl * f_ibl * spec_gloss * (0.55f + metallic * 0.85f) * tex_ao;
 
         uint count = (uint)point_meta.x;
         for (uint i = 0u; i < 64u; ++i) {
@@ -1185,30 +1200,47 @@ float4 main(PSIn input) : SV_TARGET {
     float3 v = safe_normalize(cam_pos_time.xyz - input.world_pos, float3(0.0f, 1.0f, 0.0f));
     float3 l = safe_normalize(sun_dir_pad.xyz, float3(0.0f, 1.0f, 0.0f));
     float ndv = saturate(dot(n, v));
+    float ndl = max(dot(n, l), 0.0f);
+
+    // Physical water Schlick Fresnel (F0 = 0.02 for IOR 1.333).
     float omndv = max(1.0f - ndv, 0.0f);
     float omndv2 = omndv * omndv;
-    float fresnel = omndv2 * omndv2;
+    float fresnel = 0.02f + 0.98f * (omndv2 * omndv2 * omndv);
 
-    float3 base_col = lerp(deep_col.rgb, shallow_col.rgb, 0.35f + 0.65f * input.crest);
-    // Fresnel sky reflection: warm horizon blending to deep zenith sky by reflection elevation.
+    // Depth-tinted base color with subtle backlit subsurface crest glow.
+    float3 base_col = lerp(deep_col.rgb, shallow_col.rgb, 0.30f + 0.70f * input.crest);
+    float sss = pow(max(saturate(dot(v, -l)), 1e-5f), 4.0f) * input.crest * 0.32f;
+    base_col += shallow_col.rgb * sss;
+
+    // Sky reflection along reflect(-V, N) blending horizon to zenith.
     float3 refl = reflect(-v, n);
-    float sky_elev = saturate(refl.y * 1.35f);
-    float3 horizon_col = float3(0.84f, 0.78f, 0.72f);
-    float3 zenith_col  = float3(0.18f, 0.42f, 0.78f);
+    float sky_elev = saturate(refl.y * 1.25f);
+    float3 horizon_col = float3(0.84f, 0.80f, 0.76f);
+    float3 zenith_col  = float3(0.16f, 0.38f, 0.76f);
     float3 sky_refl = lerp(horizon_col, zenith_col, pow(max(sky_elev, 1e-5f), 0.55f));
 
+    // Crisp GGX-inspired sun specular glint + animated capillary wave sparkle.
     float3 h_vec = safe_normalize(l + v, n);
     float ndh = max(dot(n, h_vec), 0.0f);
-    float spec = pow(max(ndh, 1e-5f), 128.0f) * 1.55f;
+    float a2 = 0.0018f;
+    float ggx_d = ndh * ndh * (a2 - 1.0f) + 1.0f;
+    float sun_ggx = (a2 / max(3.14159265f * ggx_d * ggx_d, 0.0005f)) * ndl;
+    float spec = min(sun_ggx * 0.14f, 3.2f) + pow(max(ndh, 1e-5f), 96.0f) * 0.55f * ndl;
     float sparkle_wave = sin(input.world_pos.x * 7.3f + cam_pos_time.w * 2.8f) *
                          cos(input.world_pos.z * 6.9f - cam_pos_time.w * 2.1f);
-    float sparkle = pow(max(ndh, 1e-5f), 220.0f) * (1.0f + 1.8f * saturate(sparkle_wave) * input.crest);
-    float foam = smoothstep(0.76f, 0.97f, input.crest) * 0.45f;
+    float sparkle = pow(max(ndh, 1e-5f), 220.0f) * (0.8f + 1.8f * saturate(sparkle_wave) * input.crest) * ndl;
 
-    float3 col = lerp(base_col, sky_refl, saturate(fresnel * 0.78f)) +
+    // Subtle animated wave-crest foam driven by height & slope.
+    float slope = 1.0f - saturate(n.y);
+    float foam_noise = 0.5f + 0.5f * (sin(input.world_pos.x * 3.7f + input.world_pos.z * 2.9f + cam_pos_time.w * 1.4f) *
+                                      cos(input.world_pos.z * 4.3f - input.world_pos.x * 2.1f - cam_pos_time.w * 1.1f));
+    float foam_mask = smoothstep(0.68f, 0.94f, input.crest + slope * 0.85f);
+    float foam = foam_mask * (0.35f + 0.65f * foam_noise) * 0.52f;
+
+    float3 col = lerp(base_col, sky_refl, saturate(fresnel * 0.88f)) +
                  float3(1.0f, 0.96f, 0.88f) * (spec + sparkle) +
                  float3(0.92f, 0.96f, 1.0f) * foam;
-    return float4(max(col, 0.0f), saturate(wave_params.z + fresnel * 0.14f + foam * 0.2f));
+    return float4(max(col, 0.0f), saturate(wave_params.z + fresnel * 0.18f + foam * 0.25f));
 }
 )HLSL";
 

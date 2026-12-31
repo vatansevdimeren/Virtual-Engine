@@ -299,13 +299,25 @@ struct alignas(16) MeshCB {
     f32 uv_offset_y = 0.0f;
     f32 shading_mode = 0.0f;
     f32 outline_width = 0.0f;
-    f32 shading_pad0 = 0.0f;
+    f32 outline_extrude = 0.0f;
     f32 shading_pad1 = 0.0f;
     GpuPointLight3D point_lights[kMaxPointLights3D]{};
     f32 dir_light_r = 1.0f;
     f32 dir_light_g = 1.0f;
     f32 dir_light_b = 1.0f;
     f32 dir_light_pad = 0.0f;
+    f32 sky_zenith_r = 0.16f;
+    f32 sky_zenith_g = 0.24f;
+    f32 sky_zenith_b = 0.38f;
+    f32 sky_zenith_pad = 0.0f;
+    f32 sky_horizon_r = 0.35f;
+    f32 sky_horizon_g = 0.40f;
+    f32 sky_horizon_b = 0.48f;
+    f32 sky_horizon_pad = 0.0f;
+    f32 sky_ground_r = 0.10f;
+    f32 sky_ground_g = 0.10f;
+    f32 sky_ground_b = 0.12f;
+    f32 sky_ground_pad = 0.0f;
 };
 static_assert(sizeof(MeshCB) % 16 == 0, "MeshCB must be 16-byte aligned");
 
@@ -691,6 +703,7 @@ struct Dx11Renderer::Impl {
     ComPtr<ID3D11DepthStencilState> depth_enabled_state;
     ComPtr<ID3D11RasterizerState> rast_no_cull;
     ComPtr<ID3D11RasterizerState> rast_cull_back;
+    ComPtr<ID3D11RasterizerState> rast_cull_front;
     ComPtr<ID3D11RasterizerState> rast_wireframe;
     ComPtr<ID3D11RasterizerState> rast_shadow;
 
@@ -741,6 +754,30 @@ struct Dx11Renderer::Impl {
             return rast_wireframe.Get();
         }
         return material.double_sided ? rast_no_cull.Get() : rast_cull_back.Get();
+    }
+
+    void populate_sky_ibl(MeshCB& cb) const noexcept {
+        if (skybox_3d.enabled) {
+            cb.sky_zenith_r = skybox_3d.zenith_r;
+            cb.sky_zenith_g = skybox_3d.zenith_g;
+            cb.sky_zenith_b = skybox_3d.zenith_b;
+            cb.sky_horizon_r = skybox_3d.horizon_r;
+            cb.sky_horizon_g = skybox_3d.horizon_g;
+            cb.sky_horizon_b = skybox_3d.horizon_b;
+            cb.sky_ground_r = skybox_3d.ground_r;
+            cb.sky_ground_g = skybox_3d.ground_g;
+            cb.sky_ground_b = skybox_3d.ground_b;
+        } else {
+            cb.sky_zenith_r = 0.16f;
+            cb.sky_zenith_g = 0.24f;
+            cb.sky_zenith_b = 0.38f;
+            cb.sky_horizon_r = 0.35f;
+            cb.sky_horizon_g = 0.40f;
+            cb.sky_horizon_b = 0.48f;
+            cb.sky_ground_r = 0.10f;
+            cb.sky_ground_g = 0.10f;
+            cb.sky_ground_b = 0.12f;
+        }
     }
 
     void unbind_ps_srvs() {

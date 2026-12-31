@@ -1075,4 +1075,209 @@ uint32_t cb_blend_glb_animations(void* user,
     return count;
 }
 
+// ============================================================================
+// ABI v5.3 Procedural 3D Terrain & 3D Spline Bridges
+// ============================================================================
+
+uint32_t cb_create_terrain_3d(void* user, const GeaiTerrainConfig3D* cfg, uint32_t* out_mesh_id) {
+    if (out_mesh_id) {
+        *out_mesh_id = 0u;
+    }
+    if (!user || !cfg) {
+        if (user) {
+            auto* buf = static_cast<FrameCaptureBuffer*>(user);
+            record_anomaly(buf, "create_terrain_3d", "null config");
+            set_host_error(buf, "create_terrain_3d: null config");
+        }
+        return 0u;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(cfg->cell_size) || !finite_f32(cfg->max_height) || !finite_f32(cfg->noise_scale)) {
+        record_anomaly(buf, "create_terrain_3d", "non-finite terrain config parameter");
+        set_host_error(buf, "create_terrain_3d: non-finite terrain config parameter");
+        return 0u;
+    }
+    if (buf->terrains_3d.size() >= 32u) {
+        record_anomaly(buf, "create_terrain_3d", "terrain slot limit (32) reached");
+        set_host_error(buf, "create_terrain_3d: terrain slot limit (32) reached");
+        return 0u;
+    }
+    if (buf->custom_meshes.size() >= 128u) {
+        record_anomaly(buf, "create_terrain_3d", "custom mesh slot limit (128) reached");
+        set_host_error(buf, "create_terrain_3d: custom mesh slot limit (128) reached");
+        return 0u;
+    }
+
+    geai::terrain::TerrainConfig tcfg{};
+    tcfg.grid_x = cfg->grid_x;
+    tcfg.grid_z = cfg->grid_z;
+    tcfg.cell_size = cfg->cell_size;
+    tcfg.max_height = cfg->max_height;
+    tcfg.noise_scale = cfg->noise_scale;
+    tcfg.octaves = cfg->octaves;
+    tcfg.seed = cfg->seed;
+    tcfg.island_falloff = (cfg->island_falloff != 0u);
+
+    geai::terrain::TerrainGrid grid{};
+    grid.generate(tcfg);
+    if (!grid.is_valid()) {
+        set_host_error(buf, "create_terrain_3d: generated terrain grid is invalid");
+        return 0u;
+    }
+
+    BuiltinMesh3D mesh{};
+    grid.build_mesh(mesh.verts, mesh.indices);
+    if (mesh.verts.empty() || mesh.indices.empty()) {
+        set_host_error(buf, "create_terrain_3d: built terrain mesh is empty");
+        return 0u;
+    }
+    mesh.bounds = compute_local_bounds_impl(mesh.verts);
+    buf->custom_meshes.push_back(std::move(mesh));
+    const uint32_t mesh_id = 100u + static_cast<uint32_t>(buf->custom_meshes.size() - 1u);
+
+    buf->terrains_3d.push_back(std::move(grid));
+    if (out_mesh_id) {
+        *out_mesh_id = mesh_id;
+    }
+    clear_host_error(buf);
+    return static_cast<uint32_t>(buf->terrains_3d.size());  // 1-based handle
+}
+
+int cb_terrain_3d_sample_height(void* user,
+                                uint32_t terrain_id,
+                                float world_x,
+                                float world_z,
+                                float* out_y,
+                                float* out_nx,
+                                float* out_ny,
+                                float* out_nz) {
+    if (!user) {
+        return 0;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (terrain_id == 0u || terrain_id > buf->terrains_3d.size()) {
+        set_host_error(buf, "terrain_3d_sample_height: invalid terrain_id");
+        return 0;
+    }
+    if (!finite_f32(world_x) || !finite_f32(world_z)) {
+        record_anomaly(buf, "terrain_3d_sample_height", "non-finite world coordinates");
+        set_host_error(buf, "terrain_3d_sample_height: non-finite world coordinates");
+        return 0;
+    }
+    const auto& grid = buf->terrains_3d[terrain_id - 1u];
+    const f32 h = grid.sample_height(world_x, world_z);
+    const auto n = grid.sample_normal(world_x, world_z);
+    if (out_y) *out_y = h;
+    if (out_nx) *out_nx = n.x;
+    if (out_ny) *out_ny = n.y;
+    if (out_nz) *out_nz = n.z;
+    clear_host_error(buf);
+    return 1;
+}
+
+uint32_t cb_spline_3d_create(void* user,
+                             const float* xyz_points,
+                             uint32_t point_count,
+                             uint32_t closed) {
+    if (!user) {
+        return 0u;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!xyz_points || point_count < 2u || point_count > 4096u) {
+        record_anomaly(buf, "spline_3d_create", "invalid points buffer or point_count (2..4096)");
+        set_host_error(buf, "spline_3d_create: invalid points buffer or point_count (2..4096)");
+        return 0u;
+    }
+    for (uint32_t i = 0u; i < point_count; ++i) {
+        const f32 px = xyz_points[i * 3u + 0u];
+        const f32 py = xyz_points[i * 3u + 1u];
+        const f32 pz = xyz_points[i * 3u + 2u];
+        if (!finite_f32(px) || !finite_f32(py) || !finite_f32(pz)) {
+            record_anomaly(buf, "spline_3d_create", "non-finite control point");
+            set_host_error(buf, "spline_3d_create: non-finite control point");
+            return 0u;
+        }
+    }
+
+    usize slot_idx = buf->splines_3d.size();
+    for (usize i = 0u; i < buf->splines_3d.size(); ++i) {
+        if (!buf->splines_3d[i].active) {
+            slot_idx = i;
+            break;
+        }
+    }
+    if (slot_idx == buf->splines_3d.size()) {
+        if (buf->splines_3d.size() >= 128u) {
+            record_anomaly(buf, "spline_3d_create", "spline slot limit (128) reached");
+            set_host_error(buf, "spline_3d_create: spline slot limit (128) reached");
+            return 0u;
+        }
+        buf->splines_3d.emplace_back();
+    }
+
+    SplineSlot& slot = buf->splines_3d[slot_idx];
+    slot.spline.clear();
+    for (uint32_t i = 0u; i < point_count; ++i) {
+        slot.spline.add_point({
+            xyz_points[i * 3u + 0u],
+            xyz_points[i * 3u + 1u],
+            xyz_points[i * 3u + 2u],
+        });
+    }
+    slot.spline.set_closed(closed != 0u);
+    slot.active = true;
+    clear_host_error(buf);
+    return static_cast<uint32_t>(slot_idx + 1u);  // 1-based handle
+}
+
+int cb_spline_3d_sample(void* user,
+                        uint32_t spline_id,
+                        float t,
+                        float* out_px,
+                        float* out_py,
+                        float* out_pz,
+                        float* out_tx,
+                        float* out_ty,
+                        float* out_tz) {
+    if (!user) {
+        return 0;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (spline_id == 0u || spline_id > buf->splines_3d.size() || !buf->splines_3d[spline_id - 1u].active) {
+        set_host_error(buf, "spline_3d_sample: invalid or inactive spline_id");
+        return 0;
+    }
+    if (!finite_f32(t)) {
+        record_anomaly(buf, "spline_3d_sample", "non-finite parameter t");
+        set_host_error(buf, "spline_3d_sample: non-finite parameter t");
+        return 0;
+    }
+    const auto& spline = buf->splines_3d[spline_id - 1u].spline;
+    const auto pos = spline.evaluate(t);
+    const auto tan = spline.tangent(t);
+    if (out_px) *out_px = pos.x;
+    if (out_py) *out_py = pos.y;
+    if (out_pz) *out_pz = pos.z;
+    if (out_tx) *out_tx = tan.x;
+    if (out_ty) *out_ty = tan.y;
+    if (out_tz) *out_tz = tan.z;
+    clear_host_error(buf);
+    return 1;
+}
+
+int cb_spline_3d_destroy(void* user, uint32_t spline_id) {
+    if (!user) {
+        return 0;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (spline_id == 0u || spline_id > buf->splines_3d.size() || !buf->splines_3d[spline_id - 1u].active) {
+        set_host_error(buf, "spline_3d_destroy: invalid or inactive spline_id");
+        return 0;
+    }
+    buf->splines_3d[spline_id - 1u].spline.clear();
+    buf->splines_3d[spline_id - 1u].active = false;
+    clear_host_error(buf);
+    return 1;
+}
+
 }  // namespace geai::agent

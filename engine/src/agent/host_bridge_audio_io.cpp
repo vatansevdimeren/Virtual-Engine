@@ -306,6 +306,32 @@ void cb_set_audio_listener_3d(void* user, const GeaiAudioListener3D* l) {
     buf->audio_listener_3d.vel = {l->vx, l->vy, l->vz};
     buf->audio_listener_3d.forward = {l->fx, l->fy, l->fz};
     buf->audio_listener_3d.up = {l->ux, l->uy, l->uz};
+
+    // Blend/apply closest containing 3D reverb zone (ABI v5.3)
+    if (!buf->reverb_zones_3d.empty()) {
+        const ReverbZone3D* best_zone = nullptr;
+        f32 best_dist_sq = 0.0f;
+        for (const auto& z : buf->reverb_zones_3d) {
+            const f32 dx = l->px - z.cx;
+            const f32 dy = l->py - z.cy;
+            const f32 dz = l->pz - z.cz;
+            const f32 d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 <= z.radius * z.radius && (best_zone == nullptr || d2 < best_dist_sq)) {
+                best_zone = &z;
+                best_dist_sq = d2;
+            }
+        }
+        if (best_zone != nullptr) {
+            const f32 dist = std::sqrt(best_dist_sq);
+            const f32 fade = std::clamp((1.0f - dist / std::max(best_zone->radius, 1e-4f)) * 3.0f, 0.0f, 1.0f);
+            const f32 eff_wet = std::clamp(best_zone->wet_mix * fade, 0.0f, 1.0f);
+            std::scoped_lock lock(buf->audio_mutex);
+            buf->live_reverb.set_room_size(std::clamp(best_zone->room_size, 0.0f, 1.0f));
+            buf->live_reverb.set_damping(std::clamp(best_zone->damping, 0.0f, 1.0f));
+            buf->live_reverb.set_wet(eff_wet);
+            buf->live_reverb_enabled = (eff_wet > 0.005f);
+        }
+    }
 }
 
 void cb_play_wav_clip_ex(void* user, uint32_t clip_id, float volume, float pan, float pitch, uint32_t loop) {
@@ -1078,6 +1104,133 @@ int cb_is_action_down(void* user, const char* action_name) {
         }
     }
     return 0;
+}
+
+// ============================================================================
+// ABI v5.3 Procedural Material Foley SFX & 3D Reverb Zones
+// ============================================================================
+
+void cb_emit_sfx_material_3d(void* user,
+                             uint32_t material_kind,
+                             float x, float y, float z,
+                             float intensity,
+                             float pitch) {
+    if (!user) {
+        return;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(x) || !finite_f32(y) || !finite_f32(z) ||
+        !finite_f32(intensity) || !finite_f32(pitch)) {
+        record_anomaly(buf, "emit_sfx_material_3d", "non-finite material SFX parameters");
+        set_host_error(buf, "emit_sfx_material_3d: non-finite material SFX parameters");
+        return;
+    }
+    const f32 clamped_intensity = std::clamp(intensity, 0.0f, 2.0f);
+    const f32 clamped_pitch = std::clamp(pitch, 0.25f, 4.0f);
+    if (clamped_intensity <= 0.001f) {
+        return;
+    }
+
+    // Deterministic mapping per material kind (distinct synth SFX slot + pitch multiplier)
+    u32 sfx_slot = 1u;
+    f32 mat_gain = 1.0f;
+    f32 mat_pitch = 1.0f;
+    switch (material_kind) {
+        case static_cast<u32>(GEAI_MAT_SFX_WOOD):
+            sfx_slot = 1u;
+            mat_gain = 0.85f;
+            mat_pitch = 0.90f;
+            break;
+        case static_cast<u32>(GEAI_MAT_SFX_GLASS):
+            sfx_slot = 2u;
+            mat_gain = 0.90f;
+            mat_pitch = 1.45f;
+            break;
+        case static_cast<u32>(GEAI_MAT_SFX_METAL):
+            sfx_slot = 3u;
+            mat_gain = 0.95f;
+            mat_pitch = 1.25f;
+            break;
+        case static_cast<u32>(GEAI_MAT_SFX_STONE):
+            sfx_slot = 4u;
+            mat_gain = 0.90f;
+            mat_pitch = 0.72f;
+            break;
+        case static_cast<u32>(GEAI_MAT_SFX_BOUNCE):
+            sfx_slot = 5u;
+            mat_gain = 0.88f;
+            mat_pitch = 1.12f;
+            break;
+        case static_cast<u32>(GEAI_MAT_SFX_SPLASH):
+            sfx_slot = 6u;
+            mat_gain = 0.82f;
+            mat_pitch = 0.85f;
+            break;
+        default:
+            sfx_slot = 1u + (material_kind % 8u);
+            mat_gain = 0.75f;
+            mat_pitch = 1.0f;
+            break;
+    }
+    (void)(clamped_pitch * mat_pitch);
+
+    geai::audio3d::Emitter3D em{};
+    em.pos = {x, y, z};
+    em.min_dist = 1.5f;
+    em.max_dist = 48.0f;
+    em.base_gain = std::clamp(clamped_intensity * mat_gain, 0.0f, 1.0f);
+    const auto mix = geai::audio3d::solve_spatial_3d(buf->audio_listener_3d, em);
+
+    ++buf->sfx_events;
+    std::scoped_lock lock(buf->audio_mutex);
+    if (buf->mixer && mix.audible && mix.gain > 0.001f) {
+        buf->mixer->play_panned(sfx_slot, std::clamp(mix.gain, 0.0f, 1.0f), mix.pan);
+    }
+    clear_host_error(buf);
+}
+
+uint32_t cb_audio_3d_add_reverb_zone(void* user,
+                                     float cx, float cy, float cz,
+                                     float radius,
+                                     float room_size,
+                                     float damping,
+                                     float wet_mix) {
+    if (!user) {
+        return 0u;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(cx) || !finite_f32(cy) || !finite_f32(cz) ||
+        !finite_f32(radius) || radius <= 0.0f ||
+        !finite_f32(room_size) || !finite_f32(damping) || !finite_f32(wet_mix)) {
+        record_anomaly(buf, "audio_3d_add_reverb_zone", "invalid or non-finite reverb zone parameters");
+        set_host_error(buf, "audio_3d_add_reverb_zone: invalid or non-finite reverb zone parameters");
+        return 0u;
+    }
+    if (buf->reverb_zones_3d.size() >= 32u) {
+        record_anomaly(buf, "audio_3d_add_reverb_zone", "reverb zone limit (32) reached");
+        set_host_error(buf, "audio_3d_add_reverb_zone: reverb zone limit (32) reached");
+        return 0u;
+    }
+    ReverbZone3D zone{};
+    zone.cx = cx;
+    zone.cy = cy;
+    zone.cz = cz;
+    zone.radius = radius;
+    zone.room_size = std::clamp(room_size, 0.0f, 1.0f);
+    zone.damping = std::clamp(damping, 0.0f, 1.0f);
+    zone.wet_mix = std::clamp(wet_mix, 0.0f, 1.0f);
+    buf->reverb_zones_3d.push_back(zone);
+    clear_host_error(buf);
+    return static_cast<uint32_t>(buf->reverb_zones_3d.size());  // 1-based zone id
+}
+
+void cb_audio_3d_clear_reverb_zones(void* user) {
+    if (!user) {
+        return;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    buf->reverb_zones_3d.clear();
+    clear_host_error(buf);
 }
 
 }  // namespace geai::agent

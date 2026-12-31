@@ -395,6 +395,12 @@ public:
         ang_vel_x_ = arena.alloc_array<f32>(n);
         ang_vel_y_ = arena.alloc_array<f32>(n);
         ang_vel_z_ = arena.alloc_array<f32>(n);
+        force_x_ = arena.alloc_array<f32>(n);
+        force_y_ = arena.alloc_array<f32>(n);
+        force_z_ = arena.alloc_array<f32>(n);
+        torque_x_ = arena.alloc_array<f32>(n);
+        torque_y_ = arena.alloc_array<f32>(n);
+        torque_z_ = arena.alloc_array<f32>(n);
         inv_inertia_x_ = arena.alloc_array<f32>(n);
         inv_inertia_y_ = arena.alloc_array<f32>(n);
         inv_inertia_z_ = arena.alloc_array<f32>(n);
@@ -420,6 +426,8 @@ public:
         if (!pos_x_ || !pos_y_ || !pos_z_ || !vel_x_ || !vel_y_ || !vel_z_ ||
             !rot_x_ || !rot_y_ || !rot_z_ || !rot_w_ ||
             !ang_vel_x_ || !ang_vel_y_ || !ang_vel_z_ ||
+            !force_x_ || !force_y_ || !force_z_ ||
+            !torque_x_ || !torque_y_ || !torque_z_ ||
             !inv_inertia_x_ || !inv_inertia_y_ || !inv_inertia_z_ ||
             !hx_ || !hy_ || !hz_ || !radius_ || !height_ || !inv_mass_ ||
             !restitution_ || !friction_ || !layer_mask_ || !collide_mask_ ||
@@ -433,6 +441,12 @@ public:
             return false;
         }
 
+        std::memset(force_x_, 0, n * sizeof(f32));
+        std::memset(force_y_, 0, n * sizeof(f32));
+        std::memset(force_z_, 0, n * sizeof(f32));
+        std::memset(torque_x_, 0, n * sizeof(f32));
+        std::memset(torque_y_, 0, n * sizeof(f32));
+        std::memset(torque_z_, 0, n * sizeof(f32));
         std::memset(active_, 0, n);
         std::memset(sleeping_, 0, n);
         std::memset(sleep_timer_, 0, n * sizeof(f32));
@@ -450,6 +464,12 @@ public:
     void clear() noexcept {
         if (capacity_ > 0u && active_ != nullptr) {
             const usize n = static_cast<usize>(capacity_);
+            std::memset(force_x_, 0, n * sizeof(f32));
+            std::memset(force_y_, 0, n * sizeof(f32));
+            std::memset(force_z_, 0, n * sizeof(f32));
+            std::memset(torque_x_, 0, n * sizeof(f32));
+            std::memset(torque_y_, 0, n * sizeof(f32));
+            std::memset(torque_z_, 0, n * sizeof(f32));
             std::memset(active_, 0, n);
             std::memset(sleeping_, 0, n);
             std::memset(sleep_timer_, 0, n * sizeof(f32));
@@ -488,6 +508,12 @@ public:
         ang_vel_x_[id] = 0.0f;
         ang_vel_y_[id] = 0.0f;
         ang_vel_z_[id] = 0.0f;
+        force_x_[id] = 0.0f;
+        force_y_[id] = 0.0f;
+        force_z_[id] = 0.0f;
+        torque_x_[id] = 0.0f;
+        torque_y_[id] = 0.0f;
+        torque_z_[id] = 0.0f;
         hx_[id] = desc.half_extents.x > 0.0f ? desc.half_extents.x : 0.001f;
         hy_[id] = desc.half_extents.y > 0.0f ? desc.half_extents.y : 0.001f;
         hz_[id] = desc.half_extents.z > 0.0f ? desc.half_extents.z : 0.001f;
@@ -543,6 +569,12 @@ public:
                 joints_[j].active = 0u;
             }
         }
+        force_x_[id] = 0.0f;
+        force_y_[id] = 0.0f;
+        force_z_[id] = 0.0f;
+        torque_x_[id] = 0.0f;
+        torque_y_[id] = 0.0f;
+        torque_z_[id] = 0.0f;
         active_[id] = 0u;
         ++generation_[id];
         free_list_[free_count_++] = id;
@@ -691,6 +723,65 @@ public:
             sleeping_[id] = 0u;
             sleep_timer_[id] = 0.0f;
         }
+    }
+
+    bool get_body_vel(u32 body_id, f32& out_vx, f32& out_vy, f32& out_vz) const noexcept {
+        if (!is_active(body_id)) {
+            return false;
+        }
+        out_vx = vel_x_[body_id];
+        out_vy = vel_y_[body_id];
+        out_vz = vel_z_[body_id];
+        return true;
+    }
+
+    bool set_body_pos(u32 body_id, f32 x, f32 y, f32 z) noexcept {
+        if (!is_active(body_id) ||
+            !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
+            return false;
+        }
+        pos_x_[body_id] = x;
+        pos_y_[body_id] = y;
+        pos_z_[body_id] = z;
+        if (is_static_[body_id] == 0u && inv_mass_[body_id] > 0.0f) {
+            sleeping_[body_id] = 0u;
+            sleep_timer_[body_id] = 0.0f;
+        }
+        return true;
+    }
+
+    bool add_force(u32 body_id, f32 fx, f32 fy, f32 fz) noexcept {
+        if (!is_active(body_id) || is_static_[body_id] != 0u || inv_mass_[body_id] <= 0.0f) {
+            return false;
+        }
+        if (!std::isfinite(fx) || !std::isfinite(fy) || !std::isfinite(fz)) {
+            return false;
+        }
+        force_x_[body_id] += fx;
+        force_y_[body_id] += fy;
+        force_z_[body_id] += fz;
+        if (fx != 0.0f || fy != 0.0f || fz != 0.0f) {
+            sleeping_[body_id] = 0u;
+            sleep_timer_[body_id] = 0.0f;
+        }
+        return true;
+    }
+
+    bool add_torque(u32 body_id, f32 tx, f32 ty, f32 tz) noexcept {
+        if (!is_active(body_id) || is_static_[body_id] != 0u || inv_mass_[body_id] <= 0.0f) {
+            return false;
+        }
+        if (!std::isfinite(tx) || !std::isfinite(ty) || !std::isfinite(tz)) {
+            return false;
+        }
+        torque_x_[body_id] += tx;
+        torque_y_[body_id] += ty;
+        torque_z_[body_id] += tz;
+        if (tx != 0.0f || ty != 0.0f || tz != 0.0f) {
+            sleeping_[body_id] = 0u;
+            sleep_timer_[body_id] = 0.0f;
+        }
+        return true;
     }
 
     bool apply_impulse_at_point(u32 id, Vec3 impulse, Vec3 world_point) noexcept {
@@ -861,12 +952,23 @@ public:
                 continue;
             }
             if (is_static_[id] == 0u && inv_mass_[id] > 0.0f && sleeping_[id] == 0u) {
-                vel_x_[id] += gravity.x * dt;
-                vel_y_[id] += gravity.y * dt;
-                vel_z_[id] += gravity.z * dt;
+                const f32 im = inv_mass_[id];
+                vel_x_[id] += (gravity.x + force_x_[id] * im) * dt;
+                vel_y_[id] += (gravity.y + force_y_[id] * im) * dt;
+                vel_z_[id] += (gravity.z + force_z_[id] * im) * dt;
                 pos_x_[id] += vel_x_[id] * dt;
                 pos_y_[id] += vel_y_[id] * dt;
                 pos_z_[id] += vel_z_[id] * dt;
+
+                const f32 tx = torque_x_[id];
+                const f32 ty = torque_y_[id];
+                const f32 tz = torque_z_[id];
+                if (tx != 0.0f || ty != 0.0f || tz != 0.0f) {
+                    const Vec3 dw = inv_inertia_mul(id, {tx, ty, tz});
+                    ang_vel_x_[id] += dw.x * dt;
+                    ang_vel_y_[id] += dw.y * dt;
+                    ang_vel_z_[id] += dw.z * dt;
+                }
 
                 const f32 wx = ang_vel_x_[id];
                 const f32 wy = ang_vel_y_[id];
@@ -888,6 +990,12 @@ public:
                     rot_w_[id] = q_new.w;
                 }
             }
+            force_x_[id] = 0.0f;
+            force_y_[id] = 0.0f;
+            force_z_[id] = 0.0f;
+            torque_x_[id] = 0.0f;
+            torque_y_[id] = 0.0f;
+            torque_z_[id] = 0.0f;
             active_ids[n_active] = id;
             bounds[n_active] = body_aabb(id);
             ++n_active;
@@ -2671,6 +2779,12 @@ private:
     f32* ang_vel_x_ = nullptr;
     f32* ang_vel_y_ = nullptr;
     f32* ang_vel_z_ = nullptr;
+    f32* force_x_ = nullptr;
+    f32* force_y_ = nullptr;
+    f32* force_z_ = nullptr;
+    f32* torque_x_ = nullptr;
+    f32* torque_y_ = nullptr;
+    f32* torque_z_ = nullptr;
     f32* inv_inertia_x_ = nullptr;
     f32* inv_inertia_y_ = nullptr;
     f32* inv_inertia_z_ = nullptr;

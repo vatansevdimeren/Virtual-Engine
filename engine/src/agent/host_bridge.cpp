@@ -270,6 +270,26 @@ void cb_set_camera_3d(void* user, const GeaiCamera3D* cam) {
     buf->has_camera_3d = true;
 }
 
+void cb_set_viewport_3d(void* user, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    if (!user) {
+        return;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (w == 0u || h == 0u) {
+        buf->has_viewport_3d = false;
+        buf->vp3d_x = 0u;
+        buf->vp3d_y = 0u;
+        buf->vp3d_w = 0u;
+        buf->vp3d_h = 0u;
+        return;
+    }
+    buf->vp3d_x = x;
+    buf->vp3d_y = y;
+    buf->vp3d_w = w;
+    buf->vp3d_h = h;
+    buf->has_viewport_3d = true;
+}
+
 void cb_emit_mesh_3d(void* user, const GeaiMesh3DInstance* mesh) {
     if (!user || !mesh) {
         return;
@@ -1353,6 +1373,21 @@ void init_host_context(GeaiHostContext& ctx, FrameCaptureBuffer& capture) noexce
     ctx.emit_ui_circle = &cb_emit_ui_circle;
     ctx.update_wav_voice_3d_ex = &cb_update_wav_voice_3d_ex;
     ctx.set_post_process_sharpen = &cb_set_post_process_sharpen;
+    /* ABI v5.3 callbacks */
+    ctx.set_viewport_3d = &cb_set_viewport_3d;
+    ctx.create_terrain_3d = &cb_create_terrain_3d;
+    ctx.terrain_3d_sample_height = &cb_terrain_3d_sample_height;
+    ctx.spline_3d_create = &cb_spline_3d_create;
+    ctx.spline_3d_sample = &cb_spline_3d_sample;
+    ctx.spline_3d_destroy = &cb_spline_3d_destroy;
+    ctx.ik_solve_two_bone_3d = &cb_ik_solve_two_bone_3d;
+    ctx.physics_3d_get_body_vel = &cb_physics_3d_get_body_vel;
+    ctx.physics_3d_set_body_pos = &cb_physics_3d_set_body_pos;
+    ctx.physics_3d_add_force = &cb_physics_3d_add_force;
+    ctx.physics_3d_add_torque = &cb_physics_3d_add_torque;
+    ctx.emit_sfx_material_3d = &cb_emit_sfx_material_3d;
+    ctx.audio_3d_add_reverb_zone = &cb_audio_3d_add_reverb_zone;
+    ctx.audio_3d_clear_reverb_zones = &cb_audio_3d_clear_reverb_zones;
 }
 
 // ============================================================================
@@ -2068,7 +2103,10 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
         };
         capture.culled_3d_count = 0u;
 
-        // 2. Procedural 3D Skybox Pass
+        // 2. Procedural 3D Skybox Pass (apply custom 3D viewport after shadow pass)
+        if (capture.has_viewport_3d) {
+            renderer.set_viewport(capture.vp3d_x, capture.vp3d_y, capture.vp3d_w, capture.vp3d_h);
+        }
         if (capture.has_skybox_3d_override && capture.skybox_3d_override.enabled) {
             renderer.draw_skybox_3d(cam3d);
         }
@@ -2498,6 +2536,9 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
         }
         for (const auto& sp : capture.spheres_wire_3d) {
             renderer.draw_3d_sphere_wire(cam3d, sp.center, sp.radius, sp.r, sp.g, sp.b_col, 16u);
+        }
+        if (capture.has_viewport_3d) {
+            renderer.reset_viewport();
         }
     }
 

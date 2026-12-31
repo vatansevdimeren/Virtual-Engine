@@ -2,6 +2,23 @@
 
 All notable changes to **GameEngineForAI** are documented in this file.
 
+## [10.3.0] - 2026-12-31
+
+### Added — ABI v5.3 (128 Host Callbacks, 14 New), DX11 AAA Visual Upgrades, SDK Parity & 234 CTests
+- **DX11 AAA Visual Upgrades**:
+  - **Hemisphere Sky/Horizon/Ground IBL + Fresnel Specular Sky Reflection** in `kMesh3DPS` (driven by `Skybox3D` or neutral studio sky defaults).
+  - **True Inverted-Hull Back-Face Toon Outline Pass** (`D3D11_CULL_FRONT` + normal extrusion when `GEAI_SHADING_TOON` & `outline_width > 0`).
+  - **Upgraded 3D Water Shader** (Schlick Fresnel sky reflection, sun specular glint, backlit crest glow, and animated wave-crest foam).
+- **ABI v5.3 Host Callbacks (`GEAI_MODULE_API_VERSION == 5u`, `GEAI_MODULE_ABI_MINOR == 3u`, 14 new nullable callbacks, 128 total)**:
+  - **Multi-Viewport / Split-Screen 3D**: `set_viewport_3d(x, y, w, h)` (`0,0,0,0` resets to full framebuffer).
+  - **Procedural 3D Heightmap Terrain**: `create_terrain_3d` (`GeaiTerrainConfig3D` -> returns `terrain_id` & `mesh_id`), `terrain_3d_sample_height` (bilinear height + surface normal).
+  - **3D Catmull-Rom Splines**: `spline_3d_create`, `spline_3d_sample` (position + unit tangent), `spline_3d_destroy`.
+  - **Two-Bone 3D IK Solver**: `ik_solve_two_bone_3d` (`GeaiTwoBoneIkResult3D`).
+  - **3D Physics Forces, Velocity & Teleport**: `physics_3d_get_body_vel`, `physics_3d_set_body_pos`, `physics_3d_add_force`, `physics_3d_add_torque`.
+  - **Procedural Material Foley SFX & 3D Reverb Zones**: `emit_sfx_material_3d` (`GEAI_MAT_SFX_WOOD/GLASS/METAL/STONE/BOUNCE/SPLASH`), `audio_3d_add_reverb_zone`, `audio_3d_clear_reverb_zones`.
+- **Polyglot SDK Parity**: Updated Python (`geai.py`), TypeScript (`geai.ts`), and C# (`GeaiAgentClient.cs`) with `level3d-validate`/`preview`/`patch`, `--trace-out`, and `asset-gen-3d --mesh-json --preview-out`.
+- **Tests**: **117 Debug + 117 Release = 234 CTests**.
+
 ## [10.2.0] - 2026-12-31
 
 ### Added — ABI v5.2 (114 Host Callbacks, 18 New), Phase A Tooling, 3D Physics/Rendering/Audio/UI Upgrades & 232 CTests

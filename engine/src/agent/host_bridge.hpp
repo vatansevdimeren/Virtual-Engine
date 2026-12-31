@@ -5,11 +5,14 @@
 #include "geai/audio_dsp.hpp"
 #include "geai/gltf.hpp"
 #include "geai/gpu_renderer.hpp"
+#include "geai/ik_solver.hpp"
 #include "geai/input_map.hpp"
 #include "geai/module_api.h"
 #include "geai/navmesh_3d.hpp"
 #include "geai/pak_archive.hpp"
 #include "geai/physics3d.hpp"
+#include "geai/splines_triggers.hpp"
+#include "geai/terrain.hpp"
 #include "geai/types.hpp"
 #include "geai/wav_loader.hpp"
 
@@ -204,6 +207,19 @@ struct SomMark {
     f32 health = 0.0f;
 };
 
+struct SplineSlot {
+    bool active = false;
+    geai::spline::Spline3D spline;
+};
+
+struct ReverbZone3D {
+    f32 cx = 0.0f, cy = 0.0f, cz = 0.0f;
+    f32 radius = 1.0f;
+    f32 room_size = 0.5f;
+    f32 damping = 0.5f;
+    f32 wet_mix = 0.0f;
+};
+
 struct FrameCaptureBuffer {
     std::vector<geai::gpu::Quad2D> quads;
     std::vector<geai::gpu::PointLight2D> lights;
@@ -244,6 +260,11 @@ struct FrameCaptureBuffer {
     geai::gpu::Camera3D camera_3d{};
     f32 target_aspect = 16.0f / 9.0f;
     bool has_camera_3d = false;
+    bool has_viewport_3d = false;
+    u32 vp3d_x = 0u, vp3d_y = 0u, vp3d_w = 0u, vp3d_h = 0u;
+    std::vector<geai::terrain::TerrainGrid> terrains_3d;  // 1-based handles, cap 32
+    std::vector<SplineSlot> splines_3d;                   // 1-based handles, cap 128
+    std::vector<ReverbZone3D> reverb_zones_3d;            // 1-based handles, cap 32
     f32 ambient_intensity = 0.18f;
     f32 clear_r = 0.03f;
     f32 clear_g = 0.04f;
@@ -346,6 +367,8 @@ struct FrameCaptureBuffer {
         spot_lights_3d.clear();
         entities_meta.clear();
         has_camera_3d = false;
+        has_viewport_3d = false;
+        vp3d_x = vp3d_y = vp3d_w = vp3d_h = 0u;
         culled_3d_count = 0u;
     }
 };
@@ -586,6 +609,21 @@ void cb_emit_ui_rounded_rect(void* user, const GeaiUiRoundedRect* rect);
 void cb_emit_ui_circle(void* user, float cx, float cy, float radius, float r, float g, float b, float a, float fill_fraction);
 int cb_update_wav_voice_3d_ex(void* user, uint32_t voice_id, float x, float y, float z, float vx, float vy, float vz, float occlusion);
 void cb_set_post_process_sharpen(void* user, float sharpen_strength);
+/* ABI v5.3 callbacks */
+void cb_set_viewport_3d(void* user, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+uint32_t cb_create_terrain_3d(void* user, const GeaiTerrainConfig3D* cfg, uint32_t* out_mesh_id);
+int cb_terrain_3d_sample_height(void* user, uint32_t terrain_id, float world_x, float world_z, float* out_y, float* out_nx, float* out_ny, float* out_nz);
+uint32_t cb_spline_3d_create(void* user, const float* xyz_points, uint32_t point_count, uint32_t closed);
+int cb_spline_3d_sample(void* user, uint32_t spline_id, float t, float* out_px, float* out_py, float* out_pz, float* out_tx, float* out_ty, float* out_tz);
+int cb_spline_3d_destroy(void* user, uint32_t spline_id);
+int cb_ik_solve_two_bone_3d(void* user, float root_x, float root_y, float root_z, float mid_x, float mid_y, float mid_z, float end_x, float end_y, float end_z, float target_x, float target_y, float target_z, float pole_x, float pole_y, float pole_z, GeaiTwoBoneIkResult3D* out_result);
+int cb_physics_3d_get_body_vel(void* user, uint32_t body_id, float* out_vx, float* out_vy, float* out_vz);
+int cb_physics_3d_set_body_pos(void* user, uint32_t body_id, float x, float y, float z);
+int cb_physics_3d_add_force(void* user, uint32_t body_id, float fx, float fy, float fz);
+int cb_physics_3d_add_torque(void* user, uint32_t body_id, float tx, float ty, float tz);
+void cb_emit_sfx_material_3d(void* user, uint32_t material_kind, float x, float y, float z, float intensity, float pitch);
+uint32_t cb_audio_3d_add_reverb_zone(void* user, float cx, float cy, float cz, float radius, float room_size, float damping, float wet_mix);
+void cb_audio_3d_clear_reverb_zones(void* user);
 
 void mix_wav_clips_into_pcm(FrameCaptureBuffer& capture, std::span<i16> stereo_pcm) noexcept;
 

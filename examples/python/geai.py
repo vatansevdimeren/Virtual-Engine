@@ -662,6 +662,7 @@ class AgentClient:
         pak=None,
         profile=False,
         trace=None,
+        trace_out=None,
         som=False,
         som_json=None,
         multi_cam=False,
@@ -700,6 +701,8 @@ class AgentClient:
             args.append("--profile")
         if isinstance(trace, (str, os.PathLike)) and str(trace):
             args += ["--trace", str(trace)]
+        if isinstance(trace_out, (str, os.PathLike)) and str(trace_out):
+            args += ["--trace-out", str(trace_out)]
         if som:
             args.append("--som")
         if som_json is not None:
@@ -877,6 +880,8 @@ class AgentClient:
         scale=None,
         metallic=None,
         roughness=None,
+        mesh_json=None,
+        preview_out=None,
     ):
         args = ["asset-gen-3d", str(out_path), "--kind", str(kind)]
         if color is not None:
@@ -887,6 +892,10 @@ class AgentClient:
             args += ["--metallic", str(metallic)]
         if roughness is not None:
             args += ["--roughness", str(roughness)]
+        if mesh_json is not None:
+            args += ["--mesh-json", str(mesh_json)]
+        if preview_out is not None:
+            args += ["--preview-out", str(preview_out)]
         return self.run(args)
 
     def sfx_gen(
@@ -933,6 +942,39 @@ class AgentClient:
     def level_validate(self, level_path):
         return self.run(["level-validate", str(level_path)])
 
+    def level3d_validate(self, level3d_path):
+        return self.run(["level3d-validate", str(level3d_path)])
+
+    def level3d_preview(
+        self,
+        level3d_path,
+        out_path,
+        *,
+        multi_cam=False,
+        som=False,
+        width=None,
+        height=None,
+        audit_visual=False,
+    ):
+        args = ["level3d-preview", str(level3d_path), "--out", str(out_path)]
+        if multi_cam:
+            args.append("--multi-cam")
+        if som:
+            args.append("--som")
+        if width is not None:
+            args += ["--width", str(width)]
+        if height is not None:
+            args += ["--height", str(height)]
+        if audit_visual:
+            args.append("--audit-visual")
+        return self.run(args)
+
+    def level3d_patch(self, level3d_path, patch_path, *, out=None):
+        args = ["level3d-patch", str(level3d_path), str(patch_path)]
+        if out is not None:
+            args += ["--out", str(out)]
+        return self.run(args)
+
     def test_scenario(self, dll_path, scenario_path):
         return self.run(["test-scenario", str(dll_path), str(scenario_path)])
 
@@ -956,13 +998,15 @@ class AgentClient:
     def inspect_dll(self, dll_path):
         return self.run(["inspect-dll", str(dll_path)])
 
-    def benchmark(self, dlls, *, ticks=None):
+    def benchmark(self, dlls, *, ticks=None, trace_out=None):
         dll_list = [dlls] if isinstance(dlls, (str, os.PathLike)) else list(dlls)
         if not dll_list:
             raise ValueError("At least one DLL path is required")
         args = ["benchmark", *(str(d) for d in dll_list)]
         if ticks is not None:
             args += ["--ticks", str(ticks)]
+        if trace_out is not None:
+            args += ["--trace-out", str(trace_out)]
         return self.run(args)
 
     def render_3d_demo(self, out_path=None, *, width=None, height=None, obj_path=None):

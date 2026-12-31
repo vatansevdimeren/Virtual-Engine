@@ -200,6 +200,8 @@ void Dx11Renderer::Impl::draw_3d_mesh_instanced_internal(const Camera3D& cam,
     cb.uv_offset_y = material.uv_offset_y;
     cb.shading_mode = static_cast<f32>(static_cast<u32>(material.shading_mode));
     cb.outline_width = material.outline_width;
+    cb.outline_extrude = 0.0f;
+    populate_sky_ibl(cb);
     for (u32 i = 0; i < active_pl; ++i) {
         cb.point_lights[i].pos_x = lights[i].pos.x;
         cb.point_lights[i].pos_y = lights[i].pos.y;
@@ -656,6 +658,8 @@ void Dx11Renderer::draw_3d_mesh_pbr(const Camera3D& cam,
     cb.uv_offset_y = material.uv_offset_y;
     cb.shading_mode = static_cast<f32>(static_cast<u32>(material.shading_mode));
     cb.outline_width = material.outline_width;
+    cb.outline_extrude = 0.0f;
+    impl_->populate_sky_ibl(cb);
     for (u32 i = 0; i < active_pl; ++i) {
         cb.point_lights[i].pos_x = lights[i].pos.x;
         cb.point_lights[i].pos_y = lights[i].pos.y;
@@ -666,10 +670,6 @@ void Dx11Renderer::draw_3d_mesh_pbr(const Camera3D& cam,
         cb.point_lights[i].b = lights[i].b;
         cb.point_lights[i].intensity = lights[i].intensity;
     }
-
-    if (FAILED(impl_->context->Map(impl_->mesh_cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) return;
-    std::memcpy(mapped.pData, &cb, sizeof(cb));
-    impl_->context->Unmap(impl_->mesh_cb.Get(), 0u);
 
     ID3D11RenderTargetView* hdr_rtv = impl_->hdr_rtv.Get();
     impl_->context->OMSetRenderTargets(1u, &hdr_rtv, impl_->dsv.Get());
@@ -682,7 +682,6 @@ void Dx11Renderer::draw_3d_mesh_pbr(const Camera3D& cam,
     impl_->context->OMSetBlendState(bs, blend_factor, 0xFFFFFFFFu);
     impl_->context->OMSetDepthStencilState(
         use_depth_write ? impl_->depth_enabled_state.Get() : impl_->depth_read_only_state.Get(), 0u);
-    impl_->context->RSSetState(impl_->resolve_3d_rasterizer(material));
 
     const UINT stride = sizeof(MeshVertex3D);
     const UINT offset = 0u;
@@ -712,6 +711,29 @@ void Dx11Renderer::draw_3d_mesh_pbr(const Camera3D& cam,
     impl_->context->PSSetShader(impl_->mesh_ps.Get(), nullptr, 0u);
     impl_->context->PSSetShaderResources(0u, 5u, srvs);
     impl_->context->PSSetSamplers(0u, 3u, samps);
+
+    // Inverted-hull back-face toon outline pass (front-face culled).
+    if (material.shading_mode == ShadingMode3D::Toon &&
+        material.outline_width > 0.0005f &&
+        impl_->rast_cull_front &&
+        !impl_->wireframe_3d &&
+        impl_->debug_view_mode == DebugViewMode::Lit) {
+        cb.outline_extrude = std::clamp(material.outline_width, 0.001f, 0.08f);
+        if (SUCCEEDED(impl_->context->Map(impl_->mesh_cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
+            std::memcpy(mapped.pData, &cb, sizeof(cb));
+            impl_->context->Unmap(impl_->mesh_cb.Get(), 0u);
+            impl_->context->RSSetState(impl_->rast_cull_front.Get());
+            impl_->context->DrawIndexed(index_count, 0u, 0);
+            impl_->stats.triangles_3d += index_count / 3u;
+        }
+        cb.outline_extrude = 0.0f;
+    }
+
+    if (FAILED(impl_->context->Map(impl_->mesh_cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) return;
+    std::memcpy(mapped.pData, &cb, sizeof(cb));
+    impl_->context->Unmap(impl_->mesh_cb.Get(), 0u);
+
+    impl_->context->RSSetState(impl_->resolve_3d_rasterizer(material));
     impl_->context->DrawIndexed(index_count, 0u, 0);
 
     impl_->stats.triangles_3d += index_count / 3u;
@@ -835,16 +857,14 @@ void Dx11Renderer::draw_3d_mesh_skinned(const Camera3D& cam,
     cb.uv_offset_y = material.uv_offset_y;
     cb.shading_mode = static_cast<f32>(static_cast<u32>(material.shading_mode));
     cb.outline_width = material.outline_width;
+    cb.outline_extrude = 0.0f;
+    impl_->populate_sky_ibl(cb);
     for (u32 i = 0; i < active_pl; ++i) {
         cb.point_lights[i].pos_x = lights[i].pos.x; cb.point_lights[i].pos_y = lights[i].pos.y; cb.point_lights[i].pos_z = lights[i].pos.z;
         cb.point_lights[i].radius = lights[i].radius;
         cb.point_lights[i].r = lights[i].r; cb.point_lights[i].g = lights[i].g; cb.point_lights[i].b = lights[i].b;
         cb.point_lights[i].intensity = lights[i].intensity;
     }
-
-    if (FAILED(impl_->context->Map(impl_->mesh_cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) return;
-    std::memcpy(mapped.pData, &cb, sizeof(cb));
-    impl_->context->Unmap(impl_->mesh_cb.Get(), 0u);
 
     ID3D11RenderTargetView* hdr_rtv = impl_->hdr_rtv.Get();
     impl_->context->OMSetRenderTargets(1u, &hdr_rtv, impl_->dsv.Get());
@@ -857,7 +877,6 @@ void Dx11Renderer::draw_3d_mesh_skinned(const Camera3D& cam,
     impl_->context->OMSetBlendState(bs, blend_factor, 0xFFFFFFFFu);
     impl_->context->OMSetDepthStencilState(
         use_depth_write ? impl_->depth_enabled_state.Get() : impl_->depth_read_only_state.Get(), 0u);
-    impl_->context->RSSetState(impl_->resolve_3d_rasterizer(material));
 
     const UINT stride = sizeof(SkinnedVertex3D);
     const UINT offset = 0u;
@@ -888,6 +907,29 @@ void Dx11Renderer::draw_3d_mesh_skinned(const Camera3D& cam,
     impl_->context->PSSetShader(impl_->mesh_ps.Get(), nullptr, 0u);
     impl_->context->PSSetShaderResources(0u, 5u, srvs);
     impl_->context->PSSetSamplers(0u, 3u, samps);
+
+    // Inverted-hull back-face toon outline pass (front-face culled).
+    if (material.shading_mode == ShadingMode3D::Toon &&
+        material.outline_width > 0.0005f &&
+        impl_->rast_cull_front &&
+        !impl_->wireframe_3d &&
+        impl_->debug_view_mode == DebugViewMode::Lit) {
+        cb.outline_extrude = std::clamp(material.outline_width, 0.001f, 0.08f);
+        if (SUCCEEDED(impl_->context->Map(impl_->mesh_cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
+            std::memcpy(mapped.pData, &cb, sizeof(cb));
+            impl_->context->Unmap(impl_->mesh_cb.Get(), 0u);
+            impl_->context->RSSetState(impl_->rast_cull_front.Get());
+            impl_->context->DrawIndexed(index_count, 0u, 0);
+            impl_->stats.triangles_3d += index_count / 3u;
+        }
+        cb.outline_extrude = 0.0f;
+    }
+
+    if (FAILED(impl_->context->Map(impl_->mesh_cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) return;
+    std::memcpy(mapped.pData, &cb, sizeof(cb));
+    impl_->context->Unmap(impl_->mesh_cb.Get(), 0u);
+
+    impl_->context->RSSetState(impl_->resolve_3d_rasterizer(material));
     impl_->context->DrawIndexed(index_count, 0u, 0);
 
     impl_->stats.triangles_3d += index_count / 3u;
