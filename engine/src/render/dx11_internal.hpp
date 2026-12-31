@@ -236,8 +236,18 @@ struct UiRectDraw {
 };
 
 struct HudCmd {
-    bool is_text = false;
+    enum class Kind : u8 {
+        Rect = 0,
+        Text = 1,
+        Triangles = 2,
+    };
+    Kind kind = Kind::Rect;
     usize index = 0u;
+};
+
+struct UiTriBatch {
+    usize first_vertex = 0u;
+    usize vertex_count = 0u;
 };
 
 struct GpuPointLight3D {
@@ -292,6 +302,10 @@ struct alignas(16) MeshCB {
     f32 shading_pad0 = 0.0f;
     f32 shading_pad1 = 0.0f;
     GpuPointLight3D point_lights[kMaxPointLights3D]{};
+    f32 dir_light_r = 1.0f;
+    f32 dir_light_g = 1.0f;
+    f32 dir_light_b = 1.0f;
+    f32 dir_light_pad = 0.0f;
 };
 static_assert(sizeof(MeshCB) % 16 == 0, "MeshCB must be 16-byte aligned");
 
@@ -343,7 +357,8 @@ struct alignas(16) BillboardCB {
 struct GpuBillboard3D {
     f32 x = 0.0f, y = 0.0f, z = 0.0f, size = 1.0f;
     f32 r = 1.0f, g = 1.0f, b = 1.0f, a = 1.0f;
-    f32 emissive = 0.0f;
+    f32 emissive = 0.0f, rotation = 0.0f, soft_fade = 0.0f;
+    f32 u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
 };
 
 struct alignas(16) PostCB {
@@ -365,11 +380,11 @@ struct alignas(16) PostCB {
     f32 contrast = 1.0f;
     f32 temperature = 0.0f;
 
-    // params3: chromatic_aberration, film_grain, debug_bypass, pad1
+    // params3: chromatic_aberration, film_grain, debug_bypass, sharpen_strength
     f32 chromatic_aberration = 0.0f;
     f32 film_grain = 0.0f;
     f32 pad0 = 0.0f;
-    f32 pad1 = 0.0f;
+    f32 sharpen_strength = 0.22f;
 
     // params4: cam_near_z, cam_far_z, pad2, pad3
     f32 cam_near_z = 0.1f;
@@ -527,6 +542,7 @@ struct Dx11Renderer::Impl {
     Fog3D fog_3d{};
     Skybox3D skybox_3d{};
     ShadowConfig3D shadow_cfg{};
+    DirectionalLight3D dir_light_cfg{};
     DebugViewMode debug_view_mode = DebugViewMode::Lit;
     bool wireframe_3d = false;
     Mat4 light_view_proj = Mat4::identity();
@@ -534,6 +550,8 @@ struct Dx11Renderer::Impl {
     std::vector<SpotLight3D> spot_lights_3d;
     std::vector<TextDraw> pending_texts;
     std::vector<UiRectDraw> pending_ui_rects;
+    std::vector<UiTriBatch> pending_ui_tri_batches;
+    std::vector<TextVertex> pending_ui_tris;
     std::vector<HudCmd> pending_hud_cmds;
     f32 last_cam_near_z = 0.1f;
     f32 last_cam_far_z = 200.0f;

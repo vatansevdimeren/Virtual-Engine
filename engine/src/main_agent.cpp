@@ -67,6 +67,15 @@ int main(int argc, char** argv) {
     if (cmd == "level-validate") {
         return cmd_level_validate(argc, argv);
     }
+    if (cmd == "level3d-validate") {
+        return cmd_level3d_validate(argc, argv);
+    }
+    if (cmd == "level3d-preview") {
+        return cmd_level3d_preview(argc, argv);
+    }
+    if (cmd == "level3d-patch") {
+        return cmd_level3d_patch(argc, argv);
+    }
     if (cmd == "test-scenario") {
         return cmd_test_scenario(argc, argv);
     }

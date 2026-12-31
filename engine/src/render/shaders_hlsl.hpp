@@ -548,6 +548,7 @@ cbuffer MeshCB : register(b0) {
         float4 pos_radius;
         float4 color_int;
     } point_lights[64];
+    float4 dir_light_color;  // rgb = directional light color * intensity, w = pad
 };
 
 cbuffer SpotLightsCB : register(b3) {
@@ -723,7 +724,8 @@ float4 main(PSIn input) : SV_TARGET {
         float3 sky_amb    = float3(ambient * 1.18f, ambient * 1.26f, ambient * 1.45f);
         float key_lit = ndl * shadow;
         float toon_band = (key_lit > 0.55f) ? 1.0f : ((key_lit > 0.18f) ? 0.62f : 0.22f);
-        float3 toon_accum = lerp(ground_amb, sky_amb, sky_t) * tex_ao + float3(toon_band, toon_band, toon_band) * 0.90f;
+        float3 toon_accum = lerp(ground_amb, sky_amb, sky_t) * tex_ao +
+                            dir_light_color.rgb * (toon_band * 0.90f);
 
         uint count = (uint)point_meta.x;
         for (uint i = 0u; i < 64u; ++i) {
@@ -812,11 +814,12 @@ float4 main(PSIn input) : SV_TARGET {
         float3 sky_amb    = float3(ambient * 1.15f, ambient * 1.25f, ambient * 1.48f);
         float diffuse_scale = 1.0f - metallic;
         float3 light_accum = lerp(ground_amb, sky_amb, sky_t) * tex_ao +
-                             float3(ndl, ndl, ndl) * (0.92f * diffuse_scale * shadow);
+                             dir_light_color.rgb * (ndl * 0.92f * diffuse_scale * shadow);
 
         // Cook-Torrance GGX key specular + Procedural IBL Environment Reflection (Split-Sum Fresnel)
         float3 f0 = lerp(float3(0.04f, 0.04f, 0.04f), base.rgb, metallic);
-        float3 spec_key = ggx_spec(n, view_dir, l, roughness, f0) * (ndl * (0.45f + metallic * 0.45f) * shadow);
+        float3 spec_key = ggx_spec(n, view_dir, l, roughness, f0) *
+                          dir_light_color.rgb * (ndl * (0.45f + metallic * 0.45f) * shadow);
         float ndv = saturate(dot(n, view_dir));
         float3 r_vec = reflect(-view_dir, n);
         float r_sky = saturate(r_vec.y * 0.5f + 0.5f);
@@ -989,15 +992,18 @@ cbuffer BillboardCB : register(b0) {
 struct VSIn {
     float4 pos_size : INST_POS;
     float4 color    : INST_COLOR;
-    float  emissive : INST_EMISSIVE;
+    float3 params   : INST_PARAMS; // x = emissive, y = rotation, z = soft_fade
+    float4 uv_rect  : INST_UVRECT; // u0, v0, u1, v1
     uint   vid      : SV_VertexID;
 };
 
 struct PSIn {
-    float4 sv_pos   : SV_POSITION;
-    float2 uv       : TEXCOORD0;
-    float4 color    : COLOR0;
-    float  emissive : TEXCOORD1;
+    float4 sv_pos    : SV_POSITION;
+    float2 uv        : TEXCOORD0;
+    float4 color     : COLOR0;
+    float  emissive  : TEXCOORD1;
+    float2 local_uv  : TEXCOORD2;
+    float  soft_fade : TEXCOORD3;
 };
 
 PSIn main(VSIn input) {
@@ -1014,12 +1020,19 @@ PSIn main(VSIn input) {
         float2(1.0f, 0.0f),
     };
     float2 c = kCorners[input.vid] * input.pos_size.w;
-    float3 world = input.pos_size.xyz + cam_right.xyz * c.x + cam_up.xyz * c.y;
+    float s = sin(input.params.y);
+    float cs = cos(input.params.y);
+    float2 rc = float2(c.x * cs - c.y * s, c.x * s + c.y * cs);
+    float3 world = input.pos_size.xyz + cam_right.xyz * rc.x + cam_up.xyz * rc.y;
+    float2 raw_uv = kUvs[input.vid];
     PSIn o;
     o.sv_pos = mul(float4(world, 1.0f), view_proj);
-    o.uv = kUvs[input.vid];
+    o.uv = float2(lerp(input.uv_rect.x, input.uv_rect.z, raw_uv.x),
+                  lerp(input.uv_rect.y, input.uv_rect.w, raw_uv.y));
     o.color = input.color;
-    o.emissive = input.emissive;
+    o.emissive = input.params.x;
+    o.local_uv = raw_uv;
+    o.soft_fade = input.params.z;
     return o;
 }
 )HLSL";
@@ -1035,10 +1048,12 @@ Texture2D g_bb_tex : register(t0);
 SamplerState g_bb_samp : register(s0);
 
 struct PSIn {
-    float4 sv_pos   : SV_POSITION;
-    float2 uv       : TEXCOORD0;
-    float4 color    : COLOR0;
-    float  emissive : TEXCOORD1;
+    float4 sv_pos    : SV_POSITION;
+    float2 uv        : TEXCOORD0;
+    float4 color     : COLOR0;
+    float  emissive  : TEXCOORD1;
+    float2 local_uv  : TEXCOORD2;
+    float  soft_fade : TEXCOORD3;
 };
 
 float3 srgb_to_linear(float3 c) {
@@ -1051,9 +1066,13 @@ float3 srgb_to_linear(float3 c) {
 float4 main(PSIn input) : SV_TARGET {
     float4 tex = g_bb_tex.Sample(g_bb_samp, input.uv);
     float mask = 1.0f;
+    float2 centered = input.local_uv * 2.0f - 1.0f;
     if (cam_right.w < 0.5f) {
-        float2 centered = input.uv * 2.0f - 1.0f;
         mask = saturate(1.0f - dot(centered, centered));
+    }
+    if (input.soft_fade > 0.0f) {
+        float edge_d = length(centered);
+        mask *= 1.0f - smoothstep(saturate(1.0f - input.soft_fade), 1.0f, edge_d);
     }
     float alpha = tex.a * input.color.a * mask;
     if (alpha < 0.01f) {
@@ -1277,7 +1296,7 @@ cbuffer PostCB : register(b0) {
     float4 params0; // time_sec, exposure, bloom_intensity, vignette
     float4 params1; // inv_width, inv_height, bloom_threshold, enable_bloom
     float4 params2; // ssao_strength, saturation, contrast, temperature
-    float4 params3; // chromatic_aberration, film_grain, debug_bypass, pad1
+    float4 params3; // chromatic_aberration, film_grain, debug_bypass, sharpen_strength
     float4 params4; // cam_near_z, cam_far_z, pad2, pad3
 };
 
@@ -1393,12 +1412,33 @@ float3 sample_scene_fxaa(float2 uv, float2 inv_res) {
     return (luma_b < luma_min || luma_b > luma_max) ? rgb_a : rgb_b;
 }
 
+float3 apply_cas_sharpen(float3 center, float2 uv, float2 inv_res, float strength) {
+    if (strength <= 0.001f) {
+        return center;
+    }
+    float3 n = g_scene_tex.SampleLevel(g_linear_clamp, uv + float2(0.0f, -inv_res.y), 0.0f).rgb;
+    float3 s = g_scene_tex.SampleLevel(g_linear_clamp, uv + float2(0.0f,  inv_res.y), 0.0f).rgb;
+    float3 w = g_scene_tex.SampleLevel(g_linear_clamp, uv + float2(-inv_res.x, 0.0f), 0.0f).rgb;
+    float3 e = g_scene_tex.SampleLevel(g_linear_clamp, uv + float2( inv_res.x, 0.0f), 0.0f).rgb;
+
+    float3 mn = min(center, min(min(n, s), min(w, e)));
+    float3 mx = max(center, max(max(n, s), max(w, e)));
+    float3 amp = saturate(min(mn, max(2.0f - mx, 0.0f)) / max(mx, float3(1e-4f, 1e-4f, 1e-4f)));
+    float peak = -1.0f / lerp(8.0f, 5.0f, saturate(strength));
+    float3 wt = sqrt(amp) * (peak * saturate(strength));
+    float3 out_c = (center + (n + s + w + e) * wt) / max(1.0f + 4.0f * wt, float3(0.001f, 0.001f, 0.001f));
+    out_c = clamp(out_c, mn, mx);
+    float is_nonzero = step(1e-6f, max(max(center.r, center.g), center.b));
+    return max(out_c, 0.0f) * is_nonzero;
+}
+
 float4 main(PSIn input) : SV_TARGET {
     if (params3.z > 0.5f) {
         return float4(saturate(g_scene_tex.SampleLevel(g_linear_clamp, input.uv, 0.0f).rgb), 1.0f);
     }
 
     float3 hdr = sample_scene_fxaa(input.uv, params1.xy);
+    hdr = apply_cas_sharpen(hdr, input.uv, params1.xy, params3.w);
     float2 centered = input.uv - float2(0.5f, 0.5f);
 
     // Optional radial Chromatic Aberration preserving FXAA anti-aliasing across shifted channels

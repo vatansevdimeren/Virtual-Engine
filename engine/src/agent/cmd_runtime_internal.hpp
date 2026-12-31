@@ -56,6 +56,7 @@ struct ModuleRunOptions {
     std::string replay_inputs_path;
     std::string export_wav_path;
     std::string trace_path;
+    std::string trace_out_path;
     std::vector<std::string> pak_paths;
 };
 

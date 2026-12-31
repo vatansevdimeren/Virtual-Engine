@@ -1,6 +1,7 @@
 #include "agent/cmd_runtime_internal.hpp"
 
 #include "geai/memory.hpp"
+#include "geai/trace_export.hpp"
 
 #include <chrono>
 #include <cmath>
@@ -333,6 +334,7 @@ int cmd_inspect_dll(int argc, char** argv) {
 int cmd_benchmark(int argc, char** argv) {
     std::vector<std::string> dll_paths;
     u32 ticks = 3600u;
+    std::string trace_out_path;
 
     for (int i = 2; i < argc; ++i) {
         const std::string_view arg = argv[i];
@@ -341,6 +343,8 @@ int cmd_benchmark(int argc, char** argv) {
                 print_json_error("Invalid --ticks value (must be 1..10000000)");
                 return 1;
             }
+        } else if (arg == "--trace-out" && i + 1 < argc) {
+            trace_out_path = argv[++i];
         } else if (arg.size() >= 2 && arg[0] == '-' && arg[1] == '-') {
             print_json_error("Unknown or incomplete argument: " + std::string(arg));
             return 1;
@@ -387,6 +391,13 @@ int cmd_benchmark(int argc, char** argv) {
     std::vector<double> tick_times_us;
     tick_times_us.reserve(ticks);
 
+    geai::trace::ChromeTraceWriter trace_writer;
+    if (!trace_out_path.empty()) {
+        trace_writer.reserve(static_cast<usize>(ticks) + 4u);
+        trace_writer.add_metadata(1u, 1u, "process_name", "VirtualEngine");
+        trace_writer.add_metadata(1u, 1u, "thread_name", "Simulation");
+    }
+
     const auto wall_start = std::chrono::steady_clock::now();
     for (u32 t = 0u; t < ticks; ++t) {
         ctx.prev_buttons = ctx.buttons;
@@ -399,7 +410,14 @@ int cmd_benchmark(int argc, char** argv) {
         const auto t0 = std::chrono::steady_clock::now();
         const int rc = orchestrator.tick_all(ctx);
         const auto t1 = std::chrono::steady_clock::now();
-        tick_times_us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+        const double dur_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
+        tick_times_us.push_back(dur_us);
+
+        if (!trace_out_path.empty()) {
+            const u64 start_us = static_cast<u64>(
+                std::chrono::duration<double, std::micro>(t0 - wall_start).count());
+            trace_writer.add_complete("sim_tick", "sim", start_us, static_cast<u64>(dur_us), 1u, 1u);
+        }
 
         if (rc != 0) {
             orchestrator.unload_all(&ctx);
@@ -412,7 +430,21 @@ int cmd_benchmark(int argc, char** argv) {
     const double ticks_per_sec = (total_ms > 1e-6) ? (static_cast<double>(ticks) * 1000.0 / total_ms) : 0.0;
     const ProfileStats prof = compute_profile_stats(tick_times_us);
     const u64 state_hash = orchestrator.combined_state_hash(ctx);
+    const usize mem_current_bytes = geai::memory::MemoryTracker::instance().current_bytes();
     const std::string mem_json = geai::memory::MemoryTracker::instance().export_memory_stats_json();
+
+    if (!trace_out_path.empty()) {
+        const u64 end_us = static_cast<u64>(
+            std::chrono::duration<double, std::micro>(wall_end - wall_start).count());
+        trace_writer.add_counter("memory_live_bytes", "perf", end_us, "bytes",
+                                 static_cast<double>(mem_current_bytes), 1u, 1u);
+        std::string trace_err;
+        if (!trace_writer.write_file(trace_out_path, trace_err)) {
+            orchestrator.unload_all(&ctx);
+            print_json_error(trace_err);
+            return 1;
+        }
+    }
 
     orchestrator.unload_all(&ctx);
 
@@ -426,8 +458,12 @@ int cmd_benchmark(int argc, char** argv) {
               << ",\"ticks_per_sec\":" << format_double(ticks_per_sec)
               << ",\"anomalies\":" << capture.anomalies
               << ",\"state_hash\":\"" << format_hex_u64(state_hash) << "\""
-              << ",\"memory_stats\":" << mem_json
-              << "}\n";
+              << ",\"memory_stats\":" << mem_json;
+    if (!trace_out_path.empty()) {
+        std::cout << ",\"trace_out\":\"" << json_escape(trace_out_path) << "\""
+                  << ",\"trace_events\":" << trace_writer.event_count();
+    }
+    std::cout << "}\n";
     return ok ? 0 : 1;
 }
 

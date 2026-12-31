@@ -413,6 +413,123 @@ void cb_update_wav_voice_3d(void* user,
     (void)buf->wav_mixer.set_voice_params(voice_id, eff_gain, mix.pan, mix.pitch);
 }
 
+int cb_update_wav_voice_3d_ex(void* user,
+                              uint32_t voice_id,
+                              float x,
+                              float y,
+                              float z,
+                              float vx,
+                              float vy,
+                              float vz,
+                              float occlusion) {
+    if (!user || voice_id == 0u) {
+        return 0;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(x) || !finite_f32(y) || !finite_f32(z) ||
+        !finite_f32(vx) || !finite_f32(vy) || !finite_f32(vz) ||
+        !finite_f32(occlusion)) {
+        record_anomaly(buf, "update_wav_voice_3d_ex", "non-finite 3D voice Doppler/occlusion parameters");
+        return 0;
+    }
+    geai::audio3d::Emitter3D em{};
+    em.pos = {x, y, z};
+    em.min_dist = 1.0f;
+    em.max_dist = 64.0f;
+    em.base_gain = 1.0f;
+    const auto mix = geai::audio3d::solve_spatial_3d(buf->audio_listener_3d, em);
+
+    const f32 dx = x - buf->audio_listener_3d.pos.x;
+    const f32 dy = y - buf->audio_listener_3d.pos.y;
+    const f32 dz = z - buf->audio_listener_3d.pos.z;
+    const f32 dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+    f32 doppler = 1.0f;
+    if (dist > 1e-4f) {
+        const f32 inv_d = 1.0f / dist;
+        const f32 ux = dx * inv_d;
+        const f32 uy = dy * inv_d;
+        const f32 uz = dz * inv_d;
+        const f32 rvx = vx - buf->audio_listener_3d.vel.x;
+        const f32 rvy = vy - buf->audio_listener_3d.vel.y;
+        const f32 rvz = vz - buf->audio_listener_3d.vel.z;
+        const f32 v_rel = rvx * ux + rvy * uy + rvz * uz;
+        constexpr f32 kSpeedOfSound = 343.0f;
+        doppler = std::clamp(kSpeedOfSound / std::max(kSpeedOfSound + v_rel, 1.0f), 0.5f, 2.0f);
+    }
+
+    const f32 occ_clamped = std::clamp(occlusion, 0.0f, 0.95f);
+    const f32 occ_gain = 1.0f - occ_clamped * 0.85f;
+    const f32 eff_gain = mix.audible ? (mix.gain * occ_gain) : 0.0f;
+
+    std::scoped_lock lock(buf->audio_mutex);
+    return buf->wav_mixer.set_voice_params(voice_id, eff_gain, mix.pan, doppler) ? 1 : 0;
+}
+
+void cb_emit_ui_rounded_rect(void* user, const GeaiUiRoundedRect* rect) {
+    if (!user || !rect) {
+        return;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(rect->x) || !finite_f32(rect->y) ||
+        !finite_f32(rect->w) || !finite_f32(rect->h) ||
+        !finite_f32(rect->radius) ||
+        !finite_f32(rect->r) || !finite_f32(rect->g) || !finite_f32(rect->b) || !finite_f32(rect->a) ||
+        !finite_f32(rect->border_thickness) ||
+        !finite_f32(rect->br) || !finite_f32(rect->bg) || !finite_f32(rect->bb) || !finite_f32(rect->ba) ||
+        rect->w <= 0.0f || rect->h <= 0.0f) {
+        record_anomaly(buf, "emit_ui_rounded_rect", "invalid or non-finite rounded rect parameters");
+        return;
+    }
+    if (buf->ui_rounded_rects.size() >= kMaxFrameQuads) {
+        record_anomaly(buf, "emit_ui_rounded_rect", "ui_rounded_rects capacity exceeded");
+        return;
+    }
+    UiRoundedRectDraw out{};
+    out.x = rect->x;
+    out.y = rect->y;
+    out.w = rect->w;
+    out.h = rect->h;
+    out.radius = std::max(rect->radius, 0.0f);
+    out.r = rect->r;
+    out.g = rect->g;
+    out.b = rect->b;
+    out.a = rect->a;
+    out.border_thickness = std::max(rect->border_thickness, 0.0f);
+    out.br = rect->br;
+    out.bg = rect->bg;
+    out.bb = rect->bb;
+    out.ba = rect->ba;
+    buf->ui_rounded_rects.push_back(out);
+}
+
+void cb_emit_ui_circle(void* user, float cx, float cy, float radius,
+                       float r, float g, float b, float a, float fill_fraction) {
+    if (!user) {
+        return;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(cx) || !finite_f32(cy) || !finite_f32(radius) ||
+        !finite_f32(r) || !finite_f32(g) || !finite_f32(b) || !finite_f32(a) ||
+        !finite_f32(fill_fraction) || radius <= 0.0f) {
+        record_anomaly(buf, "emit_ui_circle", "invalid or non-finite circle parameters");
+        return;
+    }
+    if (buf->ui_circles.size() >= kMaxFrameQuads) {
+        record_anomaly(buf, "emit_ui_circle", "ui_circles capacity exceeded");
+        return;
+    }
+    UiCircleDraw out{};
+    out.cx = cx;
+    out.cy = cy;
+    out.radius = radius;
+    out.r = r;
+    out.g = g;
+    out.b = b;
+    out.a = a;
+    out.fill_fraction = std::clamp(fill_fraction, 0.0f, 1.0f);
+    buf->ui_circles.push_back(out);
+}
+
 void cb_set_audio_bus_volume(void* user, uint32_t bus_id, float volume) {
     if (!user || !finite_f32(volume)) {
         return;

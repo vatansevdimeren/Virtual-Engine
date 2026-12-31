@@ -89,11 +89,52 @@ struct Line2DDraw {
 };
 
 struct BuiltinMeshCache {
-    BuiltinMesh3D meshes[4];  // 0=cube, 1=plane, 2=sphere, 3=cylinder
+    BuiltinMesh3D meshes[8];  // 0=cube, 1=plane, 2=sphere, 3=cylinder, 4=cone, 5=capsule, 6=torus, 7=wedge
     std::vector<geai::gpu::MeshVertex3D> tinted_scratch;
     bool initialized = false;
 
     void init();
+};
+
+struct InstancedMeshCmd3D {
+    u32 mesh_id = 0u;
+    std::vector<geai::gpu::MeshInstance3D> instances;
+    u32 texture_id = 0u;
+    bool cast_shadow = false;
+};
+
+struct TrailCmd3D {
+    std::vector<geai::gpu::TrailPoint3D> points;
+    u32 texture_id = 0u;
+    geai::gpu::BlendMode blend = geai::gpu::BlendMode::Additive;
+};
+
+struct UiRoundedRectDraw {
+    f32 x = 0.0f;
+    f32 y = 0.0f;
+    f32 w = 0.0f;
+    f32 h = 0.0f;
+    f32 radius = 0.0f;
+    f32 r = 1.0f;
+    f32 g = 1.0f;
+    f32 b = 1.0f;
+    f32 a = 1.0f;
+    f32 border_thickness = 0.0f;
+    f32 br = 1.0f;
+    f32 bg = 1.0f;
+    f32 bb = 1.0f;
+    f32 ba = 0.0f;
+};
+
+struct UiCircleDraw {
+    f32 cx = 0.0f;
+    f32 cy = 0.0f;
+    f32 radius = 0.0f;
+    f32 r = 1.0f;
+    f32 g = 1.0f;
+    f32 b = 1.0f;
+    f32 a = 1.0f;
+    f32 fill_fraction = 1.0f;
 };
 
 // ============================================================================
@@ -170,12 +211,16 @@ struct FrameCaptureBuffer {
     std::vector<geai::gpu::Occluder2D> occluders;
     std::vector<geai::gpu::TextDraw> texts;
     std::vector<UiRectDraw> ui_rects;
+    std::vector<UiRoundedRectDraw> ui_rounded_rects;
+    std::vector<UiCircleDraw> ui_circles;
     std::vector<GeaiMesh3DInstance> meshes_3d;
     std::vector<GeaiMesh3DPbrInstance> meshes_3d_pbr;
+    std::vector<InstancedMeshCmd3D> instanced_meshes_3d;
     std::vector<CapturedSkinnedDraw3D> skinned_meshes_3d;
     std::vector<DebugBox3DDraw> debug_boxes_3d;
     std::vector<geai::gpu::Billboard3D> billboards_3d;
     std::vector<geai::gpu::Decal3D> decals_3d;
+    std::vector<TrailCmd3D> trails_3d;
     std::vector<geai::gpu::WaterPlane3D> waters_3d;
     std::vector<geai::gpu::PointLight3D> lights_3d;
     std::vector<geai::gpu::SpotLight3D> spot_lights_3d;
@@ -205,8 +250,12 @@ struct FrameCaptureBuffer {
     f32 clear_b = 0.07f;
     bool has_post_process_override = false;
     geai::gpu::PostProcessConfig post_process_override{};
+    bool has_sharpen_override = false;
+    f32 sharpen_override = 0.22f;
     bool has_bloom_user_override = false;
     bool bloom_user_value = true;
+    bool has_dir_light_3d_override = false;
+    geai::gpu::DirectionalLight3D dir_light_3d_override{};
     bool has_shadow_config_override = false;
     geai::gpu::ShadowConfig3D shadow_config_override{};
     bool has_fog_3d_override = false;
@@ -277,10 +326,13 @@ struct FrameCaptureBuffer {
         occluders.clear();
         texts.clear();
         ui_rects.clear();
+        ui_rounded_rects.clear();
+        ui_circles.clear();
         meshes_3d.clear();
         meshes_3d_pbr.clear();
         meshes_3d_pbr_v2.clear();
         meshes_3d_pbr_v3.clear();
+        instanced_meshes_3d.clear();
         skinned_meshes_3d.clear();
         debug_boxes_3d.clear();
         lines_3d.clear();
@@ -288,6 +340,7 @@ struct FrameCaptureBuffer {
         lines_2d.clear();
         billboards_3d.clear();
         decals_3d.clear();
+        trails_3d.clear();
         waters_3d.clear();
         lights_3d.clear();
         spot_lights_3d.clear();
@@ -514,6 +567,25 @@ void cb_emit_mesh_3d_pbr_v3(void* user, const GeaiMesh3DMaterialExt* mesh);
 void cb_measure_text(void* user, const char* text_utf8, float scale, float* out_width, float* out_height);
 void cb_emit_text_ex(void* user, const GeaiTextStyle* style, const char* text_utf8);
 void cb_emit_ui_image(void* user, float x, float y, float w, float h, uint32_t texture_id, float u0, float v0, float u1, float v1, float r, float g, float b, float a);
+/* ABI v5.2 callbacks */
+int cb_update_mesh_3d(void* user, uint32_t mesh_id, const float* pos_xyz, const float* norm_xyz, const float* uv_xy, const float* color_rgba, uint32_t vertex_count, const uint32_t* indices, uint32_t index_count);
+void cb_emit_mesh_3d_instanced(void* user, uint32_t mesh_id, const GeaiMesh3DInstanceData* instances, uint32_t count, uint32_t texture_id, uint32_t cast_shadow);
+void cb_set_directional_light_3d(void* user, const GeaiDirectionalLight3D* light);
+void cb_emit_billboard_3d_ex(void* user, const GeaiBillboard3DEx* bb);
+void cb_emit_decal_3d_ex(void* user, const GeaiDecal3DEx* decal);
+void cb_emit_trail_3d(void* user, const GeaiTrailPoint3D* points, uint32_t point_count, uint32_t texture_id, uint32_t blend_mode);
+int cb_physics_3d_set_body_material(void* user, uint32_t body_id, float friction, float restitution);
+int cb_physics_3d_set_body_filter(void* user, uint32_t body_id, uint32_t layer_mask, uint32_t collide_mask, uint32_t is_trigger);
+uint32_t cb_physics_3d_add_joint(void* user, const GeaiPhysicsJoint3D* joint);
+int cb_physics_3d_remove_joint(void* user, uint32_t joint_id);
+uint32_t cb_physics_3d_raycast_all(void* user, float ox, float oy, float oz, float dx, float dy, float dz, float max_dist, uint32_t layer_mask, GeaiRaycastHit3D* out_hits, uint32_t max_hits);
+int cb_physics_3d_sphere_cast(void* user, float ox, float oy, float oz, float dx, float dy, float dz, float radius, float max_dist, uint32_t layer_mask, GeaiSphereCastHit3D* out_hit);
+int cb_camera_is_aabb_visible_3d(void* user, float min_x, float min_y, float min_z, float max_x, float max_y, float max_z);
+int cb_camera_spring_arm_3d(void* user, float pivot_x, float pivot_y, float pivot_z, float desired_x, float desired_y, float desired_z, float probe_radius, uint32_t layer_mask, float* out_x, float* out_y, float* out_z);
+void cb_emit_ui_rounded_rect(void* user, const GeaiUiRoundedRect* rect);
+void cb_emit_ui_circle(void* user, float cx, float cy, float radius, float r, float g, float b, float a, float fill_fraction);
+int cb_update_wav_voice_3d_ex(void* user, uint32_t voice_id, float x, float y, float z, float vx, float vy, float vz, float occlusion);
+void cb_set_post_process_sharpen(void* user, float sharpen_strength);
 
 void mix_wav_clips_into_pcm(FrameCaptureBuffer& capture, std::span<i16> stereo_pcm) noexcept;
 

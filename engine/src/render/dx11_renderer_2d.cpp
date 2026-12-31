@@ -26,6 +26,8 @@ void Dx11Renderer::Impl::draw_pending_hud() {
     if (pending_hud_cmds.empty() || !hud_vs || !hud_ps) {
         pending_hud_cmds.clear();
         pending_ui_rects.clear();
+        pending_ui_tri_batches.clear();
+        pending_ui_tris.clear();
         pending_texts.clear();
         return;
     }
@@ -37,6 +39,8 @@ void Dx11Renderer::Impl::draw_pending_hud() {
     if (FAILED(context->Map(hud_cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
         pending_hud_cmds.clear();
         pending_ui_rects.clear();
+        pending_ui_tri_batches.clear();
+        pending_ui_tris.clear();
         pending_texts.clear();
         return;
     }
@@ -90,12 +94,12 @@ void Dx11Renderer::Impl::draw_pending_hud() {
 
     usize run_start = 0u;
     while (run_start < pending_hud_cmds.size()) {
-        const bool is_text = pending_hud_cmds[run_start].is_text;
+        const HudCmd::Kind kind = pending_hud_cmds[run_start].kind;
         usize run_end = run_start + 1u;
-        if (!is_text) {
+        if (kind == HudCmd::Kind::Rect) {
             const u32 tex_id = pending_ui_rects[pending_hud_cmds[run_start].index].texture_id;
             while (run_end < pending_hud_cmds.size() &&
-                   !pending_hud_cmds[run_end].is_text &&
+                   pending_hud_cmds[run_end].kind == HudCmd::Kind::Rect &&
                    pending_ui_rects[pending_hud_cmds[run_end].index].texture_id == tex_id) {
                 ++run_end;
             }
@@ -120,8 +124,24 @@ void Dx11Renderer::Impl::draw_pending_hud() {
             ID3D11ShaderResourceView* srv = resolve_texture_srv(tex_id);
             ID3D11SamplerState* samp = (tex_id != 0u) ? resolve_texture_sampler(tex_id) : sampler_point_clamp.Get();
             flush_batch(srv, samp);
+        } else if (kind == HudCmd::Kind::Triangles) {
+            while (run_end < pending_hud_cmds.size() &&
+                   pending_hud_cmds[run_end].kind == HudCmd::Kind::Triangles) {
+                ++run_end;
+            }
+            hud_verts.clear();
+            for (usize i = run_start; i < run_end; ++i) {
+                const UiTriBatch& b = pending_ui_tri_batches[pending_hud_cmds[i].index];
+                if (b.vertex_count > 0u && b.first_vertex + b.vertex_count <= pending_ui_tris.size()) {
+                    hud_verts.insert(hud_verts.end(),
+                                     pending_ui_tris.begin() + static_cast<std::ptrdiff_t>(b.first_vertex),
+                                     pending_ui_tris.begin() + static_cast<std::ptrdiff_t>(b.first_vertex + b.vertex_count));
+                }
+            }
+            flush_batch(white_srv.Get(), sampler_point_clamp.Get());
         } else {
-            while (run_end < pending_hud_cmds.size() && pending_hud_cmds[run_end].is_text) {
+            while (run_end < pending_hud_cmds.size() &&
+                   pending_hud_cmds[run_end].kind == HudCmd::Kind::Text) {
                 ++run_end;
             }
 
@@ -186,6 +206,8 @@ void Dx11Renderer::Impl::draw_pending_hud() {
 
     pending_hud_cmds.clear();
     pending_ui_rects.clear();
+    pending_ui_tri_batches.clear();
+    pending_ui_tris.clear();
     pending_texts.clear();
 }
 
@@ -443,7 +465,7 @@ void Dx11Renderer::draw_ui_rect_screen(f32 x_px,
         w_px <= 0.0f || h_px <= 0.0f) {
         return;
     }
-    impl_->pending_hud_cmds.push_back(HudCmd{false, impl_->pending_ui_rects.size()});
+    impl_->pending_hud_cmds.push_back(HudCmd{HudCmd::Kind::Rect, impl_->pending_ui_rects.size()});
     impl_->pending_ui_rects.push_back(UiRectDraw{x_px, y_px, w_px, h_px, r, g, b, a, 0u, 0.0f, 0.0f, 1.0f, 1.0f});
     impl_->frame_finalized = false;
 }
@@ -470,9 +492,156 @@ void Dx11Renderer::draw_ui_image_screen(f32 x,
         w <= 0.0f || h <= 0.0f) {
         return;
     }
-    impl_->pending_hud_cmds.push_back(HudCmd{false, impl_->pending_ui_rects.size()});
+    impl_->pending_hud_cmds.push_back(HudCmd{HudCmd::Kind::Rect, impl_->pending_ui_rects.size()});
     impl_->pending_ui_rects.push_back(UiRectDraw{x, y, w, h, r, g, b, a, texture_id, u0, v0, u1, v1});
     impl_->frame_finalized = false;
+}
+
+void Dx11Renderer::draw_ui_rounded_rect_screen(f32 x,
+                                               f32 y,
+                                               f32 w,
+                                               f32 h,
+                                               f32 radius,
+                                               f32 r,
+                                               f32 g,
+                                               f32 b,
+                                               f32 a,
+                                               f32 border_thickness,
+                                               f32 br,
+                                               f32 bg,
+                                               f32 bb,
+                                               f32 ba) {
+    if (!is_initialized() ||
+        !std::isfinite(x) || !std::isfinite(y) ||
+        !std::isfinite(w) || !std::isfinite(h) ||
+        !std::isfinite(radius) ||
+        !std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b) || !std::isfinite(a) ||
+        !std::isfinite(border_thickness) ||
+        !std::isfinite(br) || !std::isfinite(bg) || !std::isfinite(bb) || !std::isfinite(ba) ||
+        w <= 0.0f || h <= 0.0f) {
+        return;
+    }
+
+    constexpr u32 kCornerSegs = 6u;
+    constexpr u32 kRingCount = kCornerSegs * 4u;
+
+    auto build_perimeter = [](f32 rx, f32 ry, f32 rw, f32 rh, f32 rad, f32 out_xy[kRingCount][2]) {
+        const f32 clamped_r = std::clamp(rad, 0.0f, std::min(rw, rh) * 0.5f);
+        const f32 cx[4] = {
+            rx + clamped_r,
+            rx + rw - clamped_r,
+            rx + rw - clamped_r,
+            rx + clamped_r,
+        };
+        const f32 cy[4] = {
+            ry + clamped_r,
+            ry + clamped_r,
+            ry + rh - clamped_r,
+            ry + rh - clamped_r,
+        };
+        const f32 start_angles[4] = {kPi, -kPi * 0.5f, 0.0f, kPi * 0.5f};
+        for (u32 c = 0u; c < 4u; ++c) {
+            for (u32 s = 0u; s < kCornerSegs; ++s) {
+                const f32 t = static_cast<f32>(s) / static_cast<f32>(kCornerSegs - 1u);
+                const f32 ang = start_angles[c] + t * (kPi * 0.5f);
+                const u32 idx = c * kCornerSegs + s;
+                out_xy[idx][0] = cx[c] + std::cos(ang) * clamped_r;
+                out_xy[idx][1] = cy[c] + std::sin(ang) * clamped_r;
+            }
+        }
+    };
+
+    const usize first_vert = impl_->pending_ui_tris.size();
+    f32 outer_pts[kRingCount][2]{};
+    build_perimeter(x, y, w, h, radius, outer_pts);
+
+    const f32 bt = std::clamp(border_thickness, 0.0f, std::min(w, h) * 0.5f);
+    if (bt > 0.0f && ba > 0.0f) {
+        const f32 iw = std::max(w - bt * 2.0f, 0.0f);
+        const f32 ih = std::max(h - bt * 2.0f, 0.0f);
+        const f32 ir = std::max(radius - bt, 0.0f);
+        f32 inner_pts[kRingCount][2]{};
+        build_perimeter(x + bt, y + bt, iw, ih, ir, inner_pts);
+
+        // Border ring strip
+        for (u32 i = 0u; i < kRingCount; ++i) {
+            const u32 j = (i + 1u) % kRingCount;
+            impl_->pending_ui_tris.push_back(TextVertex{outer_pts[i][0], outer_pts[i][1], 0.0f, 0.0f, br, bg, bb, ba});
+            impl_->pending_ui_tris.push_back(TextVertex{outer_pts[j][0], outer_pts[j][1], 0.0f, 0.0f, br, bg, bb, ba});
+            impl_->pending_ui_tris.push_back(TextVertex{inner_pts[j][0], inner_pts[j][1], 0.0f, 0.0f, br, bg, bb, ba});
+
+            impl_->pending_ui_tris.push_back(TextVertex{outer_pts[i][0], outer_pts[i][1], 0.0f, 0.0f, br, bg, bb, ba});
+            impl_->pending_ui_tris.push_back(TextVertex{inner_pts[j][0], inner_pts[j][1], 0.0f, 0.0f, br, bg, bb, ba});
+            impl_->pending_ui_tris.push_back(TextVertex{inner_pts[i][0], inner_pts[i][1], 0.0f, 0.0f, br, bg, bb, ba});
+        }
+
+        // Inner fill fan
+        if (iw > 0.0f && ih > 0.0f && a > 0.0f) {
+            const f32 mx = x + w * 0.5f;
+            const f32 my = y + h * 0.5f;
+            for (u32 i = 0u; i < kRingCount; ++i) {
+                const u32 j = (i + 1u) % kRingCount;
+                impl_->pending_ui_tris.push_back(TextVertex{mx, my, 0.5f, 0.5f, r, g, b, a});
+                impl_->pending_ui_tris.push_back(TextVertex{inner_pts[i][0], inner_pts[i][1], 0.0f, 0.0f, r, g, b, a});
+                impl_->pending_ui_tris.push_back(TextVertex{inner_pts[j][0], inner_pts[j][1], 0.0f, 0.0f, r, g, b, a});
+            }
+        }
+    } else if (a > 0.0f) {
+        const f32 mx = x + w * 0.5f;
+        const f32 my = y + h * 0.5f;
+        for (u32 i = 0u; i < kRingCount; ++i) {
+            const u32 j = (i + 1u) % kRingCount;
+            impl_->pending_ui_tris.push_back(TextVertex{mx, my, 0.5f, 0.5f, r, g, b, a});
+            impl_->pending_ui_tris.push_back(TextVertex{outer_pts[i][0], outer_pts[i][1], 0.0f, 0.0f, r, g, b, a});
+            impl_->pending_ui_tris.push_back(TextVertex{outer_pts[j][0], outer_pts[j][1], 0.0f, 0.0f, r, g, b, a});
+        }
+    }
+
+    const usize added = impl_->pending_ui_tris.size() - first_vert;
+    if (added > 0u) {
+        impl_->pending_hud_cmds.push_back(HudCmd{HudCmd::Kind::Triangles, impl_->pending_ui_tri_batches.size()});
+        impl_->pending_ui_tri_batches.push_back(UiTriBatch{first_vert, added});
+        impl_->frame_finalized = false;
+    }
+}
+
+void Dx11Renderer::draw_ui_circle_screen(f32 cx,
+                                         f32 cy,
+                                         f32 radius,
+                                         f32 r,
+                                         f32 g,
+                                         f32 b,
+                                         f32 a,
+                                         f32 fill_fraction) {
+    if (!is_initialized() ||
+        !std::isfinite(cx) || !std::isfinite(cy) ||
+        !std::isfinite(radius) || !std::isfinite(fill_fraction) ||
+        !std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b) || !std::isfinite(a) ||
+        radius <= 0.0f || a <= 0.0f) {
+        return;
+    }
+    const f32 fill = std::clamp(fill_fraction, 0.0f, 1.0f);
+    if (fill <= 0.0f) {
+        return;
+    }
+
+    constexpr u32 kSegs = 24u;
+    const f32 start_ang = -kPi * 0.5f;
+    const f32 sweep = 2.0f * kPi * fill;
+    const usize first_vert = impl_->pending_ui_tris.size();
+    for (u32 i = 0u; i < kSegs; ++i) {
+        const f32 a0 = start_ang + sweep * (static_cast<f32>(i) / static_cast<f32>(kSegs));
+        const f32 a1 = start_ang + sweep * (static_cast<f32>(i + 1u) / static_cast<f32>(kSegs));
+        impl_->pending_ui_tris.push_back(TextVertex{cx, cy, 0.5f, 0.5f, r, g, b, a});
+        impl_->pending_ui_tris.push_back(TextVertex{cx + std::cos(a0) * radius, cy + std::sin(a0) * radius, 0.0f, 0.0f, r, g, b, a});
+        impl_->pending_ui_tris.push_back(TextVertex{cx + std::cos(a1) * radius, cy + std::sin(a1) * radius, 0.0f, 0.0f, r, g, b, a});
+    }
+    const usize added = impl_->pending_ui_tris.size() - first_vert;
+    if (added > 0u) {
+        impl_->pending_hud_cmds.push_back(HudCmd{HudCmd::Kind::Triangles, impl_->pending_ui_tri_batches.size()});
+        impl_->pending_ui_tri_batches.push_back(UiTriBatch{first_vert, added});
+        impl_->frame_finalized = false;
+    }
 }
 
 void Dx11Renderer::draw_text_screen(f32 x_px,
@@ -497,7 +666,7 @@ void Dx11Renderer::draw_text_screen(f32 x_px,
     td.b = b;
     td.a = a;
     td.text.assign(text.data(), text.size());
-    impl_->pending_hud_cmds.push_back(HudCmd{true, impl_->pending_texts.size()});
+    impl_->pending_hud_cmds.push_back(HudCmd{HudCmd::Kind::Text, impl_->pending_texts.size()});
     impl_->pending_texts.push_back(std::move(td));
     impl_->frame_finalized = false;
 }
@@ -562,6 +731,30 @@ void Dx11Renderer::draw_ui_image_screen(f32 /*x*/,
                                         f32 /*g*/,
                                         f32 /*b*/,
                                         f32 /*a*/) {}
+
+void Dx11Renderer::draw_ui_rounded_rect_screen(f32 /*x*/,
+                                               f32 /*y*/,
+                                               f32 /*w*/,
+                                               f32 /*h*/,
+                                               f32 /*radius*/,
+                                               f32 /*r*/,
+                                               f32 /*g*/,
+                                               f32 /*b*/,
+                                               f32 /*a*/,
+                                               f32 /*border_thickness*/,
+                                               f32 /*br*/,
+                                               f32 /*bg*/,
+                                               f32 /*bb*/,
+                                               f32 /*ba*/) {}
+
+void Dx11Renderer::draw_ui_circle_screen(f32 /*cx*/,
+                                         f32 /*cy*/,
+                                         f32 /*radius*/,
+                                         f32 /*r*/,
+                                         f32 /*g*/,
+                                         f32 /*b*/,
+                                         f32 /*a*/,
+                                         f32 /*fill_fraction*/) {}
 
 void Dx11Renderer::draw_text_screen(f32 /*x_px*/,
                                     f32 /*y_px*/,

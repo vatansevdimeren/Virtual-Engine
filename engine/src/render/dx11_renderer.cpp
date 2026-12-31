@@ -315,6 +315,8 @@ void Dx11Renderer::Impl::reset() {
     hud_verts.clear();
     pending_texts.clear();
     pending_ui_rects.clear();
+    pending_ui_tri_batches.clear();
+    pending_ui_tris.clear();
     pending_hud_cmds.clear();
 
     blur_cb.Reset();
@@ -873,7 +875,8 @@ bool Dx11Renderer::init(const GpuConfig& config, std::string& out_error) {
     const D3D11_INPUT_ELEMENT_DESC bb_elems[] = {
         {"INST_POS", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, static_cast<UINT>(offsetof(GpuBillboard3D, x)), D3D11_INPUT_PER_INSTANCE_DATA, 1},
         {"INST_COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, static_cast<UINT>(offsetof(GpuBillboard3D, r)), D3D11_INPUT_PER_INSTANCE_DATA, 1},
-        {"INST_EMISSIVE", 0, DXGI_FORMAT_R32_FLOAT, 0, static_cast<UINT>(offsetof(GpuBillboard3D, emissive)), D3D11_INPUT_PER_INSTANCE_DATA, 1},
+        {"INST_PARAMS", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, static_cast<UINT>(offsetof(GpuBillboard3D, emissive)), D3D11_INPUT_PER_INSTANCE_DATA, 1},
+        {"INST_UVRECT", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, static_cast<UINT>(offsetof(GpuBillboard3D, u0)), D3D11_INPUT_PER_INSTANCE_DATA, 1},
     };
     if (FAILED(impl_->device->CreateInputLayout(bb_elems,
                                                 static_cast<UINT>(sizeof(bb_elems) / sizeof(bb_elems[0])),
@@ -1266,6 +1269,8 @@ bool Dx11Renderer::resize(u32 new_width, u32 new_height, std::string& out_error)
         }
         impl_->pending_texts.clear();
         impl_->pending_ui_rects.clear();
+        impl_->pending_ui_tri_batches.clear();
+        impl_->pending_ui_tris.clear();
         impl_->pending_hud_cmds.clear();
         impl_->spot_lights_3d.clear();
         impl_->shadow_map_valid = false;
@@ -1329,6 +1334,8 @@ void Dx11Renderer::begin_frame(f32 clear_r, f32 clear_g, f32 clear_b) {
     impl_->spot_lights_3d.clear();
     impl_->pending_texts.clear();
     impl_->pending_ui_rects.clear();
+    impl_->pending_ui_tri_batches.clear();
+    impl_->pending_ui_tris.clear();
     impl_->pending_hud_cmds.clear();
     impl_->last_cam_near_z = 0.1f;
     impl_->last_cam_far_z = 200.0f;
@@ -1436,6 +1443,7 @@ void Dx11Renderer::end_frame() {
     pcb.chromatic_aberration = impl_->post_cfg.chromatic_aberration;
     pcb.film_grain = impl_->post_cfg.film_grain;
     pcb.pad0 = debug_bypass ? 1.0f : 0.0f;
+    pcb.sharpen_strength = debug_bypass ? 0.0f : std::clamp(impl_->post_cfg.sharpen_strength, 0.0f, 1.0f);
     pcb.cam_near_z = impl_->last_cam_near_z;
     pcb.cam_far_z = impl_->last_cam_far_z;
 

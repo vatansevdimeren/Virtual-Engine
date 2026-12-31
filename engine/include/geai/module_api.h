@@ -8,7 +8,7 @@ extern "C" {
 #endif
 
 #define GEAI_MODULE_API_VERSION 5u
-#define GEAI_MODULE_ABI_MINOR 1u
+#define GEAI_MODULE_ABI_MINOR 2u
 
 #define GEAI_HOST_HAS(ctx, field) \
     ((ctx) != NULL && (size_t)((ctx)->struct_size) >= (offsetof(GeaiHostContext, field) + sizeof((ctx)->field)))
@@ -137,12 +137,16 @@ typedef struct GeaiDrawQuad {
     uint32_t blend_mode; /* GeaiBlendMode: 0 = alpha, 1 = additive */
 } GeaiDrawQuad;
 
-/* Built-in 3D mesh_id values: 0 = cube, 1 = plane, 2 = sphere, 3 = cylinder */
+/* Built-in 3D mesh_id values: 0..3 (v4) + 4..7 (v5.2) */
 enum GeaiBuiltinMeshId {
     GEAI_MESH_CUBE     = 0,
     GEAI_MESH_PLANE    = 1,
     GEAI_MESH_SPHERE   = 2,
-    GEAI_MESH_CYLINDER = 3
+    GEAI_MESH_CYLINDER = 3,
+    GEAI_MESH_CONE     = 4,
+    GEAI_MESH_CAPSULE  = 5,
+    GEAI_MESH_TORUS    = 6,
+    GEAI_MESH_WEDGE    = 7
 };
 
 typedef struct GeaiMesh3DInstance {
@@ -553,6 +557,85 @@ typedef struct GeaiTextStyle {
     float shadow_dx, shadow_dy, shadow_r, shadow_g, shadow_b, shadow_a;
 } GeaiTextStyle;
 
+/* Standalone 3D Directional Light (sun) independent of skybox (ABI v5.2) */
+typedef struct GeaiDirectionalLight3D {
+    float dir_x, dir_y, dir_z;
+    float r, g, b;
+    float intensity;
+    float ambient;
+} GeaiDirectionalLight3D;
+
+/* Extended 3D billboard with roll rotation, sprite-sheet UV rect & depth soft-fade (ABI v5.2) */
+typedef struct GeaiBillboard3DEx {
+    float x, y, z;
+    float size;
+    float r, g, b, a;
+    float emissive;
+    uint32_t texture_id;
+    uint32_t blend_mode; /* 0 = alpha, 1 = additive */
+    float rotation;      /* Radians around view axis */
+    float u0, v0, u1, v1;
+    float soft_fade;     /* 0 = hard, >0 = depth fade distance */
+} GeaiBillboard3DEx;
+
+/* Oriented 3D decal supporting walls, slopes & arbitrary surface normals (ABI v5.2) */
+typedef struct GeaiDecal3DEx {
+    float x, y, z;
+    float nx, ny, nz;    /* Surface normal (0,0,0 defaults to 0,1,0) */
+    float width, depth;
+    float rotation;      /* Radians around surface normal */
+    float r, g, b, a;
+    uint32_t texture_id;
+} GeaiDecal3DEx;
+
+/* 3D ribbon / motion trail control point (ABI v5.2) */
+typedef struct GeaiTrailPoint3D {
+    float x, y, z;
+    float width;
+    float r, g, b, a;
+} GeaiTrailPoint3D;
+
+/* GPU-instanced 3D mesh element (ABI v5.2) */
+typedef struct GeaiMesh3DInstanceData {
+    float model_mat4[16];
+    float r, g, b, a;
+} GeaiMesh3DInstanceData;
+
+/* 3D Physics joint / constraint descriptor (ABI v5.2) */
+typedef enum GeaiPhysicsJointKind {
+    GEAI_JOINT_DISTANCE = 0,
+    GEAI_JOINT_SPRING   = 1
+} GeaiPhysicsJointKind;
+
+typedef struct GeaiPhysicsJoint3D {
+    uint32_t body_a;
+    uint32_t body_b;
+    float anchor_a_x, anchor_a_y, anchor_a_z; /* Local-space offset on body_a */
+    float anchor_b_x, anchor_b_y, anchor_b_z; /* Local-space offset on body_b */
+    float rest_length;
+    float stiffness; /* Spring stiffness (or compliance for distance) */
+    float damping;
+    uint32_t kind;   /* GeaiPhysicsJointKind */
+} GeaiPhysicsJoint3D;
+
+/* 3D Swept Sphere-Cast hit result (ABI v5.2) */
+typedef struct GeaiSphereCastHit3D {
+    uint32_t hit;
+    uint32_t body_id;
+    float distance;
+    float hx, hy, hz;
+    float nx, ny, nz;
+} GeaiSphereCastHit3D;
+
+/* Screen-space rounded UI rectangle with optional border (ABI v5.2) */
+typedef struct GeaiUiRoundedRect {
+    float x, y, w, h;
+    float radius;
+    float r, g, b, a;
+    float border_thickness;
+    float br, bg, bb, ba;
+} GeaiUiRoundedRect;
+
 typedef struct GeaiHostContext {
     uint32_t api_version;
     uint32_t struct_size;
@@ -733,6 +816,25 @@ typedef struct GeaiHostContext {
     void (*measure_text)(void* user, const char* text_utf8, float scale, float* out_width, float* out_height);
     void (*emit_text_ex)(void* user, const GeaiTextStyle* style, const char* text_utf8);
     void (*emit_ui_image)(void* user, float x, float y, float w, float h, uint32_t texture_id, float u0, float v0, float u1, float v1, float r, float g, float b, float a);
+    /* v5.2 3D Dynamic Meshes, Instancing, DirLight, Oriented Decals, BillboardEx, Trails, Physics Joints/Filters/SphereCast, Frustum/SpringArm, Rounded UI & 3D Doppler Audio (append-only, all nullable). */
+    int (*update_mesh_3d)(void* user, uint32_t mesh_id, const float* pos_xyz, const float* norm_xyz, const float* uv_xy, const float* color_rgba, uint32_t vertex_count, const uint32_t* indices, uint32_t index_count);
+    void (*emit_mesh_3d_instanced)(void* user, uint32_t mesh_id, const GeaiMesh3DInstanceData* instances, uint32_t count, uint32_t texture_id, uint32_t cast_shadow);
+    void (*set_directional_light_3d)(void* user, const GeaiDirectionalLight3D* light);
+    void (*emit_billboard_3d_ex)(void* user, const GeaiBillboard3DEx* bb);
+    void (*emit_decal_3d_ex)(void* user, const GeaiDecal3DEx* decal);
+    void (*emit_trail_3d)(void* user, const GeaiTrailPoint3D* points, uint32_t point_count, uint32_t texture_id, uint32_t blend_mode);
+    int (*physics_3d_set_body_material)(void* user, uint32_t body_id, float friction, float restitution);
+    int (*physics_3d_set_body_filter)(void* user, uint32_t body_id, uint32_t layer_mask, uint32_t collide_mask, uint32_t is_trigger);
+    uint32_t (*physics_3d_add_joint)(void* user, const GeaiPhysicsJoint3D* joint);
+    int (*physics_3d_remove_joint)(void* user, uint32_t joint_id);
+    uint32_t (*physics_3d_raycast_all)(void* user, float ox, float oy, float oz, float dx, float dy, float dz, float max_dist, uint32_t layer_mask, GeaiRaycastHit3D* out_hits, uint32_t max_hits);
+    int (*physics_3d_sphere_cast)(void* user, float ox, float oy, float oz, float dx, float dy, float dz, float radius, float max_dist, uint32_t layer_mask, GeaiSphereCastHit3D* out_hit);
+    int (*camera_is_aabb_visible_3d)(void* user, float min_x, float min_y, float min_z, float max_x, float max_y, float max_z);
+    int (*camera_spring_arm_3d)(void* user, float pivot_x, float pivot_y, float pivot_z, float desired_x, float desired_y, float desired_z, float probe_radius, uint32_t layer_mask, float* out_x, float* out_y, float* out_z);
+    void (*emit_ui_rounded_rect)(void* user, const GeaiUiRoundedRect* rect);
+    void (*emit_ui_circle)(void* user, float cx, float cy, float radius, float r, float g, float b, float a, float fill_fraction);
+    int (*update_wav_voice_3d_ex)(void* user, uint32_t voice_id, float x, float y, float z, float vx, float vy, float vz, float occlusion);
+    void (*set_post_process_sharpen)(void* user, float sharpen_strength);
 } GeaiHostContext;
 
 /* ============================================================================

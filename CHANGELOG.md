@@ -2,6 +2,21 @@
 
 All notable changes to **GameEngineForAI** are documented in this file.
 
+## [10.2.0] - 2026-12-31
+
+### Added — ABI v5.2 (114 Host Callbacks, 18 New), Phase A Tooling, 3D Physics/Rendering/Audio/UI Upgrades & 232 CTests
+- **Phase A Integrations**:
+  - **Contrast Adaptive Sharpening (CAS)**: Added `PostProcessConfig::sharpen_strength` and `set_post_process_sharpen`.
+  - **Chrome Trace Export**: Added `geai/trace_export.hpp` and `--trace-out <file.json>` on `module-run` and `benchmark`.
+  - **Declarative 3D Level Format & CLI (32 total commands)**: Added `geai/level_3d.hpp`, `level3d-validate`, `level3d-preview`, and `level3d-patch`.
+  - **Procedural 3D Mesh Recipes & Turntable Previews**: Added `geai/procedural_mesh_3d.hpp` and `asset-gen-3d --mesh-json <recipe.json> --preview-out <turntable.png> --size N`.
+- **ABI v5.2 3D Engine Upgrades (`GEAI_MODULE_API_VERSION == 5u`, `GEAI_MODULE_ABI_MINOR == 2u`, 18 new nullable callbacks)**:
+  - **Geometry & Instancing**: Added 4 built-in primitives (`GEAI_MESH_CONE=4`, `CAPSULE=5`, `TORUS=6`, `WEDGE=7`), `update_mesh_3d` (dynamic vertex/index updates), and `emit_mesh_3d_instanced` (GPU instanced rendering + instanced shadow casters).
+  - **Lighting, VFX & Decals**: Added `set_directional_light_3d` (standalone sun light independent of skybox), `emit_billboard_3d_ex` (roll rotation, sprite-sheet UV rect, soft edge fade), `emit_decal_3d_ex` (oriented normal decals for walls/slopes/ceilings), and `emit_trail_3d` (camera-facing 3D ribbon trails).
+  - **3D Physics**: Upgraded rotated box collision to OBB-aware 15-axis SAT; added `physics_3d_set_body_material` (friction/restitution), `physics_3d_set_body_filter` (`layer_mask`/`collide_mask`/`is_trigger`), `physics_3d_add_joint` / `physics_3d_remove_joint` (Distance & Spring joints), `physics_3d_raycast_all`, and `physics_3d_sphere_cast`.
+  - **3D Camera, Rounded UI & 3D Audio**: Added `camera_is_aabb_visible_3d` (6-plane frustum culling), `camera_spring_arm_3d` (TPS wall-avoidance camera probe), `emit_ui_rounded_rect`, `emit_ui_circle` (progress arcs/rings), `update_wav_voice_3d_ex` (Doppler pitch shift + occlusion attenuation), and `set_post_process_sharpen`.
+- **Tests**: **116 Debug + 116 Release = 232 CTests**.
+
 ## [10.1.0] - 2026-12-31
 
 ### Added — ABI v5.1 (96 Host Callbacks), 3D Rigid-Body Dynamics, PBR v3/Toon Shading, Styled HUD Text & QA/DX Upgrades

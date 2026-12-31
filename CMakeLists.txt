@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 
 project(GameEngineForAI
-    VERSION 10.1.0
+    VERSION 10.2.0
     DESCRIPTION "Bare-Metal C++20 AI-First Deterministic Game Engine"
     LANGUAGES C CXX
 )
@@ -227,6 +227,7 @@ if(GEAI_BUILD_CLI AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/main_agent.
         "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/cmd_assets_gen.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/cmd_assets_cook.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/cmd_qa.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/cmd_level3d.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/cmd_daemon.cpp"
     )
     target_include_directories(geai_agent PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/engine/src")
@@ -393,6 +394,17 @@ if(GEAI_BUILD_TESTS)
             add_test(NAME test_v81_runtime COMMAND test_v81_runtime)
             set_tests_properties(test_v81_runtime PROPERTIES FAIL_REGULAR_EXPRESSION "Detected memory leaks")
         endif()
+
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_abi_v52.cpp")
+            add_executable(test_abi_v52
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_abi_v52.cpp"
+                ${GEAI_HOST_BRIDGE_SOURCES}
+                "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/agent_common.cpp")
+            target_include_directories(test_abi_v52 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/engine/src")
+            target_link_libraries(test_abi_v52 PRIVATE geai_core geai_gpu geai_platform geai_module geai_build_options)
+            add_test(NAME test_abi_v52 COMMAND test_abi_v52)
+            set_tests_properties(test_abi_v52 PROPERTIES FAIL_REGULAR_EXPRESSION "Detected memory leaks")
+        endif()
     endif()
 
     geai_add_test(test_physics3d_particles "tests/test_physics3d_particles.cpp")
@@ -440,6 +452,9 @@ if(GEAI_BUILD_TESTS)
     geai_add_test(test_reflection "tests/test_reflection.cpp")
     geai_add_test(test_destruction_acoustics "tests/test_destruction_acoustics.cpp")
     geai_add_test(test_motion_matching "tests/test_motion_matching.cpp")
+    geai_add_test(test_trace_export "tests/test_trace_export.cpp")
+    geai_add_test(test_procedural_mesh_3d "tests/test_procedural_mesh_3d.cpp")
+    geai_add_test(test_level_3d "tests/test_level_3d.cpp")
 
     if(TARGET geai_agent)
         add_test(NAME agent_capabilities

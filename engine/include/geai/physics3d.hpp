@@ -339,6 +339,29 @@ struct MoveSlideResult {
     bool grounded = false;
 };
 
+struct Joint3D {
+    u32 id = 0u;
+    u32 body_a = 0u;
+    u32 body_b = 0u;
+    f32 anchor_a[3] = {0.0f, 0.0f, 0.0f};
+    f32 anchor_b[3] = {0.0f, 0.0f, 0.0f};
+    f32 rest_length = 0.0f;
+    f32 stiffness = 0.0f;
+    f32 damping = 0.0f;
+    u32 kind = 0u;  // 0 = distance, 1 = spring
+    u8 active = 0u;
+};
+
+static_assert(std::is_trivially_copyable_v<Joint3D>, "Joint3D must be trivially copyable");
+
+struct SphereCastHit3D {
+    bool hit = false;
+    u32 body_id = 0u;
+    f32 distance = 0.0f;
+    f32 hx = 0.0f, hy = 0.0f, hz = 0.0f;
+    f32 nx = 0.0f, ny = 1.0f, nz = 0.0f;
+};
+
 // ============================================================================
 // Deterministic 3D Physics World (Zero Heap Allocations, SoA in LinearArena)
 // ============================================================================
@@ -346,6 +369,7 @@ struct MoveSlideResult {
 class PhysicsWorld3D {
 public:
     static constexpr u32 kMaxLastStepContacts = 512u;
+    static constexpr u32 kMaxJoints = 256u;
     static constexpr f32 kSleepLinearVelSq = 0.01f;
     static constexpr f32 kSleepAngularVelSq = 0.01f;
     static constexpr f32 kSleepTimeThreshold = 0.5f;
@@ -413,12 +437,29 @@ public:
         std::memset(sleeping_, 0, n);
         std::memset(sleep_timer_, 0, n * sizeof(f32));
         std::memset(generation_, 0, n * sizeof(u32));
+        std::memset(joints_, 0, sizeof(joints_));
+        next_joint_id_ = 1u;
         capacity_ = max_bodies;
         high_water_ = 0u;
         active_count_ = 0u;
         free_count_ = 0u;
         last_step_contact_count_ = 0u;
         return true;
+    }
+
+    void clear() noexcept {
+        if (capacity_ > 0u && active_ != nullptr) {
+            const usize n = static_cast<usize>(capacity_);
+            std::memset(active_, 0, n);
+            std::memset(sleeping_, 0, n);
+            std::memset(sleep_timer_, 0, n * sizeof(f32));
+        }
+        std::memset(joints_, 0, sizeof(joints_));
+        next_joint_id_ = 1u;
+        high_water_ = 0u;
+        active_count_ = 0u;
+        free_count_ = 0u;
+        last_step_contact_count_ = 0u;
     }
 
     u32 add_body(const BodyDesc3D& desc) noexcept {
@@ -496,6 +537,11 @@ public:
     void remove_body(u32 id) noexcept {
         if (id >= high_water_ || active_[id] == 0u) {
             return;
+        }
+        for (u32 j = 0u; j < kMaxJoints; ++j) {
+            if (joints_[j].active != 0u && (joints_[j].body_a == id || joints_[j].body_b == id)) {
+                joints_[j].active = 0u;
+            }
         }
         active_[id] = 0u;
         ++generation_[id];
@@ -675,6 +721,73 @@ public:
         return true;
     }
 
+    bool set_body_material(u32 body_id, f32 friction, f32 restitution) noexcept {
+        if (!is_active(body_id) || !std::isfinite(friction) || !std::isfinite(restitution)) {
+            return false;
+        }
+        friction_[body_id] = clamp_f32(friction, 0.0f, 2.0f);
+        restitution_[body_id] = clamp_f32(restitution, 0.0f, 1.0f);
+        return true;
+    }
+
+    bool set_body_filter(u32 body_id, u32 layer_mask, u32 collide_mask, bool is_trigger) noexcept {
+        if (!is_active(body_id)) {
+            return false;
+        }
+        layer_mask_[body_id] = layer_mask;
+        collide_mask_[body_id] = collide_mask;
+        is_trigger_[body_id] = is_trigger ? 1u : 0u;
+        return true;
+    }
+
+    u32 add_joint(const Joint3D& desc) noexcept {
+        if (!is_active(desc.body_a) || !is_active(desc.body_b) || desc.body_a == desc.body_b) {
+            return 0u;
+        }
+        if (desc.kind > 1u ||
+            !std::isfinite(desc.rest_length) || !std::isfinite(desc.stiffness) || !std::isfinite(desc.damping) ||
+            !std::isfinite(desc.anchor_a[0]) || !std::isfinite(desc.anchor_a[1]) || !std::isfinite(desc.anchor_a[2]) ||
+            !std::isfinite(desc.anchor_b[0]) || !std::isfinite(desc.anchor_b[1]) || !std::isfinite(desc.anchor_b[2])) {
+            return 0u;
+        }
+        for (u32 i = 0u; i < kMaxJoints; ++i) {
+            if (joints_[i].active == 0u) {
+                Joint3D j = desc;
+                if (next_joint_id_ == 0u) {
+                    next_joint_id_ = 1u;
+                }
+                j.id = next_joint_id_++;
+                j.active = 1u;
+                joints_[i] = j;
+                return j.id;
+            }
+        }
+        return 0u;
+    }
+
+    bool remove_joint(u32 joint_id) noexcept {
+        if (joint_id == 0u) {
+            return false;
+        }
+        for (u32 i = 0u; i < kMaxJoints; ++i) {
+            if (joints_[i].active != 0u && joints_[i].id == joint_id) {
+                joints_[i].active = 0u;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    u32 active_joint_count() const noexcept {
+        u32 count = 0u;
+        for (u32 i = 0u; i < kMaxJoints; ++i) {
+            if (joints_[i].active != 0u) {
+                ++count;
+            }
+        }
+        return count;
+    }
+
     u32 last_step_contact_count() const noexcept { return last_step_contact_count_; }
 
     const Contact3D* last_step_contacts() const noexcept { return last_step_contacts_; }
@@ -701,8 +814,24 @@ public:
             case ShapeType::Capsule:
                 return Capsule{p, radius_[id], height_[id]}.bounds();
             case ShapeType::AABB:
-            default:
+            default: {
+                if (is_rotated(id)) {
+                    const OBB3DData obb = make_obb(id);
+                    const Vec3 he{
+                        std::fabs(obb.axes[0].x) * obb.half_extents[0] +
+                            std::fabs(obb.axes[1].x) * obb.half_extents[1] +
+                            std::fabs(obb.axes[2].x) * obb.half_extents[2],
+                        std::fabs(obb.axes[0].y) * obb.half_extents[0] +
+                            std::fabs(obb.axes[1].y) * obb.half_extents[1] +
+                            std::fabs(obb.axes[2].y) * obb.half_extents[2],
+                        std::fabs(obb.axes[0].z) * obb.half_extents[0] +
+                            std::fabs(obb.axes[1].z) * obb.half_extents[1] +
+                            std::fabs(obb.axes[2].z) * obb.half_extents[2],
+                    };
+                    return AABB3::from_center_extents(p, he);
+                }
                 return AABB3::from_center_extents(p, {hx_[id], hy_[id], hz_[id]});
+            }
         }
     }
 
@@ -764,6 +893,10 @@ public:
             ++n_active;
         }
 
+        // Solve active spring joints (Hooke's law + damping) deterministically before collision detection.
+        solve_joints_spring(dt);
+
+        // Refresh bounds after spring forces (sleeping bodies may have woken, positions unchanged here).
         // Allocate temporary solver contact buffer in scratch, reserving alignment slack
         // (up to 64 bytes per allocation) so all arrays fit cleanly.
         constexpr usize kAlignSlack = 3u * kCacheLineSize;
@@ -898,6 +1031,12 @@ public:
             }
         }
 
+        // Solve active distance joints (velocity projection + positional correction).
+        constexpr u32 kDistanceJointIterations = 4u;
+        for (u32 iter = 0u; iter < kDistanceJointIterations; ++iter) {
+            solve_joints_distance(dt);
+        }
+
         // Automatic deterministic sleeping for resting dynamic bodies.
         for (u32 i = 0u; i < n_active; ++i) {
             const u32 id = active_ids[i];
@@ -965,8 +1104,12 @@ public:
                     break;
                 case ShapeType::AABB:
                 default:
-                    hit = ray_vs_aabb(
-                        origin, d, best_t, AABB3::from_center_extents(p, {hx_[id], hy_[id], hz_[id]}), t, n);
+                    if (is_rotated(id)) {
+                        hit = ray_vs_obb(origin, d, best_t, make_obb(id), t, n);
+                    } else {
+                        hit = ray_vs_aabb(
+                            origin, d, best_t, AABB3::from_center_extents(p, {hx_[id], hy_[id], hz_[id]}), t, n);
+                    }
                     break;
             }
 
@@ -976,6 +1119,212 @@ public:
                 best.distance = t;
                 best.normal = n;
                 best.point = origin + d * t;
+                best_t = t;
+            }
+        }
+
+        return best;
+    }
+
+    u32 raycast_all(f32 ox, f32 oy, f32 oz,
+                    f32 dx, f32 dy, f32 dz,
+                    f32 max_dist,
+                    u32 layer_mask,
+                    RaycastHit3D* out_hits,
+                    u32 max_hits) const noexcept {
+        if (capacity_ == 0u || out_hits == nullptr || max_hits == 0u ||
+            !std::isfinite(ox) || !std::isfinite(oy) || !std::isfinite(oz) ||
+            !std::isfinite(dx) || !std::isfinite(dy) || !std::isfinite(dz) ||
+            !std::isfinite(max_dist) || max_dist < 0.0f) {
+            return 0u;
+        }
+        const Vec3 origin{ox, oy, oz};
+        const Vec3 dir{dx, dy, dz};
+        const f32 dir_len_sq = dir.length_sq();
+        if (!std::isfinite(dir_len_sq) || dir_len_sq <= 1e-12f) {
+            return 0u;
+        }
+        const Vec3 d = dir * (1.0f / std::sqrt(dir_len_sq));
+
+        u32 count = 0u;
+        for (u32 id = 0u; id < high_water_; ++id) {
+            if (active_[id] == 0u || is_trigger_[id] != 0u) {
+                continue;
+            }
+            if ((layer_mask_[id] & layer_mask) == 0u) {
+                continue;
+            }
+
+            f32 t = 0.0f;
+            Vec3 n{};
+            bool hit = false;
+            const Vec3 p{pos_x_[id], pos_y_[id], pos_z_[id]};
+            switch (static_cast<ShapeType>(shape_[id])) {
+                case ShapeType::Sphere:
+                    hit = ray_vs_sphere(origin, d, max_dist, Sphere{p, radius_[id]}, t, n);
+                    break;
+                case ShapeType::Capsule:
+                    hit = ray_vs_capsule(origin, d, max_dist, Capsule{p, radius_[id], height_[id]}, t, n);
+                    break;
+                case ShapeType::AABB:
+                default:
+                    if (is_rotated(id)) {
+                        hit = ray_vs_obb(origin, d, max_dist, make_obb(id), t, n);
+                    } else {
+                        hit = ray_vs_aabb(
+                            origin, d, max_dist, AABB3::from_center_extents(p, {hx_[id], hy_[id], hz_[id]}), t, n);
+                    }
+                    break;
+            }
+
+            if (!hit || t < 0.0f || t > max_dist) {
+                continue;
+            }
+
+            RaycastHit3D entry{};
+            entry.body = id;
+            entry.point = origin + d * t;
+            entry.normal = n;
+            entry.distance = t;
+            entry.hit = true;
+
+            // Deterministic insertion sort by ascending distance, tie-break by ascending body ID.
+            auto is_before = [](const RaycastHit3D& a, const RaycastHit3D& b) noexcept -> bool {
+                if (a.distance != b.distance) {
+                    return a.distance < b.distance;
+                }
+                return a.body < b.body;
+            };
+
+            if (count < max_hits) {
+                u32 pos = count++;
+                while (pos > 0u && is_before(entry, out_hits[pos - 1u])) {
+                    out_hits[pos] = out_hits[pos - 1u];
+                    --pos;
+                }
+                out_hits[pos] = entry;
+            } else if (is_before(entry, out_hits[max_hits - 1u])) {
+                u32 pos = max_hits - 1u;
+                while (pos > 0u && is_before(entry, out_hits[pos - 1u])) {
+                    out_hits[pos] = out_hits[pos - 1u];
+                    --pos;
+                }
+                out_hits[pos] = entry;
+            }
+        }
+
+        return count;
+    }
+
+    SphereCastHit3D sphere_cast(f32 ox, f32 oy, f32 oz,
+                                f32 dx, f32 dy, f32 dz,
+                                f32 radius,
+                                f32 max_dist,
+                                u32 layer_mask = 0xFFFFFFFFu) const noexcept {
+        SphereCastHit3D best{};
+        if (capacity_ == 0u ||
+            !std::isfinite(ox) || !std::isfinite(oy) || !std::isfinite(oz) ||
+            !std::isfinite(dx) || !std::isfinite(dy) || !std::isfinite(dz) ||
+            !std::isfinite(radius) || radius < 0.0f ||
+            !std::isfinite(max_dist) || max_dist < 0.0f) {
+            return best;
+        }
+        const Vec3 origin{ox, oy, oz};
+        const Vec3 dir{dx, dy, dz};
+        const f32 dir_len_sq = dir.length_sq();
+        if (!std::isfinite(dir_len_sq) || dir_len_sq <= 1e-12f) {
+            return best;
+        }
+        const Vec3 d = dir * (1.0f / std::sqrt(dir_len_sq));
+        f32 best_t = max_dist;
+
+        for (u32 id = 0u; id < high_water_; ++id) {
+            if (active_[id] == 0u || is_trigger_[id] != 0u) {
+                continue;
+            }
+            if ((layer_mask_[id] & layer_mask) == 0u) {
+                continue;
+            }
+
+            f32 t = 0.0f;
+            Vec3 n{};
+            Vec3 impact_pt{};
+            bool hit = false;
+            const Vec3 p{pos_x_[id], pos_y_[id], pos_z_[id]};
+            switch (static_cast<ShapeType>(shape_[id])) {
+                case ShapeType::Sphere: {
+                    const Sphere expanded{p, radius_[id] + radius};
+                    if (ray_vs_sphere(origin, d, best_t, expanded, t, n)) {
+                        hit = true;
+                        impact_pt = p + n * radius_[id];
+                    }
+                    break;
+                }
+                case ShapeType::Capsule: {
+                    const AABB3 b = Capsule{p, radius_[id], height_[id]}.bounds();
+                    const AABB3 expanded{
+                        {b.min.x - radius, b.min.y - radius, b.min.z - radius},
+                        {b.max.x + radius, b.max.y + radius, b.max.z + radius},
+                    };
+                    if (ray_vs_aabb(origin, d, best_t, expanded, t, n)) {
+                        hit = true;
+                        const Vec3 sweep_pos = origin + d * t;
+                        impact_pt = {
+                            clamp_f32(sweep_pos.x, b.min.x, b.max.x),
+                            clamp_f32(sweep_pos.y, b.min.y, b.max.y),
+                            clamp_f32(sweep_pos.z, b.min.z, b.max.z),
+                        };
+                    }
+                    break;
+                }
+                case ShapeType::AABB:
+                default: {
+                    if (is_rotated(id)) {
+                        OBB3DData obb = make_obb(id);
+                        OBB3DData expanded = obb;
+                        expanded.half_extents[0] += radius;
+                        expanded.half_extents[1] += radius;
+                        expanded.half_extents[2] += radius;
+                        if (ray_vs_obb(origin, d, best_t, expanded, t, n)) {
+                            hit = true;
+                            const Vec3 sweep_pos = origin + d * t;
+                            const Vec3 rel = sweep_pos - obb.center;
+                            impact_pt = obb.center;
+                            for (u32 ax = 0u; ax < 3u; ++ax) {
+                                const f32 proj = clamp_f32(rel.dot(obb.axes[ax]), -obb.half_extents[ax], obb.half_extents[ax]);
+                                impact_pt += obb.axes[ax] * proj;
+                            }
+                        }
+                    } else {
+                        const AABB3 b = AABB3::from_center_extents(p, {hx_[id], hy_[id], hz_[id]});
+                        const AABB3 expanded{
+                            {b.min.x - radius, b.min.y - radius, b.min.z - radius},
+                            {b.max.x + radius, b.max.y + radius, b.max.z + radius},
+                        };
+                        if (ray_vs_aabb(origin, d, best_t, expanded, t, n)) {
+                            hit = true;
+                            const Vec3 sweep_pos = origin + d * t;
+                            impact_pt = {
+                                clamp_f32(sweep_pos.x, b.min.x, b.max.x),
+                                clamp_f32(sweep_pos.y, b.min.y, b.max.y),
+                                clamp_f32(sweep_pos.z, b.min.z, b.max.z),
+                            };
+                        }
+                    }
+                    break;
+                }
+            }
+
+            if (hit && t >= 0.0f && t <= best_t && (!best.hit || t < best_t)) {
+                best.hit = true;
+                best.body_id = id;
+                best.distance = t;
+                best.hx = impact_pt.x;
+                best.hy = impact_pt.y;
+                best.hz = impact_pt.z;
+                best.nx = n.x;
+                best.ny = n.y;
+                best.nz = n.z;
                 best_t = t;
             }
         }
@@ -1164,10 +1513,58 @@ public:
             h = hash_f32(h, sleep_timer_[id]);
             h = fnv1a_64_value(h, generation_[id]);
         }
+        h = fnv1a_64_value(h, next_joint_id_);
+        for (u32 i = 0u; i < kMaxJoints; ++i) {
+            const Joint3D& j = joints_[i];
+            h = fnv1a_64_value(h, j.active);
+            if (j.active == 0u) {
+                continue;
+            }
+            h = fnv1a_64_value(h, j.id);
+            h = fnv1a_64_value(h, j.body_a);
+            h = fnv1a_64_value(h, j.body_b);
+            h = hash_f32(h, j.anchor_a[0]);
+            h = hash_f32(h, j.anchor_a[1]);
+            h = hash_f32(h, j.anchor_a[2]);
+            h = hash_f32(h, j.anchor_b[0]);
+            h = hash_f32(h, j.anchor_b[1]);
+            h = hash_f32(h, j.anchor_b[2]);
+            h = hash_f32(h, j.rest_length);
+            h = hash_f32(h, j.stiffness);
+            h = hash_f32(h, j.damping);
+            h = fnv1a_64_value(h, j.kind);
+        }
         return h;
     }
 
 private:
+    struct OBB3DData {
+        Vec3 center{};
+        f32 half_extents[3] = {0.5f, 0.5f, 0.5f};
+        Vec3 axes[3] = {
+            {1.0f, 0.0f, 0.0f},
+            {0.0f, 1.0f, 0.0f},
+            {0.0f, 0.0f, 1.0f},
+        };
+    };
+
+    bool is_rotated(u32 id) const noexcept {
+        return (std::fabs(rot_x_[id]) + std::fabs(rot_y_[id]) + std::fabs(rot_z_[id])) > 1e-4f;
+    }
+
+    OBB3DData make_obb(u32 id) const noexcept {
+        OBB3DData obb{};
+        obb.center = {pos_x_[id], pos_y_[id], pos_z_[id]};
+        obb.half_extents[0] = hx_[id];
+        obb.half_extents[1] = hy_[id];
+        obb.half_extents[2] = hz_[id];
+        const Quat q{rot_x_[id], rot_y_[id], rot_z_[id], rot_w_[id]};
+        obb.axes[0] = q.rotate_vec({1.0f, 0.0f, 0.0f}).normalized();
+        obb.axes[1] = q.rotate_vec({0.0f, 1.0f, 0.0f}).normalized();
+        obb.axes[2] = q.rotate_vec({0.0f, 0.0f, 1.0f}).normalized();
+        return obb;
+    }
+
     static constexpr f32 clamp_f32(f32 v, f32 lo, f32 hi) noexcept {
         return v < lo ? lo : (v > hi ? hi : v);
     }
@@ -1282,6 +1679,9 @@ private:
         const Vec3 pb{pos_x_[b], pos_y_[b], pos_z_[b]};
 
         if (sa == ShapeType::AABB && sb == ShapeType::AABB) {
+            if (is_rotated(a) || is_rotated(b)) {
+                return collide_obb_obb(make_obb(a), make_obb(b), out_normal, out_point, out_pen);
+            }
             return collide_aabb_aabb(
                 AABB3::from_center_extents(pa, {hx_[a], hy_[a], hz_[a]}),
                 AABB3::from_center_extents(pb, {hx_[b], hy_[b], hz_[b]}),
@@ -1293,16 +1693,22 @@ private:
                 out_normal, out_point, out_pen);
         }
         if (sa == ShapeType::Sphere && sb == ShapeType::AABB) {
+            if (is_rotated(b)) {
+                return collide_sphere_obb(Sphere{pa, radius_[a]}, make_obb(b), out_normal, out_point, out_pen);
+            }
             return collide_sphere_aabb(
                 Sphere{pa, radius_[a]},
                 AABB3::from_center_extents(pb, {hx_[b], hy_[b], hz_[b]}),
                 out_normal, out_point, out_pen);
         }
         if (sa == ShapeType::AABB && sb == ShapeType::Sphere) {
-            if (!collide_sphere_aabb(
-                    Sphere{pb, radius_[b]},
-                    AABB3::from_center_extents(pa, {hx_[a], hy_[a], hz_[a]}),
-                    out_normal, out_point, out_pen)) {
+            const bool hit = is_rotated(a)
+                ? collide_sphere_obb(Sphere{pb, radius_[b]}, make_obb(a), out_normal, out_point, out_pen)
+                : collide_sphere_aabb(
+                      Sphere{pb, radius_[b]},
+                      AABB3::from_center_extents(pa, {hx_[a], hy_[a], hz_[a]}),
+                      out_normal, out_point, out_pen);
+            if (!hit) {
                 return false;
             }
             out_normal = -out_normal;
@@ -1384,6 +1790,183 @@ private:
         const Vec3 overlap_min = Vec3::max(a.min, b.min);
         const Vec3 overlap_max = Vec3::min(a.max, b.max);
         out_point = (overlap_min + overlap_max) * 0.5f;
+        return true;
+    }
+
+    // Full 15-axis SAT OBB-vs-OBB narrow-phase. Normal points from `a` toward `b`.
+    static bool collide_obb_obb(const OBB3DData& a,
+                                const OBB3DData& b,
+                                Vec3& out_normal,
+                                Vec3& out_point,
+                                f32& out_pen) noexcept {
+        constexpr f32 kSatEps = 1e-6f;
+        const f32* ea = a.half_extents;
+        const f32* eb = b.half_extents;
+
+        f32 r[3][3]{};
+        f32 abs_r[3][3]{};
+        for (i32 i = 0; i < 3; ++i) {
+            for (i32 j = 0; j < 3; ++j) {
+                r[i][j] = a.axes[i].dot(b.axes[j]);
+                abs_r[i][j] = std::fabs(r[i][j]) + kSatEps;
+            }
+        }
+
+        const Vec3 t_world = b.center - a.center;
+        const f32 t[3] = {
+            t_world.dot(a.axes[0]),
+            t_world.dot(a.axes[1]),
+            t_world.dot(a.axes[2]),
+        };
+
+        f32 min_overlap = 1e30f;
+        Vec3 best_axis{};
+        bool best_valid = false;
+
+        auto test_axis = [&](Vec3 axis_world, f32 ra, f32 rb, f32 dist_signed) noexcept -> bool {
+            const f32 len_sq = axis_world.length_sq();
+            if (len_sq <= 1e-10f) {
+                return true;
+            }
+            const f32 overlap = (ra + rb) - std::fabs(dist_signed);
+            if (overlap <= 0.0f) {
+                return false;
+            }
+            const f32 inv_len = 1.0f / std::sqrt(len_sq);
+            const f32 world_overlap = overlap * inv_len;
+            if (!best_valid || world_overlap < min_overlap) {
+                min_overlap = world_overlap;
+                Vec3 n = axis_world * inv_len;
+                // Orient normal from A toward B (same direction as t_world = b.center - a.center).
+                if (n.dot(t_world) < 0.0f) {
+                    n = -n;
+                }
+                best_axis = n;
+                best_valid = true;
+            }
+            return true;
+        };
+
+        // 1. Axes of A
+        for (i32 i = 0; i < 3; ++i) {
+            const f32 ra = ea[i];
+            const f32 rb = eb[0] * abs_r[i][0] + eb[1] * abs_r[i][1] + eb[2] * abs_r[i][2];
+            if (!test_axis(a.axes[i], ra, rb, t[i])) {
+                return false;
+            }
+        }
+
+        // 2. Axes of B
+        for (i32 j = 0; j < 3; ++j) {
+            const f32 ra = ea[0] * abs_r[0][j] + ea[1] * abs_r[1][j] + ea[2] * abs_r[2][j];
+            const f32 rb = eb[j];
+            const f32 dist = t[0] * r[0][j] + t[1] * r[1][j] + t[2] * r[2][j];
+            if (!test_axis(b.axes[j], ra, rb, dist)) {
+                return false;
+            }
+        }
+
+        // 3. Cross-product axes Ai x Bj
+        for (i32 i = 0; i < 3; ++i) {
+            const i32 i1 = (i + 1) % 3;
+            const i32 i2 = (i + 2) % 3;
+            for (i32 j = 0; j < 3; ++j) {
+                const i32 j1 = (j + 1) % 3;
+                const i32 j2 = (j + 2) % 3;
+                const Vec3 cross_axis = a.axes[i].cross(b.axes[j]);
+                if (cross_axis.length_sq() <= 1e-8f) {
+                    continue;
+                }
+                const f32 ra = ea[i1] * abs_r[i2][j] + ea[i2] * abs_r[i1][j];
+                const f32 rb = eb[j1] * abs_r[i][j2] + eb[j2] * abs_r[i][j1];
+                const f32 dist = t[i2] * r[i1][j] - t[i1] * r[i2][j];
+                if (!test_axis(cross_axis, ra, rb, dist)) {
+                    return false;
+                }
+            }
+        }
+
+        if (!best_valid) {
+            return false;
+        }
+
+        auto support_point = [](const OBB3DData& box, Vec3 dir) noexcept -> Vec3 {
+            Vec3 p = box.center;
+            for (i32 i = 0; i < 3; ++i) {
+                const f32 s = (dir.dot(box.axes[i]) >= 0.0f) ? 1.0f : -1.0f;
+                p += box.axes[i] * (s * box.half_extents[i]);
+            }
+            return p;
+        };
+
+        out_normal = best_axis;
+        out_pen = min_overlap;
+        const Vec3 sup_a = support_point(a, best_axis);
+        const Vec3 sup_b = support_point(b, -best_axis);
+        out_point = (sup_a + sup_b) * 0.5f;
+        return true;
+    }
+
+    // Normal points from sphere `s` toward OBB `obb`.
+    static bool collide_sphere_obb(const Sphere& s,
+                                   const OBB3DData& obb,
+                                   Vec3& out_normal,
+                                   Vec3& out_point,
+                                   f32& out_pen) noexcept {
+        const Vec3 rel = s.center - obb.center;
+        Vec3 closest = obb.center;
+        f32 local_d[3]{};
+        bool inside = true;
+
+        for (i32 i = 0; i < 3; ++i) {
+            const f32 dist = rel.dot(obb.axes[i]);
+            local_d[i] = dist;
+            if (dist > obb.half_extents[i]) {
+                closest += obb.axes[i] * obb.half_extents[i];
+                inside = false;
+            } else if (dist < -obb.half_extents[i]) {
+                closest -= obb.axes[i] * obb.half_extents[i];
+                inside = false;
+            } else {
+                closest += obb.axes[i] * dist;
+            }
+        }
+
+        if (!inside) {
+            const Vec3 d = closest - s.center;
+            const f32 dist_sq = d.length_sq();
+            if (dist_sq >= s.radius * s.radius) {
+                return false;
+            }
+            const f32 dist = std::sqrt(dist_sq);
+            out_normal = (dist > 1e-6f) ? (d * (1.0f / dist)) : -obb.axes[1];
+            out_pen = s.radius - dist;
+            out_point = closest;
+            return true;
+        }
+
+        // Sphere center is inside OBB: normal points from sphere toward box (opposite of exit face).
+        f32 min_d = 1e30f;
+        i32 best_axis = 0;
+        f32 best_sign = 1.0f;
+        for (i32 i = 0; i < 3; ++i) {
+            const f32 d_pos = obb.half_extents[i] - local_d[i];
+            if (d_pos < min_d) {
+                min_d = d_pos;
+                best_axis = i;
+                best_sign = -1.0f;
+            }
+            const f32 d_neg = obb.half_extents[i] + local_d[i];
+            if (d_neg < min_d) {
+                min_d = d_neg;
+                best_axis = i;
+                best_sign = 1.0f;
+            }
+        }
+
+        out_normal = obb.axes[best_axis] * best_sign;
+        out_pen = s.radius + min_d;
+        out_point = s.center;
         return true;
     }
 
@@ -1720,6 +2303,181 @@ private:
         pos_z_[b] += corr.z * imb;
     }
 
+    void solve_joints_spring(f32 dt) noexcept {
+        for (u32 i = 0u; i < kMaxJoints; ++i) {
+            const Joint3D& j = joints_[i];
+            if (j.active == 0u || j.kind != 1u) {
+                continue;
+            }
+            const u32 a = j.body_a;
+            const u32 b = j.body_b;
+            if (!is_active(a) || !is_active(b)) {
+                continue;
+            }
+            const bool a_dyn = (is_static_[a] == 0u && inv_mass_[a] > 0.0f);
+            const bool b_dyn = (is_static_[b] == 0u && inv_mass_[b] > 0.0f);
+            if (!a_dyn && !b_dyn) {
+                continue;
+            }
+
+            const Quat qa{rot_x_[a], rot_y_[a], rot_z_[a], rot_w_[a]};
+            const Quat qb{rot_x_[b], rot_y_[b], rot_z_[b], rot_w_[b]};
+            const Vec3 ra = qa.rotate_vec({j.anchor_a[0], j.anchor_a[1], j.anchor_a[2]});
+            const Vec3 rb = qb.rotate_vec({j.anchor_b[0], j.anchor_b[1], j.anchor_b[2]});
+            const Vec3 pa{pos_x_[a] + ra.x, pos_y_[a] + ra.y, pos_z_[a] + ra.z};
+            const Vec3 pb{pos_x_[b] + rb.x, pos_y_[b] + rb.y, pos_z_[b] + rb.z};
+            const Vec3 delta = pb - pa;
+            const f32 dist = delta.length();
+            if (dist <= 1e-6f) {
+                continue;
+            }
+            const Vec3 axis = delta * (1.0f / dist);
+
+            const Vec3 wa{ang_vel_x_[a], ang_vel_y_[a], ang_vel_z_[a]};
+            const Vec3 wb{ang_vel_x_[b], ang_vel_y_[b], ang_vel_z_[b]};
+            const Vec3 va = Vec3{vel_x_[a], vel_y_[a], vel_z_[a]} + wa.cross(ra);
+            const Vec3 vb = Vec3{vel_x_[b], vel_y_[b], vel_z_[b]} + wb.cross(rb);
+            const f32 rel_v = (vb - va).dot(axis);
+            const f32 stretch = dist - j.rest_length;
+            const f32 force = j.stiffness * stretch + j.damping * rel_v;
+            const f32 imp_mag = force * dt;
+            if (std::fabs(imp_mag) <= 1e-8f) {
+                continue;
+            }
+
+            const Vec3 imp = axis * imp_mag;
+            if (a_dyn) {
+                apply_impulse_at_point(a, imp, pa);
+            }
+            if (b_dyn) {
+                apply_impulse_at_point(b, -imp, pb);
+            }
+        }
+    }
+
+    void solve_joints_distance(f32 dt) noexcept {
+        for (u32 i = 0u; i < kMaxJoints; ++i) {
+            const Joint3D& j = joints_[i];
+            if (j.active == 0u || j.kind != 0u) {
+                continue;
+            }
+            const u32 a = j.body_a;
+            const u32 b = j.body_b;
+            if (!is_active(a) || !is_active(b)) {
+                continue;
+            }
+            const bool a_dyn = (is_static_[a] == 0u && inv_mass_[a] > 0.0f);
+            const bool b_dyn = (is_static_[b] == 0u && inv_mass_[b] > 0.0f);
+            if (!a_dyn && !b_dyn) {
+                continue;
+            }
+
+            const Quat qa{rot_x_[a], rot_y_[a], rot_z_[a], rot_w_[a]};
+            const Quat qb{rot_x_[b], rot_y_[b], rot_z_[b], rot_w_[b]};
+            const Vec3 ra = qa.rotate_vec({j.anchor_a[0], j.anchor_a[1], j.anchor_a[2]});
+            const Vec3 rb = qb.rotate_vec({j.anchor_b[0], j.anchor_b[1], j.anchor_b[2]});
+            const Vec3 pa{pos_x_[a] + ra.x, pos_y_[a] + ra.y, pos_z_[a] + ra.z};
+            const Vec3 pb{pos_x_[b] + rb.x, pos_y_[b] + rb.y, pos_z_[b] + rb.z};
+            const Vec3 delta = pb - pa;
+            const f32 dist = delta.length();
+            if (dist <= 1e-6f) {
+                continue;
+            }
+            const Vec3 axis = delta * (1.0f / dist);
+            const f32 err = dist - j.rest_length;
+
+            if (std::fabs(err) > 1e-4f) {
+                if (a_dyn) {
+                    sleeping_[a] = 0u;
+                    sleep_timer_[a] = 0.0f;
+                }
+                if (b_dyn) {
+                    sleeping_[b] = 0u;
+                    sleep_timer_[b] = 0.0f;
+                }
+            }
+
+            const f32 ima = a_dyn ? inv_mass_[a] : 0.0f;
+            const f32 imb = b_dyn ? inv_mass_[b] : 0.0f;
+            const f32 im_sum = ima + imb;
+            if (im_sum <= 0.0f) {
+                continue;
+            }
+
+            const Vec3 ang_term_a = a_dyn ? inv_inertia_mul(a, ra.cross(axis)).cross(ra) : Vec3{};
+            const Vec3 ang_term_b = b_dyn ? inv_inertia_mul(b, rb.cross(axis)).cross(rb) : Vec3{};
+            const f32 eff_mass_inv = im_sum + axis.dot(ang_term_a + ang_term_b);
+            if (eff_mass_inv <= 1e-12f) {
+                continue;
+            }
+
+            // Velocity constraint with Baumgarte bias + optional damping.
+            const Vec3 wa{ang_vel_x_[a], ang_vel_y_[a], ang_vel_z_[a]};
+            const Vec3 wb{ang_vel_x_[b], ang_vel_y_[b], ang_vel_z_[b]};
+            const Vec3 va = Vec3{vel_x_[a], vel_y_[a], vel_z_[a]} + wa.cross(ra);
+            const Vec3 vb = Vec3{vel_x_[b], vel_y_[b], vel_z_[b]} + wb.cross(rb);
+            const f32 rel_v = (vb - va).dot(axis);
+            const f32 baumgarte = (j.stiffness > 0.0f) ? clamp_f32(j.stiffness, 0.0f, 1.0f) : 0.25f;
+            const f32 bias = (dt > 1e-6f) ? (baumgarte * err / dt) : 0.0f;
+            const f32 imp_mag = (rel_v + bias) / eff_mass_inv;
+            const Vec3 imp = axis * imp_mag;
+            if (a_dyn) {
+                apply_impulse_at_point(a, imp, pa);
+            }
+            if (b_dyn) {
+                apply_impulse_at_point(b, -imp, pb);
+            }
+
+            // Direct positional correction for tight distance locking.
+            if (std::fabs(err) > 1e-4f) {
+                constexpr f32 kPosPercent = 0.5f;
+                const f32 corr_mag = (err * kPosPercent) / im_sum;
+                const Vec3 corr = axis * corr_mag;
+                if (a_dyn) {
+                    pos_x_[a] += corr.x * ima;
+                    pos_y_[a] += corr.y * ima;
+                    pos_z_[a] += corr.z * ima;
+                }
+                if (b_dyn) {
+                    pos_x_[b] -= corr.x * imb;
+                    pos_y_[b] -= corr.y * imb;
+                    pos_z_[b] -= corr.z * imb;
+                }
+            }
+        }
+    }
+
+    static bool ray_vs_obb(Vec3 origin,
+                           Vec3 dir,
+                           f32 max_dist,
+                           const OBB3DData& obb,
+                           f32& out_t,
+                           Vec3& out_normal) noexcept {
+        const Vec3 rel = origin - obb.center;
+        const Vec3 local_o{
+            rel.dot(obb.axes[0]),
+            rel.dot(obb.axes[1]),
+            rel.dot(obb.axes[2]),
+        };
+        const Vec3 local_d{
+            dir.dot(obb.axes[0]),
+            dir.dot(obb.axes[1]),
+            dir.dot(obb.axes[2]),
+        };
+        const AABB3 local_box{
+            {-obb.half_extents[0], -obb.half_extents[1], -obb.half_extents[2]},
+            {obb.half_extents[0], obb.half_extents[1], obb.half_extents[2]},
+        };
+        f32 t = 0.0f;
+        Vec3 local_n{};
+        if (!ray_vs_aabb(local_o, local_d, max_dist, local_box, t, local_n)) {
+            return false;
+        }
+        out_t = t;
+        out_normal = (obb.axes[0] * local_n.x + obb.axes[1] * local_n.y + obb.axes[2] * local_n.z).normalized();
+        return true;
+    }
+
     static bool ray_vs_aabb(Vec3 origin,
                             Vec3 dir,
                             f32 max_dist,
@@ -1937,6 +2695,9 @@ private:
 
     Contact3D last_step_contacts_[kMaxLastStepContacts]{};
     u32 last_step_contact_count_ = 0u;
+
+    Joint3D joints_[kMaxJoints]{};
+    u32 next_joint_id_ = 1u;
 
     u32 capacity_ = 0u;
     u32 high_water_ = 0u;

@@ -591,7 +591,18 @@ void cb_emit_decal_3d(void* user, const GeaiDecal3D* d) {
         record_anomaly(buf, "emit_decal_3d", "decals_3d capacity exceeded");
         return;
     }
-    buf->decals_3d.push_back(geai::gpu::Decal3D{{d->x, d->y, d->z}, d->width, d->depth, d->rotation_y, d->r, d->g, d->b, d->a, d->texture_id});
+    geai::gpu::Decal3D dec{};
+    dec.pos = {d->x, d->y, d->z};
+    dec.normal = {0.0f, 1.0f, 0.0f};
+    dec.width = d->width;
+    dec.depth = d->depth;
+    dec.rotation_y = d->rotation_y;
+    dec.r = d->r;
+    dec.g = d->g;
+    dec.b = d->b;
+    dec.a = d->a;
+    dec.texture_id = d->texture_id;
+    buf->decals_3d.push_back(dec);
 }
 
 void cb_emit_water_3d(void* user, const GeaiWaterPlane3D* w) {
@@ -797,6 +808,413 @@ void cb_emit_sphere_wire_3d(void* user,
 }
 
 // ============================================================================
+// ABI v5.2 Instancing, DirLight, BillboardEx, DecalEx, Trail3D, Sharpen & Camera
+// ============================================================================
+
+void cb_emit_mesh_3d_instanced(void* user,
+                               uint32_t mesh_id,
+                               const GeaiMesh3DInstanceData* instances,
+                               uint32_t count,
+                               uint32_t texture_id,
+                               uint32_t cast_shadow) {
+    if (!user || !instances || count == 0u) {
+        return;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (count > 65536u) {
+        record_anomaly(buf, "emit_mesh_3d_instanced", "instance count exceeds 65536 limit");
+        return;
+    }
+    if (buf->instanced_meshes_3d.size() >= 1024u) {
+        record_anomaly(buf, "emit_mesh_3d_instanced", "instanced_meshes_3d capacity exceeded");
+        return;
+    }
+    InstancedMeshCmd3D cmd{};
+    cmd.mesh_id = mesh_id;
+    cmd.texture_id = texture_id;
+    cmd.cast_shadow = (cast_shadow != 0u);
+    cmd.instances.reserve(count);
+    for (uint32_t i = 0u; i < count; ++i) {
+        const GeaiMesh3DInstanceData& src = instances[i];
+        bool ok = finite_f32(src.r) && finite_f32(src.g) && finite_f32(src.b) && finite_f32(src.a);
+        for (int k = 0; k < 16 && ok; ++k) {
+            if (!finite_f32(src.model_mat4[k])) {
+                ok = false;
+            }
+        }
+        if (!ok) {
+            record_anomaly(buf, "emit_mesh_3d_instanced", "non-finite instance matrix or color");
+            return;
+        }
+        geai::gpu::MeshInstance3D dst{};
+        std::memcpy(dst.model.m, src.model_mat4, sizeof(dst.model.m));
+        dst.r = src.r;
+        dst.g = src.g;
+        dst.b = src.b;
+        dst.a = src.a;
+        cmd.instances.push_back(dst);
+    }
+    buf->instanced_meshes_3d.push_back(std::move(cmd));
+}
+
+void cb_set_directional_light_3d(void* user, const GeaiDirectionalLight3D* light) {
+    if (!user || !light) {
+        return;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(light->dir_x) || !finite_f32(light->dir_y) || !finite_f32(light->dir_z) ||
+        !finite_f32(light->r) || !finite_f32(light->g) || !finite_f32(light->b) ||
+        !finite_f32(light->intensity) || !finite_f32(light->ambient)) {
+        record_anomaly(buf, "set_directional_light_3d", "non-finite directional light parameters");
+        return;
+    }
+    f32 dx = light->dir_x;
+    f32 dy = light->dir_y;
+    f32 dz = light->dir_z;
+    const f32 len = std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (len > 1e-6f) {
+        const f32 inv = 1.0f / len;
+        dx *= inv;
+        dy *= inv;
+        dz *= inv;
+    } else {
+        dx = 0.4f;
+        dy = 0.8f;
+        dz = -0.4f;
+    }
+    buf->dir_light_3d_override.enabled = true;
+    buf->dir_light_3d_override.dir = {dx, dy, dz};
+    buf->dir_light_3d_override.r = std::max(light->r, 0.0f);
+    buf->dir_light_3d_override.g = std::max(light->g, 0.0f);
+    buf->dir_light_3d_override.b = std::max(light->b, 0.0f);
+    buf->dir_light_3d_override.intensity = std::max(light->intensity, 0.0f);
+    buf->dir_light_3d_override.ambient = std::clamp(light->ambient, 0.0f, 1.0f);
+    buf->has_dir_light_3d_override = true;
+}
+
+void cb_emit_billboard_3d_ex(void* user, const GeaiBillboard3DEx* bb) {
+    if (!user || !bb) {
+        return;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(bb->x) || !finite_f32(bb->y) || !finite_f32(bb->z) ||
+        !finite_f32(bb->size) || bb->size <= 0.0f ||
+        !finite_f32(bb->r) || !finite_f32(bb->g) || !finite_f32(bb->b) || !finite_f32(bb->a) ||
+        !finite_f32(bb->emissive) || !finite_f32(bb->rotation) ||
+        !finite_f32(bb->u0) || !finite_f32(bb->v0) ||
+        !finite_f32(bb->u1) || !finite_f32(bb->v1) ||
+        !finite_f32(bb->soft_fade)) {
+        record_anomaly(buf, "emit_billboard_3d_ex", "invalid or non-finite billboard_ex parameters");
+        return;
+    }
+    if (buf->billboards_3d.size() >= kMaxFrameQuads) {
+        record_anomaly(buf, "emit_billboard_3d_ex", "billboards_3d capacity exceeded");
+        return;
+    }
+    geai::gpu::Billboard3D out{};
+    out.pos = {bb->x, bb->y, bb->z};
+    out.size = bb->size;
+    out.r = bb->r;
+    out.g = bb->g;
+    out.b = bb->b;
+    out.a = bb->a;
+    out.emissive = bb->emissive;
+    out.texture_id = bb->texture_id;
+    out.blend = (bb->blend_mode == static_cast<uint32_t>(GEAI_BLEND_ADDITIVE))
+                    ? geai::gpu::BlendMode::Additive
+                    : geai::gpu::BlendMode::Alpha;
+    out.rotation = bb->rotation;
+    out.u0 = bb->u0;
+    out.v0 = bb->v0;
+    out.u1 = bb->u1;
+    out.v1 = bb->v1;
+    out.soft_fade = std::max(bb->soft_fade, 0.0f);
+    buf->billboards_3d.push_back(out);
+}
+
+void cb_emit_decal_3d_ex(void* user, const GeaiDecal3DEx* d) {
+    if (!user || !d) {
+        return;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(d->x) || !finite_f32(d->y) || !finite_f32(d->z) ||
+        !finite_f32(d->nx) || !finite_f32(d->ny) || !finite_f32(d->nz) ||
+        !finite_f32(d->width) || !finite_f32(d->depth) || !finite_f32(d->rotation) ||
+        !finite_f32(d->r) || !finite_f32(d->g) || !finite_f32(d->b) || !finite_f32(d->a)) {
+        record_anomaly(buf, "emit_decal_3d_ex", "non-finite decal_ex parameters");
+        return;
+    }
+    if (buf->decals_3d.size() >= 256u) {
+        record_anomaly(buf, "emit_decal_3d_ex", "decals_3d capacity exceeded");
+        return;
+    }
+    f32 nx = d->nx;
+    f32 ny = d->ny;
+    f32 nz = d->nz;
+    const f32 nlen = std::sqrt(nx * nx + ny * ny + nz * nz);
+    if (nlen > 1e-6f) {
+        const f32 inv = 1.0f / nlen;
+        nx *= inv;
+        ny *= inv;
+        nz *= inv;
+    } else {
+        nx = 0.0f;
+        ny = 1.0f;
+        nz = 0.0f;
+    }
+    geai::gpu::Decal3D out{};
+    out.pos = {d->x, d->y, d->z};
+    out.normal = {nx, ny, nz};
+    out.width = d->width;
+    out.depth = d->depth;
+    out.rotation_y = d->rotation;
+    out.r = d->r;
+    out.g = d->g;
+    out.b = d->b;
+    out.a = d->a;
+    out.texture_id = d->texture_id;
+    buf->decals_3d.push_back(out);
+}
+
+void cb_emit_trail_3d(void* user,
+                      const GeaiTrailPoint3D* points,
+                      uint32_t point_count,
+                      uint32_t texture_id,
+                      uint32_t blend_mode) {
+    if (!user || !points || point_count < 2u) {
+        return;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (point_count > 4096u) {
+        record_anomaly(buf, "emit_trail_3d", "point_count exceeds 4096 limit");
+        return;
+    }
+    if (buf->trails_3d.size() >= 256u) {
+        record_anomaly(buf, "emit_trail_3d", "trails_3d capacity exceeded");
+        return;
+    }
+    TrailCmd3D cmd{};
+    cmd.texture_id = texture_id;
+    cmd.blend = (blend_mode == static_cast<uint32_t>(GEAI_BLEND_ADDITIVE))
+                    ? geai::gpu::BlendMode::Additive
+                    : geai::gpu::BlendMode::Alpha;
+    cmd.points.reserve(point_count);
+    for (uint32_t i = 0u; i < point_count; ++i) {
+        const GeaiTrailPoint3D& p = points[i];
+        if (!finite_f32(p.x) || !finite_f32(p.y) || !finite_f32(p.z) ||
+            !finite_f32(p.width) || !finite_f32(p.r) || !finite_f32(p.g) ||
+            !finite_f32(p.b) || !finite_f32(p.a)) {
+            record_anomaly(buf, "emit_trail_3d", "non-finite trail point parameters");
+            return;
+        }
+        geai::gpu::TrailPoint3D dst{};
+        dst.pos = {p.x, p.y, p.z};
+        dst.width = std::max(p.width, 0.0f);
+        dst.r = p.r;
+        dst.g = p.g;
+        dst.b = p.b;
+        dst.a = p.a;
+        cmd.points.push_back(dst);
+    }
+    buf->trails_3d.push_back(std::move(cmd));
+}
+
+void cb_set_post_process_sharpen(void* user, float sharpen_strength) {
+    if (!user) {
+        return;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(sharpen_strength)) {
+        record_anomaly(buf, "set_post_process_sharpen", "non-finite sharpen_strength");
+        return;
+    }
+    const f32 clamped = std::clamp(sharpen_strength, 0.0f, 1.0f);
+    buf->post_process_override.sharpen_strength = clamped;
+    buf->sharpen_override = clamped;
+    buf->has_sharpen_override = true;
+}
+
+int cb_camera_is_aabb_visible_3d(void* user,
+                                 float min_x, float min_y, float min_z,
+                                 float max_x, float max_y, float max_z) {
+    if (!user) {
+        return 0;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!buf->has_camera_3d) {
+        return 0;
+    }
+    if (!finite_f32(min_x) || !finite_f32(min_y) || !finite_f32(min_z) ||
+        !finite_f32(max_x) || !finite_f32(max_y) || !finite_f32(max_z)) {
+        record_anomaly(buf, "camera_is_aabb_visible_3d", "non-finite AABB bounds");
+        return 0;
+    }
+    const auto& c = buf->camera_3d;
+    const f32 fb_w = (buf->window_info.framebuffer_w > 0u && buf->window_info.framebuffer_h > 0u)
+                         ? static_cast<f32>(buf->window_info.framebuffer_w)
+                         : 640.0f;
+    const f32 fb_h = (buf->window_info.framebuffer_w > 0u && buf->window_info.framebuffer_h > 0u)
+                         ? static_cast<f32>(buf->window_info.framebuffer_h)
+                         : 360.0f;
+    const f32 aspect = (fb_h > 0.0f) ? (fb_w / fb_h) : std::max(buf->target_aspect, 0.1f);
+
+    const f32 fx = c.target.x - c.pos.x;
+    const f32 fy = c.target.y - c.pos.y;
+    const f32 fz = c.target.z - c.pos.z;
+    const f32 fl = std::sqrt(fx * fx + fy * fy + fz * fz);
+    const f32 zx = (fl > 1e-6f) ? (fx / fl) : 0.0f;
+    const f32 zy = (fl > 1e-6f) ? (fy / fl) : 0.0f;
+    const f32 zz = (fl > 1e-6f) ? (fz / fl) : 1.0f;
+
+    f32 ux = c.up.x;
+    f32 uy = c.up.y;
+    f32 uz = c.up.z;
+    f32 rx = uy * zz - uz * zy;
+    f32 ry = uz * zx - ux * zz;
+    f32 rz = ux * zy - uy * zx;
+    f32 rl = std::sqrt(rx * rx + ry * ry + rz * rz);
+    if (rl <= 1e-5f) {
+        ux = 0.0f;
+        uy = (std::fabs(zy) > 0.98f) ? 0.0f : 1.0f;
+        uz = (std::fabs(zy) > 0.98f) ? 1.0f : 0.0f;
+        rx = uy * zz - uz * zy;
+        ry = uz * zx - ux * zz;
+        rz = ux * zy - uy * zx;
+        rl = std::sqrt(rx * rx + ry * ry + rz * rz);
+    }
+    const f32 inv_rl = (rl > 1e-6f) ? (1.0f / rl) : 1.0f;
+    rx *= inv_rl;
+    ry *= inv_rl;
+    rz *= inv_rl;
+
+    const f32 yx = zy * rz - zz * ry;
+    const f32 yy = zz * rx - zx * rz;
+    const f32 yz = zx * ry - zy * rx;
+
+    const f32 tx = -(rx * c.pos.x + ry * c.pos.y + rz * c.pos.z);
+    const f32 ty = -(yx * c.pos.x + yy * c.pos.y + yz * c.pos.z);
+    const f32 tz = -(zx * c.pos.x + zy * c.pos.y + zz * c.pos.z);
+
+    const f32 view[16] = {
+        rx, yx, zx, 0.0f,
+        ry, yy, zy, 0.0f,
+        rz, yz, zz, 0.0f,
+        tx, ty, tz, 1.0f,
+    };
+    const f32 fov_rad = std::clamp(c.fov_deg, 10.0f, 150.0f) * 3.1415926535f / 180.0f;
+    const f32 ys = 1.0f / std::tan(fov_rad * 0.5f);
+    const f32 xs = ys / std::max(aspect, 0.1f);
+    const f32 zn = std::max(c.near_z, 0.01f);
+    const f32 zf = std::max(c.far_z, zn + 1.0f);
+    const f32 q = zf / (zf - zn);
+    const f32 proj[16] = {
+        xs,   0.0f, 0.0f,    0.0f,
+        0.0f, ys,   0.0f,    0.0f,
+        0.0f, 0.0f, q,       1.0f,
+        0.0f, 0.0f, -zn * q, 0.0f,
+    };
+    f32 vp[16]{};
+    for (u32 r = 0u; r < 4u; ++r) {
+        for (u32 col = 0u; col < 4u; ++col) {
+            vp[r * 4u + col] =
+                view[r * 4u + 0u] * proj[0u * 4u + col] +
+                view[r * 4u + 1u] * proj[1u * 4u + col] +
+                view[r * 4u + 2u] * proj[2u * 4u + col] +
+                view[r * 4u + 3u] * proj[3u * 4u + col];
+        }
+    }
+
+    // Gribb-Hartmann frustum planes for DX LH row-vector convention (z in [0, w])
+    const f32 planes[6][4] = {
+        {vp[3] + vp[0], vp[7] + vp[4], vp[11] + vp[8],  vp[15] + vp[12]}, // Left
+        {vp[3] - vp[0], vp[7] - vp[4], vp[11] - vp[8],  vp[15] - vp[12]}, // Right
+        {vp[3] + vp[1], vp[7] + vp[5], vp[11] + vp[9],  vp[15] + vp[13]}, // Bottom
+        {vp[3] - vp[1], vp[7] - vp[5], vp[11] - vp[9],  vp[15] - vp[13]}, // Top
+        {vp[2],         vp[6],         vp[10],          vp[14]},          // Near
+        {vp[3] - vp[2], vp[7] - vp[6], vp[11] - vp[10], vp[15] - vp[14]}, // Far
+    };
+
+    const f32 bx0 = std::min(min_x, max_x);
+    const f32 bx1 = std::max(min_x, max_x);
+    const f32 by0 = std::min(min_y, max_y);
+    const f32 by1 = std::max(min_y, max_y);
+    const f32 bz0 = std::min(min_z, max_z);
+    const f32 bz1 = std::max(min_z, max_z);
+
+    for (u32 i = 0u; i < 6u; ++i) {
+        const f32 a = planes[i][0];
+        const f32 b = planes[i][1];
+        const f32 cc = planes[i][2];
+        const f32 d = planes[i][3];
+        const f32 px = (a >= 0.0f) ? bx1 : bx0;
+        const f32 py = (b >= 0.0f) ? by1 : by0;
+        const f32 pz = (cc >= 0.0f) ? bz1 : bz0;
+        if (a * px + b * py + cc * pz + d < 0.0f) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+int cb_camera_spring_arm_3d(void* user,
+                            float pivot_x, float pivot_y, float pivot_z,
+                            float desired_x, float desired_y, float desired_z,
+                            float probe_radius,
+                            uint32_t layer_mask,
+                            float* out_x, float* out_y, float* out_z) {
+    if (!user) {
+        if (out_x) *out_x = desired_x;
+        if (out_y) *out_y = desired_y;
+        if (out_z) *out_z = desired_z;
+        return 0;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(pivot_x) || !finite_f32(pivot_y) || !finite_f32(pivot_z) ||
+        !finite_f32(desired_x) || !finite_f32(desired_y) || !finite_f32(desired_z) ||
+        !finite_f32(probe_radius) || probe_radius < 0.0f) {
+        record_anomaly(buf, "camera_spring_arm_3d", "invalid or non-finite spring arm arguments");
+        if (out_x) *out_x = desired_x;
+        if (out_y) *out_y = desired_y;
+        if (out_z) *out_z = desired_z;
+        return 0;
+    }
+
+    const f32 dx = desired_x - pivot_x;
+    const f32 dy = desired_y - pivot_y;
+    const f32 dz = desired_z - pivot_z;
+    const f32 dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (dist < 1e-4f) {
+        if (out_x) *out_x = desired_x;
+        if (out_y) *out_y = desired_y;
+        if (out_z) *out_z = desired_z;
+        return 0;
+    }
+
+    const f32 inv_dist = 1.0f / dist;
+    const f32 dir_x = dx * inv_dist;
+    const f32 dir_y = dy * inv_dist;
+    const f32 dir_z = dz * inv_dist;
+
+    if (buf->physics_3d.capacity() > 0u && buf->physics_3d.active_count() > 0u) {
+        const u32 mask = (layer_mask == 0u) ? 0xFFFFFFFFu : layer_mask;
+        const auto hit = buf->physics_3d.sphere_cast(
+            pivot_x, pivot_y, pivot_z, dir_x, dir_y, dir_z, probe_radius, dist, mask);
+        if (hit.hit) {
+            const f32 safe_dist = std::max(0.0f, hit.distance - 0.05f);
+            if (out_x) *out_x = pivot_x + dir_x * safe_dist;
+            if (out_y) *out_y = pivot_y + dir_y * safe_dist;
+            if (out_z) *out_z = pivot_z + dir_z * safe_dist;
+            return 1;
+        }
+    }
+
+    if (out_x) *out_x = desired_x;
+    if (out_y) *out_y = desired_y;
+    if (out_z) *out_z = desired_z;
+    return 0;
+}
+
+// ============================================================================
 // ABI v4.11 Host Context Wiring
 // ============================================================================
 
@@ -916,6 +1334,25 @@ void init_host_context(GeaiHostContext& ctx, FrameCaptureBuffer& capture) noexce
     ctx.measure_text = &cb_measure_text;
     ctx.emit_text_ex = &cb_emit_text_ex;
     ctx.emit_ui_image = &cb_emit_ui_image;
+    /* ABI v5.2 callbacks */
+    ctx.update_mesh_3d = &cb_update_mesh_3d;
+    ctx.emit_mesh_3d_instanced = &cb_emit_mesh_3d_instanced;
+    ctx.set_directional_light_3d = &cb_set_directional_light_3d;
+    ctx.emit_billboard_3d_ex = &cb_emit_billboard_3d_ex;
+    ctx.emit_decal_3d_ex = &cb_emit_decal_3d_ex;
+    ctx.emit_trail_3d = &cb_emit_trail_3d;
+    ctx.physics_3d_set_body_material = &cb_physics_3d_set_body_material;
+    ctx.physics_3d_set_body_filter = &cb_physics_3d_set_body_filter;
+    ctx.physics_3d_add_joint = &cb_physics_3d_add_joint;
+    ctx.physics_3d_remove_joint = &cb_physics_3d_remove_joint;
+    ctx.physics_3d_raycast_all = &cb_physics_3d_raycast_all;
+    ctx.physics_3d_sphere_cast = &cb_physics_3d_sphere_cast;
+    ctx.camera_is_aabb_visible_3d = &cb_camera_is_aabb_visible_3d;
+    ctx.camera_spring_arm_3d = &cb_camera_spring_arm_3d;
+    ctx.emit_ui_rounded_rect = &cb_emit_ui_rounded_rect;
+    ctx.emit_ui_circle = &cb_emit_ui_circle;
+    ctx.update_wav_voice_3d_ex = &cb_update_wav_voice_3d_ex;
+    ctx.set_post_process_sharpen = &cb_set_post_process_sharpen;
 }
 
 // ============================================================================
@@ -938,6 +1375,17 @@ void draw_captured_ui(geai::gpu::Dx11Renderer& renderer,
         } else {
             renderer.draw_ui_rect_screen(r.x * sx, r.y * sy, r.w * sx, r.h * sy, r.r, r.g, r.b, r.a);
         }
+    }
+    for (const auto& rr : capture.ui_rounded_rects) {
+        renderer.draw_ui_rounded_rect_screen(
+            rr.x * sx, rr.y * sy, rr.w * sx, rr.h * sy,
+            rr.radius * s_uniform, rr.r, rr.g, rr.b, rr.a,
+            rr.border_thickness * s_uniform, rr.br, rr.bg, rr.bb, rr.ba);
+    }
+    for (const auto& c : capture.ui_circles) {
+        renderer.draw_ui_circle_screen(
+            c.cx * sx, c.cy * sy, c.radius * s_uniform,
+            c.r, c.g, c.b, c.a, c.fill_fraction);
     }
     for (const auto& t : texts) {
         renderer.draw_text_screen(t.x * sx, t.y * sy, t.scale * s_uniform, t.r, t.g, t.b, t.a, t.text);
@@ -1357,8 +1805,10 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
         capture.has_post_process_override ? capture.post_process_override : renderer.post_process();
     const bool has_any_3d = !capture.meshes_3d.empty() || !capture.meshes_3d_pbr.empty() ||
                             !capture.meshes_3d_pbr_v2.empty() || !capture.meshes_3d_pbr_v3.empty() ||
+                            !capture.instanced_meshes_3d.empty() ||
                             !capture.skinned_meshes_3d.empty() || !capture.billboards_3d.empty() ||
-                            !capture.decals_3d.empty() || !capture.waters_3d.empty() ||
+                            !capture.decals_3d.empty() || !capture.trails_3d.empty() ||
+                            !capture.waters_3d.empty() ||
                             !capture.debug_boxes_3d.empty() || !capture.lines_3d.empty() ||
                             !capture.spheres_wire_3d.empty() ||
                             (capture.has_skybox_3d_override && capture.skybox_3d_override.enabled);
@@ -1369,6 +1819,9 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
     }
     if (capture.has_bloom_user_override) {
         pp.enable_bloom = capture.bloom_user_value;
+    }
+    if (capture.has_sharpen_override) {
+        pp.sharpen_strength = capture.sharpen_override;
     }
     renderer.set_post_process(pp);
 
@@ -1398,9 +1851,14 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
     if (has_any_3d) {
         mesh_cache.init();
         const geai::gpu::Camera3D cam3d = capture.has_camera_3d ? capture.camera_3d : geai::gpu::Camera3D{};
-        const geai::gpu::Vec3 sun_dir = capture.has_skybox_3d_override
-                                            ? capture.skybox_3d_override.sun_dir
-                                            : geai::gpu::Vec3{0.45f, 0.85f, -0.45f};
+        if (capture.has_dir_light_3d_override) {
+            renderer.set_directional_light_3d(capture.dir_light_3d_override);
+        }
+        const geai::gpu::Vec3 sun_dir = capture.has_dir_light_3d_override
+                                            ? capture.dir_light_3d_override.dir
+                                            : (capture.has_skybox_3d_override
+                                                   ? capture.skybox_3d_override.sun_dir
+                                                   : geai::gpu::Vec3{0.45f, 0.85f, -0.45f});
 
         // 1. Directional Shadow Map Pass
         geai::gpu::ShadowConfig3D scfg = capture.has_shadow_config_override
@@ -1502,6 +1960,16 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
             std::memcpy(model.m, inst.base.model_mat4, sizeof(model.m));
             renderer.draw_shadow_caster(base.verts.data(), static_cast<u32>(base.verts.size()),
                                         base.indices.data(), static_cast<u32>(base.indices.size()), &model);
+        }
+        for (const auto& cmd : capture.instanced_meshes_3d) {
+            if (!cmd.cast_shadow || cmd.instances.empty()) {
+                continue;
+            }
+            const auto& base = resolve_mesh(cmd.mesh_id);
+            renderer.draw_shadow_caster_instanced(
+                base.verts.data(), static_cast<u32>(base.verts.size()),
+                base.indices.data(), static_cast<u32>(base.indices.size()),
+                cmd.instances.data(), static_cast<u32>(cmd.instances.size()));
         }
         for (const auto& sk : capture.skinned_meshes_3d) {
             if (sk.alpha_mode == 2u) continue;
@@ -1665,6 +2133,21 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
                 cam3d, vptr, static_cast<u32>(base.verts.size()),
                 base.indices.data(), static_cast<u32>(base.indices.size()),
                 sun_dir, l3d, l3d_count, &model, gpu_tex);
+        }
+
+        // 3b. v5.2 Explicit GPU-instanced 3D mesh batches
+        for (const auto& cmd : capture.instanced_meshes_3d) {
+            if (cmd.instances.empty()) {
+                continue;
+            }
+            const auto& base = resolve_mesh(cmd.mesh_id);
+            geai::gpu::Material3D mat{};
+            mat.albedo_tex_id = (cmd.texture_id != 0u) ? resolve_gpu_texture(renderer, capture, cmd.texture_id) : 0u;
+            renderer.draw_3d_mesh_instanced(
+                cam3d, base.verts.data(), static_cast<u32>(base.verts.size()),
+                base.indices.data(), static_cast<u32>(base.indices.size()),
+                cmd.instances.data(), static_cast<u32>(cmd.instances.size()),
+                mat, sun_dir, l3d, l3d_count);
         }
 
         // 4. v4.2 PBR 3D meshes (frustum-culled, then auto-batched into GPU Instancing!)
@@ -1967,6 +2450,13 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
             if (!resolved_billboards.empty()) {
                 renderer.draw_3d_billboards(cam3d, resolved_billboards.data(), static_cast<u32>(resolved_billboards.size()));
             }
+        }
+        for (const auto& tr : capture.trails_3d) {
+            if (tr.points.size() < 2u) {
+                continue;
+            }
+            const u32 gpu_tex = (tr.texture_id != 0u) ? resolve_gpu_texture(renderer, capture, tr.texture_id) : 0u;
+            renderer.draw_3d_trail(cam3d, tr.points.data(), static_cast<u32>(tr.points.size()), gpu_tex, tr.blend);
         }
 
         // 5a. v4.6 PBR v2 transparent/blended 3D meshes (sorted back-to-front after opaque/water/billboards)

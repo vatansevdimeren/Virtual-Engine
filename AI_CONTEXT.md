@@ -5,14 +5,14 @@
 ---
 
 ## 1. What This Repo Is
-**Virtual Engine (`GameEngineForAI` v10.1.0 / ABI v5.1)** — Zero-dependency, bare-metal **C++20** AI-First Deterministic Game Engine (2D / 2.5D / 3D) built for **15–40 parallel AI coding agents** with **zero MCP servers** and **zero extra API keys** required.
+**Virtual Engine (`GameEngineForAI` v10.2.0 / ABI v5.2)** — Zero-dependency, bare-metal **C++20** AI-First Deterministic Game Engine (2D / 2.5D / 3D) built for **15–40 parallel AI coding agents** with **zero MCP servers** and **zero extra API keys** required.
 
 - **Build Standard:** C++20 & C11, MSVC `/W4 /WX /permissive- /fp:precise` (**0 warnings**, **0 memory leaks**, **0 third-party deps**).
 - **Determinism:** Fixed 60 Hz, `/fp:precise` (`-fno-fast-math -ffp-contract=off`), `PCG32`, FNV-1a 64-bit hashes, `LinearArena` `memcpy` snapshots.
 - **Namespace:** `geai::` (C ABIs in `engine_api.h` & `module_api.h` use `extern "C"`).
 - **Honest Architecture Boundary:**
-  - **Wired Runtime Systems** (`geai_agent` + DX11 + WASAPI + ABI v5.1, **96** nullable `GeaiHostContext` callbacks + `struct_size`/`abi_minor`/`GEAI_HOST_HAS`): Multi-DLL orchestrator, `get_last_error`, structured `anomaly_details` (`tick`/`callback`/`reason`), full input/window/audio-voice/sandboxed-save callbacks, 1024-slot `pixel_art`-aware texture cache, live hot-reload (DLL/HLSL/`style.json`/`input_map.json`), F2 **Entity Inspector**, 3D rigid-body physics (`physics_3d_add_dynamic_box`/`sphere`/`capsule`/`remove_body`/`step`, `rot`/`ang_vel`, `apply_impulse_at_point`, `sleeping`, `poll_contacts`/`GeaiPhysicsContact3D`), capsule **character controller** (`character_3d_move_and_slide`), `camera_screen_to_ray_3d`, `world_to_screen_3d`, 3D NavMesh (`nav_3d_*`), **PBR v3 / Toon / Unlit** (`emit_mesh_3d_pbr_v3`/`GeaiMesh3DMaterialExt`: `uv_scale`/`uv_offset`, `GEAI_SHADING_PBR`/`TOON`/`UNLIT`), **Skinned PBR v2**, `blend_glb_animations`, **16 GGX spot lights**, DX11 shaders (Gerstner water, height+exp fog, SSAO, 2-level HDR Bloom, mipmaps + 16× aniso + alpha sort + GPU timing), styled HUD/UI (`measure_text`, `emit_text_ex`/`GeaiTextStyle`, `emit_ui_image`, `ui_button`/`ui_slider`), `input_map.json`, `build-game` (auto `vcvars64.bat`), `smoke.scenario.json` (`keys`/`mouse_x/y`/`lmb`/`rmb`), glTF 2.0/GLB, `.gpak` VFS, `--som`, and **1×3 `--multi-cam`**.
-  - **Header-Only C++20 Libraries** (`engine/include/geai/*.hpp`, 77 total headers): Embeddable deterministic modules (OBB/CCD, vehicles, terrain, navmesh 3D, GOAP/EQS, behavior trees, IK, motion matching, rollback netcode, reflection, etc.) tested via CTest and `#include`d directly by gameplay DLLs as needed.
+  - **Wired Runtime Systems** (`geai_agent` + DX11 + WASAPI + ABI v5.2, **114** nullable `GeaiHostContext` callbacks + `struct_size`/`abi_minor`/`GEAI_HOST_HAS`): Multi-DLL orchestrator, `get_last_error`, structured `anomaly_details` (`tick`/`callback`/`reason`), Chrome Trace export (`trace_export.hpp`, `--trace-out`), full input/window/audio-voice/sandboxed-save callbacks, 1024-slot `pixel_art`-aware texture cache, live hot-reload (DLL/HLSL/`style.json`/`input_map.json`), F2 **Entity Inspector**, OBB-aware 15-axis SAT **3D rigid-body physics** (`physics_3d_add_dynamic_box`/`sphere`/`capsule`/`remove_body`/`step`, `rot`/`ang_vel`, `apply_impulse_at_point`, `sleeping`, `set_body_material`, `set_body_filter`, `add_joint`/`remove_joint`, `raycast_all`, `sphere_cast`, `poll_contacts`/`GeaiPhysicsContact3D`), capsule **character controller** (`character_3d_move_and_slide`), `camera_screen_to_ray_3d`, `camera_is_aabb_visible_3d`, `camera_spring_arm_3d`, `world_to_screen_3d`, 3D NavMesh (`nav_3d_*`), **PBR v3 / Toon / Unlit** (`emit_mesh_3d_pbr_v3`/`GeaiMesh3DMaterialExt`), 8 built-in primitives (`CONE`/`CAPSULE`/`TORUS`/`WEDGE`), `update_mesh_3d`, `emit_mesh_3d_instanced` (+ shadow casters), **Skinned PBR v2**, `blend_glb_animations`, **16 GGX spot lights**, `set_directional_light_3d`, `emit_billboard_3d_ex`, `emit_decal_3d_ex`, `emit_trail_3d`, DX11 shaders (Gerstner water, height+exp fog, SSAO, 2-level HDR Bloom, **CAS** via `PostProcessConfig::sharpen_strength` / `set_post_process_sharpen`, mipmaps + 16× aniso + alpha sort + GPU timing), styled HUD/UI (`measure_text`, `emit_text_ex`/`GeaiTextStyle`, `emit_ui_image`, `emit_ui_rounded_rect`, `emit_ui_circle`, `ui_button`/`ui_slider`), `update_wav_voice_3d_ex` (Doppler + occlusion), declarative 3D levels (`level_3d.hpp`), procedural 3D mesh recipes (`procedural_mesh_3d.hpp`), `input_map.json`, `build-game` (auto `vcvars64.bat`), `smoke.scenario.json`, glTF 2.0/GLB, `.gpak` VFS, `--som`, and **1×3 `--multi-cam`**.
+  - **Header-Only C++20 Libraries** (`engine/include/geai/*.hpp`, 80 total headers): Embeddable deterministic modules (OBB/CCD, vehicles, terrain, navmesh 3D, GOAP/EQS, behavior trees, IK, motion matching, rollback netcode, reflection, 3D level format, procedural 3D mesh recipes, Chrome Trace export, etc.) tested via CTest and `#include`d directly by gameplay DLLs as needed.
 
 ---
 
@@ -37,7 +37,11 @@ cmd /c '"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Bu
 # Generate deterministic 2D textures/sprites, procedural 3D .glb meshes, and procedural .wav SFX
 .\build\release\geai_agent.exe asset-gen games\my_game\assets\brick.png --kind brick --size 64 --style games\my_game\style.json
 .\build\release\geai_agent.exe asset-gen-3d games\my_game\assets\tree.glb --kind tree
+.\build\release\geai_agent.exe asset-gen-3d games\my_game\assets\prop.glb --mesh-json prop.recipe.json --preview-out prop_turntable.png --size 256
 .\build\release\geai_agent.exe sfx-gen games\my_game\assets\laser.wav --kind laser --duration 0.2
+.\build\release\geai_agent.exe level3d-validate games\my_game\levels\arena.level3d.json
+.\build\release\geai_agent.exe level3d-preview games\my_game\levels\arena.level3d.json --out arena_preview.png
+.\build\release\geai_agent.exe level3d-patch games\my_game\levels\arena.level3d.json patch.json --out arena_patched.level3d.json
 
 # Scaffold a complete non-slop multi-agent starter game (templates: topdown, platformer, fps3d, racing3d)
 .\build\release\geai_agent.exe new-game games\my_game --name my_game --template topdown --style pixel_art
@@ -70,7 +74,7 @@ cmd /c '"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Bu
 # Inspect live context (low-token JSON), DLL, benchmark, diff PNGs, or check HLSL shader
 .\build\release\geai_agent.exe context-dump build\release\neon_crypt.dll --ticks 60
 .\build\release\geai_agent.exe inspect-dll build\release\neon_crypt.dll
-.\build\release\geai_agent.exe benchmark build\release\neon_crypt.dll --ticks 3600
+.\build\release\geai_agent.exe benchmark build\release\neon_crypt.dll --ticks 3600 --trace-out trace.json
 .\build\release\geai_agent.exe diff-png a.png b.png --out diff.png --threshold 0.0
 .\build\release\geai_agent.exe check-shader games\neon_crypt\shaders\neon_crypt.hlsl
 ```
@@ -98,7 +102,8 @@ Open **only** the row matching your task:
 | **Rollback Netcode** | `net.hpp` | header-only | `test_save_net.cpp` |
 | **Spatial Audio & WAV** | `audio.hpp`, `audio_output.hpp` | `audio/*.cpp`, `platform/audio_output.cpp` | `test_audio.cpp` |
 | **DX11 2D/3D GPU** | `gpu_renderer.hpp`, `sprite_atlas.hpp` | `render/dx11_renderer.cpp` | `test_gpu_renderer.cpp` |
-| **ABI v5.1 Hot-Reload** | `module_api.h`, `module_host.hpp` | `module/module_host.cpp`, `agent/host_bridge.cpp`, `agent/context_window.cpp` | `test_module_v2.cpp`, `test_v62_glb_vfs.cpp`, `test_v70_runtime_abi.cpp`, `test_v81_runtime.cpp` |
+| **ABI v5.2 Hot-Reload** | `module_api.h`, `module_host.hpp` | `module/module_host.cpp`, `agent/host_bridge.cpp`, `agent/context_window.cpp` | `test_module_v2.cpp`, `test_v62_glb_vfs.cpp`, `test_v70_runtime_abi.cpp`, `test_v81_runtime.cpp` |
+| **Trace, Level3D & ProcMesh** | `trace_export.hpp`, `level_3d.hpp`, `procedural_mesh_3d.hpp` | header-only / `agent/` | `test_agent_suite.cpp` |
 | **Style & Anti-Slop QA** | `style.hpp`, `anti_slop.hpp`, `vector_art.hpp` | header-only | `test_style_audit.cpp` |
 | **Scene/Assets/Input/Level/QA** | `scene.hpp`, `materials_assets.hpp`, `input_map.hpp`, `level_kit.hpp`, `sequencer_qa.hpp` | header-only | `test_agent_suite.cpp` |
 | **glTF 2.0 / GLB 3D Loader** | `gltf.hpp` | header-only | `test_gltf.cpp` |

@@ -506,6 +506,205 @@ uint32_t cb_physics_3d_poll_contacts(void* user, GeaiPhysicsContact3D* out_conta
     return count;
 }
 
+// ============================================================================
+// ABI v5.2 Physics Materials, Filters, Joints, Multi-Hit Raycast & SphereCast
+// ============================================================================
+
+int cb_physics_3d_set_body_material(void* user, uint32_t body_id, float friction, float restitution) {
+    if (!user) {
+        return 0;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(friction) || !finite_f32(restitution) || friction < 0.0f || restitution < 0.0f) {
+        record_anomaly(buf, "physics_3d_set_body_material", "invalid or non-finite friction/restitution");
+        set_host_error(buf, "physics_3d_set_body_material: invalid or non-finite friction/restitution");
+        return 0;
+    }
+    if (buf->physics_3d.capacity() == 0u || !buf->physics_3d.is_active(body_id)) {
+        set_host_error(buf, "physics_3d_set_body_material: invalid or inactive body id");
+        return 0;
+    }
+    const bool ok = buf->physics_3d.set_body_material(body_id, friction, restitution);
+    if (ok) {
+        clear_host_error(buf);
+    } else {
+        set_host_error(buf, "physics_3d_set_body_material: failed to set material");
+    }
+    return ok ? 1 : 0;
+}
+
+int cb_physics_3d_set_body_filter(void* user, uint32_t body_id,
+                                  uint32_t layer_mask, uint32_t collide_mask,
+                                  uint32_t is_trigger) {
+    if (!user) {
+        return 0;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (buf->physics_3d.capacity() == 0u || !buf->physics_3d.is_active(body_id)) {
+        set_host_error(buf, "physics_3d_set_body_filter: invalid or inactive body id");
+        return 0;
+    }
+    const bool ok = buf->physics_3d.set_body_filter(body_id, layer_mask, collide_mask, is_trigger != 0u);
+    if (ok) {
+        if (body_id < buf->physics_3d_layers.size()) {
+            buf->physics_3d_layers[body_id] = layer_mask;
+        }
+        clear_host_error(buf);
+    } else {
+        set_host_error(buf, "physics_3d_set_body_filter: failed to set filter");
+    }
+    return ok ? 1 : 0;
+}
+
+uint32_t cb_physics_3d_add_joint(void* user, const GeaiPhysicsJoint3D* joint) {
+    if (!user) {
+        return 0xFFFFFFFFu;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!joint) {
+        record_anomaly(buf, "physics_3d_add_joint", "null joint descriptor");
+        set_host_error(buf, "physics_3d_add_joint: null joint descriptor");
+        return 0xFFFFFFFFu;
+    }
+    if (!finite_f32(joint->anchor_a_x) || !finite_f32(joint->anchor_a_y) || !finite_f32(joint->anchor_a_z) ||
+        !finite_f32(joint->anchor_b_x) || !finite_f32(joint->anchor_b_y) || !finite_f32(joint->anchor_b_z) ||
+        !finite_f32(joint->rest_length) || !finite_f32(joint->stiffness) || !finite_f32(joint->damping) ||
+        joint->rest_length < 0.0f || joint->stiffness < 0.0f || joint->damping < 0.0f) {
+        record_anomaly(buf, "physics_3d_add_joint", "invalid or non-finite joint parameters");
+        set_host_error(buf, "physics_3d_add_joint: invalid or non-finite joint parameters");
+        return 0xFFFFFFFFu;
+    }
+    if (buf->physics_3d.capacity() == 0u) {
+        set_host_error(buf, "physics_3d_add_joint: physics world not initialized");
+        return 0xFFFFFFFFu;
+    }
+    geai::physics3d::Joint3D desc{};
+    desc.id = 0u;
+    desc.body_a = joint->body_a;
+    desc.body_b = joint->body_b;
+    desc.anchor_a[0] = joint->anchor_a_x;
+    desc.anchor_a[1] = joint->anchor_a_y;
+    desc.anchor_a[2] = joint->anchor_a_z;
+    desc.anchor_b[0] = joint->anchor_b_x;
+    desc.anchor_b[1] = joint->anchor_b_y;
+    desc.anchor_b[2] = joint->anchor_b_z;
+    desc.rest_length = joint->rest_length;
+    desc.stiffness = joint->stiffness;
+    desc.damping = joint->damping;
+    desc.kind = joint->kind;
+    desc.active = 1u;
+    const u32 id = buf->physics_3d.add_joint(desc);
+    if (id == 0u || id == 0xFFFFFFFFu) {
+        set_host_error(buf, "physics_3d_add_joint: joint limit reached or invalid body ids");
+    } else {
+        clear_host_error(buf);
+    }
+    return id;
+}
+
+int cb_physics_3d_remove_joint(void* user, uint32_t joint_id) {
+    if (!user) {
+        return 0;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (buf->physics_3d.capacity() == 0u) {
+        return 0;
+    }
+    const bool ok = buf->physics_3d.remove_joint(joint_id);
+    if (ok) {
+        clear_host_error(buf);
+    } else {
+        set_host_error(buf, "physics_3d_remove_joint: invalid or inactive joint id");
+    }
+    return ok ? 1 : 0;
+}
+
+uint32_t cb_physics_3d_raycast_all(void* user,
+                                   float ox, float oy, float oz,
+                                   float dx, float dy, float dz,
+                                   float max_dist,
+                                   uint32_t layer_mask,
+                                   GeaiRaycastHit3D* out_hits,
+                                   uint32_t max_hits) {
+    if (!user || !out_hits || max_hits == 0u) {
+        return 0u;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(ox) || !finite_f32(oy) || !finite_f32(oz) ||
+        !finite_f32(dx) || !finite_f32(dy) || !finite_f32(dz) ||
+        !finite_f32(max_dist) || max_dist < 0.0f) {
+        record_anomaly(buf, "physics_3d_raycast_all", "invalid or non-finite ray arguments");
+        set_host_error(buf, "physics_3d_raycast_all: invalid or non-finite ray arguments");
+        return 0u;
+    }
+    clear_host_error(buf);
+    if (buf->physics_3d.capacity() == 0u || buf->physics_3d.active_count() == 0u) {
+        return 0u;
+    }
+    const u32 mask = (layer_mask == 0u) ? 0xFFFFFFFFu : layer_mask;
+    const u32 cap = std::min<u32>(max_hits, 256u);
+    std::vector<geai::physics3d::RaycastHit3D> raw(cap);
+    const u32 count = buf->physics_3d.raycast_all(ox, oy, oz, dx, dy, dz, max_dist, mask, raw.data(), cap);
+    for (u32 i = 0u; i < count; ++i) {
+        out_hits[i].hit = raw[i].hit ? 1u : 0u;
+        out_hits[i].body_id = raw[i].body;
+        out_hits[i].t = raw[i].distance;
+        out_hits[i].px = raw[i].point.x;
+        out_hits[i].py = raw[i].point.y;
+        out_hits[i].pz = raw[i].point.z;
+        out_hits[i].nx = raw[i].normal.x;
+        out_hits[i].ny = raw[i].normal.y;
+        out_hits[i].nz = raw[i].normal.z;
+    }
+    return count;
+}
+
+int cb_physics_3d_sphere_cast(void* user,
+                              float ox, float oy, float oz,
+                              float dx, float dy, float dz,
+                              float radius,
+                              float max_dist,
+                              uint32_t layer_mask,
+                              GeaiSphereCastHit3D* out_hit) {
+    if (out_hit) {
+        *out_hit = GeaiSphereCastHit3D{};
+        out_hit->body_id = geai::physics3d::kInvalidBody;
+    }
+    if (!user) {
+        return 0;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(ox) || !finite_f32(oy) || !finite_f32(oz) ||
+        !finite_f32(dx) || !finite_f32(dy) || !finite_f32(dz) ||
+        !finite_f32(radius) || !finite_f32(max_dist) ||
+        radius < 0.0f || max_dist < 0.0f) {
+        record_anomaly(buf, "physics_3d_sphere_cast", "invalid or non-finite sphere_cast arguments");
+        set_host_error(buf, "physics_3d_sphere_cast: invalid or non-finite sphere_cast arguments");
+        return 0;
+    }
+    clear_host_error(buf);
+    if (buf->physics_3d.capacity() == 0u || buf->physics_3d.active_count() == 0u) {
+        return 0;
+    }
+    const u32 mask = (layer_mask == 0u) ? 0xFFFFFFFFu : layer_mask;
+    const auto h = buf->physics_3d.sphere_cast(ox, oy, oz, dx, dy, dz, radius, max_dist, mask);
+    if (!h.hit) {
+        return 0;
+    }
+    if (out_hit) {
+        out_hit->hit = 1u;
+        out_hit->body_id = h.body_id;
+        out_hit->distance = h.distance;
+        out_hit->hx = h.hx;
+        out_hit->hy = h.hy;
+        out_hit->hz = h.hz;
+        out_hit->nx = h.nx;
+        out_hit->ny = h.ny;
+        out_hit->nz = h.nz;
+    }
+    return 1;
+}
+
 int cb_physics_3d_raycast(void* user,
                           float ox, float oy, float oz,
                           float dx, float dy, float dz,

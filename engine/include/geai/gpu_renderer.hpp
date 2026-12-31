@@ -136,6 +136,7 @@ struct PostProcessConfig {
     f32 temperature = 0.0f;          // -1.0 (cool) .. +1.0 (warm)
     f32 chromatic_aberration = 0.0f; // 0.0 .. 1.0 radial lens CA
     f32 film_grain = 0.0f;           // 0.0 .. 1.0 cinema grain
+    f32 sharpen_strength = 0.22f;    // 0.0 .. 1.0 Contrast Adaptive Sharpening (CAS)
 };
 
 struct TextDraw {
@@ -260,10 +261,17 @@ struct Billboard3D {
     f32 emissive = 0.0f;
     u32 texture_id = 0u;
     BlendMode blend = BlendMode::Alpha;
+    f32 rotation = 0.0f;
+    f32 u0 = 0.0f;
+    f32 v0 = 0.0f;
+    f32 u1 = 1.0f;
+    f32 v1 = 1.0f;
+    f32 soft_fade = 0.0f;
 };
 
 struct Decal3D {
     Vec3 pos{};
+    Vec3 normal{0.0f, 1.0f, 0.0f};
     f32 width = 2.0f;
     f32 depth = 2.0f;
     f32 rotation_y = 0.0f;
@@ -272,6 +280,25 @@ struct Decal3D {
     f32 b = 0.09f;
     f32 a = 0.82f;
     u32 texture_id = 0u;
+};
+
+struct DirectionalLight3D {
+    bool enabled = false;
+    Vec3 dir{0.4f, 0.8f, -0.4f};
+    f32 r = 1.0f;
+    f32 g = 0.96f;
+    f32 b = 0.90f;
+    f32 intensity = 1.0f;
+    f32 ambient = 0.18f;
+};
+
+struct TrailPoint3D {
+    Vec3 pos{};
+    f32 width = 0.25f;
+    f32 r = 1.0f;
+    f32 g = 1.0f;
+    f32 b = 1.0f;
+    f32 a = 1.0f;
 };
 
 struct WaterPlane3D {
@@ -359,6 +386,44 @@ void build_cylinder_mesh(f32 radius,
                          std::vector<MeshVertex3D>& out_v,
                          std::vector<u32>& out_i);
 
+void build_cone_mesh(f32 radius,
+                     f32 height,
+                     u32 segments,
+                     f32 r,
+                     f32 g,
+                     f32 b,
+                     std::vector<MeshVertex3D>& out_v,
+                     std::vector<u32>& out_i);
+
+void build_capsule_mesh(f32 radius,
+                        f32 cylinder_height,
+                        u32 rings,
+                        u32 segments,
+                        f32 r,
+                        f32 g,
+                        f32 b,
+                        std::vector<MeshVertex3D>& out_v,
+                        std::vector<u32>& out_i);
+
+void build_torus_mesh(f32 major_radius,
+                      f32 minor_radius,
+                      u32 major_segments,
+                      u32 minor_segments,
+                      f32 r,
+                      f32 g,
+                      f32 b,
+                      std::vector<MeshVertex3D>& out_v,
+                      std::vector<u32>& out_i);
+
+void build_wedge_mesh(f32 width,
+                      f32 height,
+                      f32 depth,
+                      f32 r,
+                      f32 g,
+                      f32 b,
+                      std::vector<MeshVertex3D>& out_v,
+                      std::vector<u32>& out_i);
+
 bool load_obj_mesh(const std::string& obj_text,
                    f32 r,
                    f32 g,
@@ -441,6 +506,9 @@ public:
     void set_skybox_3d(const Skybox3D& sky);
     const Skybox3D& skybox_3d() const noexcept;
     void draw_skybox_3d(const Camera3D& cam);
+
+    void set_directional_light_3d(const DirectionalLight3D& light);
+    const DirectionalLight3D& directional_light_3d() const noexcept;
 
     void begin_shadow_pass(const ShadowConfig3D& cfg);
     void draw_shadow_caster(const MeshVertex3D* verts,
@@ -554,6 +622,12 @@ public:
                        const WaterPlane3D& water,
                        Vec3 light_dir = {0.4f, 0.8f, -0.4f});
 
+    void draw_3d_trail(const Camera3D& cam,
+                       const TrailPoint3D* points,
+                       u32 point_count,
+                       u32 texture_id = 0u,
+                       BlendMode blend = BlendMode::Additive);
+
     void draw_3d_debug_box(const Camera3D& cam,
                            Vec3 min_p,
                            Vec3 max_p,
@@ -607,6 +681,30 @@ public:
                               f32 g,
                               f32 b,
                               f32 a);
+
+    void draw_ui_rounded_rect_screen(f32 x,
+                                     f32 y,
+                                     f32 w,
+                                     f32 h,
+                                     f32 radius,
+                                     f32 r,
+                                     f32 g,
+                                     f32 b,
+                                     f32 a,
+                                     f32 border_thickness = 0.0f,
+                                     f32 br = 1.0f,
+                                     f32 bg = 1.0f,
+                                     f32 bb = 1.0f,
+                                     f32 ba = 0.0f);
+
+    void draw_ui_circle_screen(f32 cx,
+                               f32 cy,
+                               f32 radius,
+                               f32 r,
+                               f32 g,
+                               f32 b,
+                               f32 a,
+                               f32 fill_fraction = 1.0f);
 
     void draw_text_screen(f32 x_px,
                           f32 y_px,
