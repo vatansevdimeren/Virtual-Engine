@@ -1,5 +1,17 @@
 #include "dx11_internal.hpp"
 
+// ============================================================================
+// dx11_renderer_resources.cpp — Shaders, Textures, Readback & 3D Primitives
+// ============================================================================
+// Handles:
+//   - WIC in-memory PNG decoding (COM-guarded).
+//   - Custom 2D and post-process HLSL compilation/validation.
+//   - GPU RGBA8 texture creation, optional mipmap generation, and teardown.
+//   - Headless RGB24 staging readback and PNG export.
+//   - Cross-platform procedural 3D primitives (cone, capsule, torus, wedge)
+//     using left-handed Y-up coordinates and clockwise (CW) front-face winding.
+// ============================================================================
+
 #if GEAI_PLATFORM_WINDOWS
     #include <objbase.h>
     #include <wincodec.h>
@@ -403,29 +415,29 @@ void build_cone_mesh(f32 radius,
     out_v.clear();
     out_i.clear();
 
-    const u32 segs = std::clamp(segments, 3u, 512u);
-    const f32 rad = std::max(radius, 1e-4f);
-    const f32 h = std::max(height, 1e-4f);
-    const f32 hh = h * 0.5f;
-    const f32 slant_len = std::sqrt(rad * rad + h * h);
-    const f32 ny = rad / slant_len;
-    const f32 nr = h / slant_len;
+    const u32 clamped_segments = std::clamp(segments, 3u, 512u);
+    const f32 clamped_radius = std::max(radius, 1e-4f);
+    const f32 clamped_height = std::max(height, 1e-4f);
+    const f32 half_height = clamped_height * 0.5f;
+    const f32 slant_len = std::sqrt(clamped_radius * clamped_radius + clamped_height * clamped_height);
+    const f32 normal_y = clamped_radius / slant_len;
+    const f32 normal_radial = clamped_height / slant_len;
 
-    // Side surface: apex + base ring pairs for smooth slant normals
-    for (u32 s = 0u; s < segs; ++s) {
-        const f32 u0 = static_cast<f32>(s) / static_cast<f32>(segs);
-        const f32 u1 = static_cast<f32>(s + 1u) / static_cast<f32>(segs);
-        const f32 t0 = 2.0f * kPi * u0;
-        const f32 t1 = 2.0f * kPi * u1;
-        const f32 tm = 0.5f * (t0 + t1);
-        const f32 c0 = std::cos(t0), s0 = std::sin(t0);
-        const f32 c1 = std::cos(t1), s1 = std::sin(t1);
-        const f32 cm = std::cos(tm), sm = std::sin(tm);
+    // Side surface: apex + base ring pairs for smooth slant normals (CW in LH)
+    for (u32 segment_index = 0u; segment_index < clamped_segments; ++segment_index) {
+        const f32 u0 = static_cast<f32>(segment_index) / static_cast<f32>(clamped_segments);
+        const f32 u1 = static_cast<f32>(segment_index + 1u) / static_cast<f32>(clamped_segments);
+        const f32 angle0 = 2.0f * kPi * u0;
+        const f32 angle1 = 2.0f * kPi * u1;
+        const f32 angle_mid = 0.5f * (angle0 + angle1);
+        const f32 cos0 = std::cos(angle0), sin0 = std::sin(angle0);
+        const f32 cos1 = std::cos(angle1), sin1 = std::sin(angle1);
+        const f32 cos_mid = std::cos(angle_mid), sin_mid = std::sin(angle_mid);
 
         const u32 base = static_cast<u32>(out_v.size());
-        out_v.push_back(MeshVertex3D{0.0f, hh, 0.0f, cm * nr, ny, sm * nr, r, g, b, 1.0f, 0.5f * (u0 + u1), 0.0f});
-        out_v.push_back(MeshVertex3D{c1 * rad, -hh, s1 * rad, c1 * nr, ny, s1 * nr, r, g, b, 1.0f, u1, 1.0f});
-        out_v.push_back(MeshVertex3D{c0 * rad, -hh, s0 * rad, c0 * nr, ny, s0 * nr, r, g, b, 1.0f, u0, 1.0f});
+        out_v.push_back(MeshVertex3D{0.0f, half_height, 0.0f, cos_mid * normal_radial, normal_y, sin_mid * normal_radial, r, g, b, 1.0f, 0.5f * (u0 + u1), 0.0f});
+        out_v.push_back(MeshVertex3D{cos1 * clamped_radius, -half_height, sin1 * clamped_radius, cos1 * normal_radial, normal_y, sin1 * normal_radial, r, g, b, 1.0f, u1, 1.0f});
+        out_v.push_back(MeshVertex3D{cos0 * clamped_radius, -half_height, sin0 * clamped_radius, cos0 * normal_radial, normal_y, sin0 * normal_radial, r, g, b, 1.0f, u0, 1.0f});
         out_i.push_back(base + 0u);
         out_i.push_back(base + 1u);
         out_i.push_back(base + 2u);
@@ -433,17 +445,17 @@ void build_cone_mesh(f32 radius,
 
     // Bottom cap (-Y)
     const u32 bot_center = static_cast<u32>(out_v.size());
-    out_v.push_back(MeshVertex3D{0.0f, -hh, 0.0f, 0.0f, -1.0f, 0.0f, r, g, b, 1.0f, 0.5f, 0.5f});
-    for (u32 s = 0u; s <= segs; ++s) {
-        const f32 theta = 2.0f * kPi * (static_cast<f32>(s) / static_cast<f32>(segs));
-        const f32 cx = std::cos(theta);
-        const f32 cz = std::sin(theta);
-        out_v.push_back(MeshVertex3D{cx * rad, -hh, cz * rad, 0.0f, -1.0f, 0.0f, r, g, b, 1.0f, 0.5f + 0.5f * cx, 0.5f - 0.5f * cz});
+    out_v.push_back(MeshVertex3D{0.0f, -half_height, 0.0f, 0.0f, -1.0f, 0.0f, r, g, b, 1.0f, 0.5f, 0.5f});
+    for (u32 segment_index = 0u; segment_index <= clamped_segments; ++segment_index) {
+        const f32 angle = 2.0f * kPi * (static_cast<f32>(segment_index) / static_cast<f32>(clamped_segments));
+        const f32 cos_angle = std::cos(angle);
+        const f32 sin_angle = std::sin(angle);
+        out_v.push_back(MeshVertex3D{cos_angle * clamped_radius, -half_height, sin_angle * clamped_radius, 0.0f, -1.0f, 0.0f, r, g, b, 1.0f, 0.5f + 0.5f * cos_angle, 0.5f - 0.5f * sin_angle});
     }
-    for (u32 s = 0u; s < segs; ++s) {
+    for (u32 segment_index = 0u; segment_index < clamped_segments; ++segment_index) {
         out_i.push_back(bot_center);
-        out_i.push_back(bot_center + 1u + s);
-        out_i.push_back(bot_center + 1u + s + 1u);
+        out_i.push_back(bot_center + 1u + segment_index);
+        out_i.push_back(bot_center + 1u + segment_index + 1u);
     }
 }
 
@@ -459,33 +471,33 @@ void build_capsule_mesh(f32 radius,
     out_v.clear();
     out_i.clear();
 
-    const u32 n_rings = std::clamp(rings, 3u, 512u);
-    const u32 half_rings = std::max(n_rings / 2u, 2u);
-    const u32 n_sectors = std::clamp(segments, 3u, 512u);
-    const f32 rad = std::max(radius, 1e-4f);
-    const f32 ch = std::max(cylinder_height, 0.0f);
-    const f32 half_ch = ch * 0.5f;
-    const f32 total_h = std::max(ch + 2.0f * rad, 1e-4f);
+    const u32 clamped_rings = std::clamp(rings, 3u, 512u);
+    const u32 half_rings = std::max(clamped_rings / 2u, 2u);
+    const u32 clamped_segments = std::clamp(segments, 3u, 512u);
+    const f32 clamped_radius = std::max(radius, 1e-4f);
+    const f32 clamped_cyl_height = std::max(cylinder_height, 0.0f);
+    const f32 half_cyl_height = clamped_cyl_height * 0.5f;
+    const f32 total_height = std::max(clamped_cyl_height + 2.0f * clamped_radius, 1e-4f);
     const u32 total_rows = (half_rings + 1u) * 2u;
 
-    out_v.reserve(static_cast<usize>(total_rows) * static_cast<usize>(n_sectors + 1u));
-    out_i.reserve(static_cast<usize>(total_rows - 1u) * static_cast<usize>(n_sectors) * 6u);
+    out_v.reserve(static_cast<usize>(total_rows) * static_cast<usize>(clamped_segments + 1u));
+    out_i.reserve(static_cast<usize>(total_rows - 1u) * static_cast<usize>(clamped_segments) * 6u);
 
     auto push_ring = [&](f32 phi, f32 y_center) {
         const f32 sin_phi = std::sin(phi);
         const f32 cos_phi = std::cos(phi);
-        const f32 py = y_center + cos_phi * rad;
-        const f32 v = std::clamp(0.5f - (py / total_h), 0.0f, 1.0f);
-        for (u32 si = 0u; si <= n_sectors; ++si) {
-            const f32 u = static_cast<f32>(si) / static_cast<f32>(n_sectors);
+        const f32 py = y_center + cos_phi * clamped_radius;
+        const f32 v = std::clamp(0.5f - (py / total_height), 0.0f, 1.0f);
+        for (u32 segment_index = 0u; segment_index <= clamped_segments; ++segment_index) {
+            const f32 u = static_cast<f32>(segment_index) / static_cast<f32>(clamped_segments);
             const f32 theta = 2.0f * kPi * u;
             const f32 nx = sin_phi * std::cos(theta);
             const f32 ny = cos_phi;
             const f32 nz = sin_phi * std::sin(theta);
             out_v.push_back(MeshVertex3D{
-                nx * rad,
+                nx * clamped_radius,
                 py,
-                nz * rad,
+                nz * clamped_radius,
                 nx,
                 ny,
                 nz,
@@ -500,31 +512,31 @@ void build_capsule_mesh(f32 radius,
     };
 
     // Top hemisphere (phi: 0 .. pi/2)
-    for (u32 ri = 0u; ri <= half_rings; ++ri) {
-        const f32 phi = (kPi * 0.5f) * (static_cast<f32>(ri) / static_cast<f32>(half_rings));
-        push_ring(phi, half_ch);
+    for (u32 ring_index = 0u; ring_index <= half_rings; ++ring_index) {
+        const f32 phi = (kPi * 0.5f) * (static_cast<f32>(ring_index) / static_cast<f32>(half_rings));
+        push_ring(phi, half_cyl_height);
     }
     // Bottom hemisphere (phi: pi/2 .. pi)
-    for (u32 ri = 0u; ri <= half_rings; ++ri) {
-        const f32 phi = (kPi * 0.5f) + (kPi * 0.5f) * (static_cast<f32>(ri) / static_cast<f32>(half_rings));
-        push_ring(phi, -half_ch);
+    for (u32 ring_index = 0u; ring_index <= half_rings; ++ring_index) {
+        const f32 phi = (kPi * 0.5f) + (kPi * 0.5f) * (static_cast<f32>(ring_index) / static_cast<f32>(half_rings));
+        push_ring(phi, -half_cyl_height);
     }
 
-    const u32 stride = n_sectors + 1u;
-    for (u32 ri = 0u; ri + 1u < total_rows; ++ri) {
-        for (u32 si = 0u; si < n_sectors; ++si) {
-            const u32 a = ri * stride + si;
-            const u32 b_idx = a + 1u;
-            const u32 c = (ri + 1u) * stride + si + 1u;
-            const u32 d = (ri + 1u) * stride + si;
+    const u32 stride = clamped_segments + 1u;
+    for (u32 ring_index = 0u; ring_index + 1u < total_rows; ++ring_index) {
+        for (u32 segment_index = 0u; segment_index < clamped_segments; ++segment_index) {
+            const u32 top_left = ring_index * stride + segment_index;
+            const u32 top_right = top_left + 1u;
+            const u32 bottom_right = (ring_index + 1u) * stride + segment_index + 1u;
+            const u32 bottom_left = (ring_index + 1u) * stride + segment_index;
 
-            out_i.push_back(a);
-            out_i.push_back(b_idx);
-            out_i.push_back(c);
+            out_i.push_back(top_left);
+            out_i.push_back(top_right);
+            out_i.push_back(bottom_right);
 
-            out_i.push_back(a);
-            out_i.push_back(c);
-            out_i.push_back(d);
+            out_i.push_back(top_left);
+            out_i.push_back(bottom_right);
+            out_i.push_back(bottom_left);
         }
     }
 }
@@ -541,34 +553,34 @@ void build_torus_mesh(f32 major_radius,
     out_v.clear();
     out_i.clear();
 
-    const u32 maj_s = std::clamp(major_segments, 3u, 512u);
-    const u32 min_s = std::clamp(minor_segments, 3u, 512u);
-    const f32 R = std::max(major_radius, 1e-4f);
-    const f32 mr = std::max(minor_radius, 1e-4f);
+    const u32 clamped_major = std::clamp(major_segments, 3u, 512u);
+    const u32 clamped_minor = std::clamp(minor_segments, 3u, 512u);
+    const f32 clamped_major_radius = std::max(major_radius, 1e-4f);
+    const f32 clamped_minor_radius = std::max(minor_radius, 1e-4f);
 
-    out_v.reserve(static_cast<usize>(maj_s + 1u) * static_cast<usize>(min_s + 1u));
-    out_i.reserve(static_cast<usize>(maj_s) * static_cast<usize>(min_s) * 6u);
+    out_v.reserve(static_cast<usize>(clamped_major + 1u) * static_cast<usize>(clamped_minor + 1u));
+    out_i.reserve(static_cast<usize>(clamped_major) * static_cast<usize>(clamped_minor) * 6u);
 
-    for (u32 i = 0u; i <= maj_s; ++i) {
-        const f32 u = static_cast<f32>(i) / static_cast<f32>(maj_s);
+    for (u32 major_index = 0u; major_index <= clamped_major; ++major_index) {
+        const f32 u = static_cast<f32>(major_index) / static_cast<f32>(clamped_major);
         const f32 theta = 2.0f * kPi * u;
-        const f32 ct = std::cos(theta);
-        const f32 st = std::sin(theta);
+        const f32 cos_theta = std::cos(theta);
+        const f32 sin_theta = std::sin(theta);
 
-        for (u32 j = 0u; j <= min_s; ++j) {
-            const f32 v = static_cast<f32>(j) / static_cast<f32>(min_s);
+        for (u32 minor_index = 0u; minor_index <= clamped_minor; ++minor_index) {
+            const f32 v = static_cast<f32>(minor_index) / static_cast<f32>(clamped_minor);
             const f32 phi = 2.0f * kPi * v;
-            const f32 cp = std::cos(phi);
-            const f32 sp = std::sin(phi);
+            const f32 cos_phi = std::cos(phi);
+            const f32 sin_phi = std::sin(phi);
 
-            const f32 ring_r = R + mr * cp;
+            const f32 ring_radius = clamped_major_radius + clamped_minor_radius * cos_phi;
             out_v.push_back(MeshVertex3D{
-                ring_r * ct,
-                mr * sp,
-                ring_r * st,
-                cp * ct,
-                sp,
-                cp * st,
+                ring_radius * cos_theta,
+                clamped_minor_radius * sin_phi,
+                ring_radius * sin_theta,
+                cos_phi * cos_theta,
+                sin_phi,
+                cos_phi * sin_theta,
                 r,
                 g,
                 b,
@@ -579,21 +591,21 @@ void build_torus_mesh(f32 major_radius,
         }
     }
 
-    const u32 stride = min_s + 1u;
-    for (u32 i = 0u; i < maj_s; ++i) {
-        for (u32 j = 0u; j < min_s; ++j) {
-            const u32 a = i * stride + j;
-            const u32 b_idx = (i + 1u) * stride + j;
-            const u32 c = (i + 1u) * stride + (j + 1u);
-            const u32 d = i * stride + (j + 1u);
+    const u32 stride = clamped_minor + 1u;
+    for (u32 major_index = 0u; major_index < clamped_major; ++major_index) {
+        for (u32 minor_index = 0u; minor_index < clamped_minor; ++minor_index) {
+            const u32 i0 = major_index * stride + minor_index;
+            const u32 i1 = (major_index + 1u) * stride + minor_index;
+            const u32 i2 = (major_index + 1u) * stride + (minor_index + 1u);
+            const u32 i3 = major_index * stride + (minor_index + 1u);
 
-            out_i.push_back(a);
-            out_i.push_back(d);
-            out_i.push_back(c);
+            out_i.push_back(i0);
+            out_i.push_back(i3);
+            out_i.push_back(i2);
 
-            out_i.push_back(a);
-            out_i.push_back(c);
-            out_i.push_back(b_idx);
+            out_i.push_back(i0);
+            out_i.push_back(i2);
+            out_i.push_back(i1);
         }
     }
 }
@@ -611,10 +623,10 @@ void build_wedge_mesh(f32 width,
     out_v.reserve(18u);
     out_i.reserve(24u);
 
-    const f32 hw = std::max(width, 1e-4f) * 0.5f;
-    const f32 hh = std::max(height, 1e-4f) * 0.5f;
-    const f32 hd = std::max(depth, 1e-4f) * 0.5f;
-    const Vec3 slope_n = vec3_normalize({0.0f, depth, -height});
+    const f32 half_width = std::max(width, 1e-4f) * 0.5f;
+    const f32 half_height = std::max(height, 1e-4f) * 0.5f;
+    const f32 half_depth = std::max(depth, 1e-4f) * 0.5f;
+    const Vec3 slope_normal = vec3_normalize({0.0f, depth, -height});
 
     auto push_quad = [&](Vec3 p0, Vec3 p1, Vec3 p2, Vec3 p3, Vec3 n) {
         const u32 base = static_cast<u32>(out_v.size());
@@ -641,15 +653,15 @@ void build_wedge_mesh(f32 width,
     };
 
     // Bottom (-Y)
-    push_quad({-hw, -hh, hd}, {-hw, -hh, -hd}, {hw, -hh, -hd}, {hw, -hh, hd}, {0.0f, -1.0f, 0.0f});
+    push_quad({-half_width, -half_height, half_depth}, {-half_width, -half_height, -half_depth}, {half_width, -half_height, -half_depth}, {half_width, -half_height, half_depth}, {0.0f, -1.0f, 0.0f});
     // Back vertical (+Z)
-    push_quad({hw, -hh, hd}, {hw, hh, hd}, {-hw, hh, hd}, {-hw, -hh, hd}, {0.0f, 0.0f, 1.0f});
+    push_quad({half_width, -half_height, half_depth}, {half_width, half_height, half_depth}, {-half_width, half_height, half_depth}, {-half_width, -half_height, half_depth}, {0.0f, 0.0f, 1.0f});
     // Top ramp slope (rises from -Z bottom to +Z top)
-    push_quad({-hw, -hh, -hd}, {-hw, hh, hd}, {hw, hh, hd}, {hw, -hh, -hd}, slope_n);
+    push_quad({-half_width, -half_height, -half_depth}, {-half_width, half_height, half_depth}, {half_width, half_height, half_depth}, {half_width, -half_height, -half_depth}, slope_normal);
     // Left side (-X)
-    push_tri({-hw, -hh, hd}, {-hw, hh, hd}, {-hw, -hh, -hd}, {-1.0f, 0.0f, 0.0f}, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f);
+    push_tri({-half_width, -half_height, half_depth}, {-half_width, half_height, half_depth}, {-half_width, -half_height, -half_depth}, {-1.0f, 0.0f, 0.0f}, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f);
     // Right side (+X)
-    push_tri({hw, -hh, -hd}, {hw, hh, hd}, {hw, -hh, hd}, {1.0f, 0.0f, 0.0f}, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f, 1.0f);
+    push_tri({half_width, -half_height, -half_depth}, {half_width, half_height, half_depth}, {half_width, -half_height, half_depth}, {1.0f, 0.0f, 0.0f}, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f, 1.0f);
 }
 
 }  // namespace geai::gpu

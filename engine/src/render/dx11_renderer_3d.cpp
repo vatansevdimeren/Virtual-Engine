@@ -1,5 +1,17 @@
 #include "dx11_internal.hpp"
 
+// ============================================================================
+// dx11_renderer_3d.cpp — 3D Rendering Passes (Shadows, PBR, FX & Debug)
+// ============================================================================
+// Conventions:
+//   - Left-handed (LH) Y-up view & projection matrices (mat4_look_at_lh,
+//     mat4_perspective_fov_lh, mat4_ortho_lh) with clockwise (CW) front faces.
+//   - Toon outlines use an inverted-hull second pass: front faces are culled
+//     (rast_cull_front) and vertex positions are extruded along normals.
+//   - Transparent passes (billboards, decals, water, ribbon trails) test depth
+//     without writing to the depth buffer (depth_read_only_state).
+// ============================================================================
+
 namespace geai::gpu {
 
 void Dx11Renderer::set_directional_light_3d(const DirectionalLight3D& light) {
@@ -151,70 +163,70 @@ void Dx11Renderer::Impl::draw_3d_mesh_instanced_internal(const Camera3D& cam,
     const f32 aspect = static_cast<f32>(std::max(vp_width, 1u)) / static_cast<f32>(std::max(vp_height, 1u));
     const Mat4 view = mat4_look_at_lh(cam.pos, cam.target, cam.up);
     const Mat4 proj = mat4_perspective_fov_lh(cam.fov_deg, aspect, cam.near_z, cam.far_z);
-    const Vec3 norm_light = dir_light_cfg.enabled ? vec3_normalize(dir_light_cfg.dir) : vec3_normalize(light_dir);
-    const u32 active_pl = (lights != nullptr) ? std::min(light_count, kMaxPointLights3D) : 0u;
+    const Vec3 light_dir_norm = dir_light_cfg.enabled ? vec3_normalize(dir_light_cfg.dir) : vec3_normalize(light_dir);
+    const u32 active_point_lights = (lights != nullptr) ? std::min(light_count, kMaxPointLights3D) : 0u;
 
-    MeshCB cb{};
-    cb.model = Mat4::identity();
-    cb.view_proj = Mat4::multiply(view, proj);
-    cb.light_view_proj = light_view_proj;
-    cb.light_dir_x = norm_light.x;
-    cb.light_dir_y = norm_light.y;
-    cb.light_dir_z = norm_light.z;
-    cb.ambient = dir_light_cfg.enabled ? std::max(dir_light_cfg.ambient, 0.0f) : 0.22f;
+    MeshCB mesh_cb_data{};
+    mesh_cb_data.model = Mat4::identity();
+    mesh_cb_data.view_proj = Mat4::multiply(view, proj);
+    mesh_cb_data.light_view_proj = light_view_proj;
+    mesh_cb_data.light_dir_x = light_dir_norm.x;
+    mesh_cb_data.light_dir_y = light_dir_norm.y;
+    mesh_cb_data.light_dir_z = light_dir_norm.z;
+    mesh_cb_data.ambient = dir_light_cfg.enabled ? std::max(dir_light_cfg.ambient, 0.0f) : 0.22f;
     if (dir_light_cfg.enabled) {
-        const f32 d_int = std::max(dir_light_cfg.intensity, 0.0f);
-        cb.dir_light_r = dir_light_cfg.r * d_int;
-        cb.dir_light_g = dir_light_cfg.g * d_int;
-        cb.dir_light_b = dir_light_cfg.b * d_int;
+        const f32 dir_intensity = std::max(dir_light_cfg.intensity, 0.0f);
+        mesh_cb_data.dir_light_r = dir_light_cfg.r * dir_intensity;
+        mesh_cb_data.dir_light_g = dir_light_cfg.g * dir_intensity;
+        mesh_cb_data.dir_light_b = dir_light_cfg.b * dir_intensity;
     }
-    cb.point_light_count = static_cast<f32>(active_pl);
-    cb.cam_pos_x = cam.pos.x;
-    cb.cam_pos_y = cam.pos.y;
-    cb.cam_pos_z = cam.pos.z;
-    cb.fog_r = fog_3d.r;
-    cb.fog_g = fog_3d.g;
-    cb.fog_b = fog_3d.b;
-    cb.fog_enabled = fog_3d.enabled ? 1.0f : 0.0f;
-    cb.fog_start = fog_3d.start;
-    cb.fog_end = fog_3d.end;
-    cb.pbr_roughness = material.roughness;
-    cb.pbr_metallic = material.metallic;
-    cb.pbr_emissive = material.emissive;
-    cb.pbr_normal_scale = material.normal_scale;
-    cb.has_normal_map = is_texture_valid(material.normal_tex_id) ? 1.0f : 0.0f;
-    cb.has_orm_map = is_texture_valid(material.orm_tex_id) ? 1.0f : 0.0f;
-    cb.shadow_enabled = shadow_map_valid ? 1.0f : 0.0f;
-    cb.shadow_bias = shadow_cfg.bias;
-    cb.shadow_strength = shadow_cfg.strength;
-    cb.inv_shadow_res = 1.0f / static_cast<f32>(kShadowMapSize);
-    cb.has_emissive_map = is_texture_valid(material.emissive_tex_id) ? 1.0f : 0.0f;
+    mesh_cb_data.point_light_count = static_cast<f32>(active_point_lights);
+    mesh_cb_data.cam_pos_x = cam.pos.x;
+    mesh_cb_data.cam_pos_y = cam.pos.y;
+    mesh_cb_data.cam_pos_z = cam.pos.z;
+    mesh_cb_data.fog_r = fog_3d.r;
+    mesh_cb_data.fog_g = fog_3d.g;
+    mesh_cb_data.fog_b = fog_3d.b;
+    mesh_cb_data.fog_enabled = fog_3d.enabled ? 1.0f : 0.0f;
+    mesh_cb_data.fog_start = fog_3d.start;
+    mesh_cb_data.fog_end = fog_3d.end;
+    mesh_cb_data.pbr_roughness = material.roughness;
+    mesh_cb_data.pbr_metallic = material.metallic;
+    mesh_cb_data.pbr_emissive = material.emissive;
+    mesh_cb_data.pbr_normal_scale = material.normal_scale;
+    mesh_cb_data.has_normal_map = is_texture_valid(material.normal_tex_id) ? 1.0f : 0.0f;
+    mesh_cb_data.has_orm_map = is_texture_valid(material.orm_tex_id) ? 1.0f : 0.0f;
+    mesh_cb_data.shadow_enabled = shadow_map_valid ? 1.0f : 0.0f;
+    mesh_cb_data.shadow_bias = shadow_cfg.bias;
+    mesh_cb_data.shadow_strength = shadow_cfg.strength;
+    mesh_cb_data.inv_shadow_res = 1.0f / static_cast<f32>(kShadowMapSize);
+    mesh_cb_data.has_emissive_map = is_texture_valid(material.emissive_tex_id) ? 1.0f : 0.0f;
     last_cam_near_z = std::max(cam.near_z, 0.001f);
     last_cam_far_z = std::max(cam.far_z, last_cam_near_z + 0.1f);
-    cb.alpha_cutoff = (material.alpha_mode == AlphaMode3D::Mask) ? material.alpha_cutoff : -1.0f;
-    cb.debug_view_mode = static_cast<f32>(static_cast<u32>(debug_view_mode));
-    cb.pbr_alpha_mode = static_cast<f32>(static_cast<u32>(material.alpha_mode));
-    cb.uv_scale_x = material.uv_scale_x;
-    cb.uv_scale_y = material.uv_scale_y;
-    cb.uv_offset_x = material.uv_offset_x;
-    cb.uv_offset_y = material.uv_offset_y;
-    cb.shading_mode = static_cast<f32>(static_cast<u32>(material.shading_mode));
-    cb.outline_width = material.outline_width;
-    cb.outline_extrude = 0.0f;
-    populate_sky_ibl(cb);
-    for (u32 i = 0; i < active_pl; ++i) {
-        cb.point_lights[i].pos_x = lights[i].pos.x;
-        cb.point_lights[i].pos_y = lights[i].pos.y;
-        cb.point_lights[i].pos_z = lights[i].pos.z;
-        cb.point_lights[i].radius = lights[i].radius;
-        cb.point_lights[i].r = lights[i].r;
-        cb.point_lights[i].g = lights[i].g;
-        cb.point_lights[i].b = lights[i].b;
-        cb.point_lights[i].intensity = lights[i].intensity;
+    mesh_cb_data.alpha_cutoff = (material.alpha_mode == AlphaMode3D::Mask) ? material.alpha_cutoff : -1.0f;
+    mesh_cb_data.debug_view_mode = static_cast<f32>(static_cast<u32>(debug_view_mode));
+    mesh_cb_data.pbr_alpha_mode = static_cast<f32>(static_cast<u32>(material.alpha_mode));
+    mesh_cb_data.uv_scale_x = material.uv_scale_x;
+    mesh_cb_data.uv_scale_y = material.uv_scale_y;
+    mesh_cb_data.uv_offset_x = material.uv_offset_x;
+    mesh_cb_data.uv_offset_y = material.uv_offset_y;
+    mesh_cb_data.shading_mode = static_cast<f32>(static_cast<u32>(material.shading_mode));
+    mesh_cb_data.outline_width = material.outline_width;
+    mesh_cb_data.outline_extrude = 0.0f;
+    populate_sky_ibl(mesh_cb_data);
+    for (u32 i = 0; i < active_point_lights; ++i) {
+        mesh_cb_data.point_lights[i].pos_x = lights[i].pos.x;
+        mesh_cb_data.point_lights[i].pos_y = lights[i].pos.y;
+        mesh_cb_data.point_lights[i].pos_z = lights[i].pos.z;
+        mesh_cb_data.point_lights[i].radius = lights[i].radius;
+        mesh_cb_data.point_lights[i].r = lights[i].r;
+        mesh_cb_data.point_lights[i].g = lights[i].g;
+        mesh_cb_data.point_lights[i].b = lights[i].b;
+        mesh_cb_data.point_lights[i].intensity = lights[i].intensity;
     }
 
     if (FAILED(context->Map(mesh_cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) return;
-    std::memcpy(mapped.pData, &cb, sizeof(cb));
+    std::memcpy(mapped.pData, &mesh_cb_data, sizeof(mesh_cb_data));
     context->Unmap(mesh_cb.Get(), 0u);
 
     ID3D11RenderTargetView* target_rtv = hdr_rtv.Get();
@@ -222,10 +234,10 @@ void Dx11Renderer::Impl::draw_3d_mesh_instanced_internal(const Camera3D& cam,
 
     const f32 blend_factor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     const bool use_depth_write = depth_write && (material.alpha_mode != AlphaMode3D::Blend);
-    ID3D11BlendState* bs = (material.alpha_mode == AlphaMode3D::Opaque)
-                               ? opaque_blend_state.Get()
-                               : alpha_blend_state.Get();
-    context->OMSetBlendState(bs, blend_factor, 0xFFFFFFFFu);
+    ID3D11BlendState* blend_state = (material.alpha_mode == AlphaMode3D::Opaque)
+                                        ? opaque_blend_state.Get()
+                                        : alpha_blend_state.Get();
+    context->OMSetBlendState(blend_state, blend_factor, 0xFFFFFFFFu);
     context->OMSetDepthStencilState(
         use_depth_write ? depth_enabled_state.Get() : depth_read_only_state.Get(), 0u);
     context->RSSetState(resolve_3d_rasterizer(material));
@@ -255,7 +267,7 @@ void Dx11Renderer::Impl::draw_3d_mesh_instanced_internal(const Camera3D& cam,
     context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     context->VSSetConstantBuffers(0u, 1u, cbs);
     context->PSSetConstantBuffers(0u, 1u, cbs);
-    const u32 active_sl = upload_and_bind_spot_lights_ps();
+    const u32 active_spot_lights = upload_and_bind_spot_lights_ps();
     context->VSSetShader(mesh_inst_vs.Get(), nullptr, 0u);
     context->PSSetShader(mesh_ps.Get(), nullptr, 0u);
     context->PSSetShaderResources(0u, 5u, srvs);
@@ -263,7 +275,7 @@ void Dx11Renderer::Impl::draw_3d_mesh_instanced_internal(const Camera3D& cam,
     context->DrawIndexedInstanced(index_count, instance_count, 0u, 0, 0u);
 
     stats.triangles_3d += (index_count / 3u) * instance_count;
-    stats.lights_active = std::max(stats.lights_active, active_pl + active_sl);
+    stats.lights_active = std::max(stats.lights_active, active_point_lights + active_spot_lights);
     frame_finalized = false;
 }
 
@@ -609,66 +621,66 @@ void Dx11Renderer::draw_3d_mesh_pbr(const Camera3D& cam,
     impl_->last_cam_far_z = std::max(cam.far_z, impl_->last_cam_near_z + 0.1f);
     const Mat4 view = mat4_look_at_lh(cam.pos, cam.target, cam.up);
     const Mat4 proj = mat4_perspective_fov_lh(cam.fov_deg, aspect, cam.near_z, cam.far_z);
-    const Vec3 norm_light = impl_->dir_light_cfg.enabled
-                                ? vec3_normalize(impl_->dir_light_cfg.dir)
-                                : vec3_normalize(light_dir);
-    const u32 active_pl = (lights != nullptr) ? std::min(light_count, kMaxPointLights3D) : 0u;
+    const Vec3 light_dir_norm = impl_->dir_light_cfg.enabled
+                                    ? vec3_normalize(impl_->dir_light_cfg.dir)
+                                    : vec3_normalize(light_dir);
+    const u32 active_point_lights = (lights != nullptr) ? std::min(light_count, kMaxPointLights3D) : 0u;
 
-    MeshCB cb{};
-    cb.model = (model_matrix != nullptr) ? *model_matrix : Mat4::identity();
-    cb.view_proj = Mat4::multiply(view, proj);
-    cb.light_view_proj = impl_->light_view_proj;
-    cb.light_dir_x = norm_light.x;
-    cb.light_dir_y = norm_light.y;
-    cb.light_dir_z = norm_light.z;
-    cb.ambient = impl_->dir_light_cfg.enabled ? std::max(impl_->dir_light_cfg.ambient, 0.0f) : 0.22f;
+    MeshCB mesh_cb_data{};
+    mesh_cb_data.model = (model_matrix != nullptr) ? *model_matrix : Mat4::identity();
+    mesh_cb_data.view_proj = Mat4::multiply(view, proj);
+    mesh_cb_data.light_view_proj = impl_->light_view_proj;
+    mesh_cb_data.light_dir_x = light_dir_norm.x;
+    mesh_cb_data.light_dir_y = light_dir_norm.y;
+    mesh_cb_data.light_dir_z = light_dir_norm.z;
+    mesh_cb_data.ambient = impl_->dir_light_cfg.enabled ? std::max(impl_->dir_light_cfg.ambient, 0.0f) : 0.22f;
     if (impl_->dir_light_cfg.enabled) {
-        const f32 d_int = std::max(impl_->dir_light_cfg.intensity, 0.0f);
-        cb.dir_light_r = impl_->dir_light_cfg.r * d_int;
-        cb.dir_light_g = impl_->dir_light_cfg.g * d_int;
-        cb.dir_light_b = impl_->dir_light_cfg.b * d_int;
+        const f32 dir_intensity = std::max(impl_->dir_light_cfg.intensity, 0.0f);
+        mesh_cb_data.dir_light_r = impl_->dir_light_cfg.r * dir_intensity;
+        mesh_cb_data.dir_light_g = impl_->dir_light_cfg.g * dir_intensity;
+        mesh_cb_data.dir_light_b = impl_->dir_light_cfg.b * dir_intensity;
     }
-    cb.point_light_count = static_cast<f32>(active_pl);
-    cb.cam_pos_x = cam.pos.x;
-    cb.cam_pos_y = cam.pos.y;
-    cb.cam_pos_z = cam.pos.z;
-    cb.fog_r = impl_->fog_3d.r;
-    cb.fog_g = impl_->fog_3d.g;
-    cb.fog_b = impl_->fog_3d.b;
-    cb.fog_enabled = impl_->fog_3d.enabled ? 1.0f : 0.0f;
-    cb.fog_start = impl_->fog_3d.start;
-    cb.fog_end = impl_->fog_3d.end;
-    cb.pbr_roughness = material.roughness;
-    cb.pbr_metallic = material.metallic;
-    cb.pbr_emissive = material.emissive;
-    cb.pbr_normal_scale = material.normal_scale;
-    cb.has_normal_map = impl_->is_texture_valid(material.normal_tex_id) ? 1.0f : 0.0f;
-    cb.has_orm_map = impl_->is_texture_valid(material.orm_tex_id) ? 1.0f : 0.0f;
-    cb.shadow_enabled = impl_->shadow_map_valid ? 1.0f : 0.0f;
-    cb.shadow_bias = impl_->shadow_cfg.bias;
-    cb.shadow_strength = impl_->shadow_cfg.strength;
-    cb.inv_shadow_res = 1.0f / static_cast<f32>(kShadowMapSize);
-    cb.has_emissive_map = impl_->is_texture_valid(material.emissive_tex_id) ? 1.0f : 0.0f;
-    cb.alpha_cutoff = (material.alpha_mode == AlphaMode3D::Mask) ? material.alpha_cutoff : -1.0f;
-    cb.debug_view_mode = static_cast<f32>(static_cast<u32>(impl_->debug_view_mode));
-    cb.pbr_alpha_mode = static_cast<f32>(static_cast<u32>(material.alpha_mode));
-    cb.uv_scale_x = material.uv_scale_x;
-    cb.uv_scale_y = material.uv_scale_y;
-    cb.uv_offset_x = material.uv_offset_x;
-    cb.uv_offset_y = material.uv_offset_y;
-    cb.shading_mode = static_cast<f32>(static_cast<u32>(material.shading_mode));
-    cb.outline_width = material.outline_width;
-    cb.outline_extrude = 0.0f;
-    impl_->populate_sky_ibl(cb);
-    for (u32 i = 0; i < active_pl; ++i) {
-        cb.point_lights[i].pos_x = lights[i].pos.x;
-        cb.point_lights[i].pos_y = lights[i].pos.y;
-        cb.point_lights[i].pos_z = lights[i].pos.z;
-        cb.point_lights[i].radius = lights[i].radius;
-        cb.point_lights[i].r = lights[i].r;
-        cb.point_lights[i].g = lights[i].g;
-        cb.point_lights[i].b = lights[i].b;
-        cb.point_lights[i].intensity = lights[i].intensity;
+    mesh_cb_data.point_light_count = static_cast<f32>(active_point_lights);
+    mesh_cb_data.cam_pos_x = cam.pos.x;
+    mesh_cb_data.cam_pos_y = cam.pos.y;
+    mesh_cb_data.cam_pos_z = cam.pos.z;
+    mesh_cb_data.fog_r = impl_->fog_3d.r;
+    mesh_cb_data.fog_g = impl_->fog_3d.g;
+    mesh_cb_data.fog_b = impl_->fog_3d.b;
+    mesh_cb_data.fog_enabled = impl_->fog_3d.enabled ? 1.0f : 0.0f;
+    mesh_cb_data.fog_start = impl_->fog_3d.start;
+    mesh_cb_data.fog_end = impl_->fog_3d.end;
+    mesh_cb_data.pbr_roughness = material.roughness;
+    mesh_cb_data.pbr_metallic = material.metallic;
+    mesh_cb_data.pbr_emissive = material.emissive;
+    mesh_cb_data.pbr_normal_scale = material.normal_scale;
+    mesh_cb_data.has_normal_map = impl_->is_texture_valid(material.normal_tex_id) ? 1.0f : 0.0f;
+    mesh_cb_data.has_orm_map = impl_->is_texture_valid(material.orm_tex_id) ? 1.0f : 0.0f;
+    mesh_cb_data.shadow_enabled = impl_->shadow_map_valid ? 1.0f : 0.0f;
+    mesh_cb_data.shadow_bias = impl_->shadow_cfg.bias;
+    mesh_cb_data.shadow_strength = impl_->shadow_cfg.strength;
+    mesh_cb_data.inv_shadow_res = 1.0f / static_cast<f32>(kShadowMapSize);
+    mesh_cb_data.has_emissive_map = impl_->is_texture_valid(material.emissive_tex_id) ? 1.0f : 0.0f;
+    mesh_cb_data.alpha_cutoff = (material.alpha_mode == AlphaMode3D::Mask) ? material.alpha_cutoff : -1.0f;
+    mesh_cb_data.debug_view_mode = static_cast<f32>(static_cast<u32>(impl_->debug_view_mode));
+    mesh_cb_data.pbr_alpha_mode = static_cast<f32>(static_cast<u32>(material.alpha_mode));
+    mesh_cb_data.uv_scale_x = material.uv_scale_x;
+    mesh_cb_data.uv_scale_y = material.uv_scale_y;
+    mesh_cb_data.uv_offset_x = material.uv_offset_x;
+    mesh_cb_data.uv_offset_y = material.uv_offset_y;
+    mesh_cb_data.shading_mode = static_cast<f32>(static_cast<u32>(material.shading_mode));
+    mesh_cb_data.outline_width = material.outline_width;
+    mesh_cb_data.outline_extrude = 0.0f;
+    impl_->populate_sky_ibl(mesh_cb_data);
+    for (u32 i = 0; i < active_point_lights; ++i) {
+        mesh_cb_data.point_lights[i].pos_x = lights[i].pos.x;
+        mesh_cb_data.point_lights[i].pos_y = lights[i].pos.y;
+        mesh_cb_data.point_lights[i].pos_z = lights[i].pos.z;
+        mesh_cb_data.point_lights[i].radius = lights[i].radius;
+        mesh_cb_data.point_lights[i].r = lights[i].r;
+        mesh_cb_data.point_lights[i].g = lights[i].g;
+        mesh_cb_data.point_lights[i].b = lights[i].b;
+        mesh_cb_data.point_lights[i].intensity = lights[i].intensity;
     }
 
     ID3D11RenderTargetView* hdr_rtv = impl_->hdr_rtv.Get();
@@ -676,10 +688,10 @@ void Dx11Renderer::draw_3d_mesh_pbr(const Camera3D& cam,
 
     const f32 blend_factor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     const bool use_depth_write = (material.alpha_mode != AlphaMode3D::Blend);
-    ID3D11BlendState* bs = (material.alpha_mode == AlphaMode3D::Opaque)
-                               ? impl_->opaque_blend_state.Get()
-                               : impl_->alpha_blend_state.Get();
-    impl_->context->OMSetBlendState(bs, blend_factor, 0xFFFFFFFFu);
+    ID3D11BlendState* blend_state = (material.alpha_mode == AlphaMode3D::Opaque)
+                                        ? impl_->opaque_blend_state.Get()
+                                        : impl_->alpha_blend_state.Get();
+    impl_->context->OMSetBlendState(blend_state, blend_factor, 0xFFFFFFFFu);
     impl_->context->OMSetDepthStencilState(
         use_depth_write ? impl_->depth_enabled_state.Get() : impl_->depth_read_only_state.Get(), 0u);
 
@@ -706,38 +718,39 @@ void Dx11Renderer::draw_3d_mesh_pbr(const Camera3D& cam,
     impl_->context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     impl_->context->VSSetConstantBuffers(0u, 1u, cbs);
     impl_->context->PSSetConstantBuffers(0u, 1u, cbs);
-    const u32 active_sl = impl_->upload_and_bind_spot_lights_ps();
+    const u32 active_spot_lights = impl_->upload_and_bind_spot_lights_ps();
     impl_->context->VSSetShader(impl_->mesh_vs.Get(), nullptr, 0u);
     impl_->context->PSSetShader(impl_->mesh_ps.Get(), nullptr, 0u);
     impl_->context->PSSetShaderResources(0u, 5u, srvs);
     impl_->context->PSSetSamplers(0u, 3u, samps);
 
-    // Inverted-hull back-face toon outline pass (front-face culled).
+    // Inverted-hull toon outline pass: cull front faces (rast_cull_front) so only
+    // the normal-extruded back-facing shell is drawn behind the silhouette.
     if (material.shading_mode == ShadingMode3D::Toon &&
         material.outline_width > 0.0005f &&
         impl_->rast_cull_front &&
         !impl_->wireframe_3d &&
         impl_->debug_view_mode == DebugViewMode::Lit) {
-        cb.outline_extrude = std::clamp(material.outline_width, 0.001f, 0.08f);
+        mesh_cb_data.outline_extrude = std::clamp(material.outline_width, 0.001f, 0.08f);
         if (SUCCEEDED(impl_->context->Map(impl_->mesh_cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
-            std::memcpy(mapped.pData, &cb, sizeof(cb));
+            std::memcpy(mapped.pData, &mesh_cb_data, sizeof(mesh_cb_data));
             impl_->context->Unmap(impl_->mesh_cb.Get(), 0u);
             impl_->context->RSSetState(impl_->rast_cull_front.Get());
             impl_->context->DrawIndexed(index_count, 0u, 0);
             impl_->stats.triangles_3d += index_count / 3u;
         }
-        cb.outline_extrude = 0.0f;
+        mesh_cb_data.outline_extrude = 0.0f;
     }
 
     if (FAILED(impl_->context->Map(impl_->mesh_cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) return;
-    std::memcpy(mapped.pData, &cb, sizeof(cb));
+    std::memcpy(mapped.pData, &mesh_cb_data, sizeof(mesh_cb_data));
     impl_->context->Unmap(impl_->mesh_cb.Get(), 0u);
 
     impl_->context->RSSetState(impl_->resolve_3d_rasterizer(material));
     impl_->context->DrawIndexed(index_count, 0u, 0);
 
     impl_->stats.triangles_3d += index_count / 3u;
-    impl_->stats.lights_active = std::max(impl_->stats.lights_active, active_pl + active_sl);
+    impl_->stats.lights_active = std::max(impl_->stats.lights_active, active_point_lights + active_spot_lights);
     impl_->frame_finalized = false;
 }
 
@@ -801,13 +814,13 @@ void Dx11Renderer::draw_3d_mesh_skinned(const Camera3D& cam,
     std::memcpy(mapped.pData, indices, ib_bytes);
     impl_->context->Unmap(impl_->mesh_ib.Get(), 0u);
 
-    BonePaletteCB bcb{};
+    BonePaletteCB bone_cb_data{};
     const u32 active_bones = (bone_matrices != nullptr) ? std::min(bone_count, kMaxBones) : 0u;
     for (u32 i = 0u; i < kMaxBones; ++i) {
-        bcb.bones[i] = (i < active_bones) ? bone_matrices[i] : Mat4::identity();
+        bone_cb_data.bones[i] = (i < active_bones) ? bone_matrices[i] : Mat4::identity();
     }
     if (FAILED(impl_->context->Map(impl_->bone_cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) return;
-    std::memcpy(mapped.pData, &bcb, sizeof(bcb));
+    std::memcpy(mapped.pData, &bone_cb_data, sizeof(bone_cb_data));
     impl_->context->Unmap(impl_->bone_cb.Get(), 0u);
 
     const f32 aspect = static_cast<f32>(std::max(impl_->vp_width, 1u)) / static_cast<f32>(std::max(impl_->vp_height, 1u));
@@ -815,55 +828,55 @@ void Dx11Renderer::draw_3d_mesh_skinned(const Camera3D& cam,
     impl_->last_cam_far_z = std::max(cam.far_z, impl_->last_cam_near_z + 0.1f);
     const Mat4 view = mat4_look_at_lh(cam.pos, cam.target, cam.up);
     const Mat4 proj = mat4_perspective_fov_lh(cam.fov_deg, aspect, cam.near_z, cam.far_z);
-    const Vec3 norm_light = impl_->dir_light_cfg.enabled
-                                ? vec3_normalize(impl_->dir_light_cfg.dir)
-                                : vec3_normalize(light_dir);
-    const u32 active_pl = (lights != nullptr) ? std::min(light_count, kMaxPointLights3D) : 0u;
+    const Vec3 light_dir_norm = impl_->dir_light_cfg.enabled
+                                    ? vec3_normalize(impl_->dir_light_cfg.dir)
+                                    : vec3_normalize(light_dir);
+    const u32 active_point_lights = (lights != nullptr) ? std::min(light_count, kMaxPointLights3D) : 0u;
 
-    MeshCB cb{};
-    cb.model = (model_matrix != nullptr) ? *model_matrix : Mat4::identity();
-    cb.view_proj = Mat4::multiply(view, proj);
-    cb.light_view_proj = impl_->light_view_proj;
-    cb.light_dir_x = norm_light.x; cb.light_dir_y = norm_light.y; cb.light_dir_z = norm_light.z;
-    cb.ambient = impl_->dir_light_cfg.enabled ? std::max(impl_->dir_light_cfg.ambient, 0.0f) : 0.22f;
+    MeshCB mesh_cb_data{};
+    mesh_cb_data.model = (model_matrix != nullptr) ? *model_matrix : Mat4::identity();
+    mesh_cb_data.view_proj = Mat4::multiply(view, proj);
+    mesh_cb_data.light_view_proj = impl_->light_view_proj;
+    mesh_cb_data.light_dir_x = light_dir_norm.x; mesh_cb_data.light_dir_y = light_dir_norm.y; mesh_cb_data.light_dir_z = light_dir_norm.z;
+    mesh_cb_data.ambient = impl_->dir_light_cfg.enabled ? std::max(impl_->dir_light_cfg.ambient, 0.0f) : 0.22f;
     if (impl_->dir_light_cfg.enabled) {
-        const f32 d_int = std::max(impl_->dir_light_cfg.intensity, 0.0f);
-        cb.dir_light_r = impl_->dir_light_cfg.r * d_int;
-        cb.dir_light_g = impl_->dir_light_cfg.g * d_int;
-        cb.dir_light_b = impl_->dir_light_cfg.b * d_int;
+        const f32 dir_intensity = std::max(impl_->dir_light_cfg.intensity, 0.0f);
+        mesh_cb_data.dir_light_r = impl_->dir_light_cfg.r * dir_intensity;
+        mesh_cb_data.dir_light_g = impl_->dir_light_cfg.g * dir_intensity;
+        mesh_cb_data.dir_light_b = impl_->dir_light_cfg.b * dir_intensity;
     }
-    cb.point_light_count = static_cast<f32>(active_pl);
-    cb.cam_pos_x = cam.pos.x; cb.cam_pos_y = cam.pos.y; cb.cam_pos_z = cam.pos.z;
-    cb.fog_r = impl_->fog_3d.r; cb.fog_g = impl_->fog_3d.g; cb.fog_b = impl_->fog_3d.b;
-    cb.fog_enabled = impl_->fog_3d.enabled ? 1.0f : 0.0f;
-    cb.fog_start = impl_->fog_3d.start; cb.fog_end = impl_->fog_3d.end;
-    cb.pbr_roughness = material.roughness;
-    cb.pbr_metallic = material.metallic;
-    cb.pbr_emissive = material.emissive;
-    cb.pbr_normal_scale = material.normal_scale;
-    cb.has_normal_map = impl_->is_texture_valid(material.normal_tex_id) ? 1.0f : 0.0f;
-    cb.has_orm_map = impl_->is_texture_valid(material.orm_tex_id) ? 1.0f : 0.0f;
-    cb.shadow_enabled = impl_->shadow_map_valid ? 1.0f : 0.0f;
-    cb.shadow_bias = impl_->shadow_cfg.bias;
-    cb.shadow_strength = impl_->shadow_cfg.strength;
-    cb.inv_shadow_res = 1.0f / static_cast<f32>(kShadowMapSize);
-    cb.has_emissive_map = impl_->is_texture_valid(material.emissive_tex_id) ? 1.0f : 0.0f;
-    cb.alpha_cutoff = (material.alpha_mode == AlphaMode3D::Mask) ? material.alpha_cutoff : -1.0f;
-    cb.debug_view_mode = static_cast<f32>(static_cast<u32>(impl_->debug_view_mode));
-    cb.pbr_alpha_mode = static_cast<f32>(static_cast<u32>(material.alpha_mode));
-    cb.uv_scale_x = material.uv_scale_x;
-    cb.uv_scale_y = material.uv_scale_y;
-    cb.uv_offset_x = material.uv_offset_x;
-    cb.uv_offset_y = material.uv_offset_y;
-    cb.shading_mode = static_cast<f32>(static_cast<u32>(material.shading_mode));
-    cb.outline_width = material.outline_width;
-    cb.outline_extrude = 0.0f;
-    impl_->populate_sky_ibl(cb);
-    for (u32 i = 0; i < active_pl; ++i) {
-        cb.point_lights[i].pos_x = lights[i].pos.x; cb.point_lights[i].pos_y = lights[i].pos.y; cb.point_lights[i].pos_z = lights[i].pos.z;
-        cb.point_lights[i].radius = lights[i].radius;
-        cb.point_lights[i].r = lights[i].r; cb.point_lights[i].g = lights[i].g; cb.point_lights[i].b = lights[i].b;
-        cb.point_lights[i].intensity = lights[i].intensity;
+    mesh_cb_data.point_light_count = static_cast<f32>(active_point_lights);
+    mesh_cb_data.cam_pos_x = cam.pos.x; mesh_cb_data.cam_pos_y = cam.pos.y; mesh_cb_data.cam_pos_z = cam.pos.z;
+    mesh_cb_data.fog_r = impl_->fog_3d.r; mesh_cb_data.fog_g = impl_->fog_3d.g; mesh_cb_data.fog_b = impl_->fog_3d.b;
+    mesh_cb_data.fog_enabled = impl_->fog_3d.enabled ? 1.0f : 0.0f;
+    mesh_cb_data.fog_start = impl_->fog_3d.start; mesh_cb_data.fog_end = impl_->fog_3d.end;
+    mesh_cb_data.pbr_roughness = material.roughness;
+    mesh_cb_data.pbr_metallic = material.metallic;
+    mesh_cb_data.pbr_emissive = material.emissive;
+    mesh_cb_data.pbr_normal_scale = material.normal_scale;
+    mesh_cb_data.has_normal_map = impl_->is_texture_valid(material.normal_tex_id) ? 1.0f : 0.0f;
+    mesh_cb_data.has_orm_map = impl_->is_texture_valid(material.orm_tex_id) ? 1.0f : 0.0f;
+    mesh_cb_data.shadow_enabled = impl_->shadow_map_valid ? 1.0f : 0.0f;
+    mesh_cb_data.shadow_bias = impl_->shadow_cfg.bias;
+    mesh_cb_data.shadow_strength = impl_->shadow_cfg.strength;
+    mesh_cb_data.inv_shadow_res = 1.0f / static_cast<f32>(kShadowMapSize);
+    mesh_cb_data.has_emissive_map = impl_->is_texture_valid(material.emissive_tex_id) ? 1.0f : 0.0f;
+    mesh_cb_data.alpha_cutoff = (material.alpha_mode == AlphaMode3D::Mask) ? material.alpha_cutoff : -1.0f;
+    mesh_cb_data.debug_view_mode = static_cast<f32>(static_cast<u32>(impl_->debug_view_mode));
+    mesh_cb_data.pbr_alpha_mode = static_cast<f32>(static_cast<u32>(material.alpha_mode));
+    mesh_cb_data.uv_scale_x = material.uv_scale_x;
+    mesh_cb_data.uv_scale_y = material.uv_scale_y;
+    mesh_cb_data.uv_offset_x = material.uv_offset_x;
+    mesh_cb_data.uv_offset_y = material.uv_offset_y;
+    mesh_cb_data.shading_mode = static_cast<f32>(static_cast<u32>(material.shading_mode));
+    mesh_cb_data.outline_width = material.outline_width;
+    mesh_cb_data.outline_extrude = 0.0f;
+    impl_->populate_sky_ibl(mesh_cb_data);
+    for (u32 i = 0; i < active_point_lights; ++i) {
+        mesh_cb_data.point_lights[i].pos_x = lights[i].pos.x; mesh_cb_data.point_lights[i].pos_y = lights[i].pos.y; mesh_cb_data.point_lights[i].pos_z = lights[i].pos.z;
+        mesh_cb_data.point_lights[i].radius = lights[i].radius;
+        mesh_cb_data.point_lights[i].r = lights[i].r; mesh_cb_data.point_lights[i].g = lights[i].g; mesh_cb_data.point_lights[i].b = lights[i].b;
+        mesh_cb_data.point_lights[i].intensity = lights[i].intensity;
     }
 
     ID3D11RenderTargetView* hdr_rtv = impl_->hdr_rtv.Get();
@@ -871,10 +884,10 @@ void Dx11Renderer::draw_3d_mesh_skinned(const Camera3D& cam,
 
     const f32 blend_factor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     const bool use_depth_write = (material.alpha_mode != AlphaMode3D::Blend);
-    ID3D11BlendState* bs = (material.alpha_mode == AlphaMode3D::Opaque)
-                               ? impl_->opaque_blend_state.Get()
-                               : impl_->alpha_blend_state.Get();
-    impl_->context->OMSetBlendState(bs, blend_factor, 0xFFFFFFFFu);
+    ID3D11BlendState* blend_state = (material.alpha_mode == AlphaMode3D::Opaque)
+                                        ? impl_->opaque_blend_state.Get()
+                                        : impl_->alpha_blend_state.Get();
+    impl_->context->OMSetBlendState(blend_state, blend_factor, 0xFFFFFFFFu);
     impl_->context->OMSetDepthStencilState(
         use_depth_write ? impl_->depth_enabled_state.Get() : impl_->depth_read_only_state.Get(), 0u);
 
@@ -902,38 +915,39 @@ void Dx11Renderer::draw_3d_mesh_skinned(const Camera3D& cam,
     impl_->context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     impl_->context->VSSetConstantBuffers(0u, 2u, vs_cbs);
     impl_->context->PSSetConstantBuffers(0u, 1u, ps_cbs);
-    const u32 active_sl = impl_->upload_and_bind_spot_lights_ps();
+    const u32 active_spot_lights = impl_->upload_and_bind_spot_lights_ps();
     impl_->context->VSSetShader(impl_->mesh_skinned_vs.Get(), nullptr, 0u);
     impl_->context->PSSetShader(impl_->mesh_ps.Get(), nullptr, 0u);
     impl_->context->PSSetShaderResources(0u, 5u, srvs);
     impl_->context->PSSetSamplers(0u, 3u, samps);
 
-    // Inverted-hull back-face toon outline pass (front-face culled).
+    // Inverted-hull toon outline pass: cull front faces (rast_cull_front) so only
+    // the normal-extruded back-facing shell is drawn behind the silhouette.
     if (material.shading_mode == ShadingMode3D::Toon &&
         material.outline_width > 0.0005f &&
         impl_->rast_cull_front &&
         !impl_->wireframe_3d &&
         impl_->debug_view_mode == DebugViewMode::Lit) {
-        cb.outline_extrude = std::clamp(material.outline_width, 0.001f, 0.08f);
+        mesh_cb_data.outline_extrude = std::clamp(material.outline_width, 0.001f, 0.08f);
         if (SUCCEEDED(impl_->context->Map(impl_->mesh_cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
-            std::memcpy(mapped.pData, &cb, sizeof(cb));
+            std::memcpy(mapped.pData, &mesh_cb_data, sizeof(mesh_cb_data));
             impl_->context->Unmap(impl_->mesh_cb.Get(), 0u);
             impl_->context->RSSetState(impl_->rast_cull_front.Get());
             impl_->context->DrawIndexed(index_count, 0u, 0);
             impl_->stats.triangles_3d += index_count / 3u;
         }
-        cb.outline_extrude = 0.0f;
+        mesh_cb_data.outline_extrude = 0.0f;
     }
 
     if (FAILED(impl_->context->Map(impl_->mesh_cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) return;
-    std::memcpy(mapped.pData, &cb, sizeof(cb));
+    std::memcpy(mapped.pData, &mesh_cb_data, sizeof(mesh_cb_data));
     impl_->context->Unmap(impl_->mesh_cb.Get(), 0u);
 
     impl_->context->RSSetState(impl_->resolve_3d_rasterizer(material));
     impl_->context->DrawIndexed(index_count, 0u, 0);
 
     impl_->stats.triangles_3d += index_count / 3u;
-    impl_->stats.lights_active = std::max(impl_->stats.lights_active, active_pl + active_sl);
+    impl_->stats.lights_active = std::max(impl_->stats.lights_active, active_point_lights + active_spot_lights);
     impl_->frame_finalized = false;
 }
 
@@ -948,13 +962,16 @@ void Dx11Renderer::draw_3d_billboards(const Camera3D& cam,
         return;
     }
 
+    // Depth-read-only transparent sorting: partition alpha-blended billboards
+    // first and sort them back-to-front from the camera; additive billboards
+    // are order-independent and follow afterward.
     std::vector<u32> order(count);
     for (u32 i = 0u; i < count; ++i) {
         order[i] = i;
     }
     auto dist_sq_from_cam = [&](u32 idx) -> f32 {
-        const Vec3 d = vec3_sub(billboards[idx].pos, cam.pos);
-        return vec3_dot(d, d);
+        const Vec3 delta = vec3_sub(billboards[idx].pos, cam.pos);
+        return vec3_dot(delta, delta);
     };
     const auto alpha_end = std::stable_partition(order.begin(), order.end(), [&](u32 idx) {
         return billboards[idx].blend == BlendMode::Alpha;
@@ -963,29 +980,29 @@ void Dx11Renderer::draw_3d_billboards(const Camera3D& cam,
         return dist_sq_from_cam(a) > dist_sq_from_cam(b);
     });
 
-    std::vector<GpuBillboard3D> gpu_bbs(count);
+    std::vector<GpuBillboard3D> gpu_billboards(count);
     for (u32 i = 0u; i < count; ++i) {
-        const Billboard3D& bb = billboards[order[i]];
-        const bool default_uv = (bb.u1 <= bb.u0 && bb.v1 <= bb.v0);
-        gpu_bbs[i] = GpuBillboard3D{
-            bb.pos.x, bb.pos.y, bb.pos.z, bb.size,
-            bb.r, bb.g, bb.b, bb.a,
-            bb.emissive, bb.rotation, std::max(bb.soft_fade, 0.0f),
-            default_uv ? 0.0f : bb.u0,
-            default_uv ? 0.0f : bb.v0,
-            default_uv ? 1.0f : bb.u1,
-            default_uv ? 1.0f : bb.v1,
+        const Billboard3D& billboard = billboards[order[i]];
+        const bool default_uv = (billboard.u1 <= billboard.u0 && billboard.v1 <= billboard.v0);
+        gpu_billboards[i] = GpuBillboard3D{
+            billboard.pos.x, billboard.pos.y, billboard.pos.z, billboard.size,
+            billboard.r, billboard.g, billboard.b, billboard.a,
+            billboard.emissive, billboard.rotation, std::max(billboard.soft_fade, 0.0f),
+            default_uv ? 0.0f : billboard.u0,
+            default_uv ? 0.0f : billboard.v0,
+            default_uv ? 1.0f : billboard.u1,
+            default_uv ? 1.0f : billboard.v1,
         };
     }
 
-    const usize vb_bytes = gpu_bbs.size() * sizeof(GpuBillboard3D);
+    const usize vb_bytes = gpu_billboards.size() * sizeof(GpuBillboard3D);
     if (!ensure_dynamic_buffer(impl_->device.Get(), impl_->bb_vb, impl_->bb_vb_cap, vb_bytes, D3D11_BIND_VERTEX_BUFFER)) {
         return;
     }
 
     D3D11_MAPPED_SUBRESOURCE mapped{};
     if (FAILED(impl_->context->Map(impl_->bb_vb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) return;
-    std::memcpy(mapped.pData, gpu_bbs.data(), vb_bytes);
+    std::memcpy(mapped.pData, gpu_billboards.data(), vb_bytes);
     impl_->context->Unmap(impl_->bb_vb.Get(), 0u);
 
     const f32 aspect = static_cast<f32>(std::max(impl_->vp_width, 1u)) / static_cast<f32>(std::max(impl_->vp_height, 1u));
@@ -997,13 +1014,13 @@ void Dx11Renderer::draw_3d_billboards(const Camera3D& cam,
     const Vec3 right = safe_right_axis(cam.up, fwd);
     const Vec3 up = vec3_cross(fwd, right);
 
-    BillboardCB bcb{};
-    bcb.view_proj = Mat4::multiply(view, proj);
-    bcb.cam_right_x = right.x; bcb.cam_right_y = right.y; bcb.cam_right_z = right.z;
-    bcb.cam_up_x = up.x; bcb.cam_up_y = up.y; bcb.cam_up_z = up.z;
-    bcb.has_texture = impl_->is_texture_valid(billboards[order[0]].texture_id) ? 1.0f : 0.0f;
+    BillboardCB billboard_cb{};
+    billboard_cb.view_proj = Mat4::multiply(view, proj);
+    billboard_cb.cam_right_x = right.x; billboard_cb.cam_right_y = right.y; billboard_cb.cam_right_z = right.z;
+    billboard_cb.cam_up_x = up.x; billboard_cb.cam_up_y = up.y; billboard_cb.cam_up_z = up.z;
+    billboard_cb.has_texture = impl_->is_texture_valid(billboards[order[0]].texture_id) ? 1.0f : 0.0f;
     if (FAILED(impl_->context->Map(impl_->bb_cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) return;
-    std::memcpy(mapped.pData, &bcb, sizeof(bcb));
+    std::memcpy(mapped.pData, &billboard_cb, sizeof(billboard_cb));
     impl_->context->Unmap(impl_->bb_cb.Get(), 0u);
 
     ID3D11RenderTargetView* hdr_rtv = impl_->hdr_rtv.Get();
@@ -1035,15 +1052,17 @@ void Dx11Renderer::draw_3d_billboards(const Camera3D& cam,
             ++run_end;
         }
         const f32 run_has_tex = impl_->is_texture_valid(tex_id) ? 1.0f : 0.0f;
-        if (run_has_tex != bcb.has_texture) {
-            bcb.has_texture = run_has_tex;
+        if (run_has_tex != billboard_cb.has_texture) {
+            billboard_cb.has_texture = run_has_tex;
             if (SUCCEEDED(impl_->context->Map(impl_->bb_cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
-                std::memcpy(mapped.pData, &bcb, sizeof(bcb));
+                std::memcpy(mapped.pData, &billboard_cb, sizeof(billboard_cb));
                 impl_->context->Unmap(impl_->bb_cb.Get(), 0u);
             }
         }
-        ID3D11BlendState* bs = (mode == BlendMode::Additive) ? impl_->additive_blend_state.Get() : impl_->alpha_blend_state.Get();
-        impl_->context->OMSetBlendState(bs, blend_factor, 0xFFFFFFFFu);
+        ID3D11BlendState* blend_state = (mode == BlendMode::Additive)
+                                            ? impl_->additive_blend_state.Get()
+                                            : impl_->alpha_blend_state.Get();
+        impl_->context->OMSetBlendState(blend_state, blend_factor, 0xFFFFFFFFu);
         impl_->bind_quad_texture(tex_id);
         impl_->context->DrawInstanced(4u, run_end - run_start, 0u, run_start);
         run_start = run_end;
@@ -1064,50 +1083,52 @@ void Dx11Renderer::draw_3d_decals(const Camera3D& cam,
     if (!is_initialized() || decals == nullptr || count == 0u) {
         return;
     }
-    std::vector<MeshVertex3D> quad_v;
-    std::vector<u32> quad_i;
-    build_plane_mesh(1.0f, 1.0f, 1.0f, 1.0f, 1.0f, quad_v, quad_i);
+    // Oriented surface decals rendered with depth_write = false (depth read-only)
+    // and a slight normal offset (0.025 units) to avoid z-fighting.
+    std::vector<MeshVertex3D> quad_verts;
+    std::vector<u32> quad_indices;
+    build_plane_mesh(1.0f, 1.0f, 1.0f, 1.0f, 1.0f, quad_verts, quad_indices);
 
-    std::vector<MeshInstance3D> insts(count);
+    std::vector<MeshInstance3D> instances(count);
     for (u32 i = 0u; i < count; ++i) {
-        const auto& d = decals[i];
-        Vec3 n = d.normal;
-        if (!std::isfinite(n.x) || !std::isfinite(n.y) || !std::isfinite(n.z) ||
-            vec3_dot(n, n) <= 1e-10f) {
-            n = {0.0f, 1.0f, 0.0f};
+        const Decal3D& decal = decals[i];
+        Vec3 normal = decal.normal;
+        if (!std::isfinite(normal.x) || !std::isfinite(normal.y) || !std::isfinite(normal.z) ||
+            vec3_dot(normal, normal) <= 1e-10f) {
+            normal = {0.0f, 1.0f, 0.0f};
         } else {
-            n = vec3_normalize(n);
+            normal = vec3_normalize(normal);
         }
-        const Vec3 ref_up = (std::fabs(n.y) > 0.99f) ? Vec3{0.0f, 0.0f, 1.0f} : Vec3{0.0f, 1.0f, 0.0f};
-        const Vec3 right0 = vec3_normalize(vec3_cross(n, ref_up));
-        const Vec3 fwd0 = vec3_cross(right0, n);
-        const f32 c = std::cos(d.rotation_y);
-        const f32 s = std::sin(d.rotation_y);
-        const f32 sx = std::max(d.width, 0.05f);
-        const f32 sz = std::max(d.depth, 0.05f);
-        const Vec3 t_axis{
-            (right0.x * c + fwd0.x * s) * sx,
-            (right0.y * c + fwd0.y * s) * sx,
-            (right0.z * c + fwd0.z * s) * sx,
+        const Vec3 ref_up = (std::fabs(normal.y) > 0.99f) ? Vec3{0.0f, 0.0f, 1.0f} : Vec3{0.0f, 1.0f, 0.0f};
+        const Vec3 right0 = vec3_normalize(vec3_cross(normal, ref_up));
+        const Vec3 fwd0 = vec3_cross(right0, normal);
+        const f32 cos_angle = std::cos(decal.rotation_y);
+        const f32 sin_angle = std::sin(decal.rotation_y);
+        const f32 scale_x = std::max(decal.width, 0.05f);
+        const f32 scale_z = std::max(decal.depth, 0.05f);
+        const Vec3 tangent{
+            (right0.x * cos_angle + fwd0.x * sin_angle) * scale_x,
+            (right0.y * cos_angle + fwd0.y * sin_angle) * scale_x,
+            (right0.z * cos_angle + fwd0.z * sin_angle) * scale_x,
         };
-        const Vec3 b_axis{
-            (fwd0.x * c - right0.x * s) * sz,
-            (fwd0.y * c - right0.y * s) * sz,
-            (fwd0.z * c - right0.z * s) * sz,
+        const Vec3 bitangent{
+            (fwd0.x * cos_angle - right0.x * sin_angle) * scale_z,
+            (fwd0.y * cos_angle - right0.y * sin_angle) * scale_z,
+            (fwd0.z * cos_angle - right0.z * sin_angle) * scale_z,
         };
         Mat4 model{};
-        model.m[0] = t_axis.x; model.m[1] = t_axis.y; model.m[2] = t_axis.z; model.m[3] = 0.0f;
-        model.m[4] = n.x;      model.m[5] = n.y;      model.m[6] = n.z;      model.m[7] = 0.0f;
-        model.m[8] = b_axis.x; model.m[9] = b_axis.y; model.m[10] = b_axis.z; model.m[11] = 0.0f;
-        model.m[12] = d.pos.x + n.x * 0.025f;
-        model.m[13] = d.pos.y + n.y * 0.025f;
-        model.m[14] = d.pos.z + n.z * 0.025f;
+        model.m[0] = tangent.x;   model.m[1] = tangent.y;   model.m[2] = tangent.z;   model.m[3] = 0.0f;
+        model.m[4] = normal.x;    model.m[5] = normal.y;    model.m[6] = normal.z;    model.m[7] = 0.0f;
+        model.m[8] = bitangent.x; model.m[9] = bitangent.y; model.m[10] = bitangent.z; model.m[11] = 0.0f;
+        model.m[12] = decal.pos.x + normal.x * 0.025f;
+        model.m[13] = decal.pos.y + normal.y * 0.025f;
+        model.m[14] = decal.pos.z + normal.z * 0.025f;
         model.m[15] = 1.0f;
-        insts[i].model = model;
-        insts[i].r = d.r;
-        insts[i].g = d.g;
-        insts[i].b = d.b;
-        insts[i].a = d.a;
+        instances[i].model = model;
+        instances[i].r = decal.r;
+        instances[i].g = decal.g;
+        instances[i].b = decal.b;
+        instances[i].a = decal.a;
     }
     u32 run_start = 0u;
     while (run_start < count) {
@@ -1122,11 +1143,11 @@ void Dx11Renderer::draw_3d_decals(const Camera3D& cam,
         mat.albedo_tex_id = tex_id;
         mat.alpha_mode = AlphaMode3D::Blend;
         impl_->draw_3d_mesh_instanced_internal(cam,
-                                               quad_v.data(),
-                                               static_cast<u32>(quad_v.size()),
-                                               quad_i.data(),
-                                               static_cast<u32>(quad_i.size()),
-                                               insts.data() + run_start,
+                                               quad_verts.data(),
+                                               static_cast<u32>(quad_verts.size()),
+                                               quad_indices.data(),
+                                               static_cast<u32>(quad_indices.size()),
+                                               instances.data() + run_start,
                                                run_end - run_start,
                                                mat,
                                                light_dir,
@@ -1254,9 +1275,11 @@ void Dx11Renderer::draw_3d_trail(const Camera3D& cam,
     verts.reserve(static_cast<usize>(point_count) * 2u);
     indices.reserve(static_cast<usize>(point_count - 1u) * 6u);
 
-    const f32 denom = static_cast<f32>(point_count - 1u);
+    // Camera-facing ribbon trail rendered depth-read-only so trails intersect
+    // cleanly with opaque geometry without occluding other transparent FX.
+    const f32 segment_count_f = static_cast<f32>(point_count - 1u);
     for (u32 i = 0u; i < point_count; ++i) {
-        const TrailPoint3D& p = points[i];
+        const TrailPoint3D& point = points[i];
         Vec3 dir{};
         if (i == 0u) {
             dir = vec3_sub(points[1].pos, points[0].pos);
@@ -1265,26 +1288,26 @@ void Dx11Renderer::draw_3d_trail(const Camera3D& cam,
         } else {
             dir = vec3_sub(points[i + 1u].pos, points[i - 1u].pos);
         }
-        const Vec3 to_cam = vec3_normalize(vec3_sub(cam.pos, p.pos));
+        const Vec3 to_cam = vec3_normalize(vec3_sub(cam.pos, point.pos));
         Vec3 side = vec3_cross(dir, to_cam);
         if (vec3_dot(side, side) <= 1e-10f) {
             side = safe_right_axis(cam.up, to_cam);
         } else {
             side = vec3_normalize(side);
         }
-        const f32 hw = std::max(p.width, 0.001f) * 0.5f;
-        const f32 u = static_cast<f32>(i) / denom;
+        const f32 half_width = std::max(point.width, 0.001f) * 0.5f;
+        const f32 u = static_cast<f32>(i) / segment_count_f;
 
         verts.push_back(MeshVertex3D{
-            p.pos.x + side.x * hw, p.pos.y + side.y * hw, p.pos.z + side.z * hw,
+            point.pos.x + side.x * half_width, point.pos.y + side.y * half_width, point.pos.z + side.z * half_width,
             to_cam.x, to_cam.y, to_cam.z,
-            p.r, p.g, p.b, p.a,
+            point.r, point.g, point.b, point.a,
             u, 0.0f,
         });
         verts.push_back(MeshVertex3D{
-            p.pos.x - side.x * hw, p.pos.y - side.y * hw, p.pos.z - side.z * hw,
+            point.pos.x - side.x * half_width, point.pos.y - side.y * half_width, point.pos.z - side.z * half_width,
             to_cam.x, to_cam.y, to_cam.z,
-            p.r, p.g, p.b, p.a,
+            point.r, point.g, point.b, point.a,
             u, 1.0f,
         });
     }
@@ -1319,29 +1342,29 @@ void Dx11Renderer::draw_3d_trail(const Camera3D& cam,
     const Mat4 view = mat4_look_at_lh(cam.pos, cam.target, cam.up);
     const Mat4 proj = mat4_perspective_fov_lh(cam.fov_deg, aspect, cam.near_z, cam.far_z);
 
-    MeshCB cb{};
-    cb.model = Mat4::identity();
-    cb.view_proj = Mat4::multiply(view, proj);
-    cb.cam_pos_x = cam.pos.x;
-    cb.cam_pos_y = cam.pos.y;
-    cb.cam_pos_z = cam.pos.z;
-    cb.alpha_cutoff = -1.0f;
-    cb.pbr_alpha_mode = static_cast<f32>(static_cast<u32>(AlphaMode3D::Blend));
-    cb.shading_mode = static_cast<f32>(static_cast<u32>(ShadingMode3D::Unlit));
-    cb.uv_scale_x = 1.0f;
-    cb.uv_scale_y = 1.0f;
+    MeshCB mesh_cb_data{};
+    mesh_cb_data.model = Mat4::identity();
+    mesh_cb_data.view_proj = Mat4::multiply(view, proj);
+    mesh_cb_data.cam_pos_x = cam.pos.x;
+    mesh_cb_data.cam_pos_y = cam.pos.y;
+    mesh_cb_data.cam_pos_z = cam.pos.z;
+    mesh_cb_data.alpha_cutoff = -1.0f;
+    mesh_cb_data.pbr_alpha_mode = static_cast<f32>(static_cast<u32>(AlphaMode3D::Blend));
+    mesh_cb_data.shading_mode = static_cast<f32>(static_cast<u32>(ShadingMode3D::Unlit));
+    mesh_cb_data.uv_scale_x = 1.0f;
+    mesh_cb_data.uv_scale_y = 1.0f;
     if (FAILED(impl_->context->Map(impl_->mesh_cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) return;
-    std::memcpy(mapped.pData, &cb, sizeof(cb));
+    std::memcpy(mapped.pData, &mesh_cb_data, sizeof(mesh_cb_data));
     impl_->context->Unmap(impl_->mesh_cb.Get(), 0u);
 
     ID3D11RenderTargetView* hdr_rtv = impl_->hdr_rtv.Get();
     impl_->context->OMSetRenderTargets(1u, &hdr_rtv, impl_->dsv.Get());
 
     const f32 blend_factor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    ID3D11BlendState* bs = (blend == BlendMode::Additive)
-                               ? impl_->additive_blend_state.Get()
-                               : impl_->alpha_blend_state.Get();
-    impl_->context->OMSetBlendState(bs, blend_factor, 0xFFFFFFFFu);
+    ID3D11BlendState* blend_state = (blend == BlendMode::Additive)
+                                        ? impl_->additive_blend_state.Get()
+                                        : impl_->alpha_blend_state.Get();
+    impl_->context->OMSetBlendState(blend_state, blend_factor, 0xFFFFFFFFu);
     impl_->context->OMSetDepthStencilState(impl_->depth_read_only_state.Get(), 0u);
     impl_->context->RSSetState(impl_->rast_no_cull.Get());
 
