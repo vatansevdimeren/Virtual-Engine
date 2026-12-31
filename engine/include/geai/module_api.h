@@ -8,7 +8,7 @@ extern "C" {
 #endif
 
 #define GEAI_MODULE_API_VERSION 5u
-#define GEAI_MODULE_ABI_MINOR 0u
+#define GEAI_MODULE_ABI_MINOR 1u
 
 #define GEAI_HOST_HAS(ctx, field) \
     ((ctx) != NULL && (size_t)((ctx)->struct_size) >= (offsetof(GeaiHostContext, field) + sizeof((ctx)->field)))
@@ -510,6 +510,49 @@ typedef struct GeaiCharMoveResult3D {
     uint32_t hit_body_id;
 } GeaiCharMoveResult3D;
 
+/* 3D Physics Contact Report primitive (ABI v5.1) */
+typedef struct GeaiPhysicsContact3D {
+    uint32_t body_a;
+    uint32_t body_b;
+    float px, py, pz;
+    float nx, ny, nz;
+    float penetration;
+    float normal_impulse;
+} GeaiPhysicsContact3D;
+
+/* 3D Shading Mode (ABI v5.1) */
+typedef enum GeaiShadingMode3D {
+    GEAI_SHADING_PBR   = 0,
+    GEAI_SHADING_TOON  = 1,
+    GEAI_SHADING_UNLIT = 2
+} GeaiShadingMode3D;
+
+/* Extended 3D PBR Material instance with UV transform & shading mode (ABI v5.1) */
+typedef struct GeaiMesh3DMaterialExt {
+    GeaiMesh3DPbrV2Instance base;
+    float uv_scale_x;
+    float uv_scale_y;
+    float uv_offset_x;
+    float uv_offset_y;
+    uint32_t shading_mode;
+    float outline_width;
+} GeaiMesh3DMaterialExt;
+
+/* Screen-space text alignment (ABI v5.1) */
+typedef enum GeaiTextAlign {
+    GEAI_TEXT_ALIGN_LEFT   = 0,
+    GEAI_TEXT_ALIGN_CENTER = 1,
+    GEAI_TEXT_ALIGN_RIGHT  = 2
+} GeaiTextAlign;
+
+/* Styled screen-space text primitive with alignment, outline & drop shadow (ABI v5.1) */
+typedef struct GeaiTextStyle {
+    float x, y, scale, r, g, b, a;
+    uint32_t align;
+    float outline_thickness, outline_r, outline_g, outline_b, outline_a;
+    float shadow_dx, shadow_dy, shadow_r, shadow_g, shadow_b, shadow_a;
+} GeaiTextStyle;
+
 typedef struct GeaiHostContext {
     uint32_t api_version;
     uint32_t struct_size;
@@ -676,6 +719,20 @@ typedef struct GeaiHostContext {
                                      uint32_t loop,
                                      float* out_bone_matrices_16,
                                      uint32_t max_bones);
+    /* v5.1 Rigid-Body Rotation/Torque/Sleep/Contacts, World-to-Screen, PBR v3, Styled Text & UI Image (append-only, all nullable). */
+    int (*physics_3d_get_body_rot)(void* user, uint32_t body_id, float* out_qx, float* out_qy, float* out_qz, float* out_qw);
+    int (*physics_3d_set_body_rot)(void* user, uint32_t body_id, float qx, float qy, float qz, float qw);
+    int (*physics_3d_get_body_ang_vel)(void* user, uint32_t body_id, float* out_wx, float* out_wy, float* out_wz);
+    int (*physics_3d_set_body_ang_vel)(void* user, uint32_t body_id, float wx, float wy, float wz);
+    int (*physics_3d_apply_impulse_at_point)(void* user, uint32_t body_id, float ix, float iy, float iz, float px, float py, float pz);
+    int (*physics_3d_set_body_sleeping)(void* user, uint32_t body_id, uint32_t sleeping);
+    int (*physics_3d_is_body_sleeping)(void* user, uint32_t body_id);
+    uint32_t (*physics_3d_poll_contacts)(void* user, GeaiPhysicsContact3D* out_contacts, uint32_t max_contacts);
+    int (*world_to_screen_3d)(void* user, float wx, float wy, float wz, float* out_sx, float* out_sy, float* out_ndc_z);
+    void (*emit_mesh_3d_pbr_v3)(void* user, const GeaiMesh3DMaterialExt* mesh);
+    void (*measure_text)(void* user, const char* text_utf8, float scale, float* out_width, float* out_height);
+    void (*emit_text_ex)(void* user, const GeaiTextStyle* style, const char* text_utf8);
+    void (*emit_ui_image)(void* user, float x, float y, float w, float h, uint32_t texture_id, float u0, float v0, float u1, float v1, float r, float g, float b, float a);
 } GeaiHostContext;
 
 /* ============================================================================

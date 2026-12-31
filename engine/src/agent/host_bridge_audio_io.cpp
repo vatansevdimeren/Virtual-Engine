@@ -121,7 +121,7 @@ void cb_emit_sfx(void* user, GeaiSfxId sfx, float volume, float pitch) {
         return;
     }
     if (!finite_f32(pitch)) {
-        ++buf->anomalies;
+        record_anomaly(buf, "emit_sfx", "non-finite pitch");
         set_host_error(buf, "emit_sfx: non-finite pitch");
         return;
     }
@@ -148,7 +148,7 @@ void cb_emit_sfx_spatial(void* user, GeaiSfxId sfx, float world_x, float world_y
         return;
     }
     if (!finite_f32(world_x) || !finite_f32(world_y) || !finite_f32(volume) || !finite_f32(pitch)) {
-        ++buf->anomalies;
+        record_anomaly(buf, "emit_sfx_spatial", "non-finite argument");
         set_host_error(buf, "emit_sfx_spatial: non-finite argument");
         return;
     }
@@ -176,7 +176,7 @@ void cb_set_music_state(void* user, uint32_t track_id, float intensity) {
     }
     auto* buf = static_cast<FrameCaptureBuffer*>(user);
     if (!finite_f32(intensity)) {
-        ++buf->anomalies;
+        record_anomaly(buf, "set_music_state", "non-finite intensity");
         return;
     }
     buf->music_track_id = track_id;
@@ -299,7 +299,7 @@ void cb_set_audio_listener_3d(void* user, const GeaiAudioListener3D* l) {
         !finite_f32(l->vx) || !finite_f32(l->vy) || !finite_f32(l->vz) ||
         !finite_f32(l->fx) || !finite_f32(l->fy) || !finite_f32(l->fz) ||
         !finite_f32(l->ux) || !finite_f32(l->uy) || !finite_f32(l->uz)) {
-        ++buf->anomalies;
+        record_anomaly(buf, "set_audio_listener_3d", "non-finite 3D audio listener parameters");
         return;
     }
     buf->audio_listener_3d.pos = {l->px, l->py, l->pz};
@@ -323,7 +323,7 @@ void cb_play_wav_clip_3d(void* user, uint32_t clip_id, float x, float y, float z
     auto* buf = static_cast<FrameCaptureBuffer*>(user);
     if (!finite_f32(x) || !finite_f32(y) || !finite_f32(z) ||
         !finite_f32(min_dist) || !finite_f32(max_dist) || !finite_f32(volume)) {
-        ++buf->anomalies;
+        record_anomaly(buf, "play_wav_clip_3d", "non-finite 3D audio clip parameters");
         return;
     }
     geai::audio3d::Emitter3D em{};
@@ -399,7 +399,7 @@ void cb_update_wav_voice_3d(void* user,
     auto* buf = static_cast<FrameCaptureBuffer*>(user);
     if (!finite_f32(x) || !finite_f32(y) || !finite_f32(z) ||
         !finite_f32(min_dist) || !finite_f32(max_dist) || !finite_f32(volume)) {
-        ++buf->anomalies;
+        record_anomaly(buf, "update_wav_voice_3d", "non-finite 3D voice parameters");
         return;
     }
     geai::audio3d::Emitter3D em{};
@@ -599,11 +599,11 @@ void cb_report_entity_meta(void* user, const GeaiEntityMeta* meta) {
     auto* buf = static_cast<FrameCaptureBuffer*>(user);
     if (!finite_f32(meta->x) || !finite_f32(meta->y) || !finite_f32(meta->z) ||
         !finite_f32(meta->radius) || !finite_f32(meta->health)) {
-        ++buf->anomalies;
+        record_anomaly(buf, "report_entity_meta", "non-finite entity metadata");
         return;
     }
     if (buf->entities_meta.size() >= 512u) {
-        ++buf->anomalies;
+        record_anomaly(buf, "report_entity_meta", "entities_meta capacity exceeded");
         return;
     }
     CapturedEntityMeta out{};
@@ -629,6 +629,111 @@ void cb_report_entity_meta(void* user, const GeaiEntityMeta* meta) {
 // Immediate-Mode UI Widgets (Button / Slider)
 // ============================================================================
 
+void cb_measure_text(void* user, const char* text_utf8, float scale, float* out_width, float* out_height) {
+    if (out_width) *out_width = 0.0f;
+    if (out_height) *out_height = 0.0f;
+    if (!text_utf8 || text_utf8[0] == '\0') {
+        return;
+    }
+    if (!finite_f32(scale) || scale <= 0.0f) {
+        if (user) {
+            record_anomaly(static_cast<FrameCaptureBuffer*>(user), "measure_text", "non-finite or non-positive scale");
+        }
+        return;
+    }
+    const f32 s = std::clamp(scale, 0.25f, 32.0f);
+    f32 max_line_w = 0.0f;
+    f32 cur_line_w = 0.0f;
+    u32 line_count = 1u;
+    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(text_utf8); *p != '\0'; ++p) {
+        if (*p == '\n') {
+            if (cur_line_w > max_line_w) {
+                max_line_w = cur_line_w;
+            }
+            cur_line_w = 0.0f;
+            ++line_count;
+            continue;
+        }
+        if (*p == '\r') {
+            continue;
+        }
+        if ((*p & 0xC0u) != 0x80u) {
+            cur_line_w += 6.0f * s;
+        }
+    }
+    if (cur_line_w > max_line_w) {
+        max_line_w = cur_line_w;
+    }
+    if (out_width) *out_width = max_line_w;
+    if (out_height) *out_height = static_cast<f32>(line_count) * 8.0f * s;
+}
+
+void cb_emit_text_ex(void* user, const GeaiTextStyle* style, const char* text_utf8) {
+    if (!user || !style || !text_utf8 || text_utf8[0] == '\0') {
+        return;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(style->x) || !finite_f32(style->y) || !finite_f32(style->scale) || style->scale <= 0.0f ||
+        !finite_f32(style->r) || !finite_f32(style->g) || !finite_f32(style->b) || !finite_f32(style->a) ||
+        !finite_f32(style->outline_thickness) ||
+        !finite_f32(style->outline_r) || !finite_f32(style->outline_g) ||
+        !finite_f32(style->outline_b) || !finite_f32(style->outline_a) ||
+        !finite_f32(style->shadow_dx) || !finite_f32(style->shadow_dy) ||
+        !finite_f32(style->shadow_r) || !finite_f32(style->shadow_g) ||
+        !finite_f32(style->shadow_b) || !finite_f32(style->shadow_a)) {
+        record_anomaly(buf, "emit_text_ex", "invalid or non-finite text style parameters");
+        return;
+    }
+
+    f32 text_w = 0.0f;
+    f32 text_h = 0.0f;
+    cb_measure_text(user, text_utf8, style->scale, &text_w, &text_h);
+
+    f32 base_x = style->x;
+    if (style->align == static_cast<uint32_t>(GEAI_TEXT_ALIGN_CENTER)) {
+        base_x = style->x - text_w * 0.5f;
+    } else if (style->align == static_cast<uint32_t>(GEAI_TEXT_ALIGN_RIGHT)) {
+        base_x = style->x - text_w;
+    }
+
+    auto push_styled_text = [&](f32 tx, f32 ty, f32 r, f32 g, f32 b, f32 a) {
+        if (buf->texts.size() >= kMaxFrameTexts) {
+            record_anomaly(buf, "emit_text_ex", "texts capacity exceeded");
+            return;
+        }
+        geai::gpu::TextDraw td{};
+        td.x = tx;
+        td.y = ty;
+        td.scale = style->scale;
+        td.r = r;
+        td.g = g;
+        td.b = b;
+        td.a = a;
+        td.text = text_utf8;
+        buf->texts.push_back(std::move(td));
+    };
+
+    if (style->shadow_dx != 0.0f || style->shadow_dy != 0.0f) {
+        push_styled_text(base_x + style->shadow_dx, style->y + style->shadow_dy,
+                         style->shadow_r, style->shadow_g, style->shadow_b, style->shadow_a);
+    }
+
+    if (style->outline_thickness > 0.0f) {
+        const f32 ot = style->outline_thickness;
+        static constexpr f32 kDirs[8][2] = {
+            {-1.0f, -1.0f}, {0.0f, -1.0f}, {1.0f, -1.0f},
+            {-1.0f,  0.0f},                {1.0f,  0.0f},
+            {-1.0f,  1.0f}, {0.0f,  1.0f}, {1.0f,  1.0f},
+        };
+        for (const auto& d : kDirs) {
+            push_styled_text(base_x + d[0] * ot, style->y + d[1] * ot,
+                             style->outline_r, style->outline_g, style->outline_b, style->outline_a);
+        }
+    }
+
+    push_styled_text(base_x, style->y, style->r, style->g, style->b, style->a);
+}
+
 int cb_ui_button(void* user, uint32_t id,
                  float x, float y, float w, float h,
                  const char* label, float r, float g, float b) {
@@ -639,7 +744,7 @@ int cb_ui_button(void* user, uint32_t id,
     if (!finite_f32(x) || !finite_f32(y) || !finite_f32(w) || !finite_f32(h) ||
         !finite_f32(r) || !finite_f32(g) || !finite_f32(b) ||
         w <= 0.0f || h <= 0.0f) {
-        ++buf->anomalies;
+        record_anomaly(buf, "ui_button", "invalid or non-finite button parameters");
         return 0;
     }
     const u32 button_key = (id != 0u) ? id : 1u;
@@ -701,7 +806,7 @@ int cb_ui_slider(void* user, uint32_t id,
     if (!finite_f32(x) || !finite_f32(y) || !finite_f32(w) || !finite_f32(h) ||
         !finite_f32(min_val) || !finite_f32(max_val) || !finite_f32(*value_inout) ||
         w <= 0.0f || h <= 0.0f || max_val <= min_val) {
-        ++buf->anomalies;
+        record_anomaly(buf, "ui_slider", "invalid or non-finite slider parameters");
         return 0;
     }
     const u32 slider_key = (id != 0u) ? id : 1u;

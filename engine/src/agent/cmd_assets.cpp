@@ -238,6 +238,198 @@ int run_process_stdout_to_stderr(const std::vector<std::string>& args, std::stri
     CloseHandle(pi.hProcess);
     return static_cast<int>(exit_code);
 }
+
+bool is_cl_exe_on_path() {
+    return SearchPathW(nullptr, L"cl.exe", nullptr, 0u, nullptr, nullptr) > 0u;
+}
+
+std::string query_vswhere_install_path() {
+    std::wstring pf86(MAX_PATH, L'\0');
+    const DWORD len = GetEnvironmentVariableW(L"ProgramFiles(x86)", pf86.data(), static_cast<DWORD>(pf86.size()));
+    std::wstring vswhere_path;
+    if (len > 0u && len < pf86.size()) {
+        pf86.resize(len);
+        vswhere_path = pf86 + L"\\Microsoft Visual Studio\\Installer\\vswhere.exe";
+    } else {
+        vswhere_path = L"C:\\Program Files (x86)\\Microsoft Visual Studio\\Installer\\vswhere.exe";
+    }
+    std::error_code ec;
+    if (!fs::exists(fs::path(vswhere_path), ec) || ec) {
+        return {};
+    }
+
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE read_pipe = nullptr;
+    HANDLE write_pipe = nullptr;
+    if (!CreatePipe(&read_pipe, &write_pipe, &sa, 0u)) {
+        return {};
+    }
+    SetHandleInformation(read_pipe, HANDLE_FLAG_INHERIT, 0u);
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = write_pipe;
+    si.hStdError = write_pipe;
+    si.hStdInput = INVALID_HANDLE_VALUE;
+
+    std::wstring cmdline = quote_win32_arg(vswhere_path) +
+                           L" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath";
+    PROCESS_INFORMATION pi{};
+    const BOOL ok = CreateProcessW(
+        vswhere_path.c_str(),
+        cmdline.data(),
+        nullptr,
+        nullptr,
+        TRUE,
+        CREATE_NO_WINDOW,
+        nullptr,
+        nullptr,
+        &si,
+        &pi);
+    CloseHandle(write_pipe);
+    if (!ok) {
+        CloseHandle(read_pipe);
+        return {};
+    }
+
+    std::string output;
+    char buf[512];
+    DWORD bytes_read = 0u;
+    while (ReadFile(read_pipe, buf, sizeof(buf), &bytes_read, nullptr) && bytes_read > 0u) {
+        output.append(buf, bytes_read);
+    }
+    CloseHandle(read_pipe);
+    WaitForSingleObject(pi.hProcess, 5000u);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+
+    const usize nl = output.find_first_of("\r\n");
+    if (nl != std::string::npos) {
+        output.resize(nl);
+    }
+    while (!output.empty() && (output.back() == ' ' || output.back() == '\t')) {
+        output.pop_back();
+    }
+    return output;
+}
+
+std::string find_vcvars64_bat() {
+    const char* const candidates[] = {
+        "C:\\Program Files\\Microsoft Visual Studio\\2022\\Community\\VC\\Auxiliary\\Build\\vcvars64.bat",
+        "C:\\Program Files\\Microsoft Visual Studio\\2022\\Professional\\VC\\Auxiliary\\Build\\vcvars64.bat",
+        "C:\\Program Files\\Microsoft Visual Studio\\2022\\Enterprise\\VC\\Auxiliary\\Build\\vcvars64.bat",
+        "C:\\Program Files\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat",
+        "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\Community\\VC\\Auxiliary\\Build\\vcvars64.bat",
+        "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\Professional\\VC\\Auxiliary\\Build\\vcvars64.bat",
+        "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\Enterprise\\VC\\Auxiliary\\Build\\vcvars64.bat",
+        "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat",
+    };
+    std::error_code ec;
+    for (const char* cand : candidates) {
+        ec.clear();
+        if (fs::exists(fs::path(cand), ec) && !ec) {
+            return std::string(cand);
+        }
+    }
+    const std::string vs_install = query_vswhere_install_path();
+    if (!vs_install.empty()) {
+        const fs::path p = fs::path(vs_install) / "VC" / "Auxiliary" / "Build" / "vcvars64.bat";
+        ec.clear();
+        if (fs::exists(p, ec) && !ec) {
+            return p.string();
+        }
+    }
+    return {};
+}
+
+int run_cmd_shell_stdout_to_stderr(const std::string& shell_cmd, std::string& out_error) {
+    out_error.clear();
+    const std::wstring wcmd = L"cmd.exe /c \"" + utf8_to_wide(shell_cmd) + L"\"";
+    std::wstring mutable_cmd = wcmd;
+
+    std::cout.flush();
+    std::cerr.flush();
+
+    HANDLE cur_proc = GetCurrentProcess();
+    HANDLE child_err = INVALID_HANDLE_VALUE;
+    HANDLE child_in = INVALID_HANDLE_VALUE;
+    bool own_err = false;
+    bool own_in = false;
+
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+
+    HANDLE src_err = GetStdHandle(STD_ERROR_HANDLE);
+    if (src_err != nullptr && src_err != INVALID_HANDLE_VALUE) {
+        if (DuplicateHandle(cur_proc, src_err, cur_proc, &child_err, 0u, TRUE, DUPLICATE_SAME_ACCESS)) {
+            own_err = true;
+        }
+    }
+    if (!own_err) {
+        child_err = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        own_err = (child_err != INVALID_HANDLE_VALUE);
+    }
+
+    HANDLE src_in = GetStdHandle(STD_INPUT_HANDLE);
+    if (src_in != nullptr && src_in != INVALID_HANDLE_VALUE) {
+        if (DuplicateHandle(cur_proc, src_in, cur_proc, &child_in, 0u, TRUE, DUPLICATE_SAME_ACCESS)) {
+            own_in = true;
+        }
+    }
+    if (!own_in) {
+        child_in = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        own_in = (child_in != INVALID_HANDLE_VALUE);
+    }
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = own_err ? child_err : INVALID_HANDLE_VALUE;
+    si.hStdError = own_err ? child_err : INVALID_HANDLE_VALUE;
+    si.hStdInput = own_in ? child_in : INVALID_HANDLE_VALUE;
+
+    PROCESS_INFORMATION pi{};
+    const BOOL ok = CreateProcessW(
+        nullptr,
+        mutable_cmd.data(),
+        nullptr,
+        nullptr,
+        TRUE,
+        0u,
+        nullptr,
+        nullptr,
+        &si,
+        &pi);
+
+    if (own_err && child_err != INVALID_HANDLE_VALUE) {
+        CloseHandle(child_err);
+    }
+    if (own_in && child_in != INVALID_HANDLE_VALUE) {
+        CloseHandle(child_in);
+    }
+    if (!ok) {
+        out_error = "CreateProcessW failed with error " + std::to_string(GetLastError());
+        return -1;
+    }
+
+    const DWORD wait_rc = WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD exit_code = 1u;
+    if (wait_rc != WAIT_OBJECT_0 || !GetExitCodeProcess(pi.hProcess, &exit_code)) {
+        out_error = "Failed waiting for child process";
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return -1;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return static_cast<int>(exit_code);
+}
 #else
 fs::path get_current_executable_path(const char* argv0) {
     return fs::path(argv0 ? argv0 : "");
@@ -592,8 +784,8 @@ int cmd_capabilities() {
         << "{"
         << "\"ok\":true,"
         << "\"engine\":\"Virtual Engine (GameEngineForAI)\","
-        << "\"version\":\"10.0.1\","
-        << "\"abi_version\":\"5.0\","
+        << "\"version\":\"10.1.0\","
+        << "\"abi_version\":\"5.1\","
         << "\"module_abi_version\":" << GEAI_MODULE_API_VERSION << ","
         << "\"zero_mcp\":true,"
         << "\"zero_third_party_deps\":true,"
@@ -625,10 +817,13 @@ int cmd_capabilities() {
         << "\"emit_line_3d\",\"emit_sphere_wire_3d\",\"emit_line_2d\","
         << "\"load_input_map\",\"is_action_down\","
         << "\"emit_sfx\",\"emit_sfx_spatial\",\"set_music_state\","
-        << "\"log_msg\",\"publish_event\",\"poll_events\",\"get_last_error\""
+        << "\"log_msg\",\"publish_event\",\"poll_events\",\"get_last_error\","
+        << "\"physics_3d_get_body_rot\",\"physics_3d_set_body_rot\",\"physics_3d_get_body_ang_vel\",\"physics_3d_set_body_ang_vel\","
+        << "\"physics_3d_apply_impulse_at_point\",\"physics_3d_set_body_sleeping\",\"physics_3d_is_body_sleeping\",\"physics_3d_poll_contacts\","
+        << "\"world_to_screen_3d\",\"emit_mesh_3d_pbr_v3\",\"measure_text\",\"emit_text_ex\",\"emit_ui_image\""
         << "],"
-        << "\"render_features\":[\"dx11_2d\",\"dx11_3d\",\"fxaa\",\"hd_truetype_font\",\"cook_torrance_ggx_pbr\",\"directional_3d_shadow_map_pcf\",\"procedural_3d_skybox\",\"pbr_normal_orm_maps\",\"gpu_instancing_3d\",\"billboards_3d\",\"dynamic_2d_shadows\",\"hdr_bloom\",\"custom_hlsl\",\"hd_vector_sdf_4x_ssaa\",\"sprite_atlas\",\"obj_meshes\",\"gltf_2_0_glb\",\"skeletal_animation_lbs\",\"fog_3d\",\"headless_png_strip\",\"live_context_window\",\"ssao\",\"color_grading\",\"decals_3d\",\"water_3d\",\"gpu_skinning_3d\",\"skinned_shadows_3d\",\"frustum_culling_3d\",\"emissive_map\",\"mipmaps_aniso_16x\",\"alpha_sort_3d\",\"gpu_frame_timing\",\"gerstner_water\",\"height_fog\",\"normal_ssao\",\"bloom_9tap\",\"spot_lights_3d\",\"bloom_pyramid_2lvl\"],"
-        << "\"wired_runtime_systems\":[\"dx11_2d_3d\",\"pbr_cutout_blend_double_sided\",\"shadows_2048_pcf\",\"hdri_equirectangular_skybox\",\"gpu_skinning_hierarchy_blending\",\"gltf_2_0_multi_mesh\",\"obj_mtl_loader\",\"physics_3d_raycast_overlap\",\"immediate_ui_widgets\",\"input_map_runtime\",\"full_keyboard_raw_mouse_lock_gamepad\",\"audio_voices_buses_3d_reverb\",\"sandboxed_save_load\",\"gpak_vfs\",\"utf8_ttf_font_atlas\",\"rgba_png_pipeline\",\"seh_crash_guard\",\"stateful_daemon_session\",\"set_of_mark_som\",\"multi_cam_and_debug_buffers\",\"proc_3d_and_sfx_cli\",\"mipmaps_aniso_16x\",\"alpha_sort_3d\",\"gpu_frame_timing\",\"navmesh_3d_runtime\",\"camera_picking_3d\",\"get_last_error\",\"heatmap\",\"entity_inspector\",\"texture_dedup\",\"character_controller_3d_runtime\",\"animation_crossfade_runtime\"],"
+        << "\"render_features\":[\"dx11_2d\",\"dx11_3d\",\"fxaa\",\"hd_truetype_font\",\"cook_torrance_ggx_pbr\",\"directional_3d_shadow_map_pcf\",\"procedural_3d_skybox\",\"pbr_normal_orm_maps\",\"gpu_instancing_3d\",\"billboards_3d\",\"dynamic_2d_shadows\",\"hdr_bloom\",\"custom_hlsl\",\"hd_vector_sdf_4x_ssaa\",\"sprite_atlas\",\"obj_meshes\",\"gltf_2_0_glb\",\"skeletal_animation_lbs\",\"fog_3d\",\"headless_png_strip\",\"live_context_window\",\"ssao\",\"color_grading\",\"decals_3d\",\"water_3d\",\"gpu_skinning_3d\",\"skinned_shadows_3d\",\"frustum_culling_3d\",\"emissive_map\",\"mipmaps_aniso_16x\",\"alpha_sort_3d\",\"gpu_frame_timing\",\"gerstner_water\",\"height_fog\",\"normal_ssao\",\"bloom_9tap\",\"spot_lights_3d\",\"bloom_pyramid_2lvl\",\"uv_tiling_3d\",\"toon_cel_shading\",\"unlit_shading\",\"textured_ui_image\"],"
+        << "\"wired_runtime_systems\":[\"dx11_2d_3d\",\"pbr_cutout_blend_double_sided\",\"shadows_2048_pcf\",\"hdri_equirectangular_skybox\",\"gpu_skinning_hierarchy_blending\",\"gltf_2_0_multi_mesh\",\"obj_mtl_loader\",\"physics_3d_raycast_overlap\",\"immediate_ui_widgets\",\"input_map_runtime\",\"full_keyboard_raw_mouse_lock_gamepad\",\"audio_voices_buses_3d_reverb\",\"sandboxed_save_load\",\"gpak_vfs\",\"utf8_ttf_font_atlas\",\"rgba_png_pipeline\",\"seh_crash_guard\",\"stateful_daemon_session\",\"set_of_mark_som\",\"multi_cam_and_debug_buffers\",\"proc_3d_and_sfx_cli\",\"mipmaps_aniso_16x\",\"alpha_sort_3d\",\"gpu_frame_timing\",\"navmesh_3d_runtime\",\"camera_picking_3d\",\"get_last_error\",\"heatmap\",\"entity_inspector\",\"texture_dedup\",\"character_controller_3d_runtime\",\"animation_crossfade_runtime\",\"rigid_body_3d_rotation_contacts\",\"world_to_screen_3d\",\"styled_text_ui\",\"anomaly_diagnostics\"],"
         << "\"header_only_libraries\":[\"behavior_tree_utility_ai\",\"navmesh_3d_rvo\",\"tactical_goap_eqs\",\"ik_two_bone_fabrik\",\"motion_matching_active_ragdoll\",\"heightmap_terrain\",\"vehicle_4wheel_physics\",\"character_controller_3d\",\"obb_mesh_ccd_physics\",\"rollback_netcode_udp\",\"rpg_dialogue_quest_crafting\",\"combat_frame_data\",\"world_streaming_frustum\",\"render_graph\",\"reflection\",\"destruction_acoustics\",\"splines_triggers\",\"atmosphere_weather\",\"cinemachine_i18n\"],"
         << "\"anti_slop_gates\":[\"BLACK_SCREEN\",\"LOW_COLOR_VARIETY\",\"MONOCHROME_SLOP\",\"LOW_CONTRAST\",\"LOW_DETAIL_PRIMITIVES\",\"FROZEN_FRAMES\"]"
         << "}\n";
@@ -1016,15 +1211,31 @@ int cmd_build_game(int argc, char** argv) {
     const auto t0 = std::chrono::steady_clock::now();
 
     std::string launch_err;
-    const std::vector<std::string> cfg_args = {
-        "cmake", "-S", root_gen, "-B", build_gen, "-DGEAI_ENGINE_INCLUDE=" + inc_gen
-    };
-    int rc = run_process_stdout_to_stderr(cfg_args, launch_err);
-    if (rc == 0 && launch_err.empty()) {
-        const std::vector<std::string> bld_args = {
-            "cmake", "--build", build_gen, "--config", config
+    int rc = 1;
+#if defined(_WIN32)
+    std::string vcvars_path;
+    if (!is_cl_exe_on_path()) {
+        vcvars_path = find_vcvars64_bat();
+    }
+    if (!vcvars_path.empty()) {
+        const std::string shell_cmd =
+            "call \"" + vcvars_path + "\" >nul && cmake -S \"" + root_gen +
+            "\" -B \"" + build_gen + "\" -DGEAI_ENGINE_INCLUDE=\"" + inc_gen +
+            "\" 1>&2 && cmake --build \"" + build_gen + "\" --config " + config + " 1>&2";
+        rc = run_cmd_shell_stdout_to_stderr(shell_cmd, launch_err);
+    } else
+#endif
+    {
+        const std::vector<std::string> cfg_args = {
+            "cmake", "-S", root_gen, "-B", build_gen, "-DGEAI_ENGINE_INCLUDE=" + inc_gen
         };
-        rc = run_process_stdout_to_stderr(bld_args, launch_err);
+        rc = run_process_stdout_to_stderr(cfg_args, launch_err);
+        if (rc == 0 && launch_err.empty()) {
+            const std::vector<std::string> bld_args = {
+                "cmake", "--build", build_gen, "--config", config
+            };
+            rc = run_process_stdout_to_stderr(bld_args, launch_err);
+        }
     }
 
     const auto t1 = std::chrono::steady_clock::now();

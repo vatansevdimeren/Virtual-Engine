@@ -345,6 +345,11 @@ struct MoveSlideResult {
 
 class PhysicsWorld3D {
 public:
+    static constexpr u32 kMaxLastStepContacts = 512u;
+    static constexpr f32 kSleepLinearVelSq = 0.01f;
+    static constexpr f32 kSleepAngularVelSq = 0.01f;
+    static constexpr f32 kSleepTimeThreshold = 0.5f;
+
     PhysicsWorld3D() noexcept = default;
 
     bool init(u32 max_bodies, memory::LinearArena& arena) noexcept {
@@ -359,6 +364,16 @@ public:
         vel_x_ = arena.alloc_array<f32>(n);
         vel_y_ = arena.alloc_array<f32>(n);
         vel_z_ = arena.alloc_array<f32>(n);
+        rot_x_ = arena.alloc_array<f32>(n);
+        rot_y_ = arena.alloc_array<f32>(n);
+        rot_z_ = arena.alloc_array<f32>(n);
+        rot_w_ = arena.alloc_array<f32>(n);
+        ang_vel_x_ = arena.alloc_array<f32>(n);
+        ang_vel_y_ = arena.alloc_array<f32>(n);
+        ang_vel_z_ = arena.alloc_array<f32>(n);
+        inv_inertia_x_ = arena.alloc_array<f32>(n);
+        inv_inertia_y_ = arena.alloc_array<f32>(n);
+        inv_inertia_z_ = arena.alloc_array<f32>(n);
         hx_ = arena.alloc_array<f32>(n);
         hy_ = arena.alloc_array<f32>(n);
         hz_ = arena.alloc_array<f32>(n);
@@ -372,27 +387,37 @@ public:
         shape_ = arena.alloc_array<u8>(n);
         is_static_ = arena.alloc_array<u8>(n);
         is_trigger_ = arena.alloc_array<u8>(n);
+        sleeping_ = arena.alloc_array<u8>(n);
+        sleep_timer_ = arena.alloc_array<f32>(n);
         active_ = arena.alloc_array<u8>(n);
         free_list_ = arena.alloc_array<u32>(n);
         generation_ = arena.alloc_array<u32>(n);
 
         if (!pos_x_ || !pos_y_ || !pos_z_ || !vel_x_ || !vel_y_ || !vel_z_ ||
+            !rot_x_ || !rot_y_ || !rot_z_ || !rot_w_ ||
+            !ang_vel_x_ || !ang_vel_y_ || !ang_vel_z_ ||
+            !inv_inertia_x_ || !inv_inertia_y_ || !inv_inertia_z_ ||
             !hx_ || !hy_ || !hz_ || !radius_ || !height_ || !inv_mass_ ||
             !restitution_ || !friction_ || !layer_mask_ || !collide_mask_ ||
-            !shape_ || !is_static_ || !is_trigger_ || !active_ || !free_list_ || !generation_) {
+            !shape_ || !is_static_ || !is_trigger_ || !sleeping_ || !sleep_timer_ ||
+            !active_ || !free_list_ || !generation_) {
             capacity_ = 0u;
             high_water_ = 0u;
             active_count_ = 0u;
             free_count_ = 0u;
+            last_step_contact_count_ = 0u;
             return false;
         }
 
         std::memset(active_, 0, n);
+        std::memset(sleeping_, 0, n);
+        std::memset(sleep_timer_, 0, n * sizeof(f32));
         std::memset(generation_, 0, n * sizeof(u32));
         capacity_ = max_bodies;
         high_water_ = 0u;
         active_count_ = 0u;
         free_count_ = 0u;
+        last_step_contact_count_ = 0u;
         return true;
     }
 
@@ -415,12 +440,45 @@ public:
         vel_x_[id] = desc.vel.x;
         vel_y_[id] = desc.vel.y;
         vel_z_[id] = desc.vel.z;
+        rot_x_[id] = 0.0f;
+        rot_y_[id] = 0.0f;
+        rot_z_[id] = 0.0f;
+        rot_w_[id] = 1.0f;
+        ang_vel_x_[id] = 0.0f;
+        ang_vel_y_[id] = 0.0f;
+        ang_vel_z_[id] = 0.0f;
         hx_[id] = desc.half_extents.x > 0.0f ? desc.half_extents.x : 0.001f;
         hy_[id] = desc.half_extents.y > 0.0f ? desc.half_extents.y : 0.001f;
         hz_[id] = desc.half_extents.z > 0.0f ? desc.half_extents.z : 0.001f;
         radius_[id] = desc.radius > 0.0f ? desc.radius : 0.001f;
         height_[id] = desc.height > 0.0f ? desc.height : 0.001f;
         inv_mass_[id] = (desc.is_static != 0u || desc.inv_mass <= 0.0f) ? 0.0f : desc.inv_mass;
+        if (inv_mass_[id] <= 0.0f) {
+            inv_inertia_x_[id] = 0.0f;
+            inv_inertia_y_[id] = 0.0f;
+            inv_inertia_z_[id] = 0.0f;
+        } else if (desc.shape == ShapeType::Sphere) {
+            const f32 r = radius_[id];
+            const f32 inv_i = (2.5f * inv_mass_[id]) / (r * r);
+            inv_inertia_x_[id] = inv_i;
+            inv_inertia_y_[id] = inv_i;
+            inv_inertia_z_[id] = inv_i;
+        } else if (desc.shape == ShapeType::Capsule) {
+            const f32 r = radius_[id];
+            const f32 h = height_[id];
+            const f32 inv_xz = (12.0f * inv_mass_[id]) / (3.0f * r * r + h * h);
+            const f32 inv_y = (2.5f * inv_mass_[id]) / (r * r);
+            inv_inertia_x_[id] = inv_xz;
+            inv_inertia_y_[id] = inv_y;
+            inv_inertia_z_[id] = inv_xz;
+        } else {
+            const f32 w = 2.0f * hx_[id];
+            const f32 h = 2.0f * hy_[id];
+            const f32 d = 2.0f * hz_[id];
+            inv_inertia_x_[id] = (12.0f * inv_mass_[id]) / (h * h + d * d);
+            inv_inertia_y_[id] = (12.0f * inv_mass_[id]) / (w * w + d * d);
+            inv_inertia_z_[id] = (12.0f * inv_mass_[id]) / (w * w + h * h);
+        }
         restitution_[id] = clamp_f32(desc.restitution, 0.0f, 1.0f);
         friction_[id] = desc.friction > 0.0f ? desc.friction : 0.0f;
         layer_mask_[id] = desc.layer_mask;
@@ -428,6 +486,8 @@ public:
         shape_[id] = static_cast<u8>(desc.shape);
         is_static_[id] = desc.is_static != 0u ? 1u : 0u;
         is_trigger_[id] = desc.is_trigger != 0u ? 1u : 0u;
+        sleeping_[id] = 0u;
+        sleep_timer_[id] = 0.0f;
         active_[id] = 1u;
         ++active_count_;
         return id;
@@ -510,6 +570,124 @@ public:
         vel_x_[id] = v.x;
         vel_y_[id] = v.y;
         vel_z_[id] = v.z;
+        if (v.length_sq() > 1e-8f) {
+            sleeping_[id] = 0u;
+            sleep_timer_[id] = 0.0f;
+        }
+    }
+
+    Quat orientation(u32 id) const noexcept {
+        if (!is_active(id)) {
+            return Quat::identity();
+        }
+        return {rot_x_[id], rot_y_[id], rot_z_[id], rot_w_[id]};
+    }
+
+    void set_orientation(u32 id, Quat q) noexcept {
+        if (!is_active(id)) {
+            return;
+        }
+        const Quat nq = q.normalized();
+        rot_x_[id] = nq.x;
+        rot_y_[id] = nq.y;
+        rot_z_[id] = nq.z;
+        rot_w_[id] = nq.w;
+    }
+
+    Vec3 angular_velocity(u32 id) const noexcept {
+        if (!is_active(id)) {
+            return {};
+        }
+        return {ang_vel_x_[id], ang_vel_y_[id], ang_vel_z_[id]};
+    }
+
+    void set_angular_velocity(u32 id, Vec3 w) noexcept {
+        if (!is_active(id)) {
+            return;
+        }
+        ang_vel_x_[id] = w.x;
+        ang_vel_y_[id] = w.y;
+        ang_vel_z_[id] = w.z;
+        if (w.length_sq() > 1e-8f) {
+            sleeping_[id] = 0u;
+            sleep_timer_[id] = 0.0f;
+        }
+    }
+
+    Vec3 inv_inertia_local(u32 id) const noexcept {
+        if (!is_active(id)) {
+            return {};
+        }
+        return {inv_inertia_x_[id], inv_inertia_y_[id], inv_inertia_z_[id]};
+    }
+
+    bool is_sleeping(u32 id) const noexcept {
+        if (!is_active(id)) {
+            return false;
+        }
+        return sleeping_[id] != 0u;
+    }
+
+    void set_sleeping(u32 id, bool sleep) noexcept {
+        if (!is_active(id)) {
+            return;
+        }
+        if (sleep) {
+            sleeping_[id] = 1u;
+            sleep_timer_[id] = kSleepTimeThreshold;
+            vel_x_[id] = 0.0f;
+            vel_y_[id] = 0.0f;
+            vel_z_[id] = 0.0f;
+            ang_vel_x_[id] = 0.0f;
+            ang_vel_y_[id] = 0.0f;
+            ang_vel_z_[id] = 0.0f;
+        } else {
+            sleeping_[id] = 0u;
+            sleep_timer_[id] = 0.0f;
+        }
+    }
+
+    bool apply_impulse_at_point(u32 id, Vec3 impulse, Vec3 world_point) noexcept {
+        if (!is_active(id) || is_static_[id] != 0u || inv_mass_[id] <= 0.0f) {
+            return false;
+        }
+        if (!std::isfinite(impulse.x) || !std::isfinite(impulse.y) || !std::isfinite(impulse.z) ||
+            !std::isfinite(world_point.x) || !std::isfinite(world_point.y) || !std::isfinite(world_point.z)) {
+            return false;
+        }
+        sleeping_[id] = 0u;
+        sleep_timer_[id] = 0.0f;
+
+        const f32 im = inv_mass_[id];
+        vel_x_[id] += impulse.x * im;
+        vel_y_[id] += impulse.y * im;
+        vel_z_[id] += impulse.z * im;
+
+        const Vec3 r{
+            world_point.x - pos_x_[id],
+            world_point.y - pos_y_[id],
+            world_point.z - pos_z_[id],
+        };
+        const Vec3 dw = inv_inertia_mul(id, r.cross(impulse));
+        ang_vel_x_[id] += dw.x;
+        ang_vel_y_[id] += dw.y;
+        ang_vel_z_[id] += dw.z;
+        return true;
+    }
+
+    u32 last_step_contact_count() const noexcept { return last_step_contact_count_; }
+
+    const Contact3D* last_step_contacts() const noexcept { return last_step_contacts_; }
+
+    u32 poll_contacts(Contact3D* out_contacts, u32 max_contacts) const noexcept {
+        if (out_contacts == nullptr || max_contacts == 0u) {
+            return 0u;
+        }
+        const u32 count = last_step_contact_count_ < max_contacts ? last_step_contact_count_ : max_contacts;
+        if (count > 0u) {
+            std::memcpy(out_contacts, last_step_contacts_, static_cast<usize>(count) * sizeof(Contact3D));
+        }
+        return count;
     }
 
     AABB3 body_aabb(u32 id) const noexcept {
@@ -533,6 +711,7 @@ public:
              Vec3 gravity,
              Contact3D* out_contacts,
              u32 max_contacts) noexcept {
+        last_step_contact_count_ = 0u;
         if (capacity_ == 0u || active_count_ == 0u || !std::isfinite(dt) || dt <= 0.0f ||
             !std::isfinite(gravity.x) || !std::isfinite(gravity.y) || !std::isfinite(gravity.z)) {
             return 0u;
@@ -552,13 +731,33 @@ public:
             if (active_[id] == 0u) {
                 continue;
             }
-            if (is_static_[id] == 0u && inv_mass_[id] > 0.0f) {
+            if (is_static_[id] == 0u && inv_mass_[id] > 0.0f && sleeping_[id] == 0u) {
                 vel_x_[id] += gravity.x * dt;
                 vel_y_[id] += gravity.y * dt;
                 vel_z_[id] += gravity.z * dt;
                 pos_x_[id] += vel_x_[id] * dt;
                 pos_y_[id] += vel_y_[id] * dt;
                 pos_z_[id] += vel_z_[id] * dt;
+
+                const f32 wx = ang_vel_x_[id];
+                const f32 wy = ang_vel_y_[id];
+                const f32 wz = ang_vel_z_[id];
+                if (wx != 0.0f || wy != 0.0f || wz != 0.0f) {
+                    const Quat q{rot_x_[id], rot_y_[id], rot_z_[id], rot_w_[id]};
+                    const Quat omega_q{wx, wy, wz, 0.0f};
+                    const Quat dq = omega_q * q;
+                    const f32 half_dt = 0.5f * dt;
+                    const Quat q_new = Quat{
+                        q.x + dq.x * half_dt,
+                        q.y + dq.y * half_dt,
+                        q.z + dq.z * half_dt,
+                        q.w + dq.w * half_dt,
+                    }.normalized();
+                    rot_x_[id] = q_new.x;
+                    rot_y_[id] = q_new.y;
+                    rot_z_[id] = q_new.z;
+                    rot_w_[id] = q_new.w;
+                }
             }
             active_ids[n_active] = id;
             bounds[n_active] = body_aabb(id);
@@ -597,6 +796,11 @@ public:
                 if (is_static_[a] != 0u && is_static_[b] != 0u) {
                     continue;
                 }
+                const bool a_inactive = (is_static_[a] != 0u || sleeping_[a] != 0u);
+                const bool b_inactive = (is_static_[b] != 0u || sleeping_[b] != 0u);
+                if (a_inactive && b_inactive) {
+                    continue;
+                }
                 if (((layer_mask_[a] & collide_mask_[b]) == 0u) ||
                     ((layer_mask_[b] & collide_mask_[a]) == 0u)) {
                     continue;
@@ -610,6 +814,25 @@ public:
                 f32 pen = 0.0f;
                 if (!collide_bodies(a, b, normal, point, pen)) {
                     continue;
+                }
+
+                // Wake a sleeping dynamic body if contacted by a moving awake body.
+                if (is_trigger_[a] == 0u && is_trigger_[b] == 0u) {
+                    if (sleeping_[a] != 0u && is_static_[a] == 0u && is_static_[b] == 0u && sleeping_[b] == 0u) {
+                        const f32 vb_sq = vel_x_[b] * vel_x_[b] + vel_y_[b] * vel_y_[b] + vel_z_[b] * vel_z_[b];
+                        const f32 wb_sq = ang_vel_x_[b] * ang_vel_x_[b] + ang_vel_y_[b] * ang_vel_y_[b] + ang_vel_z_[b] * ang_vel_z_[b];
+                        if (vb_sq > kSleepLinearVelSq || wb_sq > kSleepAngularVelSq) {
+                            sleeping_[a] = 0u;
+                            sleep_timer_[a] = 0.0f;
+                        }
+                    } else if (sleeping_[b] != 0u && is_static_[b] == 0u && is_static_[a] == 0u && sleeping_[a] == 0u) {
+                        const f32 va_sq = vel_x_[a] * vel_x_[a] + vel_y_[a] * vel_y_[a] + vel_z_[a] * vel_z_[a];
+                        const f32 wa_sq = ang_vel_x_[a] * ang_vel_x_[a] + ang_vel_y_[a] * ang_vel_y_[a] + ang_vel_z_[a] * ang_vel_z_[a];
+                        if (va_sq > kSleepLinearVelSq || wa_sq > kSleepAngularVelSq) {
+                            sleeping_[b] = 0u;
+                            sleep_timer_[b] = 0.0f;
+                        }
+                    }
                 }
 
                 Contact3D c{};
@@ -627,6 +850,9 @@ public:
                 }
 
                 if (is_trigger_[a] != 0u || is_trigger_[b] != 0u) {
+                    if (last_step_contact_count_ < kMaxLastStepContacts) {
+                        last_step_contacts_[last_step_contact_count_++] = c;
+                    }
                     continue;
                 }
 
@@ -642,6 +868,9 @@ public:
                     resolve_position_contact(c);
                     if (recorded_idx != kInvalidBody && out_contacts != nullptr) {
                         out_contacts[recorded_idx].impulse = c.impulse;
+                    }
+                    if (last_step_contact_count_ < kMaxLastStepContacts) {
+                        last_step_contacts_[last_step_contact_count_++] = c;
                     }
                 }
             }
@@ -663,6 +892,33 @@ public:
             const u32 out_idx = solver_out_idx[k];
             if (out_idx != kInvalidBody && out_contacts != nullptr) {
                 out_contacts[out_idx].impulse = solver_contacts[k].impulse;
+            }
+            if (last_step_contact_count_ < kMaxLastStepContacts) {
+                last_step_contacts_[last_step_contact_count_++] = solver_contacts[k];
+            }
+        }
+
+        // Automatic deterministic sleeping for resting dynamic bodies.
+        for (u32 i = 0u; i < n_active; ++i) {
+            const u32 id = active_ids[i];
+            if (is_static_[id] != 0u || inv_mass_[id] <= 0.0f || sleeping_[id] != 0u) {
+                continue;
+            }
+            const f32 v_sq = vel_x_[id] * vel_x_[id] + vel_y_[id] * vel_y_[id] + vel_z_[id] * vel_z_[id];
+            const f32 w_sq = ang_vel_x_[id] * ang_vel_x_[id] + ang_vel_y_[id] * ang_vel_y_[id] + ang_vel_z_[id] * ang_vel_z_[id];
+            if (v_sq < kSleepLinearVelSq && w_sq < kSleepAngularVelSq) {
+                sleep_timer_[id] += dt;
+                if (sleep_timer_[id] >= kSleepTimeThreshold) {
+                    sleeping_[id] = 1u;
+                    vel_x_[id] = 0.0f;
+                    vel_y_[id] = 0.0f;
+                    vel_z_[id] = 0.0f;
+                    ang_vel_x_[id] = 0.0f;
+                    ang_vel_y_[id] = 0.0f;
+                    ang_vel_z_[id] = 0.0f;
+                }
+            } else {
+                sleep_timer_[id] = 0.0f;
             }
         }
 
@@ -884,6 +1140,13 @@ public:
             h = hash_f32(h, vel_x_[id]);
             h = hash_f32(h, vel_y_[id]);
             h = hash_f32(h, vel_z_[id]);
+            h = hash_f32(h, rot_x_[id]);
+            h = hash_f32(h, rot_y_[id]);
+            h = hash_f32(h, rot_z_[id]);
+            h = hash_f32(h, rot_w_[id]);
+            h = hash_f32(h, ang_vel_x_[id]);
+            h = hash_f32(h, ang_vel_y_[id]);
+            h = hash_f32(h, ang_vel_z_[id]);
             h = hash_f32(h, hx_[id]);
             h = hash_f32(h, hy_[id]);
             h = hash_f32(h, hz_[id]);
@@ -897,6 +1160,8 @@ public:
             h = fnv1a_64_value(h, shape_[id]);
             h = fnv1a_64_value(h, is_static_[id]);
             h = fnv1a_64_value(h, is_trigger_[id]);
+            h = fnv1a_64_value(h, sleeping_[id]);
+            h = hash_f32(h, sleep_timer_[id]);
             h = fnv1a_64_value(h, generation_[id]);
         }
         return h;
@@ -1305,36 +1570,80 @@ private:
             box, out_normal, out_point, out_pen);
     }
 
+    Vec3 inv_inertia_mul(u32 id, Vec3 v) const noexcept {
+        if (is_static_[id] != 0u || inv_mass_[id] <= 0.0f) {
+            return {};
+        }
+        const Quat q{rot_x_[id], rot_y_[id], rot_z_[id], rot_w_[id]};
+        const Vec3 local = q.conjugate().rotate_vec(v);
+        const Vec3 scaled{
+            local.x * inv_inertia_x_[id],
+            local.y * inv_inertia_y_[id],
+            local.z * inv_inertia_z_[id],
+        };
+        return q.rotate_vec(scaled);
+    }
+
     void resolve_velocity_contact(Contact3D& c, bool apply_restitution, f32& accum_jt) noexcept {
         const u32 a = c.body_a;
         const u32 b = c.body_b;
-        const f32 ima = inv_mass_[a];
-        const f32 imb = inv_mass_[b];
+        const f32 ima = (sleeping_[a] != 0u) ? 0.0f : inv_mass_[a];
+        const f32 imb = (sleeping_[b] != 0u) ? 0.0f : inv_mass_[b];
         const f32 im_sum = ima + imb;
         if (im_sum <= 0.0f) {
             return;
         }
 
-        const Vec3 va{vel_x_[a], vel_y_[a], vel_z_[a]};
-        const Vec3 vb{vel_x_[b], vel_y_[b], vel_z_[b]};
-        const Vec3 rv = vb - va;
+        const Vec3 ra{
+            c.point.x - pos_x_[a],
+            c.point.y - pos_y_[a],
+            c.point.z - pos_z_[a],
+        };
+        const Vec3 rb{
+            c.point.x - pos_x_[b],
+            c.point.y - pos_y_[b],
+            c.point.z - pos_z_[b],
+        };
+        const Vec3 wa{ang_vel_x_[a], ang_vel_y_[a], ang_vel_z_[a]};
+        const Vec3 wb{ang_vel_x_[b], ang_vel_y_[b], ang_vel_z_[b]};
+        const Vec3 va_pt = Vec3{vel_x_[a], vel_y_[a], vel_z_[a]} + wa.cross(ra);
+        const Vec3 vb_pt = Vec3{vel_x_[b], vel_y_[b], vel_z_[b]} + wb.cross(rb);
+        const Vec3 rv = vb_pt - va_pt;
         const f32 vel_along_n = rv.dot(c.normal);
         if (vel_along_n < 0.0f) {
-            const f32 raw_e = restitution_[a] > restitution_[b] ? restitution_[a] : restitution_[b];
-            const f32 e = (apply_restitution && -vel_along_n >= 0.05f) ? raw_e : 0.0f;
-            const f32 dj = -(1.0f + e) * vel_along_n / im_sum;
-            const f32 prev_j = c.impulse;
-            const f32 new_j = (prev_j + dj > 0.0f) ? (prev_j + dj) : 0.0f;
-            const f32 applied_j = new_j - prev_j;
-            c.impulse = new_j;
+            const Vec3 ang_term_a = (sleeping_[a] != 0u) ? Vec3{} : inv_inertia_mul(a, ra.cross(c.normal)).cross(ra);
+            const Vec3 ang_term_b = (sleeping_[b] != 0u) ? Vec3{} : inv_inertia_mul(b, rb.cross(c.normal)).cross(rb);
+            const f32 denom = im_sum + c.normal.dot(ang_term_a + ang_term_b);
+            if (denom > 1e-12f) {
+                const f32 raw_e = restitution_[a] > restitution_[b] ? restitution_[a] : restitution_[b];
+                const f32 e = (apply_restitution && -vel_along_n >= 0.05f) ? raw_e : 0.0f;
+                const f32 dj = -(1.0f + e) * vel_along_n / denom;
+                const f32 prev_j = c.impulse;
+                const f32 new_j = (prev_j + dj > 0.0f) ? (prev_j + dj) : 0.0f;
+                const f32 applied_j = new_j - prev_j;
+                c.impulse = new_j;
 
-            const Vec3 imp_n = c.normal * applied_j;
-            vel_x_[a] -= imp_n.x * ima;
-            vel_y_[a] -= imp_n.y * ima;
-            vel_z_[a] -= imp_n.z * ima;
-            vel_x_[b] += imp_n.x * imb;
-            vel_y_[b] += imp_n.y * imb;
-            vel_z_[b] += imp_n.z * imb;
+                const Vec3 imp_n = c.normal * applied_j;
+                vel_x_[a] -= imp_n.x * ima;
+                vel_y_[a] -= imp_n.y * ima;
+                vel_z_[a] -= imp_n.z * ima;
+                vel_x_[b] += imp_n.x * imb;
+                vel_y_[b] += imp_n.y * imb;
+                vel_z_[b] += imp_n.z * imb;
+
+                if (sleeping_[a] == 0u) {
+                    const Vec3 dwa = inv_inertia_mul(a, ra.cross(imp_n));
+                    ang_vel_x_[a] -= dwa.x;
+                    ang_vel_y_[a] -= dwa.y;
+                    ang_vel_z_[a] -= dwa.z;
+                }
+                if (sleeping_[b] == 0u) {
+                    const Vec3 dwb = inv_inertia_mul(b, rb.cross(imp_n));
+                    ang_vel_x_[b] += dwb.x;
+                    ang_vel_y_[b] += dwb.y;
+                    ang_vel_z_[b] += dwb.z;
+                }
+            }
         }
 
         if (c.impulse <= 0.0f) {
@@ -1342,37 +1651,55 @@ private:
         }
 
         // Coulomb friction impulse clamped to total accumulated normal impulse.
-        const Vec3 rv_after{
-            vel_x_[b] - vel_x_[a],
-            vel_y_[b] - vel_y_[a],
-            vel_z_[b] - vel_z_[a],
-        };
+        const Vec3 wa2{ang_vel_x_[a], ang_vel_y_[a], ang_vel_z_[a]};
+        const Vec3 wb2{ang_vel_x_[b], ang_vel_y_[b], ang_vel_z_[b]};
+        const Vec3 va_after = Vec3{vel_x_[a], vel_y_[a], vel_z_[a]} + wa2.cross(ra);
+        const Vec3 vb_after = Vec3{vel_x_[b], vel_y_[b], vel_z_[b]} + wb2.cross(rb);
+        const Vec3 rv_after = vb_after - va_after;
         const Vec3 tangent = rv_after - c.normal * rv_after.dot(c.normal);
         const f32 t_len_sq = tangent.length_sq();
         if (t_len_sq > 1e-12f) {
             const Vec3 t_dir = tangent * (1.0f / std::sqrt(t_len_sq));
-            const f32 mu = std::sqrt(friction_[a] * friction_[b]);
-            const f32 max_jt = c.impulse * mu;
-            const f32 djt = -rv_after.dot(t_dir) / im_sum;
-            const f32 new_jt = clamp_f32(accum_jt + djt, -max_jt, max_jt);
-            const f32 applied_jt = new_jt - accum_jt;
-            accum_jt = new_jt;
+            const Vec3 ang_ta = (sleeping_[a] != 0u) ? Vec3{} : inv_inertia_mul(a, ra.cross(t_dir)).cross(ra);
+            const Vec3 ang_tb = (sleeping_[b] != 0u) ? Vec3{} : inv_inertia_mul(b, rb.cross(t_dir)).cross(rb);
+            const f32 denom_t = im_sum + t_dir.dot(ang_ta + ang_tb);
+            if (denom_t > 1e-12f) {
+                const f32 mu = std::sqrt(friction_[a] * friction_[b]);
+                const f32 max_jt = c.impulse * mu;
+                const f32 djt = -rv_after.dot(t_dir) / denom_t;
+                const f32 new_jt = clamp_f32(accum_jt + djt, -max_jt, max_jt);
+                const f32 applied_jt = new_jt - accum_jt;
+                accum_jt = new_jt;
 
-            const Vec3 imp_t = t_dir * applied_jt;
-            vel_x_[a] -= imp_t.x * ima;
-            vel_y_[a] -= imp_t.y * ima;
-            vel_z_[a] -= imp_t.z * ima;
-            vel_x_[b] += imp_t.x * imb;
-            vel_y_[b] += imp_t.y * imb;
-            vel_z_[b] += imp_t.z * imb;
+                const Vec3 imp_t = t_dir * applied_jt;
+                vel_x_[a] -= imp_t.x * ima;
+                vel_y_[a] -= imp_t.y * ima;
+                vel_z_[a] -= imp_t.z * ima;
+                vel_x_[b] += imp_t.x * imb;
+                vel_y_[b] += imp_t.y * imb;
+                vel_z_[b] += imp_t.z * imb;
+
+                if (sleeping_[a] == 0u) {
+                    const Vec3 dwa = inv_inertia_mul(a, ra.cross(imp_t));
+                    ang_vel_x_[a] -= dwa.x;
+                    ang_vel_y_[a] -= dwa.y;
+                    ang_vel_z_[a] -= dwa.z;
+                }
+                if (sleeping_[b] == 0u) {
+                    const Vec3 dwb = inv_inertia_mul(b, rb.cross(imp_t));
+                    ang_vel_x_[b] += dwb.x;
+                    ang_vel_y_[b] += dwb.y;
+                    ang_vel_z_[b] += dwb.z;
+                }
+            }
         }
     }
 
     void resolve_position_contact(const Contact3D& c) noexcept {
         const u32 a = c.body_a;
         const u32 b = c.body_b;
-        const f32 ima = inv_mass_[a];
-        const f32 imb = inv_mass_[b];
+        const f32 ima = (sleeping_[a] != 0u) ? 0.0f : inv_mass_[a];
+        const f32 imb = (sleeping_[b] != 0u) ? 0.0f : inv_mass_[b];
         const f32 im_sum = ima + imb;
         if (im_sum <= 0.0f) {
             return;
@@ -1579,6 +1906,16 @@ private:
     f32* vel_x_ = nullptr;
     f32* vel_y_ = nullptr;
     f32* vel_z_ = nullptr;
+    f32* rot_x_ = nullptr;
+    f32* rot_y_ = nullptr;
+    f32* rot_z_ = nullptr;
+    f32* rot_w_ = nullptr;
+    f32* ang_vel_x_ = nullptr;
+    f32* ang_vel_y_ = nullptr;
+    f32* ang_vel_z_ = nullptr;
+    f32* inv_inertia_x_ = nullptr;
+    f32* inv_inertia_y_ = nullptr;
+    f32* inv_inertia_z_ = nullptr;
     f32* hx_ = nullptr;
     f32* hy_ = nullptr;
     f32* hz_ = nullptr;
@@ -1592,9 +1929,14 @@ private:
     u8* shape_ = nullptr;
     u8* is_static_ = nullptr;
     u8* is_trigger_ = nullptr;
+    u8* sleeping_ = nullptr;
+    f32* sleep_timer_ = nullptr;
     u8* active_ = nullptr;
     u32* free_list_ = nullptr;
     u32* generation_ = nullptr;
+
+    Contact3D last_step_contacts_[kMaxLastStepContacts]{};
+    u32 last_step_contact_count_ = 0u;
 
     u32 capacity_ = 0u;
     u32 high_water_ = 0u;

@@ -252,6 +252,8 @@ cbuffer MeshCB : register(b0) {
     float4 pbr_extra;        // x = emissive, y = normal_scale, z = has_normal_map, w = has_orm_map
     float4 shadow_params;    // x = shadow_enabled, y = bias, z = strength, w = inv_shadow_res
     float4 pbr_extra2;       // x = has_emissive_map, yzw = pad
+    float4 uv_xform;         // xy = uv_scale, zw = uv_offset
+    float4 shading_params;   // x = shading_mode (0=Pbr, 1=Toon, 2=Unlit), y = outline_width, zw = pad
     struct {
         float4 pos_radius;
         float4 color_int;
@@ -308,6 +310,8 @@ cbuffer MeshCB : register(b0) {
     float4 pbr_extra;
     float4 shadow_params;
     float4 pbr_extra2;
+    float4 uv_xform;
+    float4 shading_params;
     struct {
         float4 pos_radius;
         float4 color_int;
@@ -456,6 +460,8 @@ cbuffer MeshCB : register(b0) {
     float4 pbr_extra;
     float4 shadow_params;
     float4 pbr_extra2;
+    float4 uv_xform;
+    float4 shading_params;
     struct {
         float4 pos_radius;
         float4 color_int;
@@ -536,6 +542,8 @@ cbuffer MeshCB : register(b0) {
     float4 pbr_extra;        // x = emissive, y = normal_scale, z = has_normal_map, w = has_orm_map
     float4 shadow_params;    // x = shadow_enabled, y = bias, z = strength, w = inv_shadow_res
     float4 pbr_extra2;       // x = has_emissive_map, y = alpha_cutoff (<0 disabled), z = debug_view_mode, w = alpha_mode
+    float4 uv_xform;         // xy = uv_scale, zw = uv_offset
+    float4 shading_params;   // x = shading_mode (0=Pbr, 1=Toon, 2=Unlit), y = outline_width, zw = pad
     struct {
         float4 pos_radius;
         float4 color_int;
@@ -656,7 +664,8 @@ float3 ggx_spec(float3 n, float3 v, float3 l, float roughness, float3 f0) {
 }
 
 float4 main(PSIn input) : SV_TARGET {
-    float4 tex_sample = g_mesh_tex.Sample(g_mesh_samp, input.uv);
+    float2 uv = input.uv * uv_xform.xy + uv_xform.zw;
+    float4 tex_sample = g_mesh_tex.Sample(g_mesh_samp, uv);
     float4 base = float4(srgb_to_linear(tex_sample.rgb), tex_sample.a) * input.color;
     if (pbr_extra2.y >= 0.0f && base.a < pbr_extra2.y) {
         discard;
@@ -664,7 +673,7 @@ float4 main(PSIn input) : SV_TARGET {
 
     float3 n = safe_normalize(input.normal, float3(0.0f, 1.0f, 0.0f));
     if (pbr_extra.z > 0.5f) {
-        n = perturb_normal(n, input.world_pos, input.uv, pbr_extra.y);
+        n = perturb_normal(n, input.world_pos, uv, pbr_extra.y);
     }
 
     if (pbr_extra2.z > 1.5f && pbr_extra2.z < 2.5f) {
@@ -675,110 +684,206 @@ float4 main(PSIn input) : SV_TARGET {
         return float4(d, d, d, 1.0f);
     }
 
-    float roughness = clamp(fog_range_pbr.z, 0.08f, 0.98f);
-    float metallic  = clamp(fog_range_pbr.w, 0.0f, 1.0f);
-    float tex_ao    = 1.0f;
-    if (pbr_extra.w > 0.5f) {
-        float3 orm = g_orm_tex.Sample(g_pbr_samp, input.uv).rgb;
-        tex_ao    = orm.r;
-        roughness = clamp(orm.g * roughness, 0.08f, 0.98f);
-        metallic  = clamp(orm.b * metallic,  0.0f, 1.0f);
-    }
-
-    float3 l = safe_normalize(light_dir.xyz, float3(0.0f, 1.0f, 0.0f));
-    float3 view_dir = safe_normalize(point_meta.yzw - input.world_pos, float3(0.0f, 0.0f, -1.0f));
-    float ndl = max(dot(n, l), 0.0f);
-    float ambient = max(light_dir.w, 0.0f);
-
-    float shadow = 1.0f;
-    if (shadow_params.x > 0.5f) {
-        float slope_tan = clamp(sqrt(max(1.0f - ndl * ndl, 0.0f)) / max(ndl, 0.18f), 0.0f, 3.5f);
-        float base_bias = max(shadow_params.y, shadow_params.w * 0.35f);
-        float slope_bias = base_bias * (1.0f + slope_tan * 1.25f);
-        shadow = sample_shadow_pcf(input.shadow_pos, slope_bias, shadow_params.z, shadow_params.w);
-    }
-
-    // Sky-to-ground hemisphere ambient modulated by material AO
-    float sky_t = saturate(n.y * 0.5f + 0.5f);
-    float3 ground_amb = float3(ambient * 0.65f, ambient * 0.62f, ambient * 0.72f);
-    float3 sky_amb    = float3(ambient * 1.15f, ambient * 1.25f, ambient * 1.48f);
-    float diffuse_scale = 1.0f - metallic;
-    float3 light_accum = lerp(ground_amb, sky_amb, sky_t) * tex_ao +
-                         float3(ndl, ndl, ndl) * (0.92f * diffuse_scale * shadow);
-
-    // Cook-Torrance GGX key specular + Procedural IBL Environment Reflection (Split-Sum Fresnel)
-    float3 f0 = lerp(float3(0.04f, 0.04f, 0.04f), base.rgb, metallic);
-    float3 spec_key = ggx_spec(n, view_dir, l, roughness, f0) * (ndl * (0.45f + metallic * 0.45f) * shadow);
-    float ndv = saturate(dot(n, view_dir));
-    float3 r_vec = reflect(-view_dir, n);
-    float r_sky = saturate(r_vec.y * 0.5f + 0.5f);
-    float3 env_sharp = lerp(ground_amb * 1.4f, sky_amb * 1.9f, pow(max(r_sky, 1e-5f), 0.65f));
-    float r_sun = pow(max(dot(r_vec, l), 1e-5f), lerp(64.0f, 4.0f, roughness)) * (1.0f - roughness * 0.7f);
-    float3 env_refl = lerp(env_sharp + float3(r_sun, r_sun * 0.95f, r_sun * 0.85f) * 0.65f,
-                           lerp(ground_amb, sky_amb, sky_t),
-                           roughness * roughness);
-    float omndv = max(1.0f - ndv, 0.0f);
-    float omndv2 = omndv * omndv;
-    float f_ibl_t = omndv2 * omndv2 * omndv;
-    float3 f_ibl = f0 + (max(float3(1.0f - roughness, 1.0f - roughness, 1.0f - roughness), f0) - f0) * f_ibl_t;
-    float3 spec_accum = spec_key + env_refl * f_ibl * (0.55f + metallic * 0.65f);
-
-    uint count = (uint)point_meta.x;
-    for (uint i = 0u; i < 64u; ++i) {
-        if (i >= count) {
-            break;
-        }
-        float3 to_light = point_lights[i].pos_radius.xyz - input.world_pos;
-        float radius = max(point_lights[i].pos_radius.w, 0.0001f);
-        float dist_sq = dot(to_light, to_light);
-        if (dist_sq >= radius * radius) {
-            continue;
-        }
-        float dist = sqrt(dist_sq);
-        float att = 1.0f - smoothstep(0.0f, radius, dist);
-        att = att * att;
-        float3 pl_dir = (dist > 0.0001f) ? (to_light / dist) : float3(0.0f, 1.0f, 0.0f);
-        float pl_ndl = max(dot(n, pl_dir), 0.0f);
-        float3 pl_spec = ggx_spec(n, view_dir, pl_dir, roughness, f0) * (pl_ndl * 0.45f);
-        light_accum += point_lights[i].color_int.rgb * (point_lights[i].color_int.w * att * (0.22f + 0.78f * pl_ndl) * diffuse_scale);
-        spec_accum += point_lights[i].color_int.rgb * (point_lights[i].color_int.w * att) * pl_spec;
-    }
-
-    uint spot_count = (uint)spot_meta.x;
-    for (uint s = 0u; s < 16u; ++s) {
-        if (s >= spot_count) {
-            break;
-        }
-        float3 to_spot = spot_lights[s].pos_range.xyz - input.world_pos;
-        float range = max(spot_lights[s].pos_range.w, 0.0001f);
-        float dist_sq = dot(to_spot, to_spot);
-        if (dist_sq >= range * range) {
-            continue;
-        }
-        float dist = sqrt(dist_sq);
-        float att = 1.0f - smoothstep(0.0f, range, dist);
-        att = att * att;
-        float3 sl_dir = (dist > 0.0001f) ? (to_spot / dist) : float3(0.0f, 1.0f, 0.0f);
-        float3 cone_dir = safe_normalize(spot_lights[s].dir_inner.xyz, float3(0.0f, -1.0f, 0.0f));
-        float theta = dot(-sl_dir, cone_dir);
-        float outer_cos = spot_lights[s].color_outer.w;
-        float inner_cos = max(spot_lights[s].dir_inner.w, outer_cos + 0.0001f);
-        float cone = smoothstep(outer_cos, inner_cos, theta);
-        if (cone <= 0.0001f) {
-            continue;
-        }
-        float sl_ndl = max(dot(n, sl_dir), 0.0f);
-        float3 sl_spec = ggx_spec(n, view_dir, sl_dir, roughness, f0) * (sl_ndl * 0.55f);
-        float contrib = spot_lights[s].intensity_pad.x * att * cone;
-        light_accum += spot_lights[s].color_outer.rgb * (contrib * (0.18f + 0.82f * sl_ndl) * diffuse_scale);
-        spec_accum += spot_lights[s].color_outer.rgb * contrib * sl_spec;
-    }
-
     float em_factor = max(pbr_extra.x, 0.0f) * 2.2f;
     float3 emissive_rgb = (pbr_extra2.x > 0.5f)
-        ? (srgb_to_linear(g_emissive_tex.Sample(g_pbr_samp, input.uv).rgb) * em_factor)
+        ? (srgb_to_linear(g_emissive_tex.Sample(g_pbr_samp, uv).rgb) * em_factor)
         : (base.rgb * em_factor);
-    float3 lit = base.rgb * light_accum + spec_accum + emissive_rgb;
+
+    float3 lit = float3(0.0f, 0.0f, 0.0f);
+)HLSL" R"HLSL(
+    if (shading_params.x > 1.5f) {
+        // Unlit shading mode: output linear albedo + emissive directly.
+        lit = base.rgb + emissive_rgb;
+    } else if (shading_params.x > 0.5f) {
+        // Toon / cel-shading mode: 3 crisp quantized bands + hemisphere ambient + ink silhouette rim.
+        float roughness = clamp(fog_range_pbr.z, 0.08f, 0.98f);
+        float tex_ao = 1.0f;
+        if (pbr_extra.w > 0.5f) {
+            float3 orm = g_orm_tex.Sample(g_pbr_samp, uv).rgb;
+            tex_ao = orm.r;
+            roughness = clamp(orm.g * roughness, 0.08f, 0.98f);
+        }
+
+        float3 l = safe_normalize(light_dir.xyz, float3(0.0f, 1.0f, 0.0f));
+        float3 view_dir = safe_normalize(point_meta.yzw - input.world_pos, float3(0.0f, 0.0f, -1.0f));
+        float ndl = max(dot(n, l), 0.0f);
+        float ndv = saturate(dot(n, view_dir));
+        float ambient = max(light_dir.w, 0.0f);
+
+        float shadow = 1.0f;
+        if (shadow_params.x > 0.5f) {
+            float slope_tan = clamp(sqrt(max(1.0f - ndl * ndl, 0.0f)) / max(ndl, 0.18f), 0.0f, 3.5f);
+            float base_bias = max(shadow_params.y, shadow_params.w * 0.35f);
+            float slope_bias = base_bias * (1.0f + slope_tan * 1.25f);
+            shadow = sample_shadow_pcf(input.shadow_pos, slope_bias, shadow_params.z, shadow_params.w);
+        }
+
+        float sky_t = saturate(n.y * 0.5f + 0.5f);
+        float3 ground_amb = float3(ambient * 0.72f, ambient * 0.70f, ambient * 0.80f);
+        float3 sky_amb    = float3(ambient * 1.18f, ambient * 1.26f, ambient * 1.45f);
+        float key_lit = ndl * shadow;
+        float toon_band = (key_lit > 0.55f) ? 1.0f : ((key_lit > 0.18f) ? 0.62f : 0.22f);
+        float3 toon_accum = lerp(ground_amb, sky_amb, sky_t) * tex_ao + float3(toon_band, toon_band, toon_band) * 0.90f;
+
+        uint count = (uint)point_meta.x;
+        for (uint i = 0u; i < 64u; ++i) {
+            if (i >= count) {
+                break;
+            }
+            float3 to_light = point_lights[i].pos_radius.xyz - input.world_pos;
+            float radius = max(point_lights[i].pos_radius.w, 0.0001f);
+            float dist_sq = dot(to_light, to_light);
+            if (dist_sq >= radius * radius) {
+                continue;
+            }
+            float dist = sqrt(dist_sq);
+            float att = 1.0f - smoothstep(0.0f, radius, dist);
+            att = att * att;
+            float3 pl_dir = (dist > 0.0001f) ? (to_light / dist) : float3(0.0f, 1.0f, 0.0f);
+            float pl_ndl = max(dot(n, pl_dir), 0.0f);
+            float pl_band = (pl_ndl > 0.55f) ? 1.0f : ((pl_ndl > 0.18f) ? 0.62f : 0.22f);
+            toon_accum += point_lights[i].color_int.rgb * (point_lights[i].color_int.w * att * pl_band);
+        }
+
+        uint spot_count = (uint)spot_meta.x;
+        for (uint s = 0u; s < 16u; ++s) {
+            if (s >= spot_count) {
+                break;
+            }
+            float3 to_spot = spot_lights[s].pos_range.xyz - input.world_pos;
+            float range = max(spot_lights[s].pos_range.w, 0.0001f);
+            float dist_sq = dot(to_spot, to_spot);
+            if (dist_sq >= range * range) {
+                continue;
+            }
+            float dist = sqrt(dist_sq);
+            float att = 1.0f - smoothstep(0.0f, range, dist);
+            att = att * att;
+            float3 sl_dir = (dist > 0.0001f) ? (to_spot / dist) : float3(0.0f, 1.0f, 0.0f);
+            float3 cone_dir = safe_normalize(spot_lights[s].dir_inner.xyz, float3(0.0f, -1.0f, 0.0f));
+            float theta = dot(-sl_dir, cone_dir);
+            float outer_cos = spot_lights[s].color_outer.w;
+            float inner_cos = max(spot_lights[s].dir_inner.w, outer_cos + 0.0001f);
+            float cone = smoothstep(outer_cos, inner_cos, theta);
+            if (cone <= 0.0001f) {
+                continue;
+            }
+            float sl_ndl = max(dot(n, sl_dir), 0.0f);
+            float sl_band = (sl_ndl > 0.55f) ? 1.0f : ((sl_ndl > 0.18f) ? 0.62f : 0.22f);
+            float contrib = spot_lights[s].intensity_pad.x * att * cone;
+            toon_accum += spot_lights[s].color_outer.rgb * (contrib * sl_band);
+        }
+
+        float3 h_vec = safe_normalize(l + view_dir, n);
+        float toon_spec = saturate(1.0f - roughness) *
+                          smoothstep(0.92f, 0.95f, max(dot(n, h_vec), 0.0f)) *
+                          shadow * 0.35f;
+        float rim_scale = (shading_params.y > 0.0f) ? shading_params.y : 0.65f;
+        float rim = (1.0f - smoothstep(0.18f, 0.34f, ndv)) * saturate(rim_scale);
+        float3 ink_color = float3(0.03f, 0.025f, 0.035f);
+        lit = lerp(base.rgb * toon_accum + float3(toon_spec, toon_spec, toon_spec) + emissive_rgb, ink_color, rim);
+    } else {
+        float roughness = clamp(fog_range_pbr.z, 0.08f, 0.98f);
+        float metallic  = clamp(fog_range_pbr.w, 0.0f, 1.0f);
+        float tex_ao    = 1.0f;
+        if (pbr_extra.w > 0.5f) {
+            float3 orm = g_orm_tex.Sample(g_pbr_samp, uv).rgb;
+            tex_ao    = orm.r;
+            roughness = clamp(orm.g * roughness, 0.08f, 0.98f);
+            metallic  = clamp(orm.b * metallic,  0.0f, 1.0f);
+        }
+
+        float3 l = safe_normalize(light_dir.xyz, float3(0.0f, 1.0f, 0.0f));
+        float3 view_dir = safe_normalize(point_meta.yzw - input.world_pos, float3(0.0f, 0.0f, -1.0f));
+        float ndl = max(dot(n, l), 0.0f);
+        float ambient = max(light_dir.w, 0.0f);
+
+        float shadow = 1.0f;
+        if (shadow_params.x > 0.5f) {
+            float slope_tan = clamp(sqrt(max(1.0f - ndl * ndl, 0.0f)) / max(ndl, 0.18f), 0.0f, 3.5f);
+            float base_bias = max(shadow_params.y, shadow_params.w * 0.35f);
+            float slope_bias = base_bias * (1.0f + slope_tan * 1.25f);
+            shadow = sample_shadow_pcf(input.shadow_pos, slope_bias, shadow_params.z, shadow_params.w);
+        }
+
+        // Sky-to-ground hemisphere ambient modulated by material AO
+        float sky_t = saturate(n.y * 0.5f + 0.5f);
+        float3 ground_amb = float3(ambient * 0.65f, ambient * 0.62f, ambient * 0.72f);
+        float3 sky_amb    = float3(ambient * 1.15f, ambient * 1.25f, ambient * 1.48f);
+        float diffuse_scale = 1.0f - metallic;
+        float3 light_accum = lerp(ground_amb, sky_amb, sky_t) * tex_ao +
+                             float3(ndl, ndl, ndl) * (0.92f * diffuse_scale * shadow);
+
+        // Cook-Torrance GGX key specular + Procedural IBL Environment Reflection (Split-Sum Fresnel)
+        float3 f0 = lerp(float3(0.04f, 0.04f, 0.04f), base.rgb, metallic);
+        float3 spec_key = ggx_spec(n, view_dir, l, roughness, f0) * (ndl * (0.45f + metallic * 0.45f) * shadow);
+        float ndv = saturate(dot(n, view_dir));
+        float3 r_vec = reflect(-view_dir, n);
+        float r_sky = saturate(r_vec.y * 0.5f + 0.5f);
+        float3 env_sharp = lerp(ground_amb * 1.4f, sky_amb * 1.9f, pow(max(r_sky, 1e-5f), 0.65f));
+        float r_sun = pow(max(dot(r_vec, l), 1e-5f), lerp(64.0f, 4.0f, roughness)) * (1.0f - roughness * 0.7f);
+        float3 env_refl = lerp(env_sharp + float3(r_sun, r_sun * 0.95f, r_sun * 0.85f) * 0.65f,
+                               lerp(ground_amb, sky_amb, sky_t),
+                               roughness * roughness);
+        float omndv = max(1.0f - ndv, 0.0f);
+        float omndv2 = omndv * omndv;
+        float f_ibl_t = omndv2 * omndv2 * omndv;
+        float3 f_ibl = f0 + (max(float3(1.0f - roughness, 1.0f - roughness, 1.0f - roughness), f0) - f0) * f_ibl_t;
+        float3 spec_accum = spec_key + env_refl * f_ibl * (0.55f + metallic * 0.65f);
+
+        uint count = (uint)point_meta.x;
+        for (uint i = 0u; i < 64u; ++i) {
+            if (i >= count) {
+                break;
+            }
+            float3 to_light = point_lights[i].pos_radius.xyz - input.world_pos;
+            float radius = max(point_lights[i].pos_radius.w, 0.0001f);
+            float dist_sq = dot(to_light, to_light);
+            if (dist_sq >= radius * radius) {
+                continue;
+            }
+            float dist = sqrt(dist_sq);
+            float att = 1.0f - smoothstep(0.0f, radius, dist);
+            att = att * att;
+            float3 pl_dir = (dist > 0.0001f) ? (to_light / dist) : float3(0.0f, 1.0f, 0.0f);
+            float pl_ndl = max(dot(n, pl_dir), 0.0f);
+            float3 pl_spec = ggx_spec(n, view_dir, pl_dir, roughness, f0) * (pl_ndl * 0.45f);
+            light_accum += point_lights[i].color_int.rgb * (point_lights[i].color_int.w * att * (0.22f + 0.78f * pl_ndl) * diffuse_scale);
+            spec_accum += point_lights[i].color_int.rgb * (point_lights[i].color_int.w * att) * pl_spec;
+        }
+
+        uint spot_count = (uint)spot_meta.x;
+        for (uint s = 0u; s < 16u; ++s) {
+            if (s >= spot_count) {
+                break;
+            }
+            float3 to_spot = spot_lights[s].pos_range.xyz - input.world_pos;
+            float range = max(spot_lights[s].pos_range.w, 0.0001f);
+            float dist_sq = dot(to_spot, to_spot);
+            if (dist_sq >= range * range) {
+                continue;
+            }
+            float dist = sqrt(dist_sq);
+            float att = 1.0f - smoothstep(0.0f, range, dist);
+            att = att * att;
+            float3 sl_dir = (dist > 0.0001f) ? (to_spot / dist) : float3(0.0f, 1.0f, 0.0f);
+            float3 cone_dir = safe_normalize(spot_lights[s].dir_inner.xyz, float3(0.0f, -1.0f, 0.0f));
+            float theta = dot(-sl_dir, cone_dir);
+            float outer_cos = spot_lights[s].color_outer.w;
+            float inner_cos = max(spot_lights[s].dir_inner.w, outer_cos + 0.0001f);
+            float cone = smoothstep(outer_cos, inner_cos, theta);
+            if (cone <= 0.0001f) {
+                continue;
+            }
+            float sl_ndl = max(dot(n, sl_dir), 0.0f);
+            float3 sl_spec = ggx_spec(n, view_dir, sl_dir, roughness, f0) * (sl_ndl * 0.55f);
+            float contrib = spot_lights[s].intensity_pad.x * att * cone;
+            light_accum += spot_lights[s].color_outer.rgb * (contrib * (0.18f + 0.82f * sl_ndl) * diffuse_scale);
+            spec_accum += spot_lights[s].color_outer.rgb * contrib * sl_spec;
+        }
+
+        lit = base.rgb * light_accum + spec_accum + emissive_rgb;
+    }
 
     if (fog_color_enable.w > 0.5f) {
         float3 to_frag = input.world_pos - point_meta.yzw;

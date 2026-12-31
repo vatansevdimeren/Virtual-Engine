@@ -6,6 +6,7 @@
 #include "geai/gpu_renderer.hpp"
 #include "geai/image.hpp"
 #include "geai/input_map.hpp"
+#include "geai/json.hpp"
 #include "geai/level_kit.hpp"
 #include "geai/module_host.hpp"
 #include "geai/picture.hpp"
@@ -74,6 +75,211 @@ void print_mermaid_dag(const std::vector<geai::conflict::AgentSystemSpec>& specs
                   << " -. \"" << mermaid_escape_label(ev.event_name) << "\" .-> "
                   << mermaid_safe_id(ev.subscriber) << '\n';
     }
+}
+
+struct ScenarioExtendedInput {
+    bool has_mouse_x = false;
+    f32 mouse_x = 0.0f;
+    bool has_mouse_y = false;
+    f32 mouse_y = 0.0f;
+    u32 mouse_buttons = 0u;
+    bool has_keys = false;
+    std::vector<u8> keys;
+};
+
+bool resolve_scenario_vk(const geai::json::Value& v, u8& out_vk) noexcept {
+    if (v.is_number()) {
+        const f64 n = v.as_number();
+        if (!std::isfinite(n) || std::floor(n) != n || n < 0.0 || n > 255.0) {
+            return false;
+        }
+        out_vk = static_cast<u8>(n);
+        return true;
+    }
+    if (!v.is_string()) {
+        return false;
+    }
+    const std::string& raw = v.as_string();
+    if (raw.empty()) {
+        return false;
+    }
+    std::string up;
+    up.reserve(raw.size());
+    for (unsigned char ch : raw) {
+        if (ch >= 'a' && ch <= 'z') {
+            up.push_back(static_cast<char>(ch - ('a' - 'A')));
+        } else {
+            up.push_back(static_cast<char>(ch));
+        }
+    }
+    if (up.size() == 1u) {
+        const unsigned char c = static_cast<unsigned char>(up[0]);
+        if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+            out_vk = static_cast<u8>(c);
+            return true;
+        }
+        return false;
+    }
+    if (up == "SPACE") { out_vk = 0x20u; return true; }
+    if (up == "ENTER" || up == "RETURN") { out_vk = 0x0Du; return true; }
+    if (up == "ESC" || up == "ESCAPE") { out_vk = 0x1Bu; return true; }
+    if (up == "SHIFT") { out_vk = 0x10u; return true; }
+    if (up == "CTRL" || up == "CONTROL") { out_vk = 0x11u; return true; }
+    if (up == "LEFT") { out_vk = 0x25u; return true; }
+    if (up == "UP") { out_vk = 0x26u; return true; }
+    if (up == "RIGHT") { out_vk = 0x27u; return true; }
+    if (up == "DOWN") { out_vk = 0x28u; return true; }
+    return false;
+}
+
+void parse_scenario_extended_inputs(std::string_view scen_text,
+                                    u32 ticks,
+                                    std::vector<ScenarioExtendedInput>& out_ext) {
+    out_ext.assign(ticks, ScenarioExtendedInput{});
+    geai::json::Value root;
+    geai::json::ParseError perr{};
+    if (!geai::json::parse(scen_text, root, perr) || !root.is_object()) {
+        return;
+    }
+    const geai::json::Value* steps = root.find("inputs");
+    if (!steps || !steps->is_array()) {
+        return;
+    }
+    for (usize i = 0u; i < steps->size(); ++i) {
+        const geai::json::Value& sv = (*steps)[i];
+        if (!sv.is_object()) continue;
+        const geai::json::Value* st_v = sv.find("start_tick");
+        const geai::json::Value* en_v = sv.find("end_tick");
+        const u32 start_tick = (st_v && st_v->is_number())
+                                   ? static_cast<u32>(std::max(0.0, st_v->as_number()))
+                                   : 0u;
+        const u32 end_tick = (en_v && en_v->is_number())
+                                 ? static_cast<u32>(std::max(0.0, en_v->as_number()))
+                                 : start_tick;
+
+        bool has_mx = false;
+        f32 mx = 0.0f;
+        if (const geai::json::Value* v = sv.find("mouse_x"); v && v->is_number() && std::isfinite(v->as_number())) {
+            has_mx = true;
+            mx = static_cast<f32>(v->as_number());
+        }
+        bool has_my = false;
+        f32 my = 0.0f;
+        if (const geai::json::Value* v = sv.find("mouse_y"); v && v->is_number() && std::isfinite(v->as_number())) {
+            has_my = true;
+            my = static_cast<f32>(v->as_number());
+        }
+        u32 mb = 0u;
+        if (const geai::json::Value* v = sv.find("mouse_buttons"); v && v->is_number() && std::isfinite(v->as_number()) && v->as_number() >= 0.0) {
+            mb |= static_cast<u32>(v->as_number());
+        }
+        if (const geai::json::Value* v = sv.find("lmb"); v && v->is_bool() && v->as_bool()) {
+            mb |= GEAI_MOUSE_LMB;
+        }
+        if (const geai::json::Value* v = sv.find("rmb"); v && v->is_bool() && v->as_bool()) {
+            mb |= GEAI_MOUSE_RMB;
+        }
+        if (const geai::json::Value* v = sv.find("mmb"); v && v->is_bool() && v->as_bool()) {
+            mb |= GEAI_MOUSE_MMB;
+        }
+        bool has_keys = false;
+        std::vector<u8> step_keys;
+        if (const geai::json::Value* kv = sv.find("keys"); kv && kv->is_array()) {
+            has_keys = true;
+            for (usize ki = 0u; ki < kv->size(); ++ki) {
+                u8 vk = 0u;
+                if (resolve_scenario_vk((*kv)[ki], vk)) {
+                    step_keys.push_back(vk);
+                }
+            }
+        }
+
+        if (start_tick >= ticks) continue;
+        const u32 clamped_end = std::min(end_tick, ticks - 1u);
+        for (u32 t = start_tick; t <= clamped_end; ++t) {
+            if (has_mx) {
+                out_ext[t].has_mouse_x = true;
+                out_ext[t].mouse_x = mx;
+            }
+            if (has_my) {
+                out_ext[t].has_mouse_y = true;
+                out_ext[t].mouse_y = my;
+            }
+            out_ext[t].mouse_buttons |= mb;
+            if (has_keys) {
+                out_ext[t].has_keys = true;
+                out_ext[t].keys.insert(out_ext[t].keys.end(), step_keys.begin(), step_keys.end());
+            }
+        }
+    }
+}
+
+void apply_scenario_tick_inputs(GeaiHostContext& ctx,
+                                FrameCaptureBuffer& capture,
+                                const GeaiInputRecord& rec,
+                                const ScenarioExtendedInput& ext,
+                                u8 (&prev_keys)[256],
+                                u32 width,
+                                u32 height) noexcept {
+    ctx.prev_buttons = ctx.buttons;
+    ctx.buttons = rec.buttons;
+    ctx.mouse_buttons = rec.mouse_buttons;
+    if (ext.has_mouse_x) {
+        ctx.mouse_x = ext.mouse_x;
+    }
+    if (ext.has_mouse_y) {
+        ctx.mouse_y = ext.mouse_y;
+    }
+    ctx.mouse_world_x = rec.mouse_world_x;
+    ctx.mouse_world_y = rec.mouse_world_y;
+    ctx.tick = rec.tick;
+    ctx.dt = 1.0f / 60.0f;
+
+    sync_input_state_from_buttons(capture, ctx.buttons, ctx.prev_buttons);
+    u8 next_keys[256]{};
+    next_keys['W'] = capture.input_state.keys['W'];
+    next_keys['S'] = capture.input_state.keys['S'];
+    next_keys['A'] = capture.input_state.keys['A'];
+    next_keys['D'] = capture.input_state.keys['D'];
+    next_keys['E'] = capture.input_state.keys['E'];
+    next_keys[0x20u] = capture.input_state.keys[0x20u];
+    next_keys[0x10u] = capture.input_state.keys[0x10u];
+    if (ext.has_keys) {
+        for (u8 vk : ext.keys) {
+            next_keys[vk] = 1u;
+        }
+    }
+    for (usize vk = 0u; vk < 256u; ++vk) {
+        const u8 now = next_keys[vk];
+        const u8 was = prev_keys[vk];
+        capture.input_state.keys[vk] = now;
+        capture.input_state.keys_pressed[vk] = (now != 0u && was == 0u) ? 1u : 0u;
+        prev_keys[vk] = now;
+    }
+
+    capture.ui_prev_mouse_buttons = capture.ui_mouse_buttons;
+    capture.ui_mouse_x = (width > 0u) ? (ctx.mouse_x * 640.0f / static_cast<f32>(width)) : ctx.mouse_x;
+    capture.ui_mouse_y = (height > 0u) ? (ctx.mouse_y * 360.0f / static_cast<f32>(height)) : ctx.mouse_y;
+    capture.ui_mouse_buttons = ctx.mouse_buttons;
+    capture.ui_buttons_mask = ctx.buttons;
+    if ((capture.ui_mouse_buttons & GEAI_MOUSE_LMB) == 0u) {
+        capture.ui_active_slider_id = 0u;
+    }
+}
+
+void emit_anomaly_details_json(const FrameCaptureBuffer& capture) {
+    if (capture.anomaly_log.empty()) {
+        return;
+    }
+    std::cout << ",\"anomaly_details\":[";
+    for (usize i = 0u; i < capture.anomaly_log.size(); ++i) {
+        if (i > 0u) std::cout << ',';
+        const auto& ae = capture.anomaly_log[i];
+        std::cout << "{\"tick\":" << ae.tick
+                  << ",\"callback\":\"" << json_escape(ae.callback) << "\""
+                  << ",\"reason\":\"" << json_escape(ae.reason) << "\"}";
+    }
+    std::cout << "]";
 }
 
 }  // namespace
@@ -507,6 +713,8 @@ int cmd_qa_gate(int argc, char** argv) {
     BuiltinMeshCache mesh_cache;
     std::vector<u8> rgb_tmp;
 
+    std::vector<ScenarioExtendedInput> ext_inputs;
+    parse_scenario_extended_inputs(scen_text, spec.ticks, ext_inputs);
     std::vector<GeaiInputRecord> inputs(spec.ticks);
     for (u32 t = 0u; t < spec.ticks; ++t) {
         inputs[t].tick = t;
@@ -518,28 +726,18 @@ int cmd_qa_gate(int argc, char** argv) {
                 inputs[t].mouse_world_y = step.mouse_world_y;
             }
         }
+        inputs[t].mouse_buttons |= ext_inputs[t].mouse_buttons;
     }
 
     const u64 init_hash = orch.combined_state_hash(ctx);
     u32 max_quads = 0u, max_meshes = 0u, max_lights = 0u;
     const u32 stride = std::max(1u, spec.ticks / 4u);
+    u8 prev_keys[256]{};
     for (u32 t = 0u; t < spec.ticks; ++t) {
-        ctx.prev_buttons = ctx.buttons;
-        ctx.buttons = inputs[t].buttons;
-        ctx.mouse_buttons = inputs[t].mouse_buttons;
-        ctx.mouse_world_x = inputs[t].mouse_world_x;
-        ctx.mouse_world_y = inputs[t].mouse_world_y;
-        ctx.tick = t;
-        ctx.dt = 1.0f / 60.0f;
-        sync_input_state_from_buttons(capture, ctx.buttons, ctx.prev_buttons);
         capture.clear_frame();
         clear_host_error(&capture);
-        capture.ui_prev_mouse_buttons = capture.ui_mouse_buttons;
-        capture.ui_mouse_buttons = ctx.mouse_buttons;
-        capture.ui_buttons_mask = ctx.buttons;
-        if ((capture.ui_mouse_buttons & GEAI_MOUSE_LMB) == 0u) {
-            capture.ui_active_slider_id = 0u;
-        }
+        apply_scenario_tick_inputs(ctx, capture, inputs[t], ext_inputs[t], prev_keys, 640u, 360u);
+        capture.current_tick = t;
         if (orch.tick_all(ctx) != 0) {
             renderer.shutdown();
             orch.unload_all(&ctx);
@@ -600,8 +798,9 @@ int cmd_qa_gate(int argc, char** argv) {
               << ",\"visual_pass\":" << (visual_pass ? "true" : "false")
               << ",\"visual_score\":" << visual_score
               << ",\"state_hash\":\"" << format_hex_u64(final_hash) << "\""
-              << ",\"out\":\"" << json_escape(normalize_slashes(out_path)) << "\""
-              << ",\"failures\":[";
+              << ",\"out\":\"" << json_escape(normalize_slashes(out_path)) << "\"";
+    emit_anomaly_details_json(capture);
+    std::cout << ",\"failures\":[";
     for (usize i = 0u; i < gate_failures.size(); ++i) {
         if (i > 0u) std::cout << ',';
         std::cout << '"' << json_escape(gate_failures[i]) << '"';
@@ -811,6 +1010,8 @@ int cmd_test_scenario(int argc, char** argv) {
     }
 
     const u64 initial_hash = orch.combined_state_hash(ctx);
+    std::vector<ScenarioExtendedInput> ext_inputs;
+    parse_scenario_extended_inputs(scen_text, spec.ticks, ext_inputs);
     std::vector<GeaiInputRecord> inputs(spec.ticks);
     for (u32 t = 0u; t < spec.ticks; ++t) {
         inputs[t].tick = t;
@@ -822,26 +1023,16 @@ int cmd_test_scenario(int argc, char** argv) {
                 inputs[t].mouse_world_y = step.mouse_world_y;
             }
         }
+        inputs[t].mouse_buttons |= ext_inputs[t].mouse_buttons;
     }
 
     u32 max_quads = 0u, max_meshes = 0u, max_lights = 0u;
+    u8 prev_keys[256]{};
     for (u32 t = 0u; t < spec.ticks; ++t) {
-        ctx.prev_buttons = ctx.buttons;
-        ctx.buttons = inputs[t].buttons;
-        ctx.mouse_buttons = inputs[t].mouse_buttons;
-        ctx.mouse_world_x = inputs[t].mouse_world_x;
-        ctx.mouse_world_y = inputs[t].mouse_world_y;
-        ctx.tick = t;
-        ctx.dt = 1.0f / 60.0f;
-        sync_input_state_from_buttons(capture, ctx.buttons, ctx.prev_buttons);
         capture.clear_frame();
         clear_host_error(&capture);
-        capture.ui_prev_mouse_buttons = capture.ui_mouse_buttons;
-        capture.ui_mouse_buttons = ctx.mouse_buttons;
-        capture.ui_buttons_mask = ctx.buttons;
-        if ((capture.ui_mouse_buttons & GEAI_MOUSE_LMB) == 0u) {
-            capture.ui_active_slider_id = 0u;
-        }
+        apply_scenario_tick_inputs(ctx, capture, inputs[t], ext_inputs[t], prev_keys, 640u, 360u);
+        capture.current_tick = t;
         if (orch.tick_all(ctx) != 0) {
             orch.unload_all(&ctx);
             print_json_error("Scenario tick_all failed at tick " + std::to_string(t));
@@ -884,8 +1075,9 @@ int cmd_test_scenario(int argc, char** argv) {
               << ",\"max_meshes_3d\":" << max_meshes
               << ",\"max_lights\":" << max_lights
               << ",\"sfx_events\":" << capture.sfx_events
-              << ",\"anomalies\":" << capture.anomalies
-              << ",\"state_hash\":\"" << format_hex_u64(final_hash) << "\""
+              << ",\"anomalies\":" << capture.anomalies;
+    emit_anomaly_details_json(capture);
+    std::cout << ",\"state_hash\":\"" << format_hex_u64(final_hash) << "\""
               << ",\"failures\":[";
     for (usize i = 0u; i < failures.size(); ++i) {
         if (i > 0u) std::cout << ',';

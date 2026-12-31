@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 
 project(GameEngineForAI
-    VERSION 10.0.1
+    VERSION 10.1.0
     DESCRIPTION "Bare-Metal C++20 AI-First Deterministic Game Engine"
     LANGUAGES C CXX
 )

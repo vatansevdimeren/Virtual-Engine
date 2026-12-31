@@ -67,7 +67,7 @@ uint32_t cb_physics_3d_add_box(void* user,
     auto* buf = static_cast<FrameCaptureBuffer*>(user);
     if (!finite_f32(min_x) || !finite_f32(min_y) || !finite_f32(min_z) ||
         !finite_f32(max_x) || !finite_f32(max_y) || !finite_f32(max_z)) {
-        ++buf->anomalies;
+        record_anomaly(buf, "physics_3d_add_box", "non-finite box bounds");
         set_host_error(buf, "physics_3d_add_box: non-finite box bounds");
         return geai::physics3d::kInvalidBody;
     }
@@ -119,7 +119,7 @@ uint32_t cb_physics_3d_add_dynamic_box(void* user,
         !finite_f32(hx) || !finite_f32(hy) || !finite_f32(hz) ||
         !finite_f32(mass) || hx <= 0.0f || hy <= 0.0f || hz <= 0.0f ||
         mass < 1e-6f || !finite_f32(1.0f / mass)) {
-        ++buf->anomalies;
+        record_anomaly(buf, "physics_3d_add_dynamic_box", "invalid extents or mass");
         set_host_error(buf, "physics_3d_add_dynamic_box: invalid extents or mass");
         return geai::physics3d::kInvalidBody;
     }
@@ -163,7 +163,7 @@ uint32_t cb_physics_3d_add_sphere(void* user,
     if (!finite_f32(cx) || !finite_f32(cy) || !finite_f32(cz) ||
         !finite_f32(radius) || !finite_f32(mass) || radius <= 0.0f ||
         mass < 0.0f || (mass > 0.0f && (mass < 1e-6f || !finite_f32(1.0f / mass)))) {
-        ++buf->anomalies;
+        record_anomaly(buf, "physics_3d_add_sphere", "invalid radius or mass");
         set_host_error(buf, "physics_3d_add_sphere: invalid radius or mass");
         return geai::physics3d::kInvalidBody;
     }
@@ -211,7 +211,7 @@ uint32_t cb_physics_3d_add_capsule(void* user,
         !finite_f32(radius) || !finite_f32(half_height) || !finite_f32(mass) ||
         radius <= 0.0f || half_height < 0.0f || mass < 0.0f ||
         (mass > 0.0f && (mass < 1e-6f || !finite_f32(1.0f / mass)))) {
-        ++buf->anomalies;
+        record_anomaly(buf, "physics_3d_add_capsule", "invalid radius, half_height, or mass");
         set_host_error(buf, "physics_3d_add_capsule: invalid radius, half_height, or mass");
         return geai::physics3d::kInvalidBody;
     }
@@ -275,7 +275,7 @@ void cb_physics_3d_step(void* user, float dt, float gravity_y) {
     }
     auto* buf = static_cast<FrameCaptureBuffer*>(user);
     if (!finite_f32(dt) || !finite_f32(gravity_y) || dt < 0.0f) {
-        ++buf->anomalies;
+        record_anomaly(buf, "physics_3d_step", "invalid or non-finite dt/gravity_y");
         set_host_error(buf, "physics_3d_step: invalid or non-finite dt/gravity_y");
         return;
     }
@@ -306,7 +306,7 @@ int cb_physics_3d_get_body_pos(void* user,
     }
     const geai::physics3d::Vec3 pos = buf->physics_3d.position(body_id);
     if (!finite_f32(pos.x) || !finite_f32(pos.y) || !finite_f32(pos.z)) {
-        ++buf->anomalies;
+        record_anomaly(buf, "physics_3d_get_body_pos", "non-finite body position");
         set_host_error(buf, "physics_3d_get_body_pos: non-finite body position");
         return 0;
     }
@@ -325,7 +325,7 @@ int cb_physics_3d_set_body_vel(void* user,
     }
     auto* buf = static_cast<FrameCaptureBuffer*>(user);
     if (!finite_f32(vx) || !finite_f32(vy) || !finite_f32(vz)) {
-        ++buf->anomalies;
+        record_anomaly(buf, "physics_3d_set_body_vel", "non-finite velocity");
         set_host_error(buf, "physics_3d_set_body_vel: non-finite velocity");
         return 0;
     }
@@ -336,6 +336,174 @@ int cb_physics_3d_set_body_vel(void* user,
     buf->physics_3d.set_velocity(body_id, {vx, vy, vz});
     clear_host_error(buf);
     return 1;
+}
+
+// ============================================================================
+// ABI v5.1 Rigid-Body Rotation, Angular Velocity, Impulse, Sleep & Contacts
+// ============================================================================
+
+int cb_physics_3d_get_body_rot(void* user, uint32_t body_id,
+                               float* out_qx, float* out_qy, float* out_qz, float* out_qw) {
+    if (!user) {
+        return 0;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (buf->physics_3d.capacity() == 0u || !buf->physics_3d.is_active(body_id)) {
+        set_host_error(buf, "physics_3d_get_body_rot: invalid or inactive body id");
+        return 0;
+    }
+    const geai::physics3d::Quat q = buf->physics_3d.orientation(body_id);
+    if (!finite_f32(q.x) || !finite_f32(q.y) || !finite_f32(q.z) || !finite_f32(q.w)) {
+        record_anomaly(buf, "physics_3d_get_body_rot", "non-finite orientation quaternion");
+        set_host_error(buf, "physics_3d_get_body_rot: non-finite orientation");
+        return 0;
+    }
+    if (out_qx) *out_qx = q.x;
+    if (out_qy) *out_qy = q.y;
+    if (out_qz) *out_qz = q.z;
+    if (out_qw) *out_qw = q.w;
+    clear_host_error(buf);
+    return 1;
+}
+
+int cb_physics_3d_set_body_rot(void* user, uint32_t body_id,
+                               float qx, float qy, float qz, float qw) {
+    if (!user) {
+        return 0;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(qx) || !finite_f32(qy) || !finite_f32(qz) || !finite_f32(qw)) {
+        record_anomaly(buf, "physics_3d_set_body_rot", "non-finite orientation quaternion");
+        set_host_error(buf, "physics_3d_set_body_rot: non-finite orientation");
+        return 0;
+    }
+    if (buf->physics_3d.capacity() == 0u || !buf->physics_3d.is_active(body_id)) {
+        set_host_error(buf, "physics_3d_set_body_rot: invalid or inactive body id");
+        return 0;
+    }
+    buf->physics_3d.set_orientation(body_id, {qx, qy, qz, qw});
+    clear_host_error(buf);
+    return 1;
+}
+
+int cb_physics_3d_get_body_ang_vel(void* user, uint32_t body_id,
+                                   float* out_wx, float* out_wy, float* out_wz) {
+    if (!user) {
+        return 0;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (buf->physics_3d.capacity() == 0u || !buf->physics_3d.is_active(body_id)) {
+        set_host_error(buf, "physics_3d_get_body_ang_vel: invalid or inactive body id");
+        return 0;
+    }
+    const geai::physics3d::Vec3 w = buf->physics_3d.angular_velocity(body_id);
+    if (!finite_f32(w.x) || !finite_f32(w.y) || !finite_f32(w.z)) {
+        record_anomaly(buf, "physics_3d_get_body_ang_vel", "non-finite angular velocity");
+        set_host_error(buf, "physics_3d_get_body_ang_vel: non-finite angular velocity");
+        return 0;
+    }
+    if (out_wx) *out_wx = w.x;
+    if (out_wy) *out_wy = w.y;
+    if (out_wz) *out_wz = w.z;
+    clear_host_error(buf);
+    return 1;
+}
+
+int cb_physics_3d_set_body_ang_vel(void* user, uint32_t body_id,
+                                   float wx, float wy, float wz) {
+    if (!user) {
+        return 0;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(wx) || !finite_f32(wy) || !finite_f32(wz)) {
+        record_anomaly(buf, "physics_3d_set_body_ang_vel", "non-finite angular velocity");
+        set_host_error(buf, "physics_3d_set_body_ang_vel: non-finite angular velocity");
+        return 0;
+    }
+    if (buf->physics_3d.capacity() == 0u || !buf->physics_3d.is_active(body_id)) {
+        set_host_error(buf, "physics_3d_set_body_ang_vel: invalid or inactive body id");
+        return 0;
+    }
+    buf->physics_3d.set_angular_velocity(body_id, {wx, wy, wz});
+    clear_host_error(buf);
+    return 1;
+}
+
+int cb_physics_3d_apply_impulse_at_point(void* user, uint32_t body_id,
+                                         float ix, float iy, float iz,
+                                         float px, float py, float pz) {
+    if (!user) {
+        return 0;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(ix) || !finite_f32(iy) || !finite_f32(iz) ||
+        !finite_f32(px) || !finite_f32(py) || !finite_f32(pz)) {
+        record_anomaly(buf, "physics_3d_apply_impulse_at_point", "non-finite impulse or point");
+        set_host_error(buf, "physics_3d_apply_impulse_at_point: non-finite impulse or point");
+        return 0;
+    }
+    if (buf->physics_3d.capacity() == 0u || !buf->physics_3d.is_active(body_id)) {
+        set_host_error(buf, "physics_3d_apply_impulse_at_point: invalid or inactive body id");
+        return 0;
+    }
+    const bool ok = buf->physics_3d.apply_impulse_at_point(body_id, {ix, iy, iz}, {px, py, pz});
+    if (!ok) {
+        set_host_error(buf, "physics_3d_apply_impulse_at_point: static or invalid body");
+        return 0;
+    }
+    clear_host_error(buf);
+    return 1;
+}
+
+int cb_physics_3d_set_body_sleeping(void* user, uint32_t body_id, uint32_t sleeping) {
+    if (!user) {
+        return 0;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (buf->physics_3d.capacity() == 0u || !buf->physics_3d.is_active(body_id)) {
+        set_host_error(buf, "physics_3d_set_body_sleeping: invalid or inactive body id");
+        return 0;
+    }
+    buf->physics_3d.set_sleeping(body_id, sleeping != 0u);
+    clear_host_error(buf);
+    return 1;
+}
+
+int cb_physics_3d_is_body_sleeping(void* user, uint32_t body_id) {
+    if (!user) {
+        return 0;
+    }
+    const auto* buf = static_cast<const FrameCaptureBuffer*>(user);
+    if (buf->physics_3d.capacity() == 0u || !buf->physics_3d.is_active(body_id)) {
+        return 0;
+    }
+    return buf->physics_3d.is_sleeping(body_id) ? 1 : 0;
+}
+
+uint32_t cb_physics_3d_poll_contacts(void* user, GeaiPhysicsContact3D* out_contacts, uint32_t max_contacts) {
+    if (!user || !out_contacts || max_contacts == 0u) {
+        return 0u;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (buf->physics_3d.capacity() == 0u) {
+        return 0u;
+    }
+    const u32 cap = std::min<u32>(max_contacts, geai::physics3d::PhysicsWorld3D::kMaxLastStepContacts);
+    geai::physics3d::Contact3D raw[geai::physics3d::PhysicsWorld3D::kMaxLastStepContacts]{};
+    const u32 count = buf->physics_3d.poll_contacts(raw, cap);
+    for (u32 i = 0u; i < count; ++i) {
+        out_contacts[i].body_a = raw[i].body_a;
+        out_contacts[i].body_b = raw[i].body_b;
+        out_contacts[i].px = raw[i].point.x;
+        out_contacts[i].py = raw[i].point.y;
+        out_contacts[i].pz = raw[i].point.z;
+        out_contacts[i].nx = raw[i].normal.x;
+        out_contacts[i].ny = raw[i].normal.y;
+        out_contacts[i].nz = raw[i].normal.z;
+        out_contacts[i].penetration = raw[i].penetration;
+        out_contacts[i].normal_impulse = raw[i].impulse;
+    }
+    return count;
 }
 
 int cb_physics_3d_raycast(void* user,
@@ -355,7 +523,7 @@ int cb_physics_3d_raycast(void* user,
     if (!finite_f32(ox) || !finite_f32(oy) || !finite_f32(oz) ||
         !finite_f32(dx) || !finite_f32(dy) || !finite_f32(dz) ||
         !finite_f32(max_dist) || max_dist < 0.0f) {
-        ++buf->anomalies;
+        record_anomaly(buf, "physics_3d_raycast", "invalid or non-finite ray arguments");
         set_host_error(buf, "physics_3d_raycast: invalid or non-finite ray arguments");
         return 0;
     }
@@ -397,7 +565,7 @@ int cb_physics_3d_sphere_overlap(void* user,
     auto* buf = static_cast<FrameCaptureBuffer*>(user);
     if (!finite_f32(cx) || !finite_f32(cy) || !finite_f32(cz) ||
         !finite_f32(radius) || radius < 0.0f) {
-        ++buf->anomalies;
+        record_anomaly(buf, "physics_3d_sphere_overlap", "invalid or non-finite arguments");
         set_host_error(buf, "physics_3d_sphere_overlap: invalid or non-finite arguments");
         return 0;
     }
@@ -478,7 +646,7 @@ int cb_character_3d_move_and_slide(void* user,
         !finite_f32(radius) || !finite_f32(half_height) ||
         !finite_f32(dt) || !finite_f32(gravity_y) || !finite_f32(step_height) ||
         radius <= 0.0f || half_height < 0.0f || dt <= 0.0f || step_height < 0.0f) {
-        ++buf->anomalies;
+        record_anomaly(buf, "character_3d_move_and_slide", "invalid or non-finite arguments");
         set_host_error(buf, "character_3d_move_and_slide: invalid or non-finite arguments");
         return 0;
     }
@@ -680,7 +848,7 @@ int cb_camera_screen_to_ray_3d(void* user,
         return 0;
     }
     if (!finite_f32(screen_x) || !finite_f32(screen_y)) {
-        ++buf->anomalies;
+        record_anomaly(buf, "camera_screen_to_ray_3d", "non-finite screen coordinates");
         set_host_error(buf, "camera_screen_to_ray_3d: non-finite screen coordinates");
         return 0;
     }
@@ -689,7 +857,7 @@ int cb_camera_screen_to_ray_3d(void* user,
         !finite_f32(c.target.x) || !finite_f32(c.target.y) || !finite_f32(c.target.z) ||
         !finite_f32(c.up.x) || !finite_f32(c.up.y) || !finite_f32(c.up.z) ||
         !finite_f32(c.fov_deg)) {
-        ++buf->anomalies;
+        record_anomaly(buf, "camera_screen_to_ray_3d", "non-finite camera parameters");
         set_host_error(buf, "camera_screen_to_ray_3d: non-finite camera parameters");
         return 0;
     }
@@ -749,7 +917,7 @@ int cb_camera_screen_to_ray_3d(void* user,
     f32 dz = rz * vx + yz * vy + zz;
     const f32 dlen = std::sqrt(dx * dx + dy * dy + dz * dz);
     if (dlen <= 1e-6f || !finite_f32(dlen)) {
-        ++buf->anomalies;
+        record_anomaly(buf, "camera_screen_to_ray_3d", "degenerate ray direction");
         set_host_error(buf, "camera_screen_to_ray_3d: degenerate ray direction");
         return 0;
     }
@@ -764,6 +932,112 @@ int cb_camera_screen_to_ray_3d(void* user,
     if (out_dx) *out_dx = dx;
     if (out_dy) *out_dy = dy;
     if (out_dz) *out_dz = dz;
+    clear_host_error(buf);
+    return 1;
+}
+
+int cb_world_to_screen_3d(void* user, float wx, float wy, float wz,
+                          float* out_sx, float* out_sy, float* out_ndc_z) {
+    if (!user) {
+        return 0;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!buf->has_camera_3d) {
+        set_host_error(buf, "world_to_screen_3d: no active 3D camera");
+        return 0;
+    }
+    if (!finite_f32(wx) || !finite_f32(wy) || !finite_f32(wz)) {
+        record_anomaly(buf, "world_to_screen_3d", "non-finite world coordinates");
+        set_host_error(buf, "world_to_screen_3d: non-finite world coordinates");
+        return 0;
+    }
+    const auto& c = buf->camera_3d;
+    if (!finite_f32(c.pos.x) || !finite_f32(c.pos.y) || !finite_f32(c.pos.z) ||
+        !finite_f32(c.target.x) || !finite_f32(c.target.y) || !finite_f32(c.target.z) ||
+        !finite_f32(c.up.x) || !finite_f32(c.up.y) || !finite_f32(c.up.z) ||
+        !finite_f32(c.fov_deg) || !finite_f32(c.near_z) || !finite_f32(c.far_z)) {
+        record_anomaly(buf, "world_to_screen_3d", "non-finite camera parameters");
+        set_host_error(buf, "world_to_screen_3d: non-finite camera parameters");
+        return 0;
+    }
+    const f32 fb_w = (buf->window_info.framebuffer_w > 0u && buf->window_info.framebuffer_h > 0u)
+                         ? static_cast<f32>(buf->window_info.framebuffer_w)
+                         : 640.0f;
+    const f32 fb_h = (buf->window_info.framebuffer_w > 0u && buf->window_info.framebuffer_h > 0u)
+                         ? static_cast<f32>(buf->window_info.framebuffer_h)
+                         : 360.0f;
+    const f32 aspect = (buf->target_aspect > 0.01f && finite_f32(buf->target_aspect))
+                           ? buf->target_aspect
+                           : (fb_w / fb_h);
+
+    const f32 fx = c.target.x - c.pos.x;
+    const f32 fy = c.target.y - c.pos.y;
+    const f32 fz = c.target.z - c.pos.z;
+    const f32 fl = std::sqrt(fx * fx + fy * fy + fz * fz);
+    const f32 zx = (fl > 1e-6f) ? (fx / fl) : 0.0f;
+    const f32 zy = (fl > 1e-6f) ? (fy / fl) : 0.0f;
+    const f32 zz = (fl > 1e-6f) ? (fz / fl) : 1.0f;
+
+    f32 ux = c.up.x;
+    f32 uy = c.up.y;
+    f32 uz = c.up.z;
+    f32 rx = uy * zz - uz * zy;
+    f32 ry = uz * zx - ux * zz;
+    f32 rz = ux * zy - uy * zx;
+    f32 rl = std::sqrt(rx * rx + ry * ry + rz * rz);
+    if (rl <= 1e-5f) {
+        ux = 0.0f;
+        uy = (std::fabs(zy) > 0.98f) ? 0.0f : 1.0f;
+        uz = (std::fabs(zy) > 0.98f) ? 1.0f : 0.0f;
+        rx = uy * zz - uz * zy;
+        ry = uz * zx - ux * zz;
+        rz = ux * zy - uy * zx;
+        rl = std::sqrt(rx * rx + ry * ry + rz * rz);
+    }
+    const f32 inv_rl = (rl > 1e-6f) ? (1.0f / rl) : 1.0f;
+    rx *= inv_rl;
+    ry *= inv_rl;
+    rz *= inv_rl;
+
+    const f32 yx = zy * rz - zz * ry;
+    const f32 yy = zz * rx - zx * rz;
+    const f32 yz = zx * ry - zy * rx;
+
+    const f32 rel_x = wx - c.pos.x;
+    const f32 rel_y = wy - c.pos.y;
+    const f32 rel_z = wz - c.pos.z;
+
+    const f32 vx = rel_x * rx + rel_y * ry + rel_z * rz;
+    const f32 vy = rel_x * yx + rel_y * yy + rel_z * yz;
+    const f32 vz = rel_x * zx + rel_y * zy + rel_z * zz;
+
+    const f32 fov_rad = std::clamp(c.fov_deg, 10.0f, 150.0f) * 3.1415926535f / 180.0f;
+    const f32 proj_y = 1.0f / std::tan(fov_rad * 0.5f);
+    const f32 proj_x = proj_y / std::max(aspect, 0.1f);
+    const f32 zn = std::max(c.near_z, 0.01f);
+    const f32 zf = std::max(c.far_z, zn + 1.0f);
+    const f32 q = zf / (zf - zn);
+
+    const f32 clip_x = vx * proj_x;
+    const f32 clip_y = vy * proj_y;
+    const f32 clip_z = vz * q - zn * q;
+    const f32 clip_w = vz;
+
+    if (clip_w <= 1e-5f || !finite_f32(clip_x) || !finite_f32(clip_y) ||
+        !finite_f32(clip_z) || !finite_f32(clip_w)) {
+        return 0;
+    }
+
+    const f32 ndc_x = clip_x / clip_w;
+    const f32 ndc_y = clip_y / clip_w;
+    const f32 ndc_z = clip_z / clip_w;
+    if (ndc_z < 0.0f || ndc_z > 1.0f) {
+        return 0;
+    }
+
+    if (out_sx) *out_sx = (ndc_x + 1.0f) * 0.5f * fb_w;
+    if (out_sy) *out_sy = (1.0f - ndc_y) * 0.5f * fb_h;
+    if (out_ndc_z) *out_ndc_z = ndc_z;
     clear_host_error(buf);
     return 1;
 }
@@ -787,7 +1061,7 @@ uint32_t cb_nav_3d_add_poly(void* user, const float* xyz_verts, uint32_t vert_co
     }
     auto* buf = static_cast<FrameCaptureBuffer*>(user);
     if (!xyz_verts || vert_count < 3u || vert_count > 16u) {
-        ++buf->anomalies;
+        record_anomaly(buf, "nav_3d_add_poly", "invalid vertex buffer or vertex count (3..16)");
         set_host_error(buf, "nav_3d_add_poly: invalid vertex buffer or vertex count (3..16)");
         return 0xFFFFFFFFu;
     }
@@ -798,7 +1072,7 @@ uint32_t cb_nav_3d_add_poly(void* user, const float* xyz_verts, uint32_t vert_co
         const f32 y = xyz_verts[i * 3u + 1u];
         const f32 z = xyz_verts[i * 3u + 2u];
         if (!finite_f32(x) || !finite_f32(y) || !finite_f32(z)) {
-            ++buf->anomalies;
+            record_anomaly(buf, "nav_3d_add_poly", "non-finite vertex coordinate");
             set_host_error(buf, "nav_3d_add_poly: non-finite vertex coordinate");
             return 0xFFFFFFFFu;
         }
@@ -823,7 +1097,7 @@ uint32_t cb_nav_3d_find_path(void* user,
     auto* buf = static_cast<FrameCaptureBuffer*>(user);
     if (!finite_f32(sx) || !finite_f32(sy) || !finite_f32(sz) ||
         !finite_f32(gx) || !finite_f32(gy) || !finite_f32(gz)) {
-        ++buf->anomalies;
+        record_anomaly(buf, "nav_3d_find_path", "non-finite start or goal coordinates");
         set_host_error(buf, "nav_3d_find_path: non-finite start or goal coordinates");
         return 0u;
     }

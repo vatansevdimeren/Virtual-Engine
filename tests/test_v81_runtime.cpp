@@ -413,6 +413,237 @@ void test_host_asset_sandboxing(const std::filesystem::path& tmp_dir) {
     CHECK(sb_ctx.load_texture_png(sb_ctx.render_user, "vfs/pak_tex.png", 1u) != 0u);
 }
 
+void test_v101_physics_rotation_torque_sleep_contacts(const std::filesystem::path& tmp_dir) {
+    geai::agent::FrameCaptureBuffer capture{};
+    capture.save_dir = (tmp_dir / "saves_v101_phys").string();
+
+    GeaiHostContext ctx{};
+    geai::agent::init_host_context(ctx, capture);
+
+    CHECK(ctx.abi_minor >= 1u);
+    CHECK(GEAI_HOST_HAS(&ctx, physics_3d_poll_contacts));
+    CHECK(ctx.physics_3d_get_body_rot != nullptr);
+    CHECK(ctx.physics_3d_set_body_rot != nullptr);
+    CHECK(ctx.physics_3d_get_body_ang_vel != nullptr);
+    CHECK(ctx.physics_3d_set_body_ang_vel != nullptr);
+    CHECK(ctx.physics_3d_apply_impulse_at_point != nullptr);
+    CHECK(ctx.physics_3d_set_body_sleeping != nullptr);
+    CHECK(ctx.physics_3d_is_body_sleeping != nullptr);
+    CHECK(ctx.physics_3d_poll_contacts != nullptr);
+
+    ctx.physics_3d_clear(ctx.render_user);
+
+    // Static floor box [-20,-1,-20] to [20,0,20]
+    (void)ctx.physics_3d_add_box(
+        ctx.render_user, -20.0f, -1.0f, -20.0f, 20.0f, 0.0f, 20.0f, 1u);
+
+    // Dynamic box at (0, 1.5, 0) with half-extents (0.5, 0.5, 0.5), mass = 2.0f
+    const geai::u32 box_id = ctx.physics_3d_add_dynamic_box(
+        ctx.render_user, 0.0f, 1.5f, 0.0f, 0.5f, 0.5f, 0.5f, 2.0f, 1u);
+    CHECK(box_id != 0xFFFFFFFFu);
+
+    // Off-center impulse above center of mass -> induces angular velocity around Z
+    CHECK(ctx.physics_3d_apply_impulse_at_point(
+              ctx.render_user, box_id, 4.0f, 0.0f, 0.0f, 0.0f, 2.0f, 0.0f) == 1);
+
+    float wx = 0.0f, wy = 0.0f, wz = 0.0f;
+    CHECK(ctx.physics_3d_get_body_ang_vel(ctx.render_user, box_id, &wx, &wy, &wz) == 1);
+    CHECK(std::fabs(wz) > 0.1f);
+
+    // Step 60 ticks and accumulate observed contacts during fall/landing
+    geai::u32 total_contacts = 0u;
+    GeaiPhysicsContact3D contacts[16]{};
+    for (int i = 0; i < 60; ++i) {
+        ctx.physics_3d_step(ctx.render_user, 1.0f / 60.0f, -9.8f);
+        total_contacts += ctx.physics_3d_poll_contacts(ctx.render_user, contacts, 16u);
+    }
+
+    float qx = 0.0f, qy = 0.0f, qz = 0.0f, qw = 1.0f;
+    CHECK(ctx.physics_3d_get_body_rot(ctx.render_user, box_id, &qx, &qy, &qz, &qw) == 1);
+    const float qlen = std::sqrt(qx * qx + qy * qy + qz * qz + qw * qw);
+    CHECK(std::fabs(qlen - 1.0f) < 1e-3f);
+    CHECK(std::fabs(qw) < 0.9999f);
+    CHECK(total_contacts >= 1u);
+
+    // Sleep / wake behavior
+    CHECK(ctx.physics_3d_set_body_sleeping(ctx.render_user, box_id, 1u) == 1);
+    CHECK(ctx.physics_3d_is_body_sleeping(ctx.render_user, box_id) == 1);
+    CHECK(ctx.physics_3d_apply_impulse_at_point(
+              ctx.render_user, box_id, 1.0f, 0.0f, 0.0f, 0.0f, 1.5f, 0.0f) == 1);
+    CHECK(ctx.physics_3d_is_body_sleeping(ctx.render_user, box_id) == 0);
+}
+
+void test_v101_world_to_screen_pbr_v3_and_ui(const std::filesystem::path& tmp_dir) {
+    geai::agent::FrameCaptureBuffer capture{};
+    capture.save_dir = (tmp_dir / "saves_v101_render").string();
+
+    GeaiHostContext ctx{};
+    geai::agent::init_host_context(ctx, capture);
+
+    CHECK(ctx.abi_minor >= 1u);
+    CHECK(GEAI_HOST_HAS(&ctx, world_to_screen_3d));
+    CHECK(GEAI_HOST_HAS(&ctx, emit_mesh_3d_pbr_v3));
+    CHECK(GEAI_HOST_HAS(&ctx, measure_text));
+    CHECK(GEAI_HOST_HAS(&ctx, emit_text_ex));
+    CHECK(GEAI_HOST_HAS(&ctx, emit_ui_image));
+    CHECK(ctx.world_to_screen_3d != nullptr);
+    CHECK(ctx.emit_mesh_3d_pbr_v3 != nullptr);
+    CHECK(ctx.measure_text != nullptr);
+    CHECK(ctx.emit_text_ex != nullptr);
+    CHECK(ctx.emit_ui_image != nullptr);
+
+    GeaiCamera3D cam{};
+    cam.px = 0.0f;
+    cam.py = 2.0f;
+    cam.pz = -6.0f;
+    cam.tx = 0.0f;
+    cam.ty = 1.0f;
+    cam.tz = 0.0f;
+    cam.ux = 0.0f;
+    cam.uy = 1.0f;
+    cam.uz = 0.0f;
+    cam.fov_deg = 55.0f;
+    cam.near_z = 0.1f;
+    cam.far_z = 100.0f;
+    ctx.set_camera_3d(ctx.render_user, &cam);
+
+    float sx = 0.0f, sy = 0.0f, ndc_z = -1.0f;
+    CHECK(ctx.world_to_screen_3d(ctx.render_user, 0.0f, 1.0f, 0.0f, &sx, &sy, &ndc_z) == 1);
+    CHECK(std::fabs(sx - 320.0f) <= 5.0f);
+    CHECK(std::fabs(sy - 180.0f) <= 5.0f);
+    CHECK(ndc_z >= 0.0f && ndc_z <= 1.0f);
+
+    // Point behind camera must fail projection
+    CHECK(ctx.world_to_screen_3d(ctx.render_user, 0.0f, 1.0f, -20.0f, &sx, &sy, &ndc_z) == 0);
+
+    // Mesh 1: TOON shaded cube with UV scale and outline
+    GeaiMesh3DMaterialExt toon_mesh{};
+    toon_mesh.base.mesh_id = GEAI_MESH_CUBE;
+    toon_mesh.base.model_mat4[0] = 1.8f;
+    toon_mesh.base.model_mat4[5] = 1.8f;
+    toon_mesh.base.model_mat4[10] = 1.8f;
+    toon_mesh.base.model_mat4[12] = -1.4f;
+    toon_mesh.base.model_mat4[13] = 1.0f;
+    toon_mesh.base.model_mat4[15] = 1.0f;
+    toon_mesh.base.r = 0.92f;
+    toon_mesh.base.g = 0.55f;
+    toon_mesh.base.b = 0.25f;
+    toon_mesh.base.a = 1.0f;
+    toon_mesh.base.roughness = 0.6f;
+    toon_mesh.base.metallic = 0.05f;
+    toon_mesh.base.cast_shadow = 1u;
+    toon_mesh.uv_scale_x = 4.0f;
+    toon_mesh.uv_scale_y = 4.0f;
+    toon_mesh.shading_mode = GEAI_SHADING_TOON;
+    toon_mesh.outline_width = 0.7f;
+    ctx.emit_mesh_3d_pbr_v3(ctx.render_user, &toon_mesh);
+
+    // Mesh 2: UNLIT shaded sphere
+    GeaiMesh3DMaterialExt unlit_mesh{};
+    unlit_mesh.base.mesh_id = GEAI_MESH_SPHERE;
+    unlit_mesh.base.model_mat4[0] = 1.5f;
+    unlit_mesh.base.model_mat4[5] = 1.5f;
+    unlit_mesh.base.model_mat4[10] = 1.5f;
+    unlit_mesh.base.model_mat4[12] = 1.4f;
+    unlit_mesh.base.model_mat4[13] = 1.0f;
+    unlit_mesh.base.model_mat4[15] = 1.0f;
+    unlit_mesh.base.r = 0.25f;
+    unlit_mesh.base.g = 0.85f;
+    unlit_mesh.base.b = 1.0f;
+    unlit_mesh.base.a = 1.0f;
+    unlit_mesh.base.roughness = 0.5f;
+    unlit_mesh.base.metallic = 0.0f;
+    unlit_mesh.uv_scale_x = 1.0f;
+    unlit_mesh.uv_scale_y = 1.0f;
+    unlit_mesh.shading_mode = GEAI_SHADING_UNLIT;
+    ctx.emit_mesh_3d_pbr_v3(ctx.render_user, &unlit_mesh);
+
+    // Styled text measurement & emission
+    float tw = 0.0f, th = 0.0f;
+    ctx.measure_text(ctx.render_user, "SCORE +5000", 1.5f, &tw, &th);
+    CHECK(tw > 20.0f && th > 5.0f);
+
+    GeaiTextStyle style{};
+    style.x = 320.0f;
+    style.y = 40.0f;
+    style.scale = 1.5f;
+    style.r = 1.0f;
+    style.g = 0.95f;
+    style.b = 0.4f;
+    style.a = 1.0f;
+    style.align = GEAI_TEXT_ALIGN_CENTER;
+    style.outline_thickness = 1.5f;
+    style.outline_r = 0.05f;
+    style.outline_g = 0.05f;
+    style.outline_b = 0.08f;
+    style.outline_a = 1.0f;
+    style.shadow_dx = 2.0f;
+    style.shadow_dy = 2.0f;
+    style.shadow_r = 0.0f;
+    style.shadow_g = 0.0f;
+    style.shadow_b = 0.0f;
+    style.shadow_a = 0.75f;
+    ctx.emit_text_ex(ctx.render_user, &style, "SCORE +5000");
+
+    // 4x4 RGBA8 UI image
+    std::vector<geai::u8> tex_rgba(4u * 4u * 4u, 255u);
+    for (size_t i = 0u; i < 4u * 4u; ++i) {
+        tex_rgba[i * 4u + 0u] = static_cast<geai::u8>((i * 17u) & 255u);
+        tex_rgba[i * 4u + 1u] = static_cast<geai::u8>(200u);
+        tex_rgba[i * 4u + 2u] = static_cast<geai::u8>(80u);
+        tex_rgba[i * 4u + 3u] = 255u;
+    }
+    const geai::u32 tex_id = ctx.create_texture_rgba8(ctx.render_user, 4u, 4u, tex_rgba.data(), 1u);
+    CHECK(tex_id != 0u);
+    ctx.emit_ui_image(ctx.render_user, 16.0f, 16.0f, 32.0f, 32.0f, tex_id,
+                      0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f);
+
+    geai::gpu::Dx11Renderer renderer;
+    geai::gpu::GpuConfig gcfg{};
+    gcfg.width = 320u;
+    gcfg.height = 180u;
+    gcfg.headless = true;
+    std::string gpu_err;
+    if (!renderer.init(gcfg, gpu_err)) {
+        std::cerr << "[SKIP] DX11 init unavailable in test_v101_world_to_screen_pbr_v3_and_ui: "
+                  << gpu_err << "\n";
+        return;
+    }
+
+    geai::agent::BuiltinMeshCache mesh_cache{};
+    geai::agent::render_captured_frame(renderer, capture, mesh_cache, false, 0.25f, true, true);
+
+    std::vector<geai::u8> rgb;
+    CHECK(renderer.readback_rgb24(rgb));
+    geai::u64 sum = 0u;
+    for (geai::u8 v : rgb) {
+        sum += v;
+    }
+    CHECK(!rgb.empty());
+    CHECK(sum > 0u);
+    CHECK(capture.anomalies == 0u);
+
+    renderer.shutdown();
+}
+
+void test_v101_anomaly_diagnostics(const std::filesystem::path& tmp_dir) {
+    geai::agent::FrameCaptureBuffer capture{};
+    capture.save_dir = (tmp_dir / "saves_v101_anom").string();
+
+    GeaiHostContext ctx{};
+    geai::agent::init_host_context(ctx, capture);
+
+    // Zero-width UI rect must record an anomaly diagnostic entry
+    ctx.emit_ui_rect(ctx.render_user, 10.0f, 10.0f, 0.0f, 12.0f, 1.0f, 1.0f, 1.0f, 1.0f);
+
+    CHECK(capture.anomalies == 1u);
+    CHECK(capture.anomaly_log.size() == 1u);
+    if (!capture.anomaly_log.empty()) {
+        CHECK(capture.anomaly_log[0].callback == "emit_ui_rect");
+        CHECK(!capture.anomaly_log[0].reason.empty());
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -627,6 +858,11 @@ int main() {
     test_v10_capsule_and_character_controller(tmp_dir);
     test_v10_blend_glb_animations_guard(tmp_dir);
     test_host_asset_sandboxing(tmp_dir);
+
+    // v10.1.0 / ABI v5.1 & anomaly diagnostic regression tests
+    test_v101_physics_rotation_torque_sleep_contacts(tmp_dir);
+    test_v101_world_to_screen_pbr_v3_and_ui(tmp_dir);
+    test_v101_anomaly_diagnostics(tmp_dir);
 
     fs::remove_all(tmp_dir, ec);
     return ::test::finish("test_v81_runtime");

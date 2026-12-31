@@ -228,6 +228,11 @@ struct UiRectDraw {
     f32 g = 1.0f;
     f32 b = 1.0f;
     f32 a = 1.0f;
+    u32 texture_id = 0u;
+    f32 u0 = 0.0f;
+    f32 v0 = 0.0f;
+    f32 u1 = 1.0f;
+    f32 v1 = 1.0f;
 };
 
 struct HudCmd {
@@ -278,6 +283,14 @@ struct alignas(16) MeshCB {
     f32 alpha_cutoff = -1.0f;
     f32 debug_view_mode = 0.0f;
     f32 pbr_alpha_mode = 0.0f;
+    f32 uv_scale_x = 1.0f;
+    f32 uv_scale_y = 1.0f;
+    f32 uv_offset_x = 0.0f;
+    f32 uv_offset_y = 0.0f;
+    f32 shading_mode = 0.0f;
+    f32 outline_width = 0.0f;
+    f32 shading_pad0 = 0.0f;
+    f32 shading_pad1 = 0.0f;
     GpuPointLight3D point_lights[kMaxPointLights3D]{};
 };
 static_assert(sizeof(MeshCB) % 16 == 0, "MeshCB must be 16-byte aligned");

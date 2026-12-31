@@ -2,6 +2,14 @@
 
 All notable changes to **GameEngineForAI** are documented in this file.
 
+## [10.1.0] - 2026-12-31
+
+### Added — ABI v5.1 (96 Host Callbacks), 3D Rigid-Body Dynamics, PBR v3/Toon Shading, Styled HUD Text & QA/DX Upgrades
+- **3D Rigid-Body Physics (ABI v5.1)**: Added `physics_3d_get_body_rot`, `physics_3d_set_body_rot`, `physics_3d_get_body_ang_vel`, `physics_3d_set_body_ang_vel`, `physics_3d_apply_impulse_at_point`, `physics_3d_set_body_sleeping`, `physics_3d_is_body_sleeping`, and `physics_3d_poll_contacts` (`GeaiPhysicsContact3D`).
+- **Render & Stylized Shading (ABI v5.1)**: Added `world_to_screen_3d` (3D→2D HUD projection) and `emit_mesh_3d_pbr_v3` (`GeaiMesh3DMaterialExt`: `uv_scale`/`uv_offset` tiling, `GEAI_SHADING_PBR` / `GEAI_SHADING_TOON` cel-shading+outline / `GEAI_SHADING_UNLIT`).
+- **UI / HUD & Text (ABI v5.1)**: Added `measure_text`, `emit_text_ex` (`GeaiTextStyle`: left/center/right alignment, 8-way outline, drop shadow), and `emit_ui_image` (textured HUD layer).
+- **QA & DX**: Added structured `anomaly_details` (`tick`, `callback`, `reason`) in `module-run`/`qa-gate`/`test-scenario`, full keyboard/mouse (`keys`, `mouse_x/y`, `lmb`/`rmb`) support in `smoke.scenario.json`, and automatic MSVC `vcvars64.bat` detection in `geai_agent build-game`.
+
 ## [10.0.1] - 2026-12-29
 
 ### Fixed — Audit Hardening, Security Fixes, Build/CI/SDK Fixes & ABI v5.0 Sync

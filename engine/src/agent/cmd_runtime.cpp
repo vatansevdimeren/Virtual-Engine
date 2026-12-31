@@ -408,6 +408,7 @@ bool verify_mid_run_snapshot(geai::module::MultiModuleOrchestrator& orchestrator
 
     for (u32 t = snap_tick; t < ticks; ++t) {
         apply_headless_tick_input(ctx, capture, scripted_inputs, t, width, height);
+        capture.current_tick = t;
         const int rc = orchestrator.tick_all(ctx);
         if (rc != 0) {
             out_error = "Snapshot replay tick_all failed with status " + std::to_string(rc);
@@ -451,8 +452,19 @@ void print_headless_result_json(const ModuleRunOptions& opts,
               << ",\"ticks\":" << opts.ticks
               << ",\"frames\":" << frame_count
               << ",\"sfx_events\":" << capture.sfx_events
-              << ",\"anomalies\":" << capture.anomalies
-              << ",\"state_hash\":\"" << format_hex_u64(state_hash) << "\"";
+              << ",\"anomalies\":" << capture.anomalies;
+    if (!capture.anomaly_log.empty()) {
+        std::cout << ",\"anomaly_details\":[";
+        for (usize i = 0u; i < capture.anomaly_log.size(); ++i) {
+            if (i > 0u) std::cout << ',';
+            const auto& ae = capture.anomaly_log[i];
+            std::cout << "{\"tick\":" << ae.tick
+                      << ",\"callback\":\"" << json_escape(ae.callback) << "\""
+                      << ",\"reason\":\"" << json_escape(ae.reason) << "\"}";
+        }
+        std::cout << "]";
+    }
+    std::cout << ",\"state_hash\":\"" << format_hex_u64(state_hash) << "\"";
     if (opts.verify_determinism) {
         std::cout << ",\"deterministic\":" << (deterministic ? "true" : "false");
         if (!deterministic && !det_error.empty()) {
@@ -613,6 +625,7 @@ int run_module_headless(ModuleRunOptions& opts,
         }
 
         const auto t0 = std::chrono::steady_clock::now();
+        capture.current_tick = t;
         const int rc = orchestrator.tick_all(ctx);
         const auto t1 = std::chrono::steady_clock::now();
         const double us = std::chrono::duration<double, std::micro>(t1 - t0).count();

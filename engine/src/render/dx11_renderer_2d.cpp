@@ -58,12 +58,10 @@ void Dx11Renderer::Impl::draw_pending_hud() {
     const f32 atlas_lh = std::max(font_atlas.line_height, 1.0f);
     const detail::GlyphInfo* space_glyph = font_atlas.find_glyph(static_cast<u32>(' '));
 
-    auto flush_batch = [&](bool is_text) {
+    auto flush_batch = [&](ID3D11ShaderResourceView* srv, ID3D11SamplerState* samp) {
         if (hud_verts.empty()) {
             return;
         }
-        ID3D11ShaderResourceView* srv = is_text ? font_srv.Get() : white_srv.Get();
-        ID3D11SamplerState* samp = is_text ? sampler_linear_clamp.Get() : sampler_point_clamp.Get();
         if (!srv || !samp) {
             hud_verts.clear();
             return;
@@ -94,12 +92,15 @@ void Dx11Renderer::Impl::draw_pending_hud() {
     while (run_start < pending_hud_cmds.size()) {
         const bool is_text = pending_hud_cmds[run_start].is_text;
         usize run_end = run_start + 1u;
-        while (run_end < pending_hud_cmds.size() && pending_hud_cmds[run_end].is_text == is_text) {
-            ++run_end;
-        }
-
-        hud_verts.clear();
         if (!is_text) {
+            const u32 tex_id = pending_ui_rects[pending_hud_cmds[run_start].index].texture_id;
+            while (run_end < pending_hud_cmds.size() &&
+                   !pending_hud_cmds[run_end].is_text &&
+                   pending_ui_rects[pending_hud_cmds[run_end].index].texture_id == tex_id) {
+                ++run_end;
+            }
+
+            hud_verts.clear();
             hud_verts.reserve((run_end - run_start) * 6u);
             for (usize i = run_start; i < run_end; ++i) {
                 const UiRectDraw& rc = pending_ui_rects[pending_hud_cmds[i].index];
@@ -108,68 +109,78 @@ void Dx11Renderer::Impl::draw_pending_hud() {
                 const f32 x1 = rc.x + rc.w;
                 const f32 y1 = rc.y + rc.h;
 
-                hud_verts.push_back(TextVertex{x0, y0, 0.0f, 0.0f, rc.r, rc.g, rc.b, rc.a});
-                hud_verts.push_back(TextVertex{x1, y0, 1.0f, 0.0f, rc.r, rc.g, rc.b, rc.a});
-                hud_verts.push_back(TextVertex{x1, y1, 1.0f, 1.0f, rc.r, rc.g, rc.b, rc.a});
+                hud_verts.push_back(TextVertex{x0, y0, rc.u0, rc.v0, rc.r, rc.g, rc.b, rc.a});
+                hud_verts.push_back(TextVertex{x1, y0, rc.u1, rc.v0, rc.r, rc.g, rc.b, rc.a});
+                hud_verts.push_back(TextVertex{x1, y1, rc.u1, rc.v1, rc.r, rc.g, rc.b, rc.a});
 
-                hud_verts.push_back(TextVertex{x0, y0, 0.0f, 0.0f, rc.r, rc.g, rc.b, rc.a});
-                hud_verts.push_back(TextVertex{x1, y1, 1.0f, 1.0f, rc.r, rc.g, rc.b, rc.a});
-                hud_verts.push_back(TextVertex{x0, y1, 0.0f, 1.0f, rc.r, rc.g, rc.b, rc.a});
+                hud_verts.push_back(TextVertex{x0, y0, rc.u0, rc.v0, rc.r, rc.g, rc.b, rc.a});
+                hud_verts.push_back(TextVertex{x1, y1, rc.u1, rc.v1, rc.r, rc.g, rc.b, rc.a});
+                hud_verts.push_back(TextVertex{x0, y1, rc.u0, rc.v1, rc.r, rc.g, rc.b, rc.a});
             }
-        } else if (font_srv) {
-            for (usize i = run_start; i < run_end; ++i) {
-                const TextDraw& td = pending_texts[pending_hud_cmds[i].index];
-                const f32 s = std::max(td.scale, 0.25f);
-                const f32 norm_s = s * (static_cast<f32>(detail::kGlyphH) / atlas_lh);
-                const f32 line_h = static_cast<f32>(detail::kGlyphH + 2u) * s;
-                const f32 tab_adv = (space_glyph && space_glyph->advance > 0.0f)
-                                        ? (space_glyph->advance * norm_s * 4.0f)
-                                        : (static_cast<f32>(detail::kGlyphW + 1u) * s * 4.0f);
+            ID3D11ShaderResourceView* srv = resolve_texture_srv(tex_id);
+            ID3D11SamplerState* samp = (tex_id != 0u) ? resolve_texture_sampler(tex_id) : sampler_point_clamp.Get();
+            flush_batch(srv, samp);
+        } else {
+            while (run_end < pending_hud_cmds.size() && pending_hud_cmds[run_end].is_text) {
+                ++run_end;
+            }
 
-                f32 cur_x = td.x;
-                f32 cur_y = td.y;
-                usize off = 0u;
-                while (off < td.text.size()) {
-                    const u32 cp = detail::decode_utf8_next(td.text, off);
-                    if (cp == 0u || cp == static_cast<u32>('\r')) {
-                        continue;
-                    }
-                    if (cp == static_cast<u32>('\n')) {
-                        cur_x = td.x;
-                        cur_y += line_h;
-                        continue;
-                    }
-                    if (cp == static_cast<u32>('\t')) {
-                        cur_x += tab_adv;
-                        continue;
-                    }
-                    if (cp < 32u) {
-                        continue;
-                    }
-                    const detail::GlyphInfo* g = font_atlas.find_glyph(cp);
-                    if (!g) {
-                        continue;
-                    }
-                    if (g->width > 0.0f && g->height > 0.0f) {
-                        const f32 x0 = cur_x + g->x_offset * norm_s;
-                        const f32 y0 = cur_y + g->y_offset * norm_s;
-                        const f32 x1 = x0 + g->width * norm_s;
-                        const f32 y1 = y0 + g->height * norm_s;
+            hud_verts.clear();
+            if (font_srv) {
+                for (usize i = run_start; i < run_end; ++i) {
+                    const TextDraw& td = pending_texts[pending_hud_cmds[i].index];
+                    const f32 s = std::max(td.scale, 0.25f);
+                    const f32 norm_s = s * (static_cast<f32>(detail::kGlyphH) / atlas_lh);
+                    const f32 line_h = static_cast<f32>(detail::kGlyphH + 2u) * s;
+                    const f32 tab_adv = (space_glyph && space_glyph->advance > 0.0f)
+                                            ? (space_glyph->advance * norm_s * 4.0f)
+                                            : (static_cast<f32>(detail::kGlyphW + 1u) * s * 4.0f);
 
-                        hud_verts.push_back(TextVertex{x0, y0, g->u0, g->v0, td.r, td.g, td.b, td.a});
-                        hud_verts.push_back(TextVertex{x1, y0, g->u1, g->v0, td.r, td.g, td.b, td.a});
-                        hud_verts.push_back(TextVertex{x1, y1, g->u1, g->v1, td.r, td.g, td.b, td.a});
+                    f32 cur_x = td.x;
+                    f32 cur_y = td.y;
+                    usize off = 0u;
+                    while (off < td.text.size()) {
+                        const u32 cp = detail::decode_utf8_next(td.text, off);
+                        if (cp == 0u || cp == static_cast<u32>('\r')) {
+                            continue;
+                        }
+                        if (cp == static_cast<u32>('\n')) {
+                            cur_x = td.x;
+                            cur_y += line_h;
+                            continue;
+                        }
+                        if (cp == static_cast<u32>('\t')) {
+                            cur_x += tab_adv;
+                            continue;
+                        }
+                        if (cp < 32u) {
+                            continue;
+                        }
+                        const detail::GlyphInfo* g = font_atlas.find_glyph(cp);
+                        if (!g) {
+                            continue;
+                        }
+                        if (g->width > 0.0f && g->height > 0.0f) {
+                            const f32 x0 = cur_x + g->x_offset * norm_s;
+                            const f32 y0 = cur_y + g->y_offset * norm_s;
+                            const f32 x1 = x0 + g->width * norm_s;
+                            const f32 y1 = y0 + g->height * norm_s;
 
-                        hud_verts.push_back(TextVertex{x0, y0, g->u0, g->v0, td.r, td.g, td.b, td.a});
-                        hud_verts.push_back(TextVertex{x1, y1, g->u1, g->v1, td.r, td.g, td.b, td.a});
-                        hud_verts.push_back(TextVertex{x0, y1, g->u0, g->v1, td.r, td.g, td.b, td.a});
+                            hud_verts.push_back(TextVertex{x0, y0, g->u0, g->v0, td.r, td.g, td.b, td.a});
+                            hud_verts.push_back(TextVertex{x1, y0, g->u1, g->v0, td.r, td.g, td.b, td.a});
+                            hud_verts.push_back(TextVertex{x1, y1, g->u1, g->v1, td.r, td.g, td.b, td.a});
+
+                            hud_verts.push_back(TextVertex{x0, y0, g->u0, g->v0, td.r, td.g, td.b, td.a});
+                            hud_verts.push_back(TextVertex{x1, y1, g->u1, g->v1, td.r, td.g, td.b, td.a});
+                            hud_verts.push_back(TextVertex{x0, y1, g->u0, g->v1, td.r, td.g, td.b, td.a});
+                        }
+                        cur_x += g->advance * norm_s;
                     }
-                    cur_x += g->advance * norm_s;
                 }
             }
+            flush_batch(font_srv.Get(), sampler_linear_clamp.Get());
         }
 
-        flush_batch(is_text);
         run_start = run_end;
     }
 
@@ -433,7 +444,34 @@ void Dx11Renderer::draw_ui_rect_screen(f32 x_px,
         return;
     }
     impl_->pending_hud_cmds.push_back(HudCmd{false, impl_->pending_ui_rects.size()});
-    impl_->pending_ui_rects.push_back(UiRectDraw{x_px, y_px, w_px, h_px, r, g, b, a});
+    impl_->pending_ui_rects.push_back(UiRectDraw{x_px, y_px, w_px, h_px, r, g, b, a, 0u, 0.0f, 0.0f, 1.0f, 1.0f});
+    impl_->frame_finalized = false;
+}
+
+void Dx11Renderer::draw_ui_image_screen(f32 x,
+                                        f32 y,
+                                        f32 w,
+                                        f32 h,
+                                        u32 texture_id,
+                                        f32 u0,
+                                        f32 v0,
+                                        f32 u1,
+                                        f32 v1,
+                                        f32 r,
+                                        f32 g,
+                                        f32 b,
+                                        f32 a) {
+    if (!is_initialized() ||
+        !std::isfinite(x) || !std::isfinite(y) ||
+        !std::isfinite(w) || !std::isfinite(h) ||
+        !std::isfinite(u0) || !std::isfinite(v0) ||
+        !std::isfinite(u1) || !std::isfinite(v1) ||
+        !std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b) || !std::isfinite(a) ||
+        w <= 0.0f || h <= 0.0f) {
+        return;
+    }
+    impl_->pending_hud_cmds.push_back(HudCmd{false, impl_->pending_ui_rects.size()});
+    impl_->pending_ui_rects.push_back(UiRectDraw{x, y, w, h, r, g, b, a, texture_id, u0, v0, u1, v1});
     impl_->frame_finalized = false;
 }
 
@@ -462,6 +500,18 @@ void Dx11Renderer::draw_text_screen(f32 x_px,
     impl_->pending_hud_cmds.push_back(HudCmd{true, impl_->pending_texts.size()});
     impl_->pending_texts.push_back(std::move(td));
     impl_->frame_finalized = false;
+}
+
+void Dx11Renderer::measure_text_px(std::string_view text,
+                                   f32 scale,
+                                   f32& out_w,
+                                   f32& out_h) const {
+    if (!is_initialized() || text.empty() || !std::isfinite(scale)) {
+        out_w = 0.0f;
+        out_h = 0.0f;
+        return;
+    }
+    detail::measure_text(impl_->font_atlas, text, scale, out_w, out_h);
 }
 
 #else  // !GEAI_PLATFORM_WINDOWS
@@ -499,6 +549,20 @@ void Dx11Renderer::draw_ui_rect_screen(f32 /*x_px*/,
                                        f32 /*b*/,
                                        f32 /*a*/) {}
 
+void Dx11Renderer::draw_ui_image_screen(f32 /*x*/,
+                                        f32 /*y*/,
+                                        f32 /*w*/,
+                                        f32 /*h*/,
+                                        u32 /*texture_id*/,
+                                        f32 /*u0*/,
+                                        f32 /*v0*/,
+                                        f32 /*u1*/,
+                                        f32 /*v1*/,
+                                        f32 /*r*/,
+                                        f32 /*g*/,
+                                        f32 /*b*/,
+                                        f32 /*a*/) {}
+
 void Dx11Renderer::draw_text_screen(f32 /*x_px*/,
                                     f32 /*y_px*/,
                                     f32 /*scale*/,
@@ -507,6 +571,14 @@ void Dx11Renderer::draw_text_screen(f32 /*x_px*/,
                                     f32 /*b*/,
                                     f32 /*a*/,
                                     std::string_view /*text*/) {}
+
+void Dx11Renderer::measure_text_px(std::string_view /*text*/,
+                                   f32 /*scale*/,
+                                   f32& out_w,
+                                   f32& out_h) const {
+    out_w = 0.0f;
+    out_h = 0.0f;
+}
 
 #endif  // GEAI_PLATFORM_WINDOWS
 

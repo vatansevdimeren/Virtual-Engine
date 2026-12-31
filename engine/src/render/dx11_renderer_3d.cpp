@@ -177,6 +177,12 @@ void Dx11Renderer::Impl::draw_3d_mesh_instanced_internal(const Camera3D& cam,
     cb.alpha_cutoff = (material.alpha_mode == AlphaMode3D::Mask) ? material.alpha_cutoff : -1.0f;
     cb.debug_view_mode = static_cast<f32>(static_cast<u32>(debug_view_mode));
     cb.pbr_alpha_mode = static_cast<f32>(static_cast<u32>(material.alpha_mode));
+    cb.uv_scale_x = material.uv_scale_x;
+    cb.uv_scale_y = material.uv_scale_y;
+    cb.uv_offset_x = material.uv_offset_x;
+    cb.uv_offset_y = material.uv_offset_y;
+    cb.shading_mode = static_cast<f32>(static_cast<u32>(material.shading_mode));
+    cb.outline_width = material.outline_width;
     for (u32 i = 0; i < active_pl; ++i) {
         cb.point_lights[i].pos_x = lights[i].pos.x;
         cb.point_lights[i].pos_y = lights[i].pos.y;
@@ -619,6 +625,12 @@ void Dx11Renderer::draw_3d_mesh_pbr(const Camera3D& cam,
     cb.alpha_cutoff = (material.alpha_mode == AlphaMode3D::Mask) ? material.alpha_cutoff : -1.0f;
     cb.debug_view_mode = static_cast<f32>(static_cast<u32>(impl_->debug_view_mode));
     cb.pbr_alpha_mode = static_cast<f32>(static_cast<u32>(material.alpha_mode));
+    cb.uv_scale_x = material.uv_scale_x;
+    cb.uv_scale_y = material.uv_scale_y;
+    cb.uv_offset_x = material.uv_offset_x;
+    cb.uv_offset_y = material.uv_offset_y;
+    cb.shading_mode = static_cast<f32>(static_cast<u32>(material.shading_mode));
+    cb.outline_width = material.outline_width;
     for (u32 i = 0; i < active_pl; ++i) {
         cb.point_lights[i].pos_x = lights[i].pos.x;
         cb.point_lights[i].pos_y = lights[i].pos.y;
@@ -784,6 +796,12 @@ void Dx11Renderer::draw_3d_mesh_skinned(const Camera3D& cam,
     cb.alpha_cutoff = (material.alpha_mode == AlphaMode3D::Mask) ? material.alpha_cutoff : -1.0f;
     cb.debug_view_mode = static_cast<f32>(static_cast<u32>(impl_->debug_view_mode));
     cb.pbr_alpha_mode = static_cast<f32>(static_cast<u32>(material.alpha_mode));
+    cb.uv_scale_x = material.uv_scale_x;
+    cb.uv_scale_y = material.uv_scale_y;
+    cb.uv_offset_x = material.uv_offset_x;
+    cb.uv_offset_y = material.uv_offset_y;
+    cb.shading_mode = static_cast<f32>(static_cast<u32>(material.shading_mode));
+    cb.outline_width = material.outline_width;
     for (u32 i = 0; i < active_pl; ++i) {
         cb.point_lights[i].pos_x = lights[i].pos.x; cb.point_lights[i].pos_y = lights[i].pos.y; cb.point_lights[i].pos_z = lights[i].pos.z;
         cb.point_lights[i].radius = lights[i].radius;

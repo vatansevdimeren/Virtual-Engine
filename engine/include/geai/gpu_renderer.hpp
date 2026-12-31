@@ -34,6 +34,12 @@ enum class AlphaMode3D : u8 {
     Blend = 2,
 };
 
+enum class ShadingMode3D : u32 {
+    Pbr = 0u,
+    Toon = 1u,
+    Unlit = 2u,
+};
+
 enum class DebugViewMode : u32 {
     Lit = 0,
     Depth = 1,
@@ -217,6 +223,12 @@ struct Material3D {
     AlphaMode3D alpha_mode = AlphaMode3D::Opaque;
     f32 alpha_cutoff = 0.5f;
     bool double_sided = false;
+    f32 uv_scale_x = 1.0f;
+    f32 uv_scale_y = 1.0f;
+    f32 uv_offset_x = 0.0f;
+    f32 uv_offset_y = 0.0f;
+    ShadingMode3D shading_mode = ShadingMode3D::Pbr;
+    f32 outline_width = 0.0f;
 };
 
 struct ShadowConfig3D {
@@ -582,6 +594,20 @@ public:
                              f32 b,
                              f32 a);
 
+    void draw_ui_image_screen(f32 x,
+                              f32 y,
+                              f32 w,
+                              f32 h,
+                              u32 texture_id,
+                              f32 u0,
+                              f32 v0,
+                              f32 u1,
+                              f32 v1,
+                              f32 r,
+                              f32 g,
+                              f32 b,
+                              f32 a);
+
     void draw_text_screen(f32 x_px,
                           f32 y_px,
                           f32 scale,
@@ -590,6 +616,11 @@ public:
                           f32 b,
                           f32 a,
                           std::string_view text);
+
+    void measure_text_px(std::string_view text,
+                         f32 scale,
+                         f32& out_w,
+                         f32& out_h) const;
 
     void end_frame();
 

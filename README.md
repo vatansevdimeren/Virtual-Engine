@@ -11,7 +11,7 @@
 [![Zero MCP](https://img.shields.io/badge/MCP%20Servers-0%20Required-8b5cf6)](.agents/skills/virtual-engine/SKILL.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**Zero third-party libraries · Zero MCP servers · Hot-reloadable Multi-DLL ABI v5.0 · Headless DX11 Vision-QA · 15–40 Parallel Sub-Agent Swarm Protocol**
+**Zero third-party libraries · Zero MCP servers · Hot-reloadable Multi-DLL ABI v5.1 · Headless DX11 Vision-QA · 15–40 Parallel Sub-Agent Swarm Protocol**
 
 [Showcase](#visual-showcase) · [Why AI-First?](#why-virtual-engine) · [Quick Start](#quick-start-windows--vs-2022) · [AI Agent Workflow](#zero-to-playable-in-4-commands) · [Architecture](#architecture--capabilities) · [SDKs & RL](#polyglot-sdks--vectorized-rl)
 
@@ -39,13 +39,13 @@ Every screenshot below is rendered natively by Virtual Engine's **zero-dependenc
 
 Traditional engines (Unreal, Unity, Godot) are designed for humans clicking inside visual editors. Coding agents (Claude Code, Codex, Gemini CLI, Cursor, Antigravity) get stuck on opaque binary scenes, merge conflicts, and "AI slop" visuals. **Virtual Engine flips the design so AI agents are first-class citizens:**
 
-| Pain Point for AI Agents | Traditional GUI Engines | Virtual Engine (`v10.0.1` / `ABI v5.0`) |
+| Pain Point for AI Agents | Traditional GUI Engines | Virtual Engine (`v10.1.0` / `ABI v5.1`) |
 |---|---|---|
 | **Setup & Tooling** | Heavy SDKs, plugins, fragile MCP bridges | **1 local CLI (`geai_agent.exe`, 29 commands)** + persistent JSON-RPC `daemon`, **0 MCPs, 0 external deps** |
 | **Parallel Multi-Agent Coding** | Merge conflicts & silent ECS data races | **Hot-reloadable Multi-DLL ABI** + static DAG conflict checker (`verify-conflicts`) for **15–40 parallel agents** |
 | **Visual Self-Verification** | Agents fly blind after compiling | **Headless DX11 PNG contact strips**, **Set-of-Mark (`--som`)**, **1×3 multi-cam**, depth/normal/wireframe views & **automated `audit-visual` anti-slop gate** |
-| **Automated Playtesting** | Manual human QA | **Closed-loop `playtest-bot --visual-audit`** steering via live entity metadata + bit-exact determinism & snapshot/restore checks |
-| **Build & Iterate Speed** | Multi-minute full project rebuilds | **Standalone per-game `CMakeLists.txt`** + **`geai_agent build-game`** + live DLL & HLSL hot-reload |
+| **Automated Playtesting** | Manual human QA | **Closed-loop `playtest-bot --visual-audit`**, scripted `smoke.scenario.json` (`keys`/`mouse_x/y`/`lmb`/`rmb`), structured **`anomaly_details`** & determinism checks |
+| **Build & Iterate Speed** | Multi-minute full project rebuilds | **Standalone per-game `CMakeLists.txt`** + **`geai_agent build-game`** (auto `vcvars64.bat`) + live DLL & HLSL hot-reload |
 
 ---
 
@@ -54,10 +54,10 @@ Traditional engines (Unreal, Unity, Godot) are designed for humans clicking insi
 Drop [.agents/skills/virtual-engine/SKILL.md](.agents/skills/virtual-engine/SKILL.md) into **Claude Code, Codex, Cursor, Gemini CLI, or Antigravity**, or run directly:
 
 ```powershell
-# 1. Scaffold a complete ABI v5.0 game (standalone CMakeLists.txt, style.json, input_map.json, manifest, smoke scenario)
+# 1. Scaffold a complete ABI v5.1 game (standalone CMakeLists.txt, style.json, input_map.json, manifest, smoke scenario)
 .\build\release\geai_agent.exe new-game games\my_game --name my_game --template fps3d --style tactical_clean
 
-# 2. Build the gameplay DLL in one command (no root CMakeLists.txt edits needed)
+# 2. Build the gameplay DLL in one command (auto-detects MSVC vcvars64.bat; no root CMakeLists.txt edits needed)
 .\build\release\geai_agent.exe build-game games\my_game --config Release
 
 # 3. Run deterministic headless DX11 simulation + Set-of-Mark vision capture + snapshot/restore verification
@@ -104,14 +104,14 @@ cmd /c '"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Bu
 ## Architecture & Capabilities
 
 - **Bare-Metal C++20 Core (`geai_core`)**: `VirtualAlloc`/`mmap` arenas (`LinearArena`, `FrameStackAllocator`, `PoolAllocator`), `MemoryTracker`, lock-free Vyukov `JobSystem`, SoA ECS with `memcpy` snapshots, deterministic 2D/3D physics, strict JSON + RFC 6902 patch, 44.1 kHz spatial synthesizer + WAV writer.
-- **Hot-Reloadable Multi-DLL Runtime (`geai_module`, ABI v5.0 — 83 nullable `GeaiHostContext` callbacks)**: Isolated persistent memory arenas, deterministic Event Bus, atomic shadow-copy hot-reload (DLL + HLSL + `style.json` + `input_map.json`), `struct_size` + `abi_minor` forward-compatibility guards, SEH crash guard, structured `get_last_error` diagnostics, path-deduplicated 1024-slot texture cache, live 3D dynamic physics (`boxes`/`spheres`/`capsules`/`raycast`/`overlap`) & **capsule character controller** (`character_3d_move_and_slide` with gravity, wall-sliding, ceiling stop, auto step-up), live 3D **NavMesh pathfinding**, 3D **screen-to-ray picking**, glTF 2.0 **animation crossfade** (`blend_glb_animations` with 3×3 orthonormalization), full 256-key/raw-mouse/gamepad input, multi-bus WAV voices + `SchroederReverb` + live `set_music_state`, sandboxed atomic `save_write`/`save_read`, `.gpak` VFS, and Set-of-Mark (`report_entity_meta`) + F2 Live **Entity Inspector**.
-- **Zero-Dependency DirectX 11 GPU Renderer (`geai_gpu` v10.0)**:
-  - **2D / 2.5D**: Instanced textured quads, 64 dynamic point lights, real-time 2D shadow occluders, 4× SSAA HD Vector/SDF sprites, UTF-8/TrueType Font Atlas, GPU FXAA, **2-level multi-mip HDR Bloom pyramid** (half-res + quarter-res ping-pong Gaussian/Kawase composite) + ACES + hot-reloadable HLSL.
-  - **3D**: **2048×2048 rotated Gaussian PCF soft shadows** (with slope-scaled bias + skinned shadows), **auto-mipmaps + 16× anisotropic filtering**, **Cook-Torrance GGX PBR v2** (albedo/normal/ORM/emissive, alpha mask/blend, double-sided, **back-to-front alpha sort**), **hardware GPU skinning (including Skinned PBR v2)**, glTF 2.0/GLB multi-mesh & animation loader, `.obj`/`.mtl`, **`ddx`/`ddy` normal-reconstructed depth SSAO**, **height + exponential atmospheric fog**, **true 3-wave horizontal Gerstner water**, projected **3D decals**, camera-prioritized **64 dynamic 3D point lights** + **16 GGX spot lights** (`emit_spot_light_3d` with smooth inner/outer falloff), **GPU timestamp timing**, and headless PNG / SoM / **1×3 multi-cam** (main, overhead, isometric) capture.
+- **Hot-Reloadable Multi-DLL Runtime (`geai_module`, ABI v5.1 — 96 nullable `GeaiHostContext` callbacks)**: Isolated persistent memory arenas, deterministic Event Bus, atomic shadow-copy hot-reload (DLL + HLSL + `style.json` + `input_map.json`), `struct_size` + `abi_minor` forward-compatibility guards, SEH crash guard, structured `get_last_error` & `anomaly_details` diagnostics, path-deduplicated 1024-slot texture cache, live **3D rigid-body physics** (rotation/angular velocity, `apply_impulse_at_point`, sleep control, `poll_contacts`/`GeaiPhysicsContact3D`) & **capsule character controller** (`character_3d_move_and_slide`), live 3D **NavMesh pathfinding**, 3D **screen-to-ray picking** & **`world_to_screen_3d`** HUD projection, glTF 2.0 **animation crossfade** (`blend_glb_animations`), full 256-key/raw-mouse/gamepad input, multi-bus WAV voices + `SchroederReverb` + live `set_music_state`, sandboxed atomic `save_write`/`save_read`, `.gpak` VFS, and Set-of-Mark (`report_entity_meta`) + F2 Live **Entity Inspector**.
+- **Zero-Dependency DirectX 11 GPU Renderer (`geai_gpu` v10.1)**:
+  - **2D / 2.5D**: Instanced textured quads, 64 dynamic point lights, real-time 2D shadow occluders, 4× SSAA HD Vector/SDF sprites, UTF-8/TrueType Font Atlas + styled HUD text (`measure_text`, `emit_text_ex`/`GeaiTextStyle`: alignment, 8-way outline, drop shadow) + textured UI (`emit_ui_image`), GPU FXAA, **2-level multi-mip HDR Bloom pyramid** + ACES + hot-reloadable HLSL.
+  - **3D**: **2048×2048 rotated Gaussian PCF soft shadows**, **auto-mipmaps + 16× anisotropic filtering**, **Cook-Torrance GGX PBR v2/v3** (`emit_mesh_3d_pbr_v3`/`GeaiMesh3DMaterialExt`: `uv_scale`/`uv_offset` tiling, `GEAI_SHADING_PBR` / `GEAI_SHADING_TOON` cel-shading+outline / `GEAI_SHADING_UNLIT`, **back-to-front alpha sort**), **hardware GPU skinning (Skinned PBR v2)**, glTF 2.0/GLB multi-mesh & animation loader, `.obj`/`.mtl`, **`ddx`/`ddy` SSAO**, **height + exponential atmospheric fog**, **3-wave horizontal Gerstner water**, projected **3D decals**, **64 dynamic 3D point lights** + **16 GGX spot lights**, **GPU timestamp timing**, and headless PNG / SoM / **1×3 multi-cam** capture.
 - **CLI-First Agent Command Processor (`geai_agent.exe`, 29 Commands)** + **Persistent JSON-RPC `daemon`** + **Interactive Studio (`geai_studio.exe`)**.
 
 <details>
-<summary><strong>Full CLI Commands (29), ABI v5.0 Highlights & 77 Engine Headers</strong></summary>
+<summary><strong>Full CLI Commands (29), ABI v5.1 Highlights & 77 Engine Headers</strong></summary>
 
 #### `geai_agent.exe` Commands (29)
 - **Authoring & Generators:** `capabilities`, `daemon`, `style-init`, `new-game`, `build-game`, `scaffold`, `asset-gen`, `asset-gen-3d`, `sfx-gen`, `asset-cook`, `asset-cook-3d`, `asset-verify`, `package`
@@ -142,7 +142,7 @@ Virtual Engine exposes a pure C11 ABI (`geai.dll` / `engine_api.h`) and JSON-RPC
 ## Documentation & Agent Integration
 
 - **[.agents/skills/virtual-engine/SKILL.md](.agents/skills/virtual-engine/SKILL.md)** — Drop-in Agent Skill for Claude Code, Codex, Cursor, Gemini CLI, Antigravity & Agensi.io.
-- **[AGENTS.md](AGENTS.md)** — Complete **15–40 Sub-Agent Parallel Swarm Protocol** & CLI/ABI v5.0 contract.
+- **[AGENTS.md](AGENTS.md)** — Complete **15–40 Sub-Agent Parallel Swarm Protocol** & CLI/ABI v5.1 contract.
 - **[AI_CONTEXT.md](AI_CONTEXT.md)** — Compact single-file architecture reference for low-token LLM onboarding.
 - **[docs/VS2022_SETUP.md](docs/VS2022_SETUP.md)** — Visual Studio 2022 F5 launch setup & portable release packaging (`tools/package_release.ps1`).
 
