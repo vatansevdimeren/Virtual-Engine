@@ -1,5 +1,35 @@
 #include "dx11_internal.hpp"
 
+// ============================================================================
+// DirectX 11 Hardware Renderer — Frame Pipeline Overview
+// ============================================================================
+// Conventions:
+//   - Left-handed (LH) Y-up world space (+X right, +Y up, +Z forward).
+//   - Clockwise (CW) front-face winding (FrontCounterClockwise = FALSE).
+//   - Scene rendering targets an offscreen HDR R16G16B16A16_FLOAT surface and
+//     composites into the R8G8B8A8_UNORM backbuffer/offscreen output target.
+//
+// 6-Pass Frame Pipeline:
+//   Pass 0 — Shadow Map       : begin_shadow_pass() / draw_shadow_caster*() /
+//                               end_shadow_pass() render D32_FLOAT depth from
+//                               the texel-snapped directional light ortho view.
+//   Pass 1 — Skybox           : draw_skybox_3d() draws a fullscreen procedural
+//                               sky/sun dome (or equirectangular env map).
+//   Pass 2 — 3D Opaque/PBR    : Static, instanced, and skinned meshes using
+//                               Cook-Torrance PBR, Toon shading (with optional
+//                               inverted-hull front-culled outline), or Unlit.
+//   Pass 3 — 3D Transparent   : Gerstner water, back-to-front alpha billboards,
+//                               surface decals, and camera-facing ribbon trails
+//                               with depth testing enabled and depth write off.
+//   Pass 4 — Post-FX          : end_frame() runs the 2-level HDR Bloom pyramid
+//                               (half + quarter res H/V 9-tap Gaussian blur),
+//                               depth-based SSAO, CAS sharpening, color grading,
+//                               and tonemapping into the final UNORM target.
+//   Pass 5 — Screen-Space UI  : draw_pending_hud() flushes HudCmd batches
+//                               (rects, rounded shapes, UTF-8 text) strictly in
+//                               submission order after tonemapping and bloom.
+// ============================================================================
+
 namespace geai::gpu {
 
 // ============================================================================
@@ -1436,29 +1466,29 @@ void Dx11Renderer::end_frame() {
                                impl_->debug_view_mode == DebugViewMode::WorldNormal);
 
     // Update PostCB
-    PostCB pcb{};
-    pcb.time_sec = impl_->post_cfg.time_sec;
-    pcb.exposure = impl_->post_cfg.exposure;
-    pcb.bloom_intensity = impl_->post_cfg.bloom_intensity;
-    pcb.vignette = impl_->post_cfg.vignette;
-    pcb.inv_width = 1.0f / static_cast<f32>(std::max(impl_->width, 1u));
-    pcb.inv_height = 1.0f / static_cast<f32>(std::max(impl_->height, 1u));
-    pcb.bloom_threshold = impl_->post_cfg.bloom_threshold;
-    pcb.enable_bloom = (impl_->post_cfg.enable_bloom && !debug_bypass) ? 1.0f : 0.0f;
-    pcb.ssao_strength = impl_->post_cfg.ssao_strength;
-    pcb.saturation = impl_->post_cfg.saturation;
-    pcb.contrast = impl_->post_cfg.contrast;
-    pcb.temperature = impl_->post_cfg.temperature;
-    pcb.chromatic_aberration = impl_->post_cfg.chromatic_aberration;
-    pcb.film_grain = impl_->post_cfg.film_grain;
-    pcb.pad0 = debug_bypass ? 1.0f : 0.0f;
-    pcb.sharpen_strength = debug_bypass ? 0.0f : std::clamp(impl_->post_cfg.sharpen_strength, 0.0f, 1.0f);
-    pcb.cam_near_z = impl_->last_cam_near_z;
-    pcb.cam_far_z = impl_->last_cam_far_z;
+    PostCB post_cb_data{};
+    post_cb_data.time_sec = impl_->post_cfg.time_sec;
+    post_cb_data.exposure = impl_->post_cfg.exposure;
+    post_cb_data.bloom_intensity = impl_->post_cfg.bloom_intensity;
+    post_cb_data.vignette = impl_->post_cfg.vignette;
+    post_cb_data.inv_width = 1.0f / static_cast<f32>(std::max(impl_->width, 1u));
+    post_cb_data.inv_height = 1.0f / static_cast<f32>(std::max(impl_->height, 1u));
+    post_cb_data.bloom_threshold = impl_->post_cfg.bloom_threshold;
+    post_cb_data.enable_bloom = (impl_->post_cfg.enable_bloom && !debug_bypass) ? 1.0f : 0.0f;
+    post_cb_data.ssao_strength = impl_->post_cfg.ssao_strength;
+    post_cb_data.saturation = impl_->post_cfg.saturation;
+    post_cb_data.contrast = impl_->post_cfg.contrast;
+    post_cb_data.temperature = impl_->post_cfg.temperature;
+    post_cb_data.chromatic_aberration = impl_->post_cfg.chromatic_aberration;
+    post_cb_data.film_grain = impl_->post_cfg.film_grain;
+    post_cb_data.pad0 = debug_bypass ? 1.0f : 0.0f;
+    post_cb_data.sharpen_strength = debug_bypass ? 0.0f : std::clamp(impl_->post_cfg.sharpen_strength, 0.0f, 1.0f);
+    post_cb_data.cam_near_z = impl_->last_cam_near_z;
+    post_cb_data.cam_far_z = impl_->last_cam_far_z;
 
     D3D11_MAPPED_SUBRESOURCE mapped{};
     if (SUCCEEDED(ctx->Map(impl_->post_cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
-        std::memcpy(mapped.pData, &pcb, sizeof(pcb));
+        std::memcpy(mapped.pData, &post_cb_data, sizeof(post_cb_data));
         ctx->Unmap(impl_->post_cb.Get(), 0u);
     }
 
@@ -1478,12 +1508,12 @@ void Dx11Renderer::end_frame() {
 
     // Passes 1-3: Half-resolution Bloom (Bright-Pass + Horizontal & Vertical 9-tap Gaussian Blur)
     if (impl_->post_cfg.enable_bloom && !debug_bypass) {
-        D3D11_VIEWPORT bvp{};
-        bvp.Width = static_cast<f32>(impl_->bloom_width);
-        bvp.Height = static_cast<f32>(impl_->bloom_height);
-        bvp.MinDepth = 0.0f;
-        bvp.MaxDepth = 1.0f;
-        ctx->RSSetViewports(1u, &bvp);
+        D3D11_VIEWPORT bloom_half_vp{};
+        bloom_half_vp.Width = static_cast<f32>(impl_->bloom_width);
+        bloom_half_vp.Height = static_cast<f32>(impl_->bloom_height);
+        bloom_half_vp.MinDepth = 0.0f;
+        bloom_half_vp.MaxDepth = 1.0f;
+        ctx->RSSetViewports(1u, &bloom_half_vp);
 
         // Pass 1: Bright-pass (hdr_srv -> bloom_a_rtv)
         ID3D11RenderTargetView* bloom_a_rtv = impl_->bloom_a_rtv.Get();
@@ -1495,13 +1525,13 @@ void Dx11Renderer::end_frame() {
         impl_->unbind_ps_srvs();
 
         // Pass 2: Horizontal blur (bloom_a_srv -> bloom_b_rtv)
-        BlurCB bcb{};
-        bcb.dir_x = 1.0f;
-        bcb.dir_y = 0.0f;
-        bcb.inv_bloom_w = 1.0f / static_cast<f32>(std::max(impl_->bloom_width, 1u));
-        bcb.inv_bloom_h = 1.0f / static_cast<f32>(std::max(impl_->bloom_height, 1u));
+        BlurCB blur_cb_data{};
+        blur_cb_data.dir_x = 1.0f;
+        blur_cb_data.dir_y = 0.0f;
+        blur_cb_data.inv_bloom_w = 1.0f / static_cast<f32>(std::max(impl_->bloom_width, 1u));
+        blur_cb_data.inv_bloom_h = 1.0f / static_cast<f32>(std::max(impl_->bloom_height, 1u));
         if (SUCCEEDED(ctx->Map(impl_->blur_cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
-            std::memcpy(mapped.pData, &bcb, sizeof(bcb));
+            std::memcpy(mapped.pData, &blur_cb_data, sizeof(blur_cb_data));
             ctx->Unmap(impl_->blur_cb.Get(), 0u);
         }
         ID3D11Buffer* blur_cbs[1] = {impl_->blur_cb.Get()};
@@ -1516,10 +1546,10 @@ void Dx11Renderer::end_frame() {
         impl_->unbind_ps_srvs();
 
         // Pass 3: Vertical blur (bloom_b_srv -> bloom_a_rtv)
-        bcb.dir_x = 0.0f;
-        bcb.dir_y = 1.0f;
+        blur_cb_data.dir_x = 0.0f;
+        blur_cb_data.dir_y = 1.0f;
         if (SUCCEEDED(ctx->Map(impl_->blur_cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
-            std::memcpy(mapped.pData, &bcb, sizeof(bcb));
+            std::memcpy(mapped.pData, &blur_cb_data, sizeof(blur_cb_data));
             ctx->Unmap(impl_->blur_cb.Get(), 0u);
         }
         ctx->OMSetRenderTargets(1u, &bloom_a_rtv, nullptr);
@@ -1529,20 +1559,20 @@ void Dx11Renderer::end_frame() {
         impl_->unbind_ps_srvs();
 
         // Passes 3b-3c: Quarter-resolution Bloom (downsample half -> quarter + H/V 9-tap Gaussian blur)
-        D3D11_VIEWPORT bqvp{};
-        bqvp.Width = static_cast<f32>(impl_->bloom_q_width);
-        bqvp.Height = static_cast<f32>(impl_->bloom_q_height);
-        bqvp.MinDepth = 0.0f;
-        bqvp.MaxDepth = 1.0f;
-        ctx->RSSetViewports(1u, &bqvp);
+        D3D11_VIEWPORT bloom_quarter_vp{};
+        bloom_quarter_vp.Width = static_cast<f32>(impl_->bloom_q_width);
+        bloom_quarter_vp.Height = static_cast<f32>(impl_->bloom_q_height);
+        bloom_quarter_vp.MinDepth = 0.0f;
+        bloom_quarter_vp.MaxDepth = 1.0f;
+        ctx->RSSetViewports(1u, &bloom_quarter_vp);
 
         // Pass 3b: Downsample + Horizontal blur (bloom_a_srv -> bloom_q_b_rtv)
-        bcb.dir_x = 1.0f;
-        bcb.dir_y = 0.0f;
-        bcb.inv_bloom_w = 1.0f / static_cast<f32>(std::max(impl_->bloom_q_width, 1u));
-        bcb.inv_bloom_h = 1.0f / static_cast<f32>(std::max(impl_->bloom_q_height, 1u));
+        blur_cb_data.dir_x = 1.0f;
+        blur_cb_data.dir_y = 0.0f;
+        blur_cb_data.inv_bloom_w = 1.0f / static_cast<f32>(std::max(impl_->bloom_q_width, 1u));
+        blur_cb_data.inv_bloom_h = 1.0f / static_cast<f32>(std::max(impl_->bloom_q_height, 1u));
         if (SUCCEEDED(ctx->Map(impl_->blur_cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
-            std::memcpy(mapped.pData, &bcb, sizeof(bcb));
+            std::memcpy(mapped.pData, &blur_cb_data, sizeof(blur_cb_data));
             ctx->Unmap(impl_->blur_cb.Get(), 0u);
         }
         ID3D11RenderTargetView* bloom_q_b_rtv = impl_->bloom_q_b_rtv.Get();
@@ -1552,10 +1582,10 @@ void Dx11Renderer::end_frame() {
         impl_->unbind_ps_srvs();
 
         // Pass 3c: Vertical blur (bloom_q_b_srv -> bloom_q_a_rtv)
-        bcb.dir_x = 0.0f;
-        bcb.dir_y = 1.0f;
+        blur_cb_data.dir_x = 0.0f;
+        blur_cb_data.dir_y = 1.0f;
         if (SUCCEEDED(ctx->Map(impl_->blur_cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
-            std::memcpy(mapped.pData, &bcb, sizeof(bcb));
+            std::memcpy(mapped.pData, &blur_cb_data, sizeof(blur_cb_data));
             ctx->Unmap(impl_->blur_cb.Get(), 0u);
         }
         ID3D11RenderTargetView* bloom_q_a_rtv = impl_->bloom_q_a_rtv.Get();
@@ -1575,12 +1605,12 @@ void Dx11Renderer::end_frame() {
     }
 
     // Pass 4: Post-Process Composite -> Final R8G8B8A8_UNORM RT
-    D3D11_VIEWPORT vp{};
-    vp.Width = static_cast<f32>(impl_->width);
-    vp.Height = static_cast<f32>(impl_->height);
-    vp.MinDepth = 0.0f;
-    vp.MaxDepth = 1.0f;
-    ctx->RSSetViewports(1u, &vp);
+    D3D11_VIEWPORT output_vp{};
+    output_vp.Width = static_cast<f32>(impl_->width);
+    output_vp.Height = static_cast<f32>(impl_->height);
+    output_vp.MinDepth = 0.0f;
+    output_vp.MaxDepth = 1.0f;
+    ctx->RSSetViewports(1u, &output_vp);
 
     ID3D11RenderTargetView* rtv = impl_->rtv.Get();
     ctx->OMSetRenderTargets(1u, &rtv, nullptr);
@@ -1603,7 +1633,9 @@ void Dx11Renderer::end_frame() {
     ctx->Draw(3u, 0u);
     impl_->unbind_ps_srvs();
 
-    // Pass 5: Crisp HUD UI rects + bitmap text overlay in submission order after tonemapping & bloom
+    // Pass 5: Crisp HUD UI rects + bitmap text overlay.
+    // Drawn post-tonemap and post-bloom so UI stays sharp and preserves exact
+    // HudCmd submission order (consecutive runs of the same kind/texture batch).
     impl_->draw_pending_hud();
     impl_->unbind_ps_srvs();
 

@@ -1,5 +1,16 @@
 #include "dx11_internal.hpp"
 
+// ============================================================================
+// dx11_renderer_2d.cpp — 2D Scene Rendering & Deferred Post-Tonemap UI Pass
+// ============================================================================
+// Handles:
+//   - Instanced 2D quad batching with dynamic point lights and 2D occluders.
+//   - 2D debug wireframe lines and AABBs.
+//   - Screen-space UI primitives (rects, images, rounded rects, circle arcs)
+//     and UTF-8 bitmap text queued into HudCmd to preserve exact submission
+//     order in Pass 5 after tonemapping and bloom.
+// ============================================================================
+
 namespace geai::gpu {
 
 #if GEAI_PLATFORM_WINDOWS
@@ -92,6 +103,8 @@ void Dx11Renderer::Impl::draw_pending_hud() {
         hud_verts.clear();
     };
 
+    // Flush contiguous HudCmd runs of identical kind/texture so submission order
+    // (e.g. panel background -> border -> icon -> text) is preserved exactly.
     usize run_start = 0u;
     while (run_start < pending_hud_cmds.size()) {
         const HudCmd::Kind kind = pending_hud_cmds[run_start].kind;
@@ -522,31 +535,31 @@ void Dx11Renderer::draw_ui_rounded_rect_screen(f32 x,
         return;
     }
 
-    constexpr u32 kCornerSegs = 6u;
-    constexpr u32 kRingCount = kCornerSegs * 4u;
+    constexpr u32 kCornerSegments = 6u;
+    constexpr u32 kRingCount = kCornerSegments * 4u;
 
-    auto build_perimeter = [](f32 rx, f32 ry, f32 rw, f32 rh, f32 rad, f32 out_xy[kRingCount][2]) {
-        const f32 clamped_r = std::clamp(rad, 0.0f, std::min(rw, rh) * 0.5f);
-        const f32 cx[4] = {
-            rx + clamped_r,
-            rx + rw - clamped_r,
-            rx + rw - clamped_r,
-            rx + clamped_r,
+    auto build_perimeter = [](f32 rx, f32 ry, f32 rw, f32 rh, f32 corner_radius, f32 out_xy[kRingCount][2]) {
+        const f32 clamped_radius = std::clamp(corner_radius, 0.0f, std::min(rw, rh) * 0.5f);
+        const f32 corner_cx[4] = {
+            rx + clamped_radius,
+            rx + rw - clamped_radius,
+            rx + rw - clamped_radius,
+            rx + clamped_radius,
         };
-        const f32 cy[4] = {
-            ry + clamped_r,
-            ry + clamped_r,
-            ry + rh - clamped_r,
-            ry + rh - clamped_r,
+        const f32 corner_cy[4] = {
+            ry + clamped_radius,
+            ry + clamped_radius,
+            ry + rh - clamped_radius,
+            ry + rh - clamped_radius,
         };
         const f32 start_angles[4] = {kPi, -kPi * 0.5f, 0.0f, kPi * 0.5f};
-        for (u32 c = 0u; c < 4u; ++c) {
-            for (u32 s = 0u; s < kCornerSegs; ++s) {
-                const f32 t = static_cast<f32>(s) / static_cast<f32>(kCornerSegs - 1u);
-                const f32 ang = start_angles[c] + t * (kPi * 0.5f);
-                const u32 idx = c * kCornerSegs + s;
-                out_xy[idx][0] = cx[c] + std::cos(ang) * clamped_r;
-                out_xy[idx][1] = cy[c] + std::sin(ang) * clamped_r;
+        for (u32 corner_idx = 0u; corner_idx < 4u; ++corner_idx) {
+            for (u32 segment_index = 0u; segment_index < kCornerSegments; ++segment_index) {
+                const f32 lerp_t = static_cast<f32>(segment_index) / static_cast<f32>(kCornerSegments - 1u);
+                const f32 angle = start_angles[corner_idx] + lerp_t * (kPi * 0.5f);
+                const u32 out_idx = corner_idx * kCornerSegments + segment_index;
+                out_xy[out_idx][0] = corner_cx[corner_idx] + std::cos(angle) * clamped_radius;
+                out_xy[out_idx][1] = corner_cy[corner_idx] + std::sin(angle) * clamped_radius;
             }
         }
     };
@@ -555,45 +568,45 @@ void Dx11Renderer::draw_ui_rounded_rect_screen(f32 x,
     f32 outer_pts[kRingCount][2]{};
     build_perimeter(x, y, w, h, radius, outer_pts);
 
-    const f32 bt = std::clamp(border_thickness, 0.0f, std::min(w, h) * 0.5f);
-    if (bt > 0.0f && ba > 0.0f) {
-        const f32 iw = std::max(w - bt * 2.0f, 0.0f);
-        const f32 ih = std::max(h - bt * 2.0f, 0.0f);
-        const f32 ir = std::max(radius - bt, 0.0f);
+    const f32 border_px = std::clamp(border_thickness, 0.0f, std::min(w, h) * 0.5f);
+    if (border_px > 0.0f && ba > 0.0f) {
+        const f32 inner_w = std::max(w - border_px * 2.0f, 0.0f);
+        const f32 inner_h = std::max(h - border_px * 2.0f, 0.0f);
+        const f32 inner_radius = std::max(radius - border_px, 0.0f);
         f32 inner_pts[kRingCount][2]{};
-        build_perimeter(x + bt, y + bt, iw, ih, ir, inner_pts);
+        build_perimeter(x + border_px, y + border_px, inner_w, inner_h, inner_radius, inner_pts);
 
         // Border ring strip
-        for (u32 i = 0u; i < kRingCount; ++i) {
-            const u32 j = (i + 1u) % kRingCount;
-            impl_->pending_ui_tris.push_back(TextVertex{outer_pts[i][0], outer_pts[i][1], 0.0f, 0.0f, br, bg, bb, ba});
-            impl_->pending_ui_tris.push_back(TextVertex{outer_pts[j][0], outer_pts[j][1], 0.0f, 0.0f, br, bg, bb, ba});
-            impl_->pending_ui_tris.push_back(TextVertex{inner_pts[j][0], inner_pts[j][1], 0.0f, 0.0f, br, bg, bb, ba});
+        for (u32 vert_idx = 0u; vert_idx < kRingCount; ++vert_idx) {
+            const u32 next_idx = (vert_idx + 1u) % kRingCount;
+            impl_->pending_ui_tris.push_back(TextVertex{outer_pts[vert_idx][0], outer_pts[vert_idx][1], 0.0f, 0.0f, br, bg, bb, ba});
+            impl_->pending_ui_tris.push_back(TextVertex{outer_pts[next_idx][0], outer_pts[next_idx][1], 0.0f, 0.0f, br, bg, bb, ba});
+            impl_->pending_ui_tris.push_back(TextVertex{inner_pts[next_idx][0], inner_pts[next_idx][1], 0.0f, 0.0f, br, bg, bb, ba});
 
-            impl_->pending_ui_tris.push_back(TextVertex{outer_pts[i][0], outer_pts[i][1], 0.0f, 0.0f, br, bg, bb, ba});
-            impl_->pending_ui_tris.push_back(TextVertex{inner_pts[j][0], inner_pts[j][1], 0.0f, 0.0f, br, bg, bb, ba});
-            impl_->pending_ui_tris.push_back(TextVertex{inner_pts[i][0], inner_pts[i][1], 0.0f, 0.0f, br, bg, bb, ba});
+            impl_->pending_ui_tris.push_back(TextVertex{outer_pts[vert_idx][0], outer_pts[vert_idx][1], 0.0f, 0.0f, br, bg, bb, ba});
+            impl_->pending_ui_tris.push_back(TextVertex{inner_pts[next_idx][0], inner_pts[next_idx][1], 0.0f, 0.0f, br, bg, bb, ba});
+            impl_->pending_ui_tris.push_back(TextVertex{inner_pts[vert_idx][0], inner_pts[vert_idx][1], 0.0f, 0.0f, br, bg, bb, ba});
         }
 
         // Inner fill fan
-        if (iw > 0.0f && ih > 0.0f && a > 0.0f) {
-            const f32 mx = x + w * 0.5f;
-            const f32 my = y + h * 0.5f;
-            for (u32 i = 0u; i < kRingCount; ++i) {
-                const u32 j = (i + 1u) % kRingCount;
-                impl_->pending_ui_tris.push_back(TextVertex{mx, my, 0.5f, 0.5f, r, g, b, a});
-                impl_->pending_ui_tris.push_back(TextVertex{inner_pts[i][0], inner_pts[i][1], 0.0f, 0.0f, r, g, b, a});
-                impl_->pending_ui_tris.push_back(TextVertex{inner_pts[j][0], inner_pts[j][1], 0.0f, 0.0f, r, g, b, a});
+        if (inner_w > 0.0f && inner_h > 0.0f && a > 0.0f) {
+            const f32 center_x = x + w * 0.5f;
+            const f32 center_y = y + h * 0.5f;
+            for (u32 vert_idx = 0u; vert_idx < kRingCount; ++vert_idx) {
+                const u32 next_idx = (vert_idx + 1u) % kRingCount;
+                impl_->pending_ui_tris.push_back(TextVertex{center_x, center_y, 0.5f, 0.5f, r, g, b, a});
+                impl_->pending_ui_tris.push_back(TextVertex{inner_pts[vert_idx][0], inner_pts[vert_idx][1], 0.0f, 0.0f, r, g, b, a});
+                impl_->pending_ui_tris.push_back(TextVertex{inner_pts[next_idx][0], inner_pts[next_idx][1], 0.0f, 0.0f, r, g, b, a});
             }
         }
     } else if (a > 0.0f) {
-        const f32 mx = x + w * 0.5f;
-        const f32 my = y + h * 0.5f;
-        for (u32 i = 0u; i < kRingCount; ++i) {
-            const u32 j = (i + 1u) % kRingCount;
-            impl_->pending_ui_tris.push_back(TextVertex{mx, my, 0.5f, 0.5f, r, g, b, a});
-            impl_->pending_ui_tris.push_back(TextVertex{outer_pts[i][0], outer_pts[i][1], 0.0f, 0.0f, r, g, b, a});
-            impl_->pending_ui_tris.push_back(TextVertex{outer_pts[j][0], outer_pts[j][1], 0.0f, 0.0f, r, g, b, a});
+        const f32 center_x = x + w * 0.5f;
+        const f32 center_y = y + h * 0.5f;
+        for (u32 vert_idx = 0u; vert_idx < kRingCount; ++vert_idx) {
+            const u32 next_idx = (vert_idx + 1u) % kRingCount;
+            impl_->pending_ui_tris.push_back(TextVertex{center_x, center_y, 0.5f, 0.5f, r, g, b, a});
+            impl_->pending_ui_tris.push_back(TextVertex{outer_pts[vert_idx][0], outer_pts[vert_idx][1], 0.0f, 0.0f, r, g, b, a});
+            impl_->pending_ui_tris.push_back(TextVertex{outer_pts[next_idx][0], outer_pts[next_idx][1], 0.0f, 0.0f, r, g, b, a});
         }
     }
 
@@ -625,16 +638,16 @@ void Dx11Renderer::draw_ui_circle_screen(f32 cx,
         return;
     }
 
-    constexpr u32 kSegs = 24u;
-    const f32 start_ang = -kPi * 0.5f;
+    constexpr u32 kSegments = 24u;
+    const f32 start_angle = -kPi * 0.5f;
     const f32 sweep = 2.0f * kPi * fill;
     const usize first_vert = impl_->pending_ui_tris.size();
-    for (u32 i = 0u; i < kSegs; ++i) {
-        const f32 a0 = start_ang + sweep * (static_cast<f32>(i) / static_cast<f32>(kSegs));
-        const f32 a1 = start_ang + sweep * (static_cast<f32>(i + 1u) / static_cast<f32>(kSegs));
+    for (u32 segment_index = 0u; segment_index < kSegments; ++segment_index) {
+        const f32 angle0 = start_angle + sweep * (static_cast<f32>(segment_index) / static_cast<f32>(kSegments));
+        const f32 angle1 = start_angle + sweep * (static_cast<f32>(segment_index + 1u) / static_cast<f32>(kSegments));
         impl_->pending_ui_tris.push_back(TextVertex{cx, cy, 0.5f, 0.5f, r, g, b, a});
-        impl_->pending_ui_tris.push_back(TextVertex{cx + std::cos(a0) * radius, cy + std::sin(a0) * radius, 0.0f, 0.0f, r, g, b, a});
-        impl_->pending_ui_tris.push_back(TextVertex{cx + std::cos(a1) * radius, cy + std::sin(a1) * radius, 0.0f, 0.0f, r, g, b, a});
+        impl_->pending_ui_tris.push_back(TextVertex{cx + std::cos(angle0) * radius, cy + std::sin(angle0) * radius, 0.0f, 0.0f, r, g, b, a});
+        impl_->pending_ui_tris.push_back(TextVertex{cx + std::cos(angle1) * radius, cy + std::sin(angle1) * radius, 0.0f, 0.0f, r, g, b, a});
     }
     const usize added = impl_->pending_ui_tris.size() - first_vert;
     if (added > 0u) {
