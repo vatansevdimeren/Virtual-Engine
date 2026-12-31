@@ -852,6 +852,307 @@ void cb_set_post_process_v2(void* user, const GeaiPostProcessV2* pp) {
     buf->has_post_process_override = true;
 }
 
+void cb_set_post_process_v3(void* user, const GeaiPostProcessV3* cfg) {
+    if (!user || !cfg) {
+        return;
+    }
+    auto* frame_buffer = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(cfg->sharpen_strength) || !finite_f32(cfg->dof_focus_dist) ||
+        !finite_f32(cfg->dof_aperture) || !finite_f32(cfg->god_rays_intensity)) {
+        record_anomaly(frame_buffer, "set_post_process_v3", "non-finite post-process v3 parameters");
+        return;
+    }
+    GeaiPostProcessV3 sanitized{};
+    sanitized.tonemap_mode = std::min<u32>(cfg->tonemap_mode, 2u);
+    sanitized.sharpen_strength = std::clamp(cfg->sharpen_strength, 0.0f, 1.0f);
+    sanitized.dof_focus_dist = std::max(cfg->dof_focus_dist, 0.0f);
+    sanitized.dof_aperture = std::clamp(cfg->dof_aperture, 0.0f, 1.0f);
+    sanitized.god_rays_intensity = std::clamp(cfg->god_rays_intensity, 0.0f, 1.0f);
+    frame_buffer->post_v3_override = sanitized;
+    frame_buffer->has_post_v3_override = true;
+}
+
+// ============================================================================
+// Persistent 3D Particle Emitter System (ABI v5.4)
+// ============================================================================
+
+namespace {
+
+inline u32 particle_xorshift32(u32& state) noexcept {
+    u32 x = (state == 0u) ? 0x9E3779B9u : state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    state = x;
+    return x;
+}
+
+inline f32 particle_rand_unit(u32& state) noexcept {
+    return static_cast<f32>(particle_xorshift32(state) & 0x00FFFFFFu) / static_cast<f32>(0x01000000u);
+}
+
+inline f32 particle_lerp(f32 a, f32 b, f32 t) noexcept {
+    return a + (b - a) * t;
+}
+
+void spawn_particle_from_emitter(FrameCaptureBuffer& frame_buffer, ParticleEmitter3DSlot& emitter) {
+    if (frame_buffer.particles_3d.size() >= kMaxLiveParticles3D) {
+        return;
+    }
+    const GeaiParticleEmitter3DDesc& desc = emitter.desc;
+
+    // Normalize emitter forward direction with +Y fallback for degenerate vectors.
+    f32 dx = desc.dir_x;
+    f32 dy = desc.dir_y;
+    f32 dz = desc.dir_z;
+    const f32 dir_len = std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (dir_len > 1e-6f) {
+        const f32 inv_len = 1.0f / dir_len;
+        dx *= inv_len;
+        dy *= inv_len;
+        dz *= inv_len;
+    } else {
+        dx = 0.0f;
+        dy = 1.0f;
+        dz = 0.0f;
+    }
+
+    // Build orthonormal tangent basis around emitter direction for cone sampling.
+    const f32 ref_x = (std::fabs(dy) > 0.9f) ? 1.0f : 0.0f;
+    const f32 ref_y = (std::fabs(dy) > 0.9f) ? 0.0f : 1.0f;
+    const f32 ref_z = 0.0f;
+    f32 tx = ref_y * dz - ref_z * dy;
+    f32 ty = ref_z * dx - ref_x * dz;
+    f32 tz = ref_x * dy - ref_y * dx;
+    const f32 t_len = std::sqrt(tx * tx + ty * ty + tz * tz);
+    if (t_len > 1e-6f) {
+        const f32 inv_t = 1.0f / t_len;
+        tx *= inv_t;
+        ty *= inv_t;
+        tz *= inv_t;
+    }
+    const f32 bx = dy * tz - dz * ty;
+    const f32 by = dz * tx - dx * tz;
+    const f32 bz = dx * ty - dy * tx;
+
+    // Sample direction uniformly inside cone half-angle `spread_rad`.
+    constexpr f32 kPi = 3.1415926535f;
+    const f32 spread = std::clamp(desc.spread_rad, 0.0f, kPi);
+    const f32 cos_max = std::cos(spread);
+    const f32 cos_theta = particle_lerp(cos_max, 1.0f, particle_rand_unit(emitter.rng_state));
+    const f32 sin_theta = std::sqrt(std::max(0.0f, 1.0f - cos_theta * cos_theta));
+    const f32 phi = particle_rand_unit(emitter.rng_state) * (2.0f * kPi);
+    const f32 cos_phi = std::cos(phi);
+    const f32 sin_phi = std::sin(phi);
+
+    const f32 vx_dir = dx * cos_theta + (tx * cos_phi + bx * sin_phi) * sin_theta;
+    const f32 vy_dir = dy * cos_theta + (ty * cos_phi + by * sin_phi) * sin_theta;
+    const f32 vz_dir = dz * cos_theta + (tz * cos_phi + bz * sin_phi) * sin_theta;
+
+    const f32 speed_lo = std::min(desc.speed_min, desc.speed_max);
+    const f32 speed_hi = std::max(desc.speed_min, desc.speed_max);
+    const f32 speed = particle_lerp(speed_lo, speed_hi, particle_rand_unit(emitter.rng_state));
+
+    const f32 life_lo = std::max(0.01f, std::min(desc.life_min, desc.life_max));
+    const f32 life_hi = std::max(life_lo, std::max(desc.life_min, desc.life_max));
+    const f32 max_life = particle_lerp(life_lo, life_hi, particle_rand_unit(emitter.rng_state));
+
+    Particle3DItem particle{};
+    particle.px = desc.x;
+    particle.py = desc.y;
+    particle.pz = desc.z;
+    particle.vx = vx_dir * speed;
+    particle.vy = vy_dir * speed;
+    particle.vz = vz_dir * speed;
+    if (desc.mesh_id != 0xFFFFFFFFu) {
+        // Assign deterministic tumbling angular velocity for 3D mesh debris particles.
+        particle.avx = (particle_rand_unit(emitter.rng_state) * 2.0f - 1.0f) * 6.0f;
+        particle.avy = (particle_rand_unit(emitter.rng_state) * 2.0f - 1.0f) * 6.0f;
+        particle.avz = (particle_rand_unit(emitter.rng_state) * 2.0f - 1.0f) * 6.0f;
+    }
+    particle.age = 0.0f;
+    particle.max_life = max_life;
+    particle.size_start = std::max(desc.size_start, 0.0f);
+    particle.size_end = std::max(desc.size_end, 0.0f);
+    particle.gravity_y = desc.gravity_y;
+    particle.start_r = desc.start_r;
+    particle.start_g = desc.start_g;
+    particle.start_b = desc.start_b;
+    particle.start_a = desc.start_a;
+    particle.end_r = desc.end_r;
+    particle.end_g = desc.end_g;
+    particle.end_b = desc.end_b;
+    particle.end_a = desc.end_a;
+    particle.texture_id = desc.texture_id;
+    particle.blend_mode = desc.blend_mode;
+    particle.mesh_id = desc.mesh_id;
+    frame_buffer.particles_3d.push_back(particle);
+}
+
+}  // namespace
+
+uint32_t cb_particle_3d_create_emitter(void* user, const GeaiParticleEmitter3DDesc* desc) {
+    if (!user || !desc) {
+        return 0u;
+    }
+    auto* frame_buffer = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(desc->x) || !finite_f32(desc->y) || !finite_f32(desc->z) ||
+        !finite_f32(desc->dir_x) || !finite_f32(desc->dir_y) || !finite_f32(desc->dir_z) ||
+        !finite_f32(desc->spread_rad) || !finite_f32(desc->speed_min) || !finite_f32(desc->speed_max) ||
+        !finite_f32(desc->life_min) || !finite_f32(desc->life_max) ||
+        !finite_f32(desc->size_start) || !finite_f32(desc->size_end) || !finite_f32(desc->gravity_y) ||
+        !finite_f32(desc->start_r) || !finite_f32(desc->start_g) || !finite_f32(desc->start_b) || !finite_f32(desc->start_a) ||
+        !finite_f32(desc->end_r) || !finite_f32(desc->end_g) || !finite_f32(desc->end_b) || !finite_f32(desc->end_a) ||
+        !finite_f32(desc->emit_rate)) {
+        record_anomaly(frame_buffer, "particle_3d_create_emitter", "non-finite emitter descriptor");
+        set_host_error(frame_buffer, "particle_3d_create_emitter: non-finite emitter descriptor");
+        return 0u;
+    }
+    for (u32 i = 0u; i < static_cast<u32>(frame_buffer->particle_emitters_3d.size()); ++i) {
+        if (!frame_buffer->particle_emitters_3d[i].active) {
+            auto& emitter = frame_buffer->particle_emitters_3d[i];
+            emitter.active = true;
+            emitter.desc = *desc;
+            emitter.desc.emit_rate = std::max(desc->emit_rate, 0.0f);
+            emitter.emit_accum = 0.0f;
+            emitter.rng_state = 0x9E3779B9u ^ ((i + 1u) * 0x85EBCA6Bu);
+            clear_host_error(frame_buffer);
+            return i + 1u;
+        }
+    }
+    if (frame_buffer->particle_emitters_3d.size() >= kMaxParticleEmitters3D) {
+        record_anomaly(frame_buffer, "particle_3d_create_emitter", "emitter capacity exceeded");
+        set_host_error(frame_buffer, "particle_3d_create_emitter: emitter capacity exceeded (64)");
+        return 0u;
+    }
+    const u32 slot_index = static_cast<u32>(frame_buffer->particle_emitters_3d.size());
+    ParticleEmitter3DSlot emitter{};
+    emitter.active = true;
+    emitter.desc = *desc;
+    emitter.desc.emit_rate = std::max(desc->emit_rate, 0.0f);
+    emitter.emit_accum = 0.0f;
+    emitter.rng_state = 0x9E3779B9u ^ ((slot_index + 1u) * 0x85EBCA6Bu);
+    frame_buffer->particle_emitters_3d.push_back(emitter);
+    clear_host_error(frame_buffer);
+    return slot_index + 1u;
+}
+
+int cb_particle_3d_update_emitter(void* user,
+                                  uint32_t emitter_id,
+                                  float x, float y, float z,
+                                  float dir_x, float dir_y, float dir_z,
+                                  float emit_rate) {
+    if (!user) {
+        return 0;
+    }
+    auto* frame_buffer = static_cast<FrameCaptureBuffer*>(user);
+    if (emitter_id == 0u || emitter_id > frame_buffer->particle_emitters_3d.size() ||
+        !frame_buffer->particle_emitters_3d[emitter_id - 1u].active) {
+        set_host_error(frame_buffer, "particle_3d_update_emitter: invalid or inactive emitter id");
+        return 0;
+    }
+    if (!finite_f32(x) || !finite_f32(y) || !finite_f32(z) ||
+        !finite_f32(dir_x) || !finite_f32(dir_y) || !finite_f32(dir_z) ||
+        !finite_f32(emit_rate)) {
+        record_anomaly(frame_buffer, "particle_3d_update_emitter", "non-finite emitter update arguments");
+        set_host_error(frame_buffer, "particle_3d_update_emitter: non-finite arguments");
+        return 0;
+    }
+    auto& emitter = frame_buffer->particle_emitters_3d[emitter_id - 1u];
+    emitter.desc.x = x;
+    emitter.desc.y = y;
+    emitter.desc.z = z;
+    emitter.desc.dir_x = dir_x;
+    emitter.desc.dir_y = dir_y;
+    emitter.desc.dir_z = dir_z;
+    emitter.desc.emit_rate = std::max(emit_rate, 0.0f);
+    clear_host_error(frame_buffer);
+    return 1;
+}
+
+int cb_particle_3d_burst(void* user, uint32_t emitter_id, uint32_t count) {
+    if (!user) {
+        return 0;
+    }
+    auto* frame_buffer = static_cast<FrameCaptureBuffer*>(user);
+    if (emitter_id == 0u || emitter_id > frame_buffer->particle_emitters_3d.size() ||
+        !frame_buffer->particle_emitters_3d[emitter_id - 1u].active) {
+        set_host_error(frame_buffer, "particle_3d_burst: invalid or inactive emitter id");
+        return 0;
+    }
+    auto& emitter = frame_buffer->particle_emitters_3d[emitter_id - 1u];
+    const u32 burst_limit = std::min<u32>(count, kMaxLiveParticles3D);
+    for (u32 i = 0u; i < burst_limit && frame_buffer->particles_3d.size() < kMaxLiveParticles3D; ++i) {
+        spawn_particle_from_emitter(*frame_buffer, emitter);
+    }
+    clear_host_error(frame_buffer);
+    return 1;
+}
+
+void cb_particle_3d_step(void* user, float dt) {
+    if (!user) {
+        return;
+    }
+    auto* frame_buffer = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(dt) || dt < 0.0f) {
+        record_anomaly(frame_buffer, "particle_3d_step", "invalid or non-finite dt");
+        return;
+    }
+    const f32 clamped_dt = std::clamp(dt, 0.0f, 0.1f);
+    if (clamped_dt == 0.0f) {
+        return;
+    }
+    // Emit new particles from each active emitter according to its emit_rate.
+    for (auto& emitter : frame_buffer->particle_emitters_3d) {
+        if (!emitter.active || emitter.desc.emit_rate <= 0.0f) {
+            continue;
+        }
+        emitter.emit_accum += emitter.desc.emit_rate * clamped_dt;
+        while (emitter.emit_accum >= 1.0f && frame_buffer->particles_3d.size() < kMaxLiveParticles3D) {
+            emitter.emit_accum -= 1.0f;
+            spawn_particle_from_emitter(*frame_buffer, emitter);
+        }
+        if (emitter.emit_accum >= 1.0f) {
+            emitter.emit_accum = std::fmod(emitter.emit_accum, 1.0f);
+        }
+    }
+    // Integrate live particles and compact expired items in-place.
+    usize write_idx = 0u;
+    auto& particles = frame_buffer->particles_3d;
+    for (usize read_idx = 0u; read_idx < particles.size(); ++read_idx) {
+        Particle3DItem particle = particles[read_idx];
+        particle.age += clamped_dt;
+        if (particle.age >= particle.max_life) {
+            continue;
+        }
+        particle.vy += particle.gravity_y * clamped_dt;
+        particle.px += particle.vx * clamped_dt;
+        particle.py += particle.vy * clamped_dt;
+        particle.pz += particle.vz * clamped_dt;
+        particle.rx += particle.avx * clamped_dt;
+        particle.ry += particle.avy * clamped_dt;
+        particle.rz += particle.avz * clamped_dt;
+        particles[write_idx++] = particle;
+    }
+    particles.resize(write_idx);
+}
+
+int cb_particle_3d_destroy_emitter(void* user, uint32_t emitter_id) {
+    if (!user) {
+        return 0;
+    }
+    auto* frame_buffer = static_cast<FrameCaptureBuffer*>(user);
+    if (emitter_id == 0u || emitter_id > frame_buffer->particle_emitters_3d.size() ||
+        !frame_buffer->particle_emitters_3d[emitter_id - 1u].active) {
+        set_host_error(frame_buffer, "particle_3d_destroy_emitter: invalid or inactive emitter id");
+        return 0;
+    }
+    frame_buffer->particle_emitters_3d[emitter_id - 1u].active = false;
+    frame_buffer->particle_emitters_3d[emitter_id - 1u].emit_accum = 0.0f;
+    clear_host_error(frame_buffer);
+    return 1;
+}
+
 void cb_set_fog_3d(void* user, const GeaiFog3D* fog) {
     if (!user || !fog) {
         return;
@@ -1451,6 +1752,17 @@ void init_host_context(GeaiHostContext& ctx, FrameCaptureBuffer& capture) noexce
     ctx.emit_sfx_material_3d = &cb_emit_sfx_material_3d;
     ctx.audio_3d_add_reverb_zone = &cb_audio_3d_add_reverb_zone;
     ctx.audio_3d_clear_reverb_zones = &cb_audio_3d_clear_reverb_zones;
+    /* ABI v5.4 callbacks */
+    ctx.set_post_process_v3 = &cb_set_post_process_v3;
+    ctx.physics_3d_set_terrain = &cb_physics_3d_set_terrain;
+    ctx.physics_3d_set_body_flags = &cb_physics_3d_set_body_flags;
+    ctx.physics_3d_add_joint_ex = &cb_physics_3d_add_joint_ex;
+    ctx.physics_3d_debug_draw = &cb_physics_3d_debug_draw;
+    ctx.particle_3d_create_emitter = &cb_particle_3d_create_emitter;
+    ctx.particle_3d_update_emitter = &cb_particle_3d_update_emitter;
+    ctx.particle_3d_burst = &cb_particle_3d_burst;
+    ctx.particle_3d_step = &cb_particle_3d_step;
+    ctx.particle_3d_destroy_emitter = &cb_particle_3d_destroy_emitter;
 }
 
 // ============================================================================
@@ -1852,6 +2164,8 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
                             !capture.waters_3d.empty() ||
                             !capture.debug_boxes_3d.empty() || !capture.lines_3d.empty() ||
                             !capture.spheres_wire_3d.empty() ||
+                            !capture.particles_3d.empty() ||
+                            (capture.physics_3d_debug_draw && capture.has_camera_3d && capture.physics_3d.capacity() > 0u) ||
                             (capture.has_skybox_3d_override && capture.skybox_3d_override.enabled);
 
     pp.time_sec = sim_time_sec;
@@ -1863,6 +2177,14 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
     }
     if (capture.has_sharpen_override) {
         pp.sharpen_strength = capture.sharpen_override;
+    }
+    if (capture.has_post_v3_override) {
+        const GeaiPostProcessV3& v3 = capture.post_v3_override;
+        pp.tonemap_mode = static_cast<geai::gpu::TonemapMode>(std::min<u32>(v3.tonemap_mode, 2u));
+        pp.sharpen_strength = std::clamp(v3.sharpen_strength, 0.0f, 1.0f);
+        pp.dof_focus_dist = std::max(v3.dof_focus_dist, 0.0f);
+        pp.dof_aperture = std::clamp(v3.dof_aperture, 0.0f, 1.0f);
+        pp.god_rays_intensity = std::clamp(v3.god_rays_intensity, 0.0f, 1.0f);
     }
     renderer.set_post_process(pp);
 
@@ -2417,7 +2739,7 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
             wp.time_sec = sim_time_sec;
             renderer.draw_3d_water(cam3d, wp, sun_dir);
         }
-        if (!capture.billboards_3d.empty()) {
+        if (!capture.billboards_3d.empty() || !capture.particles_3d.empty()) {
             auto& resolved_billboards = capture.scratch_billboards;
             resolved_billboards.clear();
             for (const auto& bb_in : capture.billboards_3d) {
@@ -2431,6 +2753,72 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
                     bb.texture_id = resolve_gpu_texture(renderer, capture, bb.texture_id);
                 }
                 resolved_billboards.push_back(bb);
+            }
+            // Emit persistent 3D particle items: billboards vs. spinning 3D mesh debris.
+            for (const auto& particle : capture.particles_3d) {
+                const f32 life_t = std::clamp(particle.age / std::max(particle.max_life, 0.001f), 0.0f, 1.0f);
+                const f32 size = particle_lerp(particle.size_start, particle.size_end, life_t);
+                if (size <= 0.0001f) {
+                    continue;
+                }
+                const f32 cr = particle_lerp(particle.start_r, particle.end_r, life_t);
+                const f32 cg = particle_lerp(particle.start_g, particle.end_g, life_t);
+                const f32 cb = particle_lerp(particle.start_b, particle.end_b, life_t);
+                const f32 ca = particle_lerp(particle.start_a, particle.end_a, life_t);
+                if (particle.mesh_id == 0xFFFFFFFFu) {
+                    const f32 bb_r = size * 0.75f + 1.0f;
+                    if (!geai::world_stream::test_sphere(frustum, particle.px, particle.py, particle.pz, bb_r)) {
+                        ++capture.culled_3d_count;
+                        continue;
+                    }
+                    geai::gpu::Billboard3D bb{};
+                    bb.pos = {particle.px, particle.py, particle.pz};
+                    bb.size = size;
+                    bb.r = cr;
+                    bb.g = cg;
+                    bb.b = cb;
+                    bb.a = ca;
+                    bb.emissive = (particle.blend_mode == static_cast<u32>(GEAI_BLEND_ADDITIVE)) ? 1.0f : 0.0f;
+                    bb.texture_id = (particle.texture_id != 0u) ? resolve_gpu_texture(renderer, capture, particle.texture_id) : 0u;
+                    bb.blend = (particle.blend_mode == static_cast<u32>(GEAI_BLEND_ADDITIVE))
+                                   ? geai::gpu::BlendMode::Additive
+                                   : geai::gpu::BlendMode::Alpha;
+                    resolved_billboards.push_back(bb);
+                } else {
+                    const auto& base = resolve_mesh(particle.mesh_id);
+                    const f32 debris_r = base.bounds.radius * size + 0.5f;
+                    if (!geai::world_stream::test_sphere(frustum, particle.px, particle.py, particle.pz, debris_r)) {
+                        ++capture.culled_3d_count;
+                        continue;
+                    }
+                    const geai::gpu::Mat4 rot_xy = geai::gpu::Mat4::multiply(
+                        geai::gpu::Mat4::rotation_y(particle.ry),
+                        geai::gpu::Mat4::rotation_x(particle.rx));
+                    const geai::gpu::Mat4 rot_xyz = geai::gpu::Mat4::multiply(
+                        geai::gpu::Mat4::rotation_z(particle.rz), rot_xy);
+                    const geai::gpu::Mat4 rs = geai::gpu::Mat4::multiply(
+                        geai::gpu::Mat4::scale(size, size, size), rot_xyz);
+                    const geai::gpu::Mat4 model = geai::gpu::Mat4::multiply(
+                        rs, geai::gpu::Mat4::translation(particle.px, particle.py, particle.pz));
+                    mesh_cache.tinted_scratch = base.verts;
+                    for (auto& v : mesh_cache.tinted_scratch) {
+                        v.r *= cr;
+                        v.g *= cg;
+                        v.b *= cb;
+                        v.a *= ca;
+                    }
+                    geai::gpu::Material3D mat{};
+                    mat.roughness = 0.55f;
+                    mat.metallic = 0.1f;
+                    mat.albedo_tex_id = (particle.texture_id != 0u) ? resolve_gpu_texture(renderer, capture, particle.texture_id) : 0u;
+                    if (ca < 0.99f) {
+                        mat.alpha_mode = geai::gpu::AlphaMode3D::Blend;
+                    }
+                    renderer.draw_3d_mesh_pbr(
+                        cam3d, mesh_cache.tinted_scratch.data(), static_cast<u32>(base.verts.size()),
+                        base.indices.data(), static_cast<u32>(base.indices.size()),
+                        mat, sun_dir, l3d, l3d_count, &model);
+                }
             }
             if (!resolved_billboards.empty()) {
                 renderer.draw_3d_billboards(cam3d, resolved_billboards.data(), static_cast<u32>(resolved_billboards.size()));
@@ -2483,6 +2871,76 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
         }
         for (const auto& sp : capture.spheres_wire_3d) {
             renderer.draw_3d_sphere_wire(cam3d, sp.center, sp.radius, sp.r, sp.g, sp.b_col, 16u);
+        }
+        // 5c. Physics 3D Debug Draw (bodies, active joints, last-step contacts)
+        if (capture.physics_3d_debug_draw && capture.has_camera_3d && capture.physics_3d.capacity() > 0u) {
+            const auto& phys = capture.physics_3d;
+            for (u32 body_id = 0u; body_id < phys.capacity(); ++body_id) {
+                if (!phys.is_active(body_id)) {
+                    continue;
+                }
+                f32 cr = 0.15f, cg = 0.95f, cb = 1.0f;  // cyan = dynamic
+                if (phys.is_trigger_body(body_id)) {
+                    cr = 1.0f; cg = 0.92f; cb = 0.15f;  // yellow = trigger
+                } else if (phys.is_kinematic(body_id)) {
+                    cr = 1.0f; cg = 0.25f; cb = 0.95f;  // magenta = kinematic
+                } else if (body_id < capture.physics_3d_bodies.size() && capture.physics_3d_bodies[body_id].is_static != 0u) {
+                    cr = 0.20f; cg = 1.0f; cb = 0.25f;  // green = static
+                }
+                const geai::physics3d::Vec3 pos = phys.position(body_id);
+                const geai::physics3d::ShapeType shape = phys.body_shape(body_id);
+                if (shape == geai::physics3d::ShapeType::Sphere) {
+                    const f32 rad = phys.body_radius(body_id);
+                    renderer.draw_3d_sphere_wire(cam3d, {pos.x, pos.y, pos.z}, rad, cr, cg, cb, 14u);
+                } else if (shape == geai::physics3d::ShapeType::Capsule) {
+                    const f32 rad = phys.body_radius(body_id);
+                    const f32 hh = phys.body_half_height(body_id);
+                    const geai::gpu::Vec3 top{pos.x, pos.y + hh, pos.z};
+                    const geai::gpu::Vec3 bot{pos.x, pos.y - hh, pos.z};
+                    renderer.draw_3d_sphere_wire(cam3d, top, rad, cr, cg, cb, 12u);
+                    renderer.draw_3d_sphere_wire(cam3d, bot, rad, cr, cg, cb, 12u);
+                    renderer.draw_3d_line(cam3d, {pos.x + rad, pos.y - hh, pos.z}, {pos.x + rad, pos.y + hh, pos.z}, cr, cg, cb);
+                    renderer.draw_3d_line(cam3d, {pos.x - rad, pos.y - hh, pos.z}, {pos.x - rad, pos.y + hh, pos.z}, cr, cg, cb);
+                    renderer.draw_3d_line(cam3d, {pos.x, pos.y - hh, pos.z + rad}, {pos.x, pos.y + hh, pos.z + rad}, cr, cg, cb);
+                    renderer.draw_3d_line(cam3d, {pos.x, pos.y - hh, pos.z - rad}, {pos.x, pos.y + hh, pos.z - rad}, cr, cg, cb);
+                } else {
+                    f32 hx = 0.5f, hy = 0.5f, hz = 0.5f;
+                    phys.get_body_extents(body_id, hx, hy, hz);
+                    renderer.draw_3d_debug_box(
+                        cam3d,
+                        {pos.x - hx, pos.y - hy, pos.z - hz},
+                        {pos.x + hx, pos.y + hy, pos.z + hz},
+                        cr, cg, cb);
+                }
+            }
+            for (u32 j_idx = 0u; j_idx < phys.max_joints(); ++j_idx) {
+                const geai::physics3d::Joint3D* joint_ptr = phys.joint_at(j_idx);
+                if (!joint_ptr || !joint_ptr->active ||
+                    !phys.is_active(joint_ptr->body_a) || !phys.is_active(joint_ptr->body_b)) {
+                    continue;
+                }
+                const geai::physics3d::Joint3D& joint = *joint_ptr;
+                const geai::physics3d::Vec3 pos_a = phys.position(joint.body_a);
+                const geai::physics3d::Vec3 pos_b = phys.position(joint.body_b);
+                const geai::physics3d::Quat rot_a = phys.orientation(joint.body_a);
+                const geai::physics3d::Quat rot_b = phys.orientation(joint.body_b);
+                const geai::physics3d::Vec3 anchor_a = pos_a + rot_a.rotate_vec({joint.anchor_a[0], joint.anchor_a[1], joint.anchor_a[2]});
+                const geai::physics3d::Vec3 anchor_b = pos_b + rot_b.rotate_vec({joint.anchor_b[0], joint.anchor_b[1], joint.anchor_b[2]});
+                renderer.draw_3d_line(
+                    cam3d,
+                    {anchor_a.x, anchor_a.y, anchor_a.z},
+                    {anchor_b.x, anchor_b.y, anchor_b.z},
+                    1.0f, 0.15f, 0.15f);
+            }
+            geai::physics3d::Contact3D contacts[geai::physics3d::PhysicsWorld3D::kMaxLastStepContacts]{};
+            const u32 contact_count = phys.poll_contacts(contacts, geai::physics3d::PhysicsWorld3D::kMaxLastStepContacts);
+            constexpr f32 kCrossHalf = 0.15f;
+            for (u32 c_idx = 0u; c_idx < contact_count; ++c_idx) {
+                const auto& pt = contacts[c_idx].point;
+                renderer.draw_3d_line(cam3d, {pt.x - kCrossHalf, pt.y, pt.z}, {pt.x + kCrossHalf, pt.y, pt.z}, 1.0f, 0.55f, 0.10f);
+                renderer.draw_3d_line(cam3d, {pt.x, pt.y - kCrossHalf, pt.z}, {pt.x, pt.y + kCrossHalf, pt.z}, 1.0f, 0.55f, 0.10f);
+                renderer.draw_3d_line(cam3d, {pt.x, pt.y, pt.z - kCrossHalf}, {pt.x, pt.y, pt.z + kCrossHalf}, 1.0f, 0.55f, 0.10f);
+            }
         }
         // Restore the full framebuffer viewport before Pass 2D / UI so HUD rects
         // and Set-of-Marks overlays are never clipped to a sub-viewport from set_viewport_3d.

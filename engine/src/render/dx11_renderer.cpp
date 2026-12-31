@@ -387,6 +387,8 @@ void Dx11Renderer::Impl::reset() {
     shadow_dsv.Reset();
     shadow_tex.Reset();
     shadow_map_valid = false;
+    active_shadow_cascades = 1u;
+    has_last_3d_cam = false;
 
     depth_read_only_state.Reset();
     water_cb.Reset();
@@ -459,6 +461,9 @@ void Dx11Renderer::Impl::reset() {
     bloom_q_height = 0;
     last_cam_near_z = 0.1f;
     last_cam_far_z = 200.0f;
+    last_cam_view_proj = Mat4::identity();
+    last_cam_pos = {};
+    has_last_3d_cam = false;
     debug_view_mode = DebugViewMode::Lit;
     wireframe_3d = false;
     stats = {};
@@ -919,11 +924,11 @@ bool Dx11Renderer::init(const GpuConfig& config, std::string& out_error) {
         return false;
     }
 
-    // 2048x2048 D32_FLOAT directional shadow map + PCF comparison sampler
+    // 3072x1024 D32_FLOAT 3-cascade directional shadow atlas + PCF comparison sampler
     {
         D3D11_TEXTURE2D_DESC smd{};
-        smd.Width = kShadowMapSize;
-        smd.Height = kShadowMapSize;
+        smd.Width = kShadowAtlasWidth;
+        smd.Height = kShadowAtlasHeight;
         smd.MipLevels = 1u;
         smd.ArraySize = 1u;
         smd.Format = DXGI_FORMAT_R32_TYPELESS;
@@ -1378,6 +1383,8 @@ void Dx11Renderer::begin_frame(f32 clear_r, f32 clear_g, f32 clear_b) {
     impl_->pending_hud_cmds.clear();
     impl_->last_cam_near_z = 0.1f;
     impl_->last_cam_far_z = 200.0f;
+    impl_->has_last_3d_cam = false;
+    impl_->active_shadow_cascades = 1u;
 
     if (impl_->gpu_timer_active && impl_->gpu_timer_supported) {
         const u32 prev_slot = impl_->gpu_timer_active_slot;
@@ -1485,6 +1492,35 @@ void Dx11Renderer::end_frame() {
     post_cb_data.sharpen_strength = debug_bypass ? 0.0f : std::clamp(impl_->post_cfg.sharpen_strength, 0.0f, 1.0f);
     post_cb_data.cam_near_z = impl_->last_cam_near_z;
     post_cb_data.cam_far_z = impl_->last_cam_far_z;
+    post_cb_data.tonemap_mode = debug_bypass
+        ? 0.0f
+        : static_cast<f32>(static_cast<u32>(impl_->post_cfg.tonemap_mode));
+    post_cb_data.dof_focus_dist = debug_bypass ? 0.0f : std::max(impl_->post_cfg.dof_focus_dist, 0.0f);
+    post_cb_data.dof_aperture = debug_bypass ? 0.0f : std::clamp(impl_->post_cfg.dof_aperture, 0.0f, 1.0f);
+    post_cb_data.god_rays_intensity = debug_bypass ? 0.0f : std::clamp(impl_->post_cfg.god_rays_intensity, 0.0f, 1.0f);
+
+    // Project directional sun vector through the last 3D camera to locate radial god-ray origin.
+    if (!debug_bypass && impl_->has_last_3d_cam && (impl_->skybox_3d.enabled || impl_->dir_light_cfg.enabled)) {
+        const Vec3 sun_dir = vec3_normalize(impl_->skybox_3d.enabled ? impl_->skybox_3d.sun_dir : impl_->dir_light_cfg.dir);
+        const Vec3 sun_world{
+            impl_->last_cam_pos.x + sun_dir.x * 500.0f,
+            impl_->last_cam_pos.y + sun_dir.y * 500.0f,
+            impl_->last_cam_pos.z + sun_dir.z * 500.0f,
+        };
+        const f32* m = impl_->last_cam_view_proj.m;
+        const f32 clip_x = sun_world.x * m[0] + sun_world.y * m[4] + sun_world.z * m[8] + m[12];
+        const f32 clip_y = sun_world.x * m[1] + sun_world.y * m[5] + sun_world.z * m[9] + m[13];
+        const f32 clip_w = sun_world.x * m[3] + sun_world.y * m[7] + sun_world.z * m[11] + m[15];
+        if (clip_w > 0.001f) {
+            const f32 ndc_x = clip_x / clip_w;
+            const f32 ndc_y = clip_y / clip_w;
+            post_cb_data.sun_screen_x = ndc_x * 0.5f + 0.5f;
+            post_cb_data.sun_screen_y = 0.5f - ndc_y * 0.5f;
+            const f32 off_x = std::max(0.0f, std::fabs(ndc_x) - 1.0f);
+            const f32 off_y = std::max(0.0f, std::fabs(ndc_y) - 1.0f);
+            post_cb_data.sun_visible = std::clamp(1.0f - (off_x + off_y) * 0.8f, 0.0f, 1.0f);
+        }
+    }
 
     D3D11_MAPPED_SUBRESOURCE mapped{};
     if (SUCCEEDED(ctx->Map(impl_->post_cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {

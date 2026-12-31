@@ -326,6 +326,8 @@ enum class ShapeType : u8 {
     Capsule = 2,
 };
 
+using ShapeType3D = ShapeType;
+
 struct BodyDesc3D {
     Vec3 pos{};
     Vec3 vel{};
@@ -376,8 +378,13 @@ struct Joint3D {
     f32 rest_length = 0.0f;
     f32 stiffness = 0.0f;
     f32 damping = 0.0f;
-    u32 kind = 0u;  // 0 = distance, 1 = spring
+    u32 kind = 0u;  // 0 = distance, 1 = spring, 2 = fixed, 3 = hinge, 4 = slider
     u8 active = 0u;
+    f32 axis[3] = {0.0f, 1.0f, 0.0f};
+    f32 min_limit = 1.0f;   // when min_limit > max_limit, limits are disabled/free
+    f32 max_limit = -1.0f;
+    f32 motor_speed = 0.0f;
+    f32 max_motor_force = 0.0f;
 };
 
 static_assert(std::is_trivially_copyable_v<Joint3D>, "Joint3D must be trivially copyable");
@@ -445,6 +452,9 @@ public:
         shape_ = arena.alloc_array<u8>(n);
         is_static_ = arena.alloc_array<u8>(n);
         is_trigger_ = arena.alloc_array<u8>(n);
+        is_kinematic_ = arena.alloc_array<u8>(n);
+        enable_ccd_ = arena.alloc_array<u8>(n);
+        gravity_scale_ = arena.alloc_array<f32>(n);
         sleeping_ = arena.alloc_array<u8>(n);
         sleep_timer_ = arena.alloc_array<f32>(n);
         active_ = arena.alloc_array<u8>(n);
@@ -459,7 +469,9 @@ public:
             !inv_inertia_x_ || !inv_inertia_y_ || !inv_inertia_z_ ||
             !hx_ || !hy_ || !hz_ || !radius_ || !height_ || !inv_mass_ ||
             !restitution_ || !friction_ || !layer_mask_ || !collide_mask_ ||
-            !shape_ || !is_static_ || !is_trigger_ || !sleeping_ || !sleep_timer_ ||
+            !shape_ || !is_static_ || !is_trigger_ ||
+            !is_kinematic_ || !enable_ccd_ || !gravity_scale_ ||
+            !sleeping_ || !sleep_timer_ ||
             !active_ || !free_list_ || !generation_) {
             capacity_ = 0u;
             high_water_ = 0u;
@@ -475,11 +487,17 @@ public:
         std::memset(torque_x_, 0, n * sizeof(f32));
         std::memset(torque_y_, 0, n * sizeof(f32));
         std::memset(torque_z_, 0, n * sizeof(f32));
+        std::memset(is_kinematic_, 0, n);
+        std::memset(enable_ccd_, 0, n);
+        for (usize i = 0u; i < n; ++i) {
+            gravity_scale_[i] = 1.0f;
+        }
         std::memset(active_, 0, n);
         std::memset(sleeping_, 0, n);
         std::memset(sleep_timer_, 0, n * sizeof(f32));
         std::memset(generation_, 0, n * sizeof(u32));
         std::memset(joints_, 0, sizeof(joints_));
+        clear_terrain_heightmap();
         next_joint_id_ = 1u;
         capacity_ = max_bodies;
         high_water_ = 0u;
@@ -498,11 +516,17 @@ public:
             std::memset(torque_x_, 0, n * sizeof(f32));
             std::memset(torque_y_, 0, n * sizeof(f32));
             std::memset(torque_z_, 0, n * sizeof(f32));
+            std::memset(is_kinematic_, 0, n);
+            std::memset(enable_ccd_, 0, n);
+            for (usize i = 0u; i < n; ++i) {
+                gravity_scale_[i] = 1.0f;
+            }
             std::memset(active_, 0, n);
             std::memset(sleeping_, 0, n);
             std::memset(sleep_timer_, 0, n * sizeof(f32));
         }
         std::memset(joints_, 0, sizeof(joints_));
+        clear_terrain_heightmap();
         next_joint_id_ = 1u;
         high_water_ = 0u;
         active_count_ = 0u;
@@ -581,6 +605,9 @@ public:
         shape_[id] = static_cast<u8>(desc.shape);
         is_static_[id] = desc.is_static != 0u ? 1u : 0u;
         is_trigger_[id] = desc.is_trigger != 0u ? 1u : 0u;
+        is_kinematic_[id] = 0u;
+        enable_ccd_[id] = 0u;
+        gravity_scale_[id] = 1.0f;
         sleeping_[id] = 0u;
         sleep_timer_[id] = 0.0f;
         active_[id] = 1u;
@@ -603,6 +630,9 @@ public:
         torque_x_[id] = 0.0f;
         torque_y_[id] = 0.0f;
         torque_z_[id] = 0.0f;
+        is_kinematic_[id] = 0u;
+        enable_ccd_[id] = 0u;
+        gravity_scale_[id] = 1.0f;
         active_[id] = 0u;
         ++generation_[id];
         free_list_[free_count_++] = id;
@@ -779,7 +809,8 @@ public:
     }
 
     bool add_force(u32 body_id, f32 force_x, f32 force_y, f32 force_z) noexcept {
-        if (!is_active(body_id) || is_static_[body_id] != 0u || inv_mass_[body_id] <= 0.0f) {
+        if (!is_active(body_id) || is_static_[body_id] != 0u || is_kinematic_[body_id] != 0u ||
+            inv_mass_[body_id] <= 0.0f) {
             return false;
         }
         if (!std::isfinite(force_x) || !std::isfinite(force_y) || !std::isfinite(force_z)) {
@@ -796,7 +827,8 @@ public:
     }
 
     bool add_torque(u32 body_id, f32 torque_x, f32 torque_y, f32 torque_z) noexcept {
-        if (!is_active(body_id) || is_static_[body_id] != 0u || inv_mass_[body_id] <= 0.0f) {
+        if (!is_active(body_id) || is_static_[body_id] != 0u || is_kinematic_[body_id] != 0u ||
+            inv_mass_[body_id] <= 0.0f) {
             return false;
         }
         if (!std::isfinite(torque_x) || !std::isfinite(torque_y) || !std::isfinite(torque_z)) {
@@ -813,7 +845,8 @@ public:
     }
 
     bool apply_impulse_at_point(u32 body_id, Vec3 impulse, Vec3 world_point) noexcept {
-        if (!is_active(body_id) || is_static_[body_id] != 0u || inv_mass_[body_id] <= 0.0f) {
+        if (!is_active(body_id) || is_static_[body_id] != 0u || is_kinematic_[body_id] != 0u ||
+            inv_mass_[body_id] <= 0.0f) {
             return false;
         }
         if (!std::isfinite(impulse.x) || !std::isfinite(impulse.y) || !std::isfinite(impulse.z) ||
@@ -859,14 +892,80 @@ public:
         return true;
     }
 
+    bool set_body_flags(u32 body_id, bool is_kinematic, bool enable_ccd, f32 gravity_scale) noexcept {
+        if (!is_active(body_id) || !std::isfinite(gravity_scale)) {
+            return false;
+        }
+        is_kinematic_[body_id] = is_kinematic ? 1u : 0u;
+        enable_ccd_[body_id] = enable_ccd ? 1u : 0u;
+        gravity_scale_[body_id] = clamp_f32(gravity_scale, -10.0f, 10.0f);
+        if (is_static_[body_id] == 0u) {
+            sleeping_[body_id] = 0u;
+            sleep_timer_[body_id] = 0.0f;
+        }
+        return true;
+    }
+
+    bool is_kinematic(u32 body_id) const noexcept {
+        return is_active(body_id) && is_kinematic_[body_id] != 0u;
+    }
+
+    bool is_trigger_body(u32 body_id) const noexcept {
+        return is_active(body_id) && is_trigger_[body_id] != 0u;
+    }
+
+    ShapeType3D body_shape(u32 body_id) const noexcept {
+        return is_active(body_id) ? static_cast<ShapeType3D>(shape_[body_id]) : ShapeType3D::AABB;
+    }
+
+    bool get_body_extents(u32 body_id, f32& out_hx, f32& out_hy, f32& out_hz) const noexcept {
+        if (!is_active(body_id)) {
+            return false;
+        }
+        out_hx = hx_[body_id];
+        out_hy = hy_[body_id];
+        out_hz = hz_[body_id];
+        return true;
+    }
+
+    f32 body_radius(u32 body_id) const noexcept {
+        return is_active(body_id) ? radius_[body_id] : 0.0f;
+    }
+
+    f32 body_half_height(u32 body_id) const noexcept {
+        return is_active(body_id) ? (height_[body_id] * 0.5f) : 0.0f;
+    }
+
+    void set_terrain_heightmap(const f32* heights, u32 grid_x, u32 grid_z, f32 cell_size) noexcept {
+        if (heights == nullptr || grid_x < 2u || grid_z < 2u ||
+            !std::isfinite(cell_size) || cell_size <= 1e-5f) {
+            clear_terrain_heightmap();
+            return;
+        }
+        terrain_heights_ = heights;
+        terrain_grid_x_ = grid_x;
+        terrain_grid_z_ = grid_z;
+        terrain_cell_size_ = cell_size;
+    }
+
+    void clear_terrain_heightmap() noexcept {
+        terrain_heights_ = nullptr;
+        terrain_grid_x_ = 0u;
+        terrain_grid_z_ = 0u;
+        terrain_cell_size_ = 1.0f;
+    }
+
     u32 add_joint(const Joint3D& desc) noexcept {
         if (!is_active(desc.body_a) || !is_active(desc.body_b) || desc.body_a == desc.body_b) {
             return 0u;
         }
-        if (desc.kind > 1u ||
+        if (desc.kind > 4u ||
             !std::isfinite(desc.rest_length) || !std::isfinite(desc.stiffness) || !std::isfinite(desc.damping) ||
             !std::isfinite(desc.anchor_a[0]) || !std::isfinite(desc.anchor_a[1]) || !std::isfinite(desc.anchor_a[2]) ||
-            !std::isfinite(desc.anchor_b[0]) || !std::isfinite(desc.anchor_b[1]) || !std::isfinite(desc.anchor_b[2])) {
+            !std::isfinite(desc.anchor_b[0]) || !std::isfinite(desc.anchor_b[1]) || !std::isfinite(desc.anchor_b[2]) ||
+            !std::isfinite(desc.axis[0]) || !std::isfinite(desc.axis[1]) || !std::isfinite(desc.axis[2]) ||
+            !std::isfinite(desc.min_limit) || !std::isfinite(desc.max_limit) ||
+            !std::isfinite(desc.motor_speed) || !std::isfinite(desc.max_motor_force)) {
             return 0u;
         }
         for (u32 i = 0u; i < kMaxJoints; ++i) {
@@ -882,6 +981,12 @@ public:
             }
         }
         return 0u;
+    }
+
+    u32 max_joints() const noexcept { return kMaxJoints; }
+
+    const Joint3D* joint_at(u32 index) const noexcept {
+        return (index < kMaxJoints) ? &joints_[index] : nullptr;
     }
 
     bool remove_joint(u32 joint_id) noexcept {
@@ -973,20 +1078,85 @@ public:
             return 0u;
         }
 
-        // Gather active IDs in strictly ascending deterministic order and integrate dynamic bodies.
+        // Gather active IDs in strictly ascending deterministic order and integrate dynamic/kinematic bodies.
         u32 active_body_count = 0u;
         for (u32 body_id = 0u; body_id < high_water_; ++body_id) {
             if (active_[body_id] == 0u) {
                 continue;
             }
-            if (is_static_[body_id] == 0u && inv_mass_[body_id] > 0.0f && sleeping_[body_id] == 0u) {
-                const f32 inv_mass = inv_mass_[body_id];
-                vel_x_[body_id] += (gravity.x + force_x_[body_id] * inv_mass) * dt;
-                vel_y_[body_id] += (gravity.y + force_y_[body_id] * inv_mass) * dt;
-                vel_z_[body_id] += (gravity.z + force_z_[body_id] * inv_mass) * dt;
+            if (is_kinematic_[body_id] != 0u) {
+                // Kinematic bodies move by prescribed velocity and ignore gravity, forces, and torques.
                 pos_x_[body_id] += vel_x_[body_id] * dt;
                 pos_y_[body_id] += vel_y_[body_id] * dt;
                 pos_z_[body_id] += vel_z_[body_id] * dt;
+            } else if (is_static_[body_id] == 0u && inv_mass_[body_id] > 0.0f && sleeping_[body_id] == 0u) {
+                const f32 inv_mass = inv_mass_[body_id];
+                const f32 grav_scale = gravity_scale_[body_id];
+                vel_x_[body_id] += (gravity.x * grav_scale + force_x_[body_id] * inv_mass) * dt;
+                vel_y_[body_id] += (gravity.y * grav_scale + force_y_[body_id] * inv_mass) * dt;
+                vel_z_[body_id] += (gravity.z * grav_scale + force_z_[body_id] * inv_mass) * dt;
+
+                bool ccd_clamped = false;
+                if (enable_ccd_[body_id] != 0u) {
+                    const Vec3 body_vel{vel_x_[body_id], vel_y_[body_id], vel_z_[body_id]};
+                    const f32 speed = body_vel.length();
+                    const f32 step_dist = speed * dt;
+                    const f32 min_extent = min_body_extent(body_id);
+                    // Only sweep when travel exceeds 45% of the thinnest body dimension to avoid unnecessary casts.
+                    if (step_dist > 0.45f * min_extent && step_dist > 1e-4f) {
+                        const Vec3 vel_dir = body_vel * (1.0f / speed);
+                        const f32 raw_radius = (static_cast<ShapeType>(shape_[body_id]) == ShapeType::AABB)
+                            ? min_extent
+                            : radius_[body_id];
+                        const f32 ccd_radius = raw_radius > 1e-3f ? raw_radius : 1e-3f;
+                        const SphereCastHit3D ccd_hit = sphere_cast_filtered(
+                            pos_x_[body_id], pos_y_[body_id], pos_z_[body_id],
+                            vel_dir.x, vel_dir.y, vel_dir.z,
+                            ccd_radius, step_dist, collide_mask_[body_id],
+                            body_id, true);
+                        if (ccd_hit.hit) {
+                            ccd_clamped = true;
+                            pos_x_[body_id] += vel_dir.x * ccd_hit.distance;
+                            pos_y_[body_id] += vel_dir.y * ccd_hit.distance;
+                            pos_z_[body_id] += vel_dir.z * ccd_hit.distance;
+
+                            const Vec3 hit_normal{ccd_hit.nx, ccd_hit.ny, ccd_hit.nz};
+                            const f32 vel_along_n = body_vel.dot(hit_normal);
+                            if (vel_along_n < 0.0f) {
+                                const f32 raw_e = restitution_[body_id] > restitution_[ccd_hit.body_id]
+                                    ? restitution_[body_id]
+                                    : restitution_[ccd_hit.body_id];
+                                const f32 e = (-vel_along_n >= 0.05f) ? raw_e : 0.0f;
+                                const Vec3 bounced_vel = body_vel - hit_normal * ((1.0f + e) * vel_along_n);
+                                vel_x_[body_id] = bounced_vel.x;
+                                vel_y_[body_id] = bounced_vel.y;
+                                vel_z_[body_id] = bounced_vel.z;
+                            }
+
+                            if (last_step_contact_count_ < kMaxLastStepContacts) {
+                                Contact3D ccd_contact{};
+                                if (body_id < ccd_hit.body_id) {
+                                    ccd_contact.body_a = body_id;
+                                    ccd_contact.body_b = ccd_hit.body_id;
+                                    ccd_contact.normal = -hit_normal;
+                                } else {
+                                    ccd_contact.body_a = ccd_hit.body_id;
+                                    ccd_contact.body_b = body_id;
+                                    ccd_contact.normal = hit_normal;
+                                }
+                                ccd_contact.point = {ccd_hit.hx, ccd_hit.hy, ccd_hit.hz};
+                                ccd_contact.penetration = 0.0f;
+                                ccd_contact.impulse = (vel_along_n < 0.0f) ? (-vel_along_n / inv_mass) : 0.0f;
+                                last_step_contacts_[last_step_contact_count_++] = ccd_contact;
+                            }
+                        }
+                    }
+                }
+                if (!ccd_clamped) {
+                    pos_x_[body_id] += vel_x_[body_id] * dt;
+                    pos_y_[body_id] += vel_y_[body_id] * dt;
+                    pos_z_[body_id] += vel_z_[body_id] * dt;
+                }
 
                 const f32 torque_x = torque_x_[body_id];
                 const f32 torque_y = torque_y_[body_id];
@@ -1066,11 +1236,13 @@ public:
             const AABB3& bounds_a = bounds[i];
             for (u32 j = i + 1u; j < active_body_count; ++j) {
                 const u32 body_b = active_ids[j];
-                if (is_static_[body_a] != 0u && is_static_[body_b] != 0u) {
+                const bool body_a_immovable = (is_static_[body_a] != 0u || is_kinematic_[body_a] != 0u);
+                const bool body_b_immovable = (is_static_[body_b] != 0u || is_kinematic_[body_b] != 0u);
+                if (body_a_immovable && body_b_immovable) {
                     continue;
                 }
-                const bool body_a_inactive = (is_static_[body_a] != 0u || sleeping_[body_a] != 0u);
-                const bool body_b_inactive = (is_static_[body_b] != 0u || sleeping_[body_b] != 0u);
+                const bool body_a_inactive = (body_a_immovable || sleeping_[body_a] != 0u);
+                const bool body_b_inactive = (body_b_immovable || sleeping_[body_b] != 0u);
                 if (body_a_inactive && body_b_inactive) {
                     continue;
                 }
@@ -1089,9 +1261,9 @@ public:
                     continue;
                 }
 
-                // Wake a sleeping dynamic body if contacted by a moving awake body.
+                // Wake a sleeping dynamic body if contacted by a moving awake body or kinematic platform.
                 if (is_trigger_[body_a] == 0u && is_trigger_[body_b] == 0u) {
-                    if (sleeping_[body_a] != 0u && is_static_[body_a] == 0u &&
+                    if (sleeping_[body_a] != 0u && is_static_[body_a] == 0u && is_kinematic_[body_a] == 0u &&
                         is_static_[body_b] == 0u && sleeping_[body_b] == 0u) {
                         const f32 lin_vel_b_sq =
                             vel_x_[body_b] * vel_x_[body_b] + vel_y_[body_b] * vel_y_[body_b] + vel_z_[body_b] * vel_z_[body_b];
@@ -1101,7 +1273,7 @@ public:
                             sleeping_[body_a] = 0u;
                             sleep_timer_[body_a] = 0.0f;
                         }
-                    } else if (sleeping_[body_b] != 0u && is_static_[body_b] == 0u &&
+                    } else if (sleeping_[body_b] != 0u && is_static_[body_b] == 0u && is_kinematic_[body_b] == 0u &&
                                is_static_[body_a] == 0u && sleeping_[body_a] == 0u) {
                         const f32 lin_vel_a_sq =
                             vel_x_[body_a] * vel_x_[body_a] + vel_y_[body_a] * vel_y_[body_a] + vel_z_[body_a] * vel_z_[body_a];
@@ -1181,16 +1353,87 @@ public:
             }
         }
 
-        // Solve active distance joints (velocity projection + positional correction).
+        // Solve active distance and extended joints (velocity projection + positional correction).
         constexpr u32 kDistanceJointIterations = 4u;
         for (u32 iter = 0u; iter < kDistanceJointIterations; ++iter) {
             solve_joints_distance(dt);
+            solve_joints_extended(dt);
+        }
+
+        // Resolve contacts against optional terrain heightmap for awake dynamic non-trigger bodies.
+        if (terrain_heights_ != nullptr && terrain_grid_x_ >= 2u && terrain_grid_z_ >= 2u) {
+            for (u32 i = 0u; i < active_body_count; ++i) {
+                const u32 body_id = active_ids[i];
+                if (is_static_[body_id] != 0u || is_kinematic_[body_id] != 0u ||
+                    is_trigger_[body_id] != 0u || sleeping_[body_id] != 0u || inv_mass_[body_id] <= 0.0f) {
+                    continue;
+                }
+                f32 terrain_y = 0.0f;
+                f32 terrain_nx = 0.0f;
+                f32 terrain_ny = 1.0f;
+                f32 terrain_nz = 0.0f;
+                if (!sample_terrain_height_and_normal(
+                        pos_x_[body_id], pos_z_[body_id],
+                        terrain_y, terrain_nx, terrain_ny, terrain_nz)) {
+                    continue;
+                }
+                f32 clearance = hy_[body_id];
+                const ShapeType body_shape_type = static_cast<ShapeType>(shape_[body_id]);
+                if (body_shape_type == ShapeType::Sphere) {
+                    clearance = radius_[body_id];
+                } else if (body_shape_type == ShapeType::Capsule) {
+                    const f32 half_seg = Capsule{{}, radius_[body_id], height_[body_id]}.half_segment();
+                    clearance = radius_[body_id] + half_seg;
+                }
+                const f32 bottom_y = pos_y_[body_id] - clearance;
+                if (bottom_y < terrain_y) {
+                    const f32 pen = terrain_y - bottom_y;
+                    const Vec3 terrain_normal{terrain_nx, terrain_ny, terrain_nz};
+                    pos_x_[body_id] += terrain_normal.x * pen;
+                    pos_y_[body_id] += terrain_normal.y * pen;
+                    pos_z_[body_id] += terrain_normal.z * pen;
+
+                    Vec3 body_vel{vel_x_[body_id], vel_y_[body_id], vel_z_[body_id]};
+                    const f32 vel_along_n = body_vel.dot(terrain_normal);
+                    f32 normal_impulse = 0.0f;
+                    if (vel_along_n < 0.0f) {
+                        const f32 e = (-vel_along_n >= 0.05f) ? restitution_[body_id] : 0.0f;
+                        const f32 delta_vn = -(1.0f + e) * vel_along_n;
+                        body_vel += terrain_normal * delta_vn;
+                        normal_impulse = delta_vn / inv_mass_[body_id];
+
+                        const Vec3 tangent_vel = body_vel - terrain_normal * body_vel.dot(terrain_normal);
+                        const f32 tangent_speed = tangent_vel.length();
+                        if (tangent_speed > 1e-6f) {
+                            const f32 max_dv_t = delta_vn * friction_[body_id];
+                            const f32 drop = (tangent_speed < max_dv_t) ? tangent_speed : max_dv_t;
+                            body_vel -= tangent_vel * (drop / tangent_speed);
+                        }
+
+                        vel_x_[body_id] = body_vel.x;
+                        vel_y_[body_id] = body_vel.y;
+                        vel_z_[body_id] = body_vel.z;
+                    }
+
+                    if (last_step_contact_count_ < kMaxLastStepContacts) {
+                        Contact3D terrain_contact{};
+                        terrain_contact.body_a = body_id;
+                        terrain_contact.body_b = 0xFFFFFFFEu;
+                        terrain_contact.normal = terrain_normal;
+                        terrain_contact.point = {pos_x_[body_id], terrain_y, pos_z_[body_id]};
+                        terrain_contact.penetration = pen;
+                        terrain_contact.impulse = normal_impulse;
+                        last_step_contacts_[last_step_contact_count_++] = terrain_contact;
+                    }
+                }
+            }
         }
 
         // Automatic deterministic sleeping for resting dynamic bodies.
         for (u32 i = 0u; i < active_body_count; ++i) {
             const u32 body_id = active_ids[i];
-            if (is_static_[body_id] != 0u || inv_mass_[body_id] <= 0.0f || sleeping_[body_id] != 0u) {
+            if (is_static_[body_id] != 0u || is_kinematic_[body_id] != 0u ||
+                inv_mass_[body_id] <= 0.0f || sleeping_[body_id] != 0u) {
                 continue;
             }
             const f32 lin_vel_sq =
@@ -1378,123 +1621,7 @@ public:
                                 f32 radius,
                                 f32 max_dist,
                                 u32 layer_mask = 0xFFFFFFFFu) const noexcept {
-        SphereCastHit3D best{};
-        if (capacity_ == 0u ||
-            !std::isfinite(ox) || !std::isfinite(oy) || !std::isfinite(oz) ||
-            !std::isfinite(dx) || !std::isfinite(dy) || !std::isfinite(dz) ||
-            !std::isfinite(radius) || radius < 0.0f ||
-            !std::isfinite(max_dist) || max_dist < 0.0f) {
-            return best;
-        }
-        const Vec3 origin{ox, oy, oz};
-        const Vec3 raw_dir{dx, dy, dz};
-        const f32 dir_len_sq = raw_dir.length_sq();
-        if (!std::isfinite(dir_len_sq) || dir_len_sq <= 1e-12f) {
-            return best;
-        }
-        const Vec3 ray_dir = raw_dir * (1.0f / std::sqrt(dir_len_sq));
-        f32 best_distance = max_dist;
-
-        for (u32 body_id = 0u; body_id < high_water_; ++body_id) {
-            if (active_[body_id] == 0u || is_trigger_[body_id] != 0u) {
-                continue;
-            }
-            if ((layer_mask_[body_id] & layer_mask) == 0u) {
-                continue;
-            }
-
-            f32 ray_distance = 0.0f;
-            Vec3 hit_normal{};
-            Vec3 impact_pt{};
-            bool hit = false;
-            const Vec3 body_pos{pos_x_[body_id], pos_y_[body_id], pos_z_[body_id]};
-            // Sweeping a sphere of radius R against a target shape is reduced to a raycast
-            // against the target expanded by R (Minkowski sum approximation for box/capsule
-            // slabs, exact for spheres). The surface impact point is then recovered by
-            // clamping the sweep center back onto the original unexpanded shape.
-            switch (static_cast<ShapeType>(shape_[body_id])) {
-                case ShapeType::Sphere: {
-                    const Sphere expanded{body_pos, radius_[body_id] + radius};
-                    if (ray_vs_sphere(origin, ray_dir, best_distance, expanded, ray_distance, hit_normal)) {
-                        hit = true;
-                        impact_pt = body_pos + hit_normal * radius_[body_id];
-                    }
-                    break;
-                }
-                case ShapeType::Capsule: {
-                    const AABB3 bounds = Capsule{body_pos, radius_[body_id], height_[body_id]}.bounds();
-                    const AABB3 expanded{
-                        {bounds.min.x - radius, bounds.min.y - radius, bounds.min.z - radius},
-                        {bounds.max.x + radius, bounds.max.y + radius, bounds.max.z + radius},
-                    };
-                    if (ray_vs_aabb(origin, ray_dir, best_distance, expanded, ray_distance, hit_normal)) {
-                        hit = true;
-                        const Vec3 sweep_pos = origin + ray_dir * ray_distance;
-                        impact_pt = {
-                            clamp_f32(sweep_pos.x, bounds.min.x, bounds.max.x),
-                            clamp_f32(sweep_pos.y, bounds.min.y, bounds.max.y),
-                            clamp_f32(sweep_pos.z, bounds.min.z, bounds.max.z),
-                        };
-                    }
-                    break;
-                }
-                case ShapeType::AABB:
-                default: {
-                    if (is_rotated(body_id)) {
-                        const OBB3DData obb = make_obb(body_id);
-                        OBB3DData expanded = obb;
-                        expanded.half_extents[0] += radius;
-                        expanded.half_extents[1] += radius;
-                        expanded.half_extents[2] += radius;
-                        if (ray_vs_obb(origin, ray_dir, best_distance, expanded, ray_distance, hit_normal)) {
-                            hit = true;
-                            const Vec3 sweep_pos = origin + ray_dir * ray_distance;
-                            const Vec3 rel_offset = sweep_pos - obb.center;
-                            impact_pt = obb.center;
-                            for (u32 axis_idx = 0u; axis_idx < 3u; ++axis_idx) {
-                                const f32 proj = clamp_f32(
-                                    rel_offset.dot(obb.axes[axis_idx]),
-                                    -obb.half_extents[axis_idx],
-                                    obb.half_extents[axis_idx]);
-                                impact_pt += obb.axes[axis_idx] * proj;
-                            }
-                        }
-                    } else {
-                        const AABB3 bounds = AABB3::from_center_extents(body_pos, {hx_[body_id], hy_[body_id], hz_[body_id]});
-                        const AABB3 expanded{
-                            {bounds.min.x - radius, bounds.min.y - radius, bounds.min.z - radius},
-                            {bounds.max.x + radius, bounds.max.y + radius, bounds.max.z + radius},
-                        };
-                        if (ray_vs_aabb(origin, ray_dir, best_distance, expanded, ray_distance, hit_normal)) {
-                            hit = true;
-                            const Vec3 sweep_pos = origin + ray_dir * ray_distance;
-                            impact_pt = {
-                                clamp_f32(sweep_pos.x, bounds.min.x, bounds.max.x),
-                                clamp_f32(sweep_pos.y, bounds.min.y, bounds.max.y),
-                                clamp_f32(sweep_pos.z, bounds.min.z, bounds.max.z),
-                            };
-                        }
-                    }
-                    break;
-                }
-            }
-
-            if (hit && ray_distance >= 0.0f && ray_distance <= best_distance &&
-                (!best.hit || ray_distance < best_distance)) {
-                best.hit = true;
-                best.body_id = body_id;
-                best.distance = ray_distance;
-                best.hx = impact_pt.x;
-                best.hy = impact_pt.y;
-                best.hz = impact_pt.z;
-                best.nx = hit_normal.x;
-                best.ny = hit_normal.y;
-                best.nz = hit_normal.z;
-                best_distance = ray_distance;
-            }
-        }
-
-        return best;
+        return sphere_cast_filtered(ox, oy, oz, dx, dy, dz, radius, max_dist, layer_mask, kInvalidBody, false);
     }
 
     MoveSlideResult move_and_slide(u32 body_id,
@@ -1674,6 +1801,9 @@ public:
             h = fnv1a_64_value(h, shape_[id]);
             h = fnv1a_64_value(h, is_static_[id]);
             h = fnv1a_64_value(h, is_trigger_[id]);
+            h = fnv1a_64_value(h, is_kinematic_[id]);
+            h = fnv1a_64_value(h, enable_ccd_[id]);
+            h = hash_f32(h, gravity_scale_[id]);
             h = fnv1a_64_value(h, sleeping_[id]);
             h = hash_f32(h, sleep_timer_[id]);
             h = fnv1a_64_value(h, generation_[id]);
@@ -1698,6 +1828,13 @@ public:
             h = hash_f32(h, j.stiffness);
             h = hash_f32(h, j.damping);
             h = fnv1a_64_value(h, j.kind);
+            h = hash_f32(h, j.axis[0]);
+            h = hash_f32(h, j.axis[1]);
+            h = hash_f32(h, j.axis[2]);
+            h = hash_f32(h, j.min_limit);
+            h = hash_f32(h, j.max_limit);
+            h = hash_f32(h, j.motor_speed);
+            h = hash_f32(h, j.max_motor_force);
         }
         return h;
     }
@@ -2332,8 +2469,170 @@ private:
             box, out_normal, out_point, out_pen);
     }
 
+    SphereCastHit3D sphere_cast_filtered(f32 ox, f32 oy, f32 oz,
+                                         f32 dx, f32 dy, f32 dz,
+                                         f32 radius,
+                                         f32 max_dist,
+                                         u32 layer_mask,
+                                         u32 ignore_body,
+                                         bool only_static_or_kinematic) const noexcept {
+        SphereCastHit3D best{};
+        if (capacity_ == 0u ||
+            !std::isfinite(ox) || !std::isfinite(oy) || !std::isfinite(oz) ||
+            !std::isfinite(dx) || !std::isfinite(dy) || !std::isfinite(dz) ||
+            !std::isfinite(radius) || radius < 0.0f ||
+            !std::isfinite(max_dist) || max_dist < 0.0f) {
+            return best;
+        }
+        const Vec3 origin{ox, oy, oz};
+        const Vec3 raw_dir{dx, dy, dz};
+        const f32 dir_len_sq = raw_dir.length_sq();
+        if (!std::isfinite(dir_len_sq) || dir_len_sq <= 1e-12f) {
+            return best;
+        }
+        const Vec3 ray_dir = raw_dir * (1.0f / std::sqrt(dir_len_sq));
+        f32 best_distance = max_dist;
+
+        for (u32 body_id = 0u; body_id < high_water_; ++body_id) {
+            if (active_[body_id] == 0u || is_trigger_[body_id] != 0u || body_id == ignore_body) {
+                continue;
+            }
+            if (only_static_or_kinematic && is_static_[body_id] == 0u && is_kinematic_[body_id] == 0u) {
+                continue;
+            }
+            if ((layer_mask_[body_id] & layer_mask) == 0u) {
+                continue;
+            }
+
+            f32 ray_distance = 0.0f;
+            Vec3 hit_normal{};
+            Vec3 impact_pt{};
+            bool hit = false;
+            const Vec3 body_pos{pos_x_[body_id], pos_y_[body_id], pos_z_[body_id]};
+            switch (static_cast<ShapeType>(shape_[body_id])) {
+                case ShapeType::Sphere: {
+                    const Sphere expanded{body_pos, radius_[body_id] + radius};
+                    if (ray_vs_sphere(origin, ray_dir, best_distance, expanded, ray_distance, hit_normal)) {
+                        hit = true;
+                        impact_pt = body_pos + hit_normal * radius_[body_id];
+                    }
+                    break;
+                }
+                case ShapeType::Capsule: {
+                    const AABB3 bounds = Capsule{body_pos, radius_[body_id], height_[body_id]}.bounds();
+                    const AABB3 expanded{
+                        {bounds.min.x - radius, bounds.min.y - radius, bounds.min.z - radius},
+                        {bounds.max.x + radius, bounds.max.y + radius, bounds.max.z + radius},
+                    };
+                    if (ray_vs_aabb(origin, ray_dir, best_distance, expanded, ray_distance, hit_normal)) {
+                        hit = true;
+                        const Vec3 sweep_pos = origin + ray_dir * ray_distance;
+                        impact_pt = {
+                            clamp_f32(sweep_pos.x, bounds.min.x, bounds.max.x),
+                            clamp_f32(sweep_pos.y, bounds.min.y, bounds.max.y),
+                            clamp_f32(sweep_pos.z, bounds.min.z, bounds.max.z),
+                        };
+                    }
+                    break;
+                }
+                case ShapeType::AABB:
+                default: {
+                    if (is_rotated(body_id)) {
+                        const OBB3DData obb = make_obb(body_id);
+                        OBB3DData expanded = obb;
+                        expanded.half_extents[0] += radius;
+                        expanded.half_extents[1] += radius;
+                        expanded.half_extents[2] += radius;
+                        if (ray_vs_obb(origin, ray_dir, best_distance, expanded, ray_distance, hit_normal)) {
+                            hit = true;
+                            const Vec3 sweep_pos = origin + ray_dir * ray_distance;
+                            const Vec3 rel_offset = sweep_pos - obb.center;
+                            impact_pt = obb.center;
+                            for (u32 axis_idx = 0u; axis_idx < 3u; ++axis_idx) {
+                                const f32 proj = clamp_f32(
+                                    rel_offset.dot(obb.axes[axis_idx]),
+                                    -obb.half_extents[axis_idx],
+                                    obb.half_extents[axis_idx]);
+                                impact_pt += obb.axes[axis_idx] * proj;
+                            }
+                        }
+                    } else {
+                        const AABB3 bounds = AABB3::from_center_extents(body_pos, {hx_[body_id], hy_[body_id], hz_[body_id]});
+                        const AABB3 expanded{
+                            {bounds.min.x - radius, bounds.min.y - radius, bounds.min.z - radius},
+                            {bounds.max.x + radius, bounds.max.y + radius, bounds.max.z + radius},
+                        };
+                        if (ray_vs_aabb(origin, ray_dir, best_distance, expanded, ray_distance, hit_normal)) {
+                            hit = true;
+                            const Vec3 sweep_pos = origin + ray_dir * ray_distance;
+                            impact_pt = {
+                                clamp_f32(sweep_pos.x, bounds.min.x, bounds.max.x),
+                                clamp_f32(sweep_pos.y, bounds.min.y, bounds.max.y),
+                                clamp_f32(sweep_pos.z, bounds.min.z, bounds.max.z),
+                            };
+                        }
+                    }
+                    break;
+                }
+            }
+
+            if (hit && ray_distance >= 0.0f && ray_distance <= best_distance &&
+                (!best.hit || ray_distance < best_distance)) {
+                best.hit = true;
+                best.body_id = body_id;
+                best.distance = ray_distance;
+                best.hx = impact_pt.x;
+                best.hy = impact_pt.y;
+                best.hz = impact_pt.z;
+                best.nx = hit_normal.x;
+                best.ny = hit_normal.y;
+                best.nz = hit_normal.z;
+                best_distance = ray_distance;
+            }
+        }
+
+        return best;
+    }
+
+    bool sample_terrain_height_and_normal(f32 world_x, f32 world_z,
+                                          f32& out_y,
+                                          f32& out_nx, f32& out_ny, f32& out_nz) const noexcept {
+        if (terrain_heights_ == nullptr || terrain_grid_x_ < 2u || terrain_grid_z_ < 2u ||
+            !std::isfinite(world_x) || !std::isfinite(world_z)) {
+            return false;
+        }
+        const f32 world_w = static_cast<f32>(terrain_grid_x_ - 1u) * terrain_cell_size_;
+        const f32 world_d = static_cast<f32>(terrain_grid_z_ - 1u) * terrain_cell_size_;
+        if (world_x < 0.0f || world_x > world_w || world_z < 0.0f || world_z > world_d) {
+            return false;
+        }
+        const f32 fx = world_x / terrain_cell_size_;
+        const f32 fz = world_z / terrain_cell_size_;
+        const u32 gx = static_cast<u32>(fx) < (terrain_grid_x_ - 1u) ? static_cast<u32>(fx) : (terrain_grid_x_ - 2u);
+        const u32 gz = static_cast<u32>(fz) < (terrain_grid_z_ - 1u) ? static_cast<u32>(fz) : (terrain_grid_z_ - 2u);
+        const f32 tx = clamp_f32(fx - static_cast<f32>(gx), 0.0f, 1.0f);
+        const f32 tz = clamp_f32(fz - static_cast<f32>(gz), 0.0f, 1.0f);
+
+        const f32 h00 = terrain_heights_[gz * terrain_grid_x_ + gx];
+        const f32 h10 = terrain_heights_[gz * terrain_grid_x_ + (gx + 1u)];
+        const f32 h01 = terrain_heights_[(gz + 1u) * terrain_grid_x_ + gx];
+        const f32 h11 = terrain_heights_[(gz + 1u) * terrain_grid_x_ + (gx + 1u)];
+
+        const f32 hx0 = h00 + (h10 - h00) * tx;
+        const f32 hx1 = h01 + (h11 - h01) * tx;
+        out_y = hx0 + (hx1 - hx0) * tz;
+
+        const f32 dh_dx = ((h10 - h00) * (1.0f - tz) + (h11 - h01) * tz) / terrain_cell_size_;
+        const f32 dh_dz = ((h01 - h00) * (1.0f - tx) + (h11 - h10) * tx) / terrain_cell_size_;
+        const Vec3 normal = Vec3{-dh_dx, 1.0f, -dh_dz}.normalized();
+        out_nx = normal.x;
+        out_ny = normal.y;
+        out_nz = normal.z;
+        return true;
+    }
+
     Vec3 inv_inertia_mul(u32 id, Vec3 v) const noexcept {
-        if (is_static_[id] != 0u || inv_mass_[id] <= 0.0f) {
+        if (is_static_[id] != 0u || is_kinematic_[id] != 0u || inv_mass_[id] <= 0.0f) {
             return {};
         }
         const Quat q{rot_x_[id], rot_y_[id], rot_z_[id], rot_w_[id]};
@@ -2349,8 +2648,8 @@ private:
     void resolve_velocity_contact(Contact3D& c, bool apply_restitution, f32& accum_jt) noexcept {
         const u32 a = c.body_a;
         const u32 b = c.body_b;
-        const f32 ima = (sleeping_[a] != 0u) ? 0.0f : inv_mass_[a];
-        const f32 imb = (sleeping_[b] != 0u) ? 0.0f : inv_mass_[b];
+        const f32 ima = (sleeping_[a] != 0u || is_kinematic_[a] != 0u) ? 0.0f : inv_mass_[a];
+        const f32 imb = (sleeping_[b] != 0u || is_kinematic_[b] != 0u) ? 0.0f : inv_mass_[b];
         const f32 im_sum = ima + imb;
         if (im_sum <= 0.0f) {
             return;
@@ -2460,8 +2759,8 @@ private:
     void resolve_position_contact(const Contact3D& c) noexcept {
         const u32 a = c.body_a;
         const u32 b = c.body_b;
-        const f32 ima = (sleeping_[a] != 0u) ? 0.0f : inv_mass_[a];
-        const f32 imb = (sleeping_[b] != 0u) ? 0.0f : inv_mass_[b];
+        const f32 ima = (sleeping_[a] != 0u || is_kinematic_[a] != 0u) ? 0.0f : inv_mass_[a];
+        const f32 imb = (sleeping_[b] != 0u || is_kinematic_[b] != 0u) ? 0.0f : inv_mass_[b];
         const f32 im_sum = ima + imb;
         if (im_sum <= 0.0f) {
             return;
@@ -2493,8 +2792,10 @@ private:
             if (!is_active(body_a) || !is_active(body_b)) {
                 continue;
             }
-            const bool body_a_dynamic = (is_static_[body_a] == 0u && inv_mass_[body_a] > 0.0f);
-            const bool body_b_dynamic = (is_static_[body_b] == 0u && inv_mass_[body_b] > 0.0f);
+            const bool body_a_dynamic =
+                (is_static_[body_a] == 0u && is_kinematic_[body_a] == 0u && inv_mass_[body_a] > 0.0f);
+            const bool body_b_dynamic =
+                (is_static_[body_b] == 0u && is_kinematic_[body_b] == 0u && inv_mass_[body_b] > 0.0f);
             if (!body_a_dynamic && !body_b_dynamic) {
                 continue;
             }
@@ -2545,8 +2846,10 @@ private:
             if (!is_active(body_a) || !is_active(body_b)) {
                 continue;
             }
-            const bool body_a_dynamic = (is_static_[body_a] == 0u && inv_mass_[body_a] > 0.0f);
-            const bool body_b_dynamic = (is_static_[body_b] == 0u && inv_mass_[body_b] > 0.0f);
+            const bool body_a_dynamic =
+                (is_static_[body_a] == 0u && is_kinematic_[body_a] == 0u && inv_mass_[body_a] > 0.0f);
+            const bool body_b_dynamic =
+                (is_static_[body_b] == 0u && is_kinematic_[body_b] == 0u && inv_mass_[body_b] > 0.0f);
             if (!body_a_dynamic && !body_b_dynamic) {
                 continue;
             }
@@ -2625,6 +2928,232 @@ private:
                     pos_x_[body_b] -= correction.x * inv_mass_b;
                     pos_y_[body_b] -= correction.y * inv_mass_b;
                     pos_z_[body_b] -= correction.z * inv_mass_b;
+                }
+            }
+        }
+    }
+
+    void solve_joints_extended(f32 dt) noexcept {
+        constexpr f32 kPi = 3.14159265358979323846f;
+        for (u32 i = 0u; i < kMaxJoints; ++i) {
+            const Joint3D& joint = joints_[i];
+            if (joint.active == 0u || joint.kind < 2u || joint.kind > 4u) {
+                continue;
+            }
+            const u32 body_a = joint.body_a;
+            const u32 body_b = joint.body_b;
+            if (!is_active(body_a) || !is_active(body_b)) {
+                continue;
+            }
+            const bool body_a_dynamic =
+                (is_static_[body_a] == 0u && is_kinematic_[body_a] == 0u && inv_mass_[body_a] > 0.0f);
+            const bool body_b_dynamic =
+                (is_static_[body_b] == 0u && is_kinematic_[body_b] == 0u && inv_mass_[body_b] > 0.0f);
+            if (!body_a_dynamic && !body_b_dynamic) {
+                continue;
+            }
+
+            const f32 inv_mass_a = body_a_dynamic ? inv_mass_[body_a] : 0.0f;
+            const f32 inv_mass_b = body_b_dynamic ? inv_mass_[body_b] : 0.0f;
+            const f32 inv_mass_sum = inv_mass_a + inv_mass_b;
+            if (inv_mass_sum <= 0.0f) {
+                continue;
+            }
+
+            const Quat rot_a{rot_x_[body_a], rot_y_[body_a], rot_z_[body_a], rot_w_[body_a]};
+            const Quat rot_b{rot_x_[body_b], rot_y_[body_b], rot_z_[body_b], rot_w_[body_b]};
+            const Vec3 lever_arm_a = rot_a.rotate_vec({joint.anchor_a[0], joint.anchor_a[1], joint.anchor_a[2]});
+            const Vec3 lever_arm_b = rot_b.rotate_vec({joint.anchor_b[0], joint.anchor_b[1], joint.anchor_b[2]});
+            const Vec3 anchor_world_a{pos_x_[body_a] + lever_arm_a.x, pos_y_[body_a] + lever_arm_a.y, pos_z_[body_a] + lever_arm_a.z};
+            const Vec3 anchor_world_b{pos_x_[body_b] + lever_arm_b.x, pos_y_[body_b] + lever_arm_b.y, pos_z_[body_b] + lever_arm_b.z};
+            const Vec3 anchor_delta = anchor_world_b - anchor_world_a;
+
+            Vec3 local_axis{joint.axis[0], joint.axis[1], joint.axis[2]};
+            if (local_axis.length_sq() <= 1e-12f) {
+                local_axis = {0.0f, 1.0f, 0.0f};
+            } else {
+                local_axis = local_axis.normalized();
+            }
+            const Vec3 world_axis = rot_a.rotate_vec(local_axis).normalized();
+
+            auto pin_anchor_vector = [&](Vec3 error_vec) noexcept {
+                const f32 error_len = error_vec.length();
+                if (error_len <= 1e-5f) {
+                    return;
+                }
+                const Vec3 err_dir = error_vec * (1.0f / error_len);
+                const Vec3 ang_term_a =
+                    body_a_dynamic ? inv_inertia_mul(body_a, lever_arm_a.cross(err_dir)).cross(lever_arm_a) : Vec3{};
+                const Vec3 ang_term_b =
+                    body_b_dynamic ? inv_inertia_mul(body_b, lever_arm_b.cross(err_dir)).cross(lever_arm_b) : Vec3{};
+                const f32 eff_mass_inv = inv_mass_sum + err_dir.dot(ang_term_a + ang_term_b);
+                if (eff_mass_inv > 1e-12f) {
+                    const Vec3 ang_vel_a{ang_vel_x_[body_a], ang_vel_y_[body_a], ang_vel_z_[body_a]};
+                    const Vec3 ang_vel_b{ang_vel_x_[body_b], ang_vel_y_[body_b], ang_vel_z_[body_b]};
+                    const Vec3 anchor_vel_a = Vec3{vel_x_[body_a], vel_y_[body_a], vel_z_[body_a]} + ang_vel_a.cross(lever_arm_a);
+                    const Vec3 anchor_vel_b = Vec3{vel_x_[body_b], vel_y_[body_b], vel_z_[body_b]} + ang_vel_b.cross(lever_arm_b);
+                    const f32 rel_vel = (anchor_vel_b - anchor_vel_a).dot(err_dir);
+                    const f32 baumgarte = (joint.stiffness > 0.0f) ? clamp_f32(joint.stiffness, 0.0f, 1.0f) : 0.25f;
+                    const f32 bias = (dt > 1e-6f) ? (baumgarte * error_len / dt) : 0.0f;
+                    const Vec3 imp = err_dir * ((rel_vel + bias) / eff_mass_inv);
+                    if (body_a_dynamic) {
+                        apply_impulse_at_point(body_a, imp, anchor_world_a);
+                    }
+                    if (body_b_dynamic) {
+                        apply_impulse_at_point(body_b, -imp, anchor_world_b);
+                    }
+                }
+                constexpr f32 kPosPercent = 0.5f;
+                const Vec3 corr = err_dir * ((error_len * kPosPercent) / inv_mass_sum);
+                if (body_a_dynamic) {
+                    pos_x_[body_a] += corr.x * inv_mass_a;
+                    pos_y_[body_a] += corr.y * inv_mass_a;
+                    pos_z_[body_a] += corr.z * inv_mass_a;
+                }
+                if (body_b_dynamic) {
+                    pos_x_[body_b] -= corr.x * inv_mass_b;
+                    pos_y_[body_b] -= corr.y * inv_mass_b;
+                    pos_z_[body_b] -= corr.z * inv_mass_b;
+                }
+            };
+
+            auto damp_angular_vector = [&](Vec3 target_delta_w) noexcept {
+                const f32 delta_len = target_delta_w.length();
+                if (delta_len <= 1e-6f) {
+                    return;
+                }
+                const Vec3 w_dir = target_delta_w * (1.0f / delta_len);
+                const f32 eff_inv_a = body_a_dynamic ? w_dir.dot(inv_inertia_mul(body_a, w_dir)) : 0.0f;
+                const f32 eff_inv_b = body_b_dynamic ? w_dir.dot(inv_inertia_mul(body_b, w_dir)) : 0.0f;
+                const f32 eff_inv_sum = eff_inv_a + eff_inv_b;
+                if (eff_inv_sum <= 1e-12f) {
+                    return;
+                }
+                const Vec3 ang_imp = w_dir * (delta_len / eff_inv_sum);
+                if (body_a_dynamic) {
+                    const Vec3 dwa = inv_inertia_mul(body_a, ang_imp);
+                    ang_vel_x_[body_a] += dwa.x;
+                    ang_vel_y_[body_a] += dwa.y;
+                    ang_vel_z_[body_a] += dwa.z;
+                }
+                if (body_b_dynamic) {
+                    const Vec3 dwb = inv_inertia_mul(body_b, ang_imp);
+                    ang_vel_x_[body_b] -= dwb.x;
+                    ang_vel_y_[body_b] -= dwb.y;
+                    ang_vel_z_[body_b] -= dwb.z;
+                }
+            };
+
+            if (joint.kind == 2u) {
+                // Fixed joint: lock world anchors together and damp all relative angular velocity.
+                pin_anchor_vector(anchor_delta);
+                const Vec3 ang_vel_a{ang_vel_x_[body_a], ang_vel_y_[body_a], ang_vel_z_[body_a]};
+                const Vec3 ang_vel_b{ang_vel_x_[body_b], ang_vel_y_[body_b], ang_vel_z_[body_b]};
+                damp_angular_vector(ang_vel_b - ang_vel_a);
+            } else if (joint.kind == 3u) {
+                // Hinge joint: pin anchors, block perpendicular angular velocity, optional motor & twist limits.
+                pin_anchor_vector(anchor_delta);
+                const Vec3 ang_vel_a{ang_vel_x_[body_a], ang_vel_y_[body_a], ang_vel_z_[body_a]};
+                const Vec3 ang_vel_b{ang_vel_x_[body_b], ang_vel_y_[body_b], ang_vel_z_[body_b]};
+                const Vec3 rel_w = ang_vel_b - ang_vel_a;
+                const f32 rel_w_along = rel_w.dot(world_axis);
+                const Vec3 rel_w_perp = rel_w - world_axis * rel_w_along;
+                damp_angular_vector(rel_w_perp);
+
+                const f32 eff_inv_axis =
+                    (body_a_dynamic ? world_axis.dot(inv_inertia_mul(body_a, world_axis)) : 0.0f) +
+                    (body_b_dynamic ? world_axis.dot(inv_inertia_mul(body_b, world_axis)) : 0.0f);
+
+                if (joint.max_motor_force > 0.0f && eff_inv_axis > 1e-12f) {
+                    const f32 vel_error = joint.motor_speed - rel_w_along;
+                    const f32 max_imp = joint.max_motor_force * dt;
+                    const f32 motor_imp = clamp_f32(vel_error / eff_inv_axis, -max_imp, max_imp);
+                    const Vec3 imp_vec = world_axis * motor_imp;
+                    if (body_a_dynamic) {
+                        const Vec3 dwa = inv_inertia_mul(body_a, imp_vec);
+                        ang_vel_x_[body_a] -= dwa.x;
+                        ang_vel_y_[body_a] -= dwa.y;
+                        ang_vel_z_[body_a] -= dwa.z;
+                    }
+                    if (body_b_dynamic) {
+                        const Vec3 dwb = inv_inertia_mul(body_b, imp_vec);
+                        ang_vel_x_[body_b] += dwb.x;
+                        ang_vel_y_[body_b] += dwb.y;
+                        ang_vel_z_[body_b] += dwb.z;
+                    }
+                }
+
+                if (joint.min_limit <= joint.max_limit && eff_inv_axis > 1e-12f) {
+                    const Quat rel_q = (rot_a.conjugate() * rot_b).normalized();
+                    const f32 sin_half = Vec3{rel_q.x, rel_q.y, rel_q.z}.dot(local_axis);
+                    f32 twist_angle = 2.0f * std::atan2(sin_half, rel_q.w);
+                    if (twist_angle > kPi) {
+                        twist_angle -= 2.0f * kPi;
+                    } else if (twist_angle < -kPi) {
+                        twist_angle += 2.0f * kPi;
+                    }
+
+                    f32 limit_err = 0.0f;
+                    if (twist_angle < joint.min_limit) {
+                        limit_err = joint.min_limit - twist_angle;
+                    } else if (twist_angle > joint.max_limit) {
+                        limit_err = joint.max_limit - twist_angle;
+                    }
+                    if (limit_err != 0.0f) {
+                        const f32 bias = (dt > 1e-6f) ? (0.2f * limit_err / dt) : 0.0f;
+                        const bool pushing_out =
+                            (limit_err > 0.0f && rel_w_along < 0.0f) ||
+                            (limit_err < 0.0f && rel_w_along > 0.0f);
+                        const f32 desired_dw = pushing_out ? (bias - rel_w_along) : bias;
+                        const Vec3 imp_vec = world_axis * (desired_dw / eff_inv_axis);
+                        if (body_a_dynamic) {
+                            const Vec3 dwa = inv_inertia_mul(body_a, imp_vec);
+                            ang_vel_x_[body_a] -= dwa.x;
+                            ang_vel_y_[body_a] -= dwa.y;
+                            ang_vel_z_[body_a] -= dwa.z;
+                        }
+                        if (body_b_dynamic) {
+                            const Vec3 dwb = inv_inertia_mul(body_b, imp_vec);
+                            ang_vel_x_[body_b] += dwb.x;
+                            ang_vel_y_[body_b] += dwb.y;
+                            ang_vel_z_[body_b] += dwb.z;
+                        }
+                    }
+                }
+            } else {
+                // Slider joint: constrain offset perpendicular to axis, optional motor & linear limits.
+                const f32 proj_s = anchor_delta.dot(world_axis);
+                const Vec3 perp_delta = anchor_delta - world_axis * proj_s;
+                pin_anchor_vector(perp_delta);
+
+                if (joint.max_motor_force > 0.0f) {
+                    const Vec3 ang_vel_a{ang_vel_x_[body_a], ang_vel_y_[body_a], ang_vel_z_[body_a]};
+                    const Vec3 ang_vel_b{ang_vel_x_[body_b], ang_vel_y_[body_b], ang_vel_z_[body_b]};
+                    const Vec3 anchor_vel_a = Vec3{vel_x_[body_a], vel_y_[body_a], vel_z_[body_a]} + ang_vel_a.cross(lever_arm_a);
+                    const Vec3 anchor_vel_b = Vec3{vel_x_[body_b], vel_y_[body_b], vel_z_[body_b]} + ang_vel_b.cross(lever_arm_b);
+                    const f32 rel_vel = (anchor_vel_b - anchor_vel_a).dot(world_axis);
+                    const f32 vel_error = joint.motor_speed - rel_vel;
+                    const f32 max_imp = joint.max_motor_force * dt;
+                    const f32 motor_imp = clamp_f32(vel_error / inv_mass_sum, -max_imp, max_imp);
+                    const Vec3 imp_vec = world_axis * motor_imp;
+                    if (body_a_dynamic) {
+                        apply_impulse_at_point(body_a, -imp_vec, anchor_world_a);
+                    }
+                    if (body_b_dynamic) {
+                        apply_impulse_at_point(body_b, imp_vec, anchor_world_b);
+                    }
+                }
+
+                if (joint.min_limit <= joint.max_limit) {
+                    f32 limit_err = 0.0f;
+                    if (proj_s < joint.min_limit) {
+                        limit_err = proj_s - joint.min_limit;  // negative
+                    } else if (proj_s > joint.max_limit) {
+                        limit_err = proj_s - joint.max_limit;  // positive
+                    }
+                    if (limit_err != 0.0f) {
+                        pin_anchor_vector(world_axis * limit_err);
+                    }
                 }
             }
         }
@@ -2876,11 +3405,19 @@ private:
     u8* shape_ = nullptr;
     u8* is_static_ = nullptr;
     u8* is_trigger_ = nullptr;
+    u8* is_kinematic_ = nullptr;
+    u8* enable_ccd_ = nullptr;
+    f32* gravity_scale_ = nullptr;
     u8* sleeping_ = nullptr;
     f32* sleep_timer_ = nullptr;
     u8* active_ = nullptr;
     u32* free_list_ = nullptr;
     u32* generation_ = nullptr;
+
+    const f32* terrain_heights_ = nullptr;
+    u32 terrain_grid_x_ = 0u;
+    u32 terrain_grid_z_ = 0u;
+    f32 terrain_cell_size_ = 1.0f;
 
     Contact3D last_step_contacts_[kMaxLastStepContacts]{};
     u32 last_step_contact_count_ = 0u;

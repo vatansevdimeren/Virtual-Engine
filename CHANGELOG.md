@@ -2,6 +2,21 @@
 
 All notable changes to **GameEngineForAI** are documented in this file.
 
+## [10.4.0] - 2026-12-31
+
+### Added — ABI v5.4 (138 Host Callbacks, 10 New), 3-Cascade CSM, AgX/DoF/Sun Shafts, Terrain Collider, Extended Joints, 3D Particle Emitters & 236 CTests
+- **DX11 3-Cascade CSM + AgX + Depth-of-Field + Volumetric Sun Shafts**:
+  - **3-Cascade Directional Shadow Map Atlas (`3072×1024`)**: Added `ShadowConfig3D::cascade_count` with texel-snapped nested cascades and per-tile 3×3 PCF.
+  - **`set_post_process_v3` (`GeaiPostProcessV3`)**: Added **AgX / ACES / Neutral** tonemapping (`GeaiTonemapMode`), depth-based 8-tap bokeh **Depth-of-Field (DoF)**, and 12-tap radial **Volumetric Sun Shafts (God-Rays)**.
+- **3D Physics Terrain Collider, CCD, Kinematic, Gravity Scale, Extended Joints & 1-Call Debug Draw (ABI v5.4)**:
+  - `physics_3d_set_terrain` (binds `create_terrain_3d` heightmap directly as a live 3D physics collider with bilinear height/normal bounce & friction).
+  - `physics_3d_set_body_flags` (`is_kinematic` moving platforms, `enable_ccd` swept anti-tunneling, per-body `gravity_scale`).
+  - `physics_3d_add_joint_ex` (`GeaiPhysicsJoint3DEx`: **Fixed**, **Hinge** with axis/limits/motor, **Slider** prismatic rail with limits/motor).
+  - `physics_3d_debug_draw` (1-call collider, joint & contact wireframe overlay).
+- **Persistent 3D Particle Emitter System (`GEAI_MODULE_API_VERSION == 5u`, `GEAI_MODULE_ABI_MINOR == 4u`, 5 new callbacks)**:
+  - Added `particle_3d_create_emitter`, `particle_3d_update_emitter`, `particle_3d_burst`, `particle_3d_step`, and `particle_3d_destroy_emitter` — deterministic SoA/xorshift32 emitters supporting continuous emit rate, cone spread, gravity, color/size over lifetime, billboard particles, and spinning 3D mesh debris particles.
+- **Tests**: **118 Debug + 118 Release = 236 CTests**.
+
 ## [10.3.0] - 2026-12-31
 
 ### Added — ABI v5.3 (128 Host Callbacks, 14 New), DX11 AAA Visual Upgrades, SDK Parity & 234 CTests
