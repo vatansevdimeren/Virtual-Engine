@@ -1,3 +1,17 @@
+// ============================================================================
+// File Purpose & Data-Flow Overview: host_bridge_assets.cpp
+// ============================================================================
+// Implements asset loading, caching, and procedural geometry callbacks that
+// populate `FrameCaptureBuffer`:
+//   - Built-in primitive mesh cache (handles 0..7) and custom/procedural/OBJ/
+//     GLB mesh tables (handles >= 100 so they never collide with primitives).
+//   - Deferred 1-based texture table uploaded lazily on the DX11 render thread
+//     via `resolve_gpu_texture` and freed via `pending_destroy_gpu_textures`.
+//   - Sandboxed filesystem resolution and `.gpak` virtual filesystem overlays.
+//   - GLB scene skeletal animation sampling/blending, procedural 3D terrain
+//     heightfields, and Catmull-Rom 3D splines.
+// ============================================================================
+
 #include "agent/host_bridge.hpp"
 #include "agent/agent_common.hpp"
 
@@ -252,6 +266,7 @@ bool try_read_mounted_pak(const FrameCaptureBuffer& buf,
 const BuiltinMesh3D& resolve_gpu_mesh(const FrameCaptureBuffer& capture,
                                       const BuiltinMeshCache& mesh_cache,
                                       u32 mesh_id) noexcept {
+    // Handle IDs >= 100 address dynamically created/loaded meshes; 0..7 are built-in primitives.
     if (mesh_id >= 100u && (mesh_id - 100u) < capture.custom_meshes.size()) {
         return capture.custom_meshes[mesh_id - 100u];
     }
@@ -269,55 +284,56 @@ const CustomSkinnedMesh3D* resolve_gpu_skinned_mesh(const FrameCaptureBuffer& ca
 u32 resolve_gpu_texture(geai::gpu::Dx11Renderer& renderer,
                         FrameCaptureBuffer& capture,
                         u32 logical_id) {
+    // Handle 0 is reserved as "no texture"; valid DLL handles are 1-based indices into `textures`.
     if (logical_id == 0u || logical_id > capture.textures.size()) {
         return 0u;
     }
-    DeferredTexture& dt = capture.textures[logical_id - 1u];
-    if (!dt.attempted) {
-        dt.attempted = true;
-        if (!dt.png_path.empty()) {
+    DeferredTexture& deferred_tex = capture.textures[logical_id - 1u];
+    if (!deferred_tex.attempted) {
+        deferred_tex.attempted = true;
+        if (!deferred_tex.png_path.empty()) {
             std::vector<u8> pak_bytes;
-            if (try_read_mounted_pak(capture, dt.png_path.c_str(), pak_bytes) && !pak_bytes.empty()) {
-                dt.gpu_id = renderer.create_texture_from_png_memory(
-                    pak_bytes.data(), pak_bytes.size(), dt.pixel_art);
-                if (dt.gpu_id == 0u) {
-                    set_host_error(&capture, "load_texture_png: failed to decode image from pak: " + dt.png_path);
+            if (try_read_mounted_pak(capture, deferred_tex.png_path.c_str(), pak_bytes) && !pak_bytes.empty()) {
+                deferred_tex.gpu_id = renderer.create_texture_from_png_memory(
+                    pak_bytes.data(), pak_bytes.size(), deferred_tex.pixel_art);
+                if (deferred_tex.gpu_id == 0u) {
+                    set_host_error(&capture, "load_texture_png: failed to decode image from pak: " + deferred_tex.png_path);
                 }
             } else {
                 std::filesystem::path disk_path;
                 std::string path_err;
-                if (resolve_sandboxed_asset_path(capture, dt.png_path, disk_path, path_err)) {
-                    dt.gpu_id = renderer.create_texture_from_png_file(disk_path.string(), dt.pixel_art);
-                    if (dt.gpu_id == 0u) {
-                        set_host_error(&capture, "load_texture_png: failed to decode image file: " + dt.png_path);
+                if (resolve_sandboxed_asset_path(capture, deferred_tex.png_path, disk_path, path_err)) {
+                    deferred_tex.gpu_id = renderer.create_texture_from_png_file(disk_path.string(), deferred_tex.pixel_art);
+                    if (deferred_tex.gpu_id == 0u) {
+                        set_host_error(&capture, "load_texture_png: failed to decode image file: " + deferred_tex.png_path);
                     }
                 } else {
                     set_host_error(&capture, "load_texture_png: " + path_err);
                 }
             }
-        } else if (!dt.encoded_image_bytes.empty()) {
-            dt.gpu_id = renderer.create_texture_from_png_memory(
-                dt.encoded_image_bytes.data(), dt.encoded_image_bytes.size(), dt.pixel_art);
-            if (dt.gpu_id == 0u) {
+        } else if (!deferred_tex.encoded_image_bytes.empty()) {
+            deferred_tex.gpu_id = renderer.create_texture_from_png_memory(
+                deferred_tex.encoded_image_bytes.data(), deferred_tex.encoded_image_bytes.size(), deferred_tex.pixel_art);
+            if (deferred_tex.gpu_id == 0u) {
                 set_host_error(&capture, "load_texture: failed to decode embedded image bytes");
             }
-        } else if (!dt.rgba.empty() && dt.w > 0u && dt.h > 0u) {
-            dt.gpu_id = renderer.create_texture_rgba8(dt.w, dt.h, dt.rgba.data(), dt.pixel_art);
-            if (dt.gpu_id == 0u) {
+        } else if (!deferred_tex.rgba.empty() && deferred_tex.w > 0u && deferred_tex.h > 0u) {
+            deferred_tex.gpu_id = renderer.create_texture_rgba8(deferred_tex.w, deferred_tex.h, deferred_tex.rgba.data(), deferred_tex.pixel_art);
+            if (deferred_tex.gpu_id == 0u) {
                 set_host_error(&capture, "create_texture_rgba8: GPU texture upload failed");
             }
         }
-        if (dt.gpu_id != 0u) {
-            dt.rgba.clear();
-            dt.rgba.shrink_to_fit();
-            dt.encoded_image_bytes.clear();
-            dt.encoded_image_bytes.shrink_to_fit();
-        } else if (!dt.png_path.empty()) {
-            const std::string cache_key = (dt.pixel_art ? "1:" : "0:") + dt.png_path;
+        if (deferred_tex.gpu_id != 0u) {
+            deferred_tex.rgba.clear();
+            deferred_tex.rgba.shrink_to_fit();
+            deferred_tex.encoded_image_bytes.clear();
+            deferred_tex.encoded_image_bytes.shrink_to_fit();
+        } else if (!deferred_tex.png_path.empty()) {
+            const std::string cache_key = (deferred_tex.pixel_art ? "1:" : "0:") + deferred_tex.png_path;
             capture.texture_path_cache.erase(cache_key);
         }
     }
-    return dt.gpu_id;
+    return deferred_tex.gpu_id;
 }
 
 // ============================================================================
@@ -496,6 +512,29 @@ bool has_glb_extension(std::string_view psv) noexcept {
            lower_ascii(ext[3]) == 'b';
 }
 
+// Validates raw vertex/index buffer geometry submitted by gameplay DLLs before
+// allocating or overwriting a custom mesh slot.
+bool validate_mesh_buffers(const float* pos_xyz,
+                           uint32_t vert_count,
+                           const uint32_t* indices,
+                           uint32_t index_count,
+                           uint32_t max_verts,
+                           uint32_t max_indices,
+                           const char*& out_reason) noexcept {
+    if (!pos_xyz || !indices || vert_count == 0u || index_count < 3u ||
+        (index_count % 3u) != 0u || vert_count > max_verts || index_count > max_indices) {
+        out_reason = "invalid vertex or index buffer parameters";
+        return false;
+    }
+    for (uint32_t i = 0u; i < index_count; ++i) {
+        if (indices[i] >= vert_count) {
+            out_reason = "index out of range";
+            return false;
+        }
+    }
+    return true;
+}
+
 uint32_t load_mesh_internal(void* user, const char* path_utf8, float r, float g, float b, bool force_glb) {
     if (!user) {
         return 0u;
@@ -667,54 +706,51 @@ uint32_t cb_create_mesh_3d(void* user,
     if (!user) {
         return 0u;
     }
-    auto* buf = static_cast<FrameCaptureBuffer*>(user);
-    if (!pos_xyz || !indices || vert_count == 0u || index_count < 3u ||
-        (index_count % 3u) != 0u || vert_count > 500000u || index_count > 3000000u) {
-        set_host_error(buf, "create_mesh_3d: invalid vertex or index buffer parameters");
+    auto* frame_buffer = static_cast<FrameCaptureBuffer*>(user);
+    if (frame_buffer->custom_meshes.size() >= 128u) {
+        ++frame_buffer->anomalies;
+        set_host_error(frame_buffer, "create_mesh_3d: custom mesh slot limit (128) reached");
         return 0u;
     }
-    if (buf->custom_meshes.size() >= 128u) {
-        ++buf->anomalies;
-        set_host_error(buf, "create_mesh_3d: custom mesh slot limit (128) reached");
-        return 0u;
-    }
-    for (uint32_t i = 0u; i < index_count; ++i) {
-        if (indices[i] >= vert_count) {
-            ++buf->anomalies;
-            set_host_error(buf, "create_mesh_3d: index out of range");
-            return 0u;
+    const char* validation_reason = nullptr;
+    if (!validate_mesh_buffers(pos_xyz, vert_count, indices, index_count, 500000u, 3000000u, validation_reason)) {
+        if (pos_xyz && indices && vert_count > 0u && index_count >= 3u && (index_count % 3u) == 0u) {
+            ++frame_buffer->anomalies;
         }
+        set_host_error(frame_buffer, std::string("create_mesh_3d: ") + validation_reason);
+        return 0u;
     }
     BuiltinMesh3D mesh{};
     mesh.verts.resize(vert_count);
     for (uint32_t i = 0u; i < vert_count; ++i) {
-        auto& v = mesh.verts[i];
-        v.px = pos_xyz[i * 3u + 0u];
-        v.py = pos_xyz[i * 3u + 1u];
-        v.pz = pos_xyz[i * 3u + 2u];
-        v.nx = norm_xyz ? norm_xyz[i * 3u + 0u] : 0.0f;
-        v.ny = norm_xyz ? norm_xyz[i * 3u + 1u] : 1.0f;
-        v.nz = norm_xyz ? norm_xyz[i * 3u + 2u] : 0.0f;
-        v.r = col_rgba ? col_rgba[i * 4u + 0u] : 1.0f;
-        v.g = col_rgba ? col_rgba[i * 4u + 1u] : 1.0f;
-        v.b = col_rgba ? col_rgba[i * 4u + 2u] : 1.0f;
-        v.a = col_rgba ? col_rgba[i * 4u + 3u] : 1.0f;
-        v.u = uv_xy ? uv_xy[i * 2u + 0u] : 0.0f;
-        v.v = uv_xy ? uv_xy[i * 2u + 1u] : 0.0f;
-        if (!finite_f32(v.px) || !finite_f32(v.py) || !finite_f32(v.pz) ||
-            !finite_f32(v.nx) || !finite_f32(v.ny) || !finite_f32(v.nz) ||
-            !finite_f32(v.r) || !finite_f32(v.g) || !finite_f32(v.b) || !finite_f32(v.a) ||
-            !finite_f32(v.u) || !finite_f32(v.v)) {
-            ++buf->anomalies;
-            set_host_error(buf, "create_mesh_3d: non-finite vertex attribute");
+        auto& vert = mesh.verts[i];
+        vert.px = pos_xyz[i * 3u + 0u];
+        vert.py = pos_xyz[i * 3u + 1u];
+        vert.pz = pos_xyz[i * 3u + 2u];
+        vert.nx = norm_xyz ? norm_xyz[i * 3u + 0u] : 0.0f;
+        vert.ny = norm_xyz ? norm_xyz[i * 3u + 1u] : 1.0f;
+        vert.nz = norm_xyz ? norm_xyz[i * 3u + 2u] : 0.0f;
+        vert.r = col_rgba ? col_rgba[i * 4u + 0u] : 1.0f;
+        vert.g = col_rgba ? col_rgba[i * 4u + 1u] : 1.0f;
+        vert.b = col_rgba ? col_rgba[i * 4u + 2u] : 1.0f;
+        vert.a = col_rgba ? col_rgba[i * 4u + 3u] : 1.0f;
+        vert.u = uv_xy ? uv_xy[i * 2u + 0u] : 0.0f;
+        vert.v = uv_xy ? uv_xy[i * 2u + 1u] : 0.0f;
+        if (!finite_f32(vert.px) || !finite_f32(vert.py) || !finite_f32(vert.pz) ||
+            !finite_f32(vert.nx) || !finite_f32(vert.ny) || !finite_f32(vert.nz) ||
+            !finite_f32(vert.r) || !finite_f32(vert.g) || !finite_f32(vert.b) || !finite_f32(vert.a) ||
+            !finite_f32(vert.u) || !finite_f32(vert.v)) {
+            ++frame_buffer->anomalies;
+            set_host_error(frame_buffer, "create_mesh_3d: non-finite vertex attribute");
             return 0u;
         }
     }
     mesh.indices.assign(indices, indices + index_count);
     mesh.bounds = compute_local_bounds_impl(mesh.verts);
-    buf->custom_meshes.push_back(std::move(mesh));
-    clear_host_error(buf);
-    return 100u + static_cast<uint32_t>(buf->custom_meshes.size() - 1u);
+    frame_buffer->custom_meshes.push_back(std::move(mesh));
+    clear_host_error(frame_buffer);
+    // Offset by 100 so custom meshes never collide with built-in primitive IDs (0..7).
+    return 100u + static_cast<uint32_t>(frame_buffer->custom_meshes.size() - 1u);
 }
 
 int cb_update_mesh_3d(void* user,
@@ -729,55 +765,48 @@ int cb_update_mesh_3d(void* user,
     if (!user) {
         return 0;
     }
-    auto* buf = static_cast<FrameCaptureBuffer*>(user);
-    if (mesh_id < 100u || (mesh_id - 100u) >= buf->custom_meshes.size()) {
-        record_anomaly(buf, "update_mesh_3d", "invalid mesh_id (must be >= 100 and allocated)");
-        set_host_error(buf, "update_mesh_3d: invalid mesh_id");
+    auto* frame_buffer = static_cast<FrameCaptureBuffer*>(user);
+    if (mesh_id < 100u || (mesh_id - 100u) >= frame_buffer->custom_meshes.size()) {
+        record_anomaly(frame_buffer, "update_mesh_3d", "invalid mesh_id (must be >= 100 and allocated)");
+        set_host_error(frame_buffer, "update_mesh_3d: invalid mesh_id");
         return 0;
     }
-    if (!pos_xyz || !indices || vertex_count == 0u || index_count < 3u ||
-        (index_count % 3u) != 0u || vertex_count > 500000u || index_count > 3000000u) {
-        record_anomaly(buf, "update_mesh_3d", "invalid vertex or index buffer parameters");
-        set_host_error(buf, "update_mesh_3d: invalid vertex or index buffer parameters");
+    const char* validation_reason = nullptr;
+    if (!validate_mesh_buffers(pos_xyz, vertex_count, indices, index_count, 500000u, 3000000u, validation_reason)) {
+        record_anomaly(frame_buffer, "update_mesh_3d", validation_reason);
+        set_host_error(frame_buffer, std::string("update_mesh_3d: ") + validation_reason);
         return 0;
-    }
-    for (uint32_t i = 0u; i < index_count; ++i) {
-        if (indices[i] >= vertex_count) {
-            record_anomaly(buf, "update_mesh_3d", "index out of range");
-            set_host_error(buf, "update_mesh_3d: index out of range");
-            return 0;
-        }
     }
     std::vector<geai::gpu::MeshVertex3D> verts;
     verts.resize(vertex_count);
     for (uint32_t i = 0u; i < vertex_count; ++i) {
-        auto& v = verts[i];
-        v.px = pos_xyz[i * 3u + 0u];
-        v.py = pos_xyz[i * 3u + 1u];
-        v.pz = pos_xyz[i * 3u + 2u];
-        v.nx = norm_xyz ? norm_xyz[i * 3u + 0u] : 0.0f;
-        v.ny = norm_xyz ? norm_xyz[i * 3u + 1u] : 1.0f;
-        v.nz = norm_xyz ? norm_xyz[i * 3u + 2u] : 0.0f;
-        v.r = color_rgba ? color_rgba[i * 4u + 0u] : 1.0f;
-        v.g = color_rgba ? color_rgba[i * 4u + 1u] : 1.0f;
-        v.b = color_rgba ? color_rgba[i * 4u + 2u] : 1.0f;
-        v.a = color_rgba ? color_rgba[i * 4u + 3u] : 1.0f;
-        v.u = uv_xy ? uv_xy[i * 2u + 0u] : 0.0f;
-        v.v = uv_xy ? uv_xy[i * 2u + 1u] : 0.0f;
-        if (!finite_f32(v.px) || !finite_f32(v.py) || !finite_f32(v.pz) ||
-            !finite_f32(v.nx) || !finite_f32(v.ny) || !finite_f32(v.nz) ||
-            !finite_f32(v.r) || !finite_f32(v.g) || !finite_f32(v.b) || !finite_f32(v.a) ||
-            !finite_f32(v.u) || !finite_f32(v.v)) {
-            record_anomaly(buf, "update_mesh_3d", "non-finite vertex attribute");
-            set_host_error(buf, "update_mesh_3d: non-finite vertex attribute");
+        auto& vert = verts[i];
+        vert.px = pos_xyz[i * 3u + 0u];
+        vert.py = pos_xyz[i * 3u + 1u];
+        vert.pz = pos_xyz[i * 3u + 2u];
+        vert.nx = norm_xyz ? norm_xyz[i * 3u + 0u] : 0.0f;
+        vert.ny = norm_xyz ? norm_xyz[i * 3u + 1u] : 1.0f;
+        vert.nz = norm_xyz ? norm_xyz[i * 3u + 2u] : 0.0f;
+        vert.r = color_rgba ? color_rgba[i * 4u + 0u] : 1.0f;
+        vert.g = color_rgba ? color_rgba[i * 4u + 1u] : 1.0f;
+        vert.b = color_rgba ? color_rgba[i * 4u + 2u] : 1.0f;
+        vert.a = color_rgba ? color_rgba[i * 4u + 3u] : 1.0f;
+        vert.u = uv_xy ? uv_xy[i * 2u + 0u] : 0.0f;
+        vert.v = uv_xy ? uv_xy[i * 2u + 1u] : 0.0f;
+        if (!finite_f32(vert.px) || !finite_f32(vert.py) || !finite_f32(vert.pz) ||
+            !finite_f32(vert.nx) || !finite_f32(vert.ny) || !finite_f32(vert.nz) ||
+            !finite_f32(vert.r) || !finite_f32(vert.g) || !finite_f32(vert.b) || !finite_f32(vert.a) ||
+            !finite_f32(vert.u) || !finite_f32(vert.v)) {
+            record_anomaly(frame_buffer, "update_mesh_3d", "non-finite vertex attribute");
+            set_host_error(frame_buffer, "update_mesh_3d: non-finite vertex attribute");
             return 0;
         }
     }
-    BuiltinMesh3D& target = buf->custom_meshes[mesh_id - 100u];
+    BuiltinMesh3D& target = frame_buffer->custom_meshes[mesh_id - 100u];
     target.verts = std::move(verts);
     target.indices.assign(indices, indices + index_count);
     target.bounds = compute_local_bounds_impl(target.verts);
-    clear_host_error(buf);
+    clear_host_error(frame_buffer);
     return 1;
 }
 

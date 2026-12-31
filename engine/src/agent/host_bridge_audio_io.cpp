@@ -1,3 +1,16 @@
+// ============================================================================
+// File Purpose & Data-Flow Overview: host_bridge_audio_io.cpp
+// ============================================================================
+// Implements non-rendering host bridge callbacks stored in `FrameCaptureBuffer`:
+//   - Logging and structured error query (`cb_get_last_error`).
+//   - Procedural SFX, dynamic music, WAV clips, 3D spatial voices with Doppler
+//     and occlusion, audio buses, material foley, and 3D reverb zones. All live
+//     audio state is synchronized via `audio_mutex` with the WASAPI audio thread
+//     (`mix_wav_clips_into_pcm`).
+//   - Window control requests, sandboxed atomic save/load, entity metadata
+//     telemetry, immediate-mode UI widgets, and declarative InputMap queries.
+// ============================================================================
+
 #include "agent/host_bridge.hpp"
 #include "agent/agent_common.hpp"
 
@@ -86,6 +99,64 @@ bool is_input_key_token_down(const FrameCaptureBuffer& buf, std::string_view k) 
     if (k == "GamepadLT")    return buf.input_state.gamepad_lt > 0.25f;
     if (k == "GamepadRT")    return buf.input_state.gamepad_rt > 0.25f;
     return false;
+}
+
+// Selects the closest 3D reverb zone containing the listener and smoothly
+// ramps its wet mix near the zone boundary to avoid abrupt audio pops.
+void apply_reverb_zone_for_listener(FrameCaptureBuffer& frame_buffer,
+                                    f32 listener_x,
+                                    f32 listener_y,
+                                    f32 listener_z) noexcept {
+    if (frame_buffer.reverb_zones_3d.empty()) {
+        return;
+    }
+    const ReverbZone3D* closest_zone = nullptr;
+    f32 closest_zone_dist_sq = 0.0f;
+    for (const auto& zone : frame_buffer.reverb_zones_3d) {
+        const f32 dx = listener_x - zone.cx;
+        const f32 dy = listener_y - zone.cy;
+        const f32 dz = listener_z - zone.cz;
+        const f32 dist_sq = dx * dx + dy * dy + dz * dz;
+        if (dist_sq <= zone.radius * zone.radius &&
+            (closest_zone == nullptr || dist_sq < closest_zone_dist_sq)) {
+            closest_zone = &zone;
+            closest_zone_dist_sq = dist_sq;
+        }
+    }
+    if (closest_zone != nullptr) {
+        const f32 dist = std::sqrt(closest_zone_dist_sq);
+        const f32 fade = std::clamp((1.0f - dist / std::max(closest_zone->radius, 1e-4f)) * 3.0f, 0.0f, 1.0f);
+        const f32 effective_wet = std::clamp(closest_zone->wet_mix * fade, 0.0f, 1.0f);
+        // Protect live reverb DSP state read concurrently by the WASAPI audio thread.
+        std::scoped_lock lock(frame_buffer.audio_mutex);
+        frame_buffer.live_reverb.set_room_size(std::clamp(closest_zone->room_size, 0.0f, 1.0f));
+        frame_buffer.live_reverb.set_damping(std::clamp(closest_zone->damping, 0.0f, 1.0f));
+        frame_buffer.live_reverb.set_wet(effective_wet);
+        frame_buffer.live_reverb_enabled = (effective_wet > 0.005f);
+    }
+}
+
+// Computes the relative-velocity Doppler pitch shift multiplier clamped to [0.5, 2.0].
+f32 compute_doppler_pitch_multiplier(const geai::audio3d::Listener3D& listener,
+                                     f32 x, f32 y, f32 z,
+                                     f32 vx, f32 vy, f32 vz) noexcept {
+    const f32 dx = x - listener.pos.x;
+    const f32 dy = y - listener.pos.y;
+    const f32 dz = z - listener.pos.z;
+    const f32 dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (dist <= 1e-4f) {
+        return 1.0f;
+    }
+    const f32 inv_dist = 1.0f / dist;
+    const f32 ux = dx * inv_dist;
+    const f32 uy = dy * inv_dist;
+    const f32 uz = dz * inv_dist;
+    const f32 rel_vx = vx - listener.vel.x;
+    const f32 rel_vy = vy - listener.vel.y;
+    const f32 rel_vz = vz - listener.vel.z;
+    const f32 radial_vel = rel_vx * ux + rel_vy * uy + rel_vz * uz;
+    constexpr f32 kSpeedOfSound = 343.0f;
+    return std::clamp(kSpeedOfSound / std::max(kSpeedOfSound + radial_vel, 1.0f), 0.5f, 2.0f);
 }
 
 }  // namespace
@@ -292,46 +363,23 @@ void mix_wav_clips_into_pcm(FrameCaptureBuffer& capture, std::span<i16> stereo_p
     }
 }
 
-void cb_set_audio_listener_3d(void* user, const GeaiAudioListener3D* l) {
-    if (!user || !l) return;
-    auto* buf = static_cast<FrameCaptureBuffer*>(user);
-    if (!finite_f32(l->px) || !finite_f32(l->py) || !finite_f32(l->pz) ||
-        !finite_f32(l->vx) || !finite_f32(l->vy) || !finite_f32(l->vz) ||
-        !finite_f32(l->fx) || !finite_f32(l->fy) || !finite_f32(l->fz) ||
-        !finite_f32(l->ux) || !finite_f32(l->uy) || !finite_f32(l->uz)) {
-        record_anomaly(buf, "set_audio_listener_3d", "non-finite 3D audio listener parameters");
+void cb_set_audio_listener_3d(void* user, const GeaiAudioListener3D* listener) {
+    if (!user || !listener) return;
+    auto* frame_buffer = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(listener->px) || !finite_f32(listener->py) || !finite_f32(listener->pz) ||
+        !finite_f32(listener->vx) || !finite_f32(listener->vy) || !finite_f32(listener->vz) ||
+        !finite_f32(listener->fx) || !finite_f32(listener->fy) || !finite_f32(listener->fz) ||
+        !finite_f32(listener->ux) || !finite_f32(listener->uy) || !finite_f32(listener->uz)) {
+        record_anomaly(frame_buffer, "set_audio_listener_3d", "non-finite 3D audio listener parameters");
         return;
     }
-    buf->audio_listener_3d.pos = {l->px, l->py, l->pz};
-    buf->audio_listener_3d.vel = {l->vx, l->vy, l->vz};
-    buf->audio_listener_3d.forward = {l->fx, l->fy, l->fz};
-    buf->audio_listener_3d.up = {l->ux, l->uy, l->uz};
+    frame_buffer->audio_listener_3d.pos = {listener->px, listener->py, listener->pz};
+    frame_buffer->audio_listener_3d.vel = {listener->vx, listener->vy, listener->vz};
+    frame_buffer->audio_listener_3d.forward = {listener->fx, listener->fy, listener->fz};
+    frame_buffer->audio_listener_3d.up = {listener->ux, listener->uy, listener->uz};
 
     // Blend/apply closest containing 3D reverb zone (ABI v5.3)
-    if (!buf->reverb_zones_3d.empty()) {
-        const ReverbZone3D* best_zone = nullptr;
-        f32 best_dist_sq = 0.0f;
-        for (const auto& z : buf->reverb_zones_3d) {
-            const f32 dx = l->px - z.cx;
-            const f32 dy = l->py - z.cy;
-            const f32 dz = l->pz - z.cz;
-            const f32 d2 = dx * dx + dy * dy + dz * dz;
-            if (d2 <= z.radius * z.radius && (best_zone == nullptr || d2 < best_dist_sq)) {
-                best_zone = &z;
-                best_dist_sq = d2;
-            }
-        }
-        if (best_zone != nullptr) {
-            const f32 dist = std::sqrt(best_dist_sq);
-            const f32 fade = std::clamp((1.0f - dist / std::max(best_zone->radius, 1e-4f)) * 3.0f, 0.0f, 1.0f);
-            const f32 eff_wet = std::clamp(best_zone->wet_mix * fade, 0.0f, 1.0f);
-            std::scoped_lock lock(buf->audio_mutex);
-            buf->live_reverb.set_room_size(std::clamp(best_zone->room_size, 0.0f, 1.0f));
-            buf->live_reverb.set_damping(std::clamp(best_zone->damping, 0.0f, 1.0f));
-            buf->live_reverb.set_wet(eff_wet);
-            buf->live_reverb_enabled = (eff_wet > 0.005f);
-        }
-    }
+    apply_reverb_zone_for_listener(*frame_buffer, listener->px, listener->py, listener->pz);
 }
 
 void cb_play_wav_clip_ex(void* user, uint32_t clip_id, float volume, float pan, float pitch, uint32_t loop) {
@@ -451,44 +499,29 @@ int cb_update_wav_voice_3d_ex(void* user,
     if (!user || voice_id == 0u) {
         return 0;
     }
-    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    auto* frame_buffer = static_cast<FrameCaptureBuffer*>(user);
     if (!finite_f32(x) || !finite_f32(y) || !finite_f32(z) ||
         !finite_f32(vx) || !finite_f32(vy) || !finite_f32(vz) ||
         !finite_f32(occlusion)) {
-        record_anomaly(buf, "update_wav_voice_3d_ex", "non-finite 3D voice Doppler/occlusion parameters");
+        record_anomaly(frame_buffer, "update_wav_voice_3d_ex", "non-finite 3D voice Doppler/occlusion parameters");
         return 0;
     }
-    geai::audio3d::Emitter3D em{};
-    em.pos = {x, y, z};
-    em.min_dist = 1.0f;
-    em.max_dist = 64.0f;
-    em.base_gain = 1.0f;
-    const auto mix = geai::audio3d::solve_spatial_3d(buf->audio_listener_3d, em);
+    geai::audio3d::Emitter3D emitter{};
+    emitter.pos = {x, y, z};
+    emitter.min_dist = 1.0f;
+    emitter.max_dist = 64.0f;
+    emitter.base_gain = 1.0f;
+    const auto mix = geai::audio3d::solve_spatial_3d(frame_buffer->audio_listener_3d, emitter);
+    const f32 doppler_pitch = compute_doppler_pitch_multiplier(
+        frame_buffer->audio_listener_3d, x, y, z, vx, vy, vz);
 
-    const f32 dx = x - buf->audio_listener_3d.pos.x;
-    const f32 dy = y - buf->audio_listener_3d.pos.y;
-    const f32 dz = z - buf->audio_listener_3d.pos.z;
-    const f32 dist = std::sqrt(dx * dx + dy * dy + dz * dz);
-    f32 doppler = 1.0f;
-    if (dist > 1e-4f) {
-        const f32 inv_d = 1.0f / dist;
-        const f32 ux = dx * inv_d;
-        const f32 uy = dy * inv_d;
-        const f32 uz = dz * inv_d;
-        const f32 rvx = vx - buf->audio_listener_3d.vel.x;
-        const f32 rvy = vy - buf->audio_listener_3d.vel.y;
-        const f32 rvz = vz - buf->audio_listener_3d.vel.z;
-        const f32 v_rel = rvx * ux + rvy * uy + rvz * uz;
-        constexpr f32 kSpeedOfSound = 343.0f;
-        doppler = std::clamp(kSpeedOfSound / std::max(kSpeedOfSound + v_rel, 1.0f), 0.5f, 2.0f);
-    }
+    const f32 occlusion_clamped = std::clamp(occlusion, 0.0f, 0.95f);
+    const f32 occlusion_gain = 1.0f - occlusion_clamped * 0.85f;
+    const f32 effective_gain = mix.audible ? (mix.gain * occlusion_gain) : 0.0f;
 
-    const f32 occ_clamped = std::clamp(occlusion, 0.0f, 0.95f);
-    const f32 occ_gain = 1.0f - occ_clamped * 0.85f;
-    const f32 eff_gain = mix.audible ? (mix.gain * occ_gain) : 0.0f;
-
-    std::scoped_lock lock(buf->audio_mutex);
-    return buf->wav_mixer.set_voice_params(voice_id, eff_gain, mix.pan, doppler) ? 1 : 0;
+    // Guard live voice parameters shared with the WASAPI mixing thread.
+    std::scoped_lock lock(frame_buffer->audio_mutex);
+    return frame_buffer->wav_mixer.set_voice_params(voice_id, effective_gain, mix.pan, doppler_pitch) ? 1 : 0;
 }
 
 void cb_emit_ui_rounded_rect(void* user, const GeaiUiRoundedRect* rect) {

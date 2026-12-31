@@ -1,3 +1,15 @@
+// ============================================================================
+// File Purpose & Data-Flow Overview: host_bridge.cpp
+// ============================================================================
+// Implements the 2D/3D rendering capture callbacks, ABI v5.3 `GeaiHostContext`
+// wiring (`init_host_context`), Set-of-Marks (SoM) overlay, and the main
+// `render_captured_frame` flush routine:
+//   - Gameplay DLL  --[cb_emit_* / cb_set_*]--> FrameCaptureBuffer
+//   - FrameCaptureBuffer --[render_captured_frame]--> Dx11Renderer
+//     (Shadow -> Skybox -> 3D Opaque/Instanced/Skinned -> Decals/Water/
+//      Billboards/Trails -> 3D Blended -> 3D Debug/Gizmos -> 2D -> UI/SoM)
+// ============================================================================
+
 #include "agent/host_bridge.hpp"
 #include "agent/agent_common.hpp"
 
@@ -10,6 +22,147 @@
 #include <vector>
 
 namespace geai::agent {
+
+namespace {
+
+// Builds the DX left-handed row-vector view-projection matrix for `camera`.
+// Optionally outputs `proj_xs` / `proj_ys` for screen-space radius projection.
+void compute_camera_view_proj_lh(const geai::gpu::Camera3D& camera,
+                                 f32 aspect,
+                                 f32 out_view_proj[16],
+                                 f32* out_proj_xs = nullptr,
+                                 f32* out_proj_ys = nullptr) noexcept {
+    const f32 forward_x = camera.target.x - camera.pos.x;
+    const f32 forward_y = camera.target.y - camera.pos.y;
+    const f32 forward_z = camera.target.z - camera.pos.z;
+    const f32 forward_len = std::sqrt(forward_x * forward_x + forward_y * forward_y + forward_z * forward_z);
+    const f32 axis_z_x = (forward_len > 1e-6f) ? (forward_x / forward_len) : 0.0f;
+    const f32 axis_z_y = (forward_len > 1e-6f) ? (forward_y / forward_len) : 0.0f;
+    const f32 axis_z_z = (forward_len > 1e-6f) ? (forward_z / forward_len) : 1.0f;
+
+    f32 up_x = camera.up.x;
+    f32 up_y = camera.up.y;
+    f32 up_z = camera.up.z;
+    f32 axis_x_x = up_y * axis_z_z - up_z * axis_z_y;
+    f32 axis_x_y = up_z * axis_z_x - up_x * axis_z_z;
+    f32 axis_x_z = up_x * axis_z_y - up_y * axis_z_x;
+    f32 right_len = std::sqrt(axis_x_x * axis_x_x + axis_x_y * axis_x_y + axis_x_z * axis_x_z);
+    if (right_len <= 1e-5f) {
+        // Fallback up vector when looking nearly straight up/down along camera.up.
+        up_x = 0.0f;
+        up_y = (std::fabs(axis_z_y) > 0.98f) ? 0.0f : 1.0f;
+        up_z = (std::fabs(axis_z_y) > 0.98f) ? 1.0f : 0.0f;
+        axis_x_x = up_y * axis_z_z - up_z * axis_z_y;
+        axis_x_y = up_z * axis_z_x - up_x * axis_z_z;
+        axis_x_z = up_x * axis_z_y - up_y * axis_z_x;
+        right_len = std::sqrt(axis_x_x * axis_x_x + axis_x_y * axis_x_y + axis_x_z * axis_x_z);
+    }
+    const f32 inv_right_len = (right_len > 1e-6f) ? (1.0f / right_len) : 1.0f;
+    axis_x_x *= inv_right_len;
+    axis_x_y *= inv_right_len;
+    axis_x_z *= inv_right_len;
+
+    const f32 axis_y_x = axis_z_y * axis_x_z - axis_z_z * axis_x_y;
+    const f32 axis_y_y = axis_z_z * axis_x_x - axis_z_x * axis_x_z;
+    const f32 axis_y_z = axis_z_x * axis_x_y - axis_z_y * axis_x_x;
+
+    const f32 trans_x = -(axis_x_x * camera.pos.x + axis_x_y * camera.pos.y + axis_x_z * camera.pos.z);
+    const f32 trans_y = -(axis_y_x * camera.pos.x + axis_y_y * camera.pos.y + axis_y_z * camera.pos.z);
+    const f32 trans_z = -(axis_z_x * camera.pos.x + axis_z_y * camera.pos.y + axis_z_z * camera.pos.z);
+
+    const f32 view[16] = {
+        axis_x_x, axis_y_x, axis_z_x, 0.0f,
+        axis_x_y, axis_y_y, axis_z_y, 0.0f,
+        axis_x_z, axis_y_z, axis_z_z, 0.0f,
+        trans_x,  trans_y,  trans_z,  1.0f,
+    };
+    const f32 fov_rad = std::clamp(camera.fov_deg, 10.0f, 150.0f) * 3.1415926535f / 180.0f;
+    const f32 proj_ys = 1.0f / std::tan(fov_rad * 0.5f);
+    const f32 proj_xs = proj_ys / std::max(aspect, 0.1f);
+    if (out_proj_xs) *out_proj_xs = proj_xs;
+    if (out_proj_ys) *out_proj_ys = proj_ys;
+
+    const f32 near_z = std::max(camera.near_z, 0.01f);
+    const f32 far_z = std::max(camera.far_z, near_z + 1.0f);
+    const f32 depth_scale = far_z / (far_z - near_z);
+    const f32 proj[16] = {
+        proj_xs, 0.0f,    0.0f,                 0.0f,
+        0.0f,    proj_ys, 0.0f,                 0.0f,
+        0.0f,    0.0f,    depth_scale,          1.0f,
+        0.0f,    0.0f,    -near_z * depth_scale, 0.0f,
+    };
+    for (u32 row = 0u; row < 4u; ++row) {
+        for (u32 col = 0u; col < 4u; ++col) {
+            out_view_proj[row * 4u + col] =
+                view[row * 4u + 0u] * proj[0u * 4u + col] +
+                view[row * 4u + 1u] * proj[1u * 4u + col] +
+                view[row * 4u + 2u] * proj[2u * 4u + col] +
+                view[row * 4u + 3u] * proj[3u * 4u + col];
+        }
+    }
+}
+
+// Extracts Gribb-Hartmann frustum planes for DX LH row-vector convention (z in [0, w]).
+void extract_frustum_planes_lh(const f32 view_proj[16], f32 out_planes[6][4]) noexcept {
+    // Left
+    out_planes[0][0] = view_proj[3] + view_proj[0];
+    out_planes[0][1] = view_proj[7] + view_proj[4];
+    out_planes[0][2] = view_proj[11] + view_proj[8];
+    out_planes[0][3] = view_proj[15] + view_proj[12];
+    // Right
+    out_planes[1][0] = view_proj[3] - view_proj[0];
+    out_planes[1][1] = view_proj[7] - view_proj[4];
+    out_planes[1][2] = view_proj[11] - view_proj[8];
+    out_planes[1][3] = view_proj[15] - view_proj[12];
+    // Bottom
+    out_planes[2][0] = view_proj[3] + view_proj[1];
+    out_planes[2][1] = view_proj[7] + view_proj[5];
+    out_planes[2][2] = view_proj[11] + view_proj[9];
+    out_planes[2][3] = view_proj[15] + view_proj[13];
+    // Top
+    out_planes[3][0] = view_proj[3] - view_proj[1];
+    out_planes[3][1] = view_proj[7] - view_proj[5];
+    out_planes[3][2] = view_proj[11] - view_proj[9];
+    out_planes[3][3] = view_proj[15] - view_proj[13];
+    // Near
+    out_planes[4][0] = view_proj[2];
+    out_planes[4][1] = view_proj[6];
+    out_planes[4][2] = view_proj[10];
+    out_planes[4][3] = view_proj[14];
+    // Far
+    out_planes[5][0] = view_proj[3] - view_proj[2];
+    out_planes[5][1] = view_proj[7] - view_proj[6];
+    out_planes[5][2] = view_proj[11] - view_proj[10];
+    out_planes[5][3] = view_proj[15] - view_proj[14];
+}
+
+bool is_aabb_inside_frustum(const f32 frustum_planes[6][4],
+                            f32 min_x, f32 min_y, f32 min_z,
+                            f32 max_x, f32 max_y, f32 max_z) noexcept {
+    const f32 bx0 = std::min(min_x, max_x);
+    const f32 bx1 = std::max(min_x, max_x);
+    const f32 by0 = std::min(min_y, max_y);
+    const f32 by1 = std::max(min_y, max_y);
+    const f32 bz0 = std::min(min_z, max_z);
+    const f32 bz1 = std::max(min_z, max_z);
+
+    for (u32 i = 0u; i < 6u; ++i) {
+        const f32 a = frustum_planes[i][0];
+        const f32 b = frustum_planes[i][1];
+        const f32 c = frustum_planes[i][2];
+        const f32 d = frustum_planes[i][3];
+        // Pick the positive vertex (furthest along the plane normal) for conservative rejection.
+        const f32 px = (a >= 0.0f) ? bx1 : bx0;
+        const f32 py = (b >= 0.0f) ? by1 : by0;
+        const f32 pz = (c >= 0.0f) ? bz1 : bz0;
+        if (a * px + b * py + c * pz + d < 0.0f) {
+            return false;
+        }
+    }
+    return true;
+}
+
+}  // namespace
 
 // ============================================================================
 // 2D Camera, Quads, Lights, Occluders, Lines, Debug Boxes & UI Rects
@@ -94,92 +247,92 @@ void cb_emit_ui_image(void* user, float x, float y, float w, float h,
     buf->ui_rects.push_back(draw);
 }
 
-void cb_emit_quad(void* user, const GeaiDrawQuad* q) {
-    if (!user || !q) {
+void cb_emit_quad(void* user, const GeaiDrawQuad* quad) {
+    if (!user || !quad) {
         return;
     }
-    auto* buf = static_cast<FrameCaptureBuffer*>(user);
-    if (!finite_f32(q->x) || !finite_f32(q->y) || !finite_f32(q->w) || !finite_f32(q->h) ||
-        !finite_f32(q->rot) || !finite_f32(q->r) || !finite_f32(q->g) || !finite_f32(q->b) ||
-        !finite_f32(q->a) || !finite_f32(q->emissive) ||
-        !finite_f32(q->u0) || !finite_f32(q->v0) || !finite_f32(q->u1) || !finite_f32(q->v1)) {
-        record_anomaly(buf, "emit_quad", "non-finite quad parameters");
+    auto* frame_buffer = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(quad->x) || !finite_f32(quad->y) || !finite_f32(quad->w) || !finite_f32(quad->h) ||
+        !finite_f32(quad->rot) || !finite_f32(quad->r) || !finite_f32(quad->g) || !finite_f32(quad->b) ||
+        !finite_f32(quad->a) || !finite_f32(quad->emissive) ||
+        !finite_f32(quad->u0) || !finite_f32(quad->v0) || !finite_f32(quad->u1) || !finite_f32(quad->v1)) {
+        record_anomaly(frame_buffer, "emit_quad", "non-finite quad parameters");
         return;
     }
-    if (buf->quads.size() >= kMaxFrameQuads) {
-        record_anomaly(buf, "emit_quad", "quads capacity exceeded");
+    if (frame_buffer->quads.size() >= kMaxFrameQuads) {
+        record_anomaly(frame_buffer, "emit_quad", "quads capacity exceeded");
         return;
     }
     geai::gpu::Quad2D out{};
-    out.x = q->x;
-    out.y = q->y;
-    out.w = q->w;
-    out.h = q->h;
-    out.rotation = q->rot;
-    out.r = q->r;
-    out.g = q->g;
-    out.b = q->b;
-    out.a = q->a;
-    out.emissive = q->emissive;
-    out.texture_id = q->texture_id;
-    out.u0 = q->u0;
-    out.v0 = q->v0;
-    out.u1 = q->u1;
-    out.v1 = q->v1;
-    out.blend = (q->blend_mode == static_cast<uint32_t>(GEAI_BLEND_ADDITIVE))
+    out.x = quad->x;
+    out.y = quad->y;
+    out.w = quad->w;
+    out.h = quad->h;
+    out.rotation = quad->rot;
+    out.r = quad->r;
+    out.g = quad->g;
+    out.b = quad->b;
+    out.a = quad->a;
+    out.emissive = quad->emissive;
+    out.texture_id = quad->texture_id;
+    out.u0 = quad->u0;
+    out.v0 = quad->v0;
+    out.u1 = quad->u1;
+    out.v1 = quad->v1;
+    out.blend = (quad->blend_mode == static_cast<uint32_t>(GEAI_BLEND_ADDITIVE))
                     ? geai::gpu::BlendMode::Additive
                     : geai::gpu::BlendMode::Alpha;
-    buf->quads.push_back(out);
+    frame_buffer->quads.push_back(out);
 }
 
-void cb_emit_light(void* user, const GeaiPointLight* l) {
-    if (!user || !l) {
+void cb_emit_light(void* user, const GeaiPointLight* light) {
+    if (!user || !light) {
         return;
     }
-    auto* buf = static_cast<FrameCaptureBuffer*>(user);
-    if (!finite_f32(l->x) || !finite_f32(l->y) || !finite_f32(l->radius) ||
-        !finite_f32(l->intensity) || !finite_f32(l->r) || !finite_f32(l->g) || !finite_f32(l->b)) {
-        record_anomaly(buf, "emit_light", "non-finite light parameters");
+    auto* frame_buffer = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(light->x) || !finite_f32(light->y) || !finite_f32(light->radius) ||
+        !finite_f32(light->intensity) || !finite_f32(light->r) || !finite_f32(light->g) || !finite_f32(light->b)) {
+        record_anomaly(frame_buffer, "emit_light", "non-finite light parameters");
         return;
     }
-    if (buf->lights.size() >= kMaxFrameLights) {
-        record_anomaly(buf, "emit_light", "lights capacity exceeded");
+    if (frame_buffer->lights.size() >= kMaxFrameLights) {
+        record_anomaly(frame_buffer, "emit_light", "lights capacity exceeded");
         return;
     }
     geai::gpu::PointLight2D out{};
-    out.x = l->x;
-    out.y = l->y;
-    out.radius = l->radius;
-    out.intensity = l->intensity;
-    out.r = l->r;
-    out.g = l->g;
-    out.b = l->b;
-    buf->lights.push_back(out);
+    out.x = light->x;
+    out.y = light->y;
+    out.radius = light->radius;
+    out.intensity = light->intensity;
+    out.r = light->r;
+    out.g = light->g;
+    out.b = light->b;
+    frame_buffer->lights.push_back(out);
 }
 
-void cb_emit_debug_box(void* user, const GeaiDebugBox* b) {
-    if (!user || !b) {
+void cb_emit_debug_box(void* user, const GeaiDebugBox* box) {
+    if (!user || !box) {
         return;
     }
-    auto* buf = static_cast<FrameCaptureBuffer*>(user);
-    if (!finite_f32(b->min_x) || !finite_f32(b->min_y) || !finite_f32(b->max_x) || !finite_f32(b->max_y) ||
-        !finite_f32(b->r) || !finite_f32(b->g) || !finite_f32(b->b)) {
-        record_anomaly(buf, "emit_debug_box", "non-finite debug box parameters");
+    auto* frame_buffer = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(box->min_x) || !finite_f32(box->min_y) || !finite_f32(box->max_x) || !finite_f32(box->max_y) ||
+        !finite_f32(box->r) || !finite_f32(box->g) || !finite_f32(box->b)) {
+        record_anomaly(frame_buffer, "emit_debug_box", "non-finite debug box parameters");
         return;
     }
-    if (buf->debug_boxes.size() >= kMaxFrameDebugBoxes) {
-        record_anomaly(buf, "emit_debug_box", "debug_boxes capacity exceeded");
+    if (frame_buffer->debug_boxes.size() >= kMaxFrameDebugBoxes) {
+        record_anomaly(frame_buffer, "emit_debug_box", "debug_boxes capacity exceeded");
         return;
     }
     geai::gpu::DebugBox2D out{};
-    out.min_x = b->min_x;
-    out.min_y = b->min_y;
-    out.max_x = b->max_x;
-    out.max_y = b->max_y;
-    out.r = b->r;
-    out.g = b->g;
-    out.b = b->b;
-    buf->debug_boxes.push_back(out);
+    out.min_x = box->min_x;
+    out.min_y = box->min_y;
+    out.max_x = box->max_x;
+    out.max_y = box->max_y;
+    out.r = box->r;
+    out.g = box->g;
+    out.b = box->b;
+    frame_buffer->debug_boxes.push_back(out);
 }
 
 void cb_emit_text(void* user, const GeaiDrawText* text) {
@@ -248,26 +401,26 @@ void cb_emit_line_2d(void* user,
 // 3D Camera, Meshes, PBR v2, Skinning, Billboards, Decals, Water & Lights
 // ============================================================================
 
-void cb_set_camera_3d(void* user, const GeaiCamera3D* cam) {
-    if (!user || !cam) {
+void cb_set_camera_3d(void* user, const GeaiCamera3D* camera) {
+    if (!user || !camera) {
         return;
     }
-    auto* buf = static_cast<FrameCaptureBuffer*>(user);
-    if (!finite_f32(cam->px) || !finite_f32(cam->py) || !finite_f32(cam->pz) ||
-        !finite_f32(cam->tx) || !finite_f32(cam->ty) || !finite_f32(cam->tz) ||
-        !finite_f32(cam->ux) || !finite_f32(cam->uy) || !finite_f32(cam->uz) ||
-        !finite_f32(cam->fov_deg) || !finite_f32(cam->near_z) || !finite_f32(cam->far_z) ||
-        cam->fov_deg <= 0.0f || cam->fov_deg >= 179.0f || cam->near_z <= 0.0f || cam->far_z <= cam->near_z) {
-        record_anomaly(buf, "set_camera_3d", "invalid or non-finite 3D camera parameters");
+    auto* frame_buffer = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(camera->px) || !finite_f32(camera->py) || !finite_f32(camera->pz) ||
+        !finite_f32(camera->tx) || !finite_f32(camera->ty) || !finite_f32(camera->tz) ||
+        !finite_f32(camera->ux) || !finite_f32(camera->uy) || !finite_f32(camera->uz) ||
+        !finite_f32(camera->fov_deg) || !finite_f32(camera->near_z) || !finite_f32(camera->far_z) ||
+        camera->fov_deg <= 0.0f || camera->fov_deg >= 179.0f || camera->near_z <= 0.0f || camera->far_z <= camera->near_z) {
+        record_anomaly(frame_buffer, "set_camera_3d", "invalid or non-finite 3D camera parameters");
         return;
     }
-    buf->camera_3d.pos = {cam->px, cam->py, cam->pz};
-    buf->camera_3d.target = {cam->tx, cam->ty, cam->tz};
-    buf->camera_3d.up = {cam->ux, cam->uy, cam->uz};
-    buf->camera_3d.fov_deg = cam->fov_deg;
-    buf->camera_3d.near_z = cam->near_z;
-    buf->camera_3d.far_z = cam->far_z;
-    buf->has_camera_3d = true;
+    frame_buffer->camera_3d.pos = {camera->px, camera->py, camera->pz};
+    frame_buffer->camera_3d.target = {camera->tx, camera->ty, camera->tz};
+    frame_buffer->camera_3d.up = {camera->ux, camera->uy, camera->uz};
+    frame_buffer->camera_3d.fov_deg = camera->fov_deg;
+    frame_buffer->camera_3d.near_z = camera->near_z;
+    frame_buffer->camera_3d.far_z = camera->far_z;
+    frame_buffer->has_camera_3d = true;
 }
 
 void cb_set_viewport_3d(void* user, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
@@ -567,87 +720,87 @@ void cb_emit_spot_light_3d(void* user, const GeaiSpotLight3D* spot) {
     buf->spot_lights_3d.push_back(out);
 }
 
-void cb_emit_billboard_3d(void* user, const GeaiBillboard3D* bb) {
-    if (!user || !bb) {
+void cb_emit_billboard_3d(void* user, const GeaiBillboard3D* billboard) {
+    if (!user || !billboard) {
         return;
     }
-    auto* buf = static_cast<FrameCaptureBuffer*>(user);
-    if (!finite_f32(bb->x) || !finite_f32(bb->y) || !finite_f32(bb->z) ||
-        !finite_f32(bb->size) || bb->size <= 0.0f ||
-        !finite_f32(bb->r) || !finite_f32(bb->g) || !finite_f32(bb->b) || !finite_f32(bb->a) ||
-        !finite_f32(bb->emissive)) {
-        record_anomaly(buf, "emit_billboard_3d", "invalid or non-finite billboard parameters");
+    auto* frame_buffer = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(billboard->x) || !finite_f32(billboard->y) || !finite_f32(billboard->z) ||
+        !finite_f32(billboard->size) || billboard->size <= 0.0f ||
+        !finite_f32(billboard->r) || !finite_f32(billboard->g) || !finite_f32(billboard->b) || !finite_f32(billboard->a) ||
+        !finite_f32(billboard->emissive)) {
+        record_anomaly(frame_buffer, "emit_billboard_3d", "invalid or non-finite billboard parameters");
         return;
     }
-    if (buf->billboards_3d.size() >= kMaxFrameQuads) {
-        record_anomaly(buf, "emit_billboard_3d", "billboards_3d capacity exceeded");
+    if (frame_buffer->billboards_3d.size() >= kMaxFrameQuads) {
+        record_anomaly(frame_buffer, "emit_billboard_3d", "billboards_3d capacity exceeded");
         return;
     }
     geai::gpu::Billboard3D out{};
-    out.pos = {bb->x, bb->y, bb->z};
-    out.size = bb->size;
-    out.r = bb->r;
-    out.g = bb->g;
-    out.b = bb->b;
-    out.a = bb->a;
-    out.emissive = bb->emissive;
-    out.texture_id = bb->texture_id;
-    out.blend = (bb->blend_mode == static_cast<uint32_t>(GEAI_BLEND_ADDITIVE))
+    out.pos = {billboard->x, billboard->y, billboard->z};
+    out.size = billboard->size;
+    out.r = billboard->r;
+    out.g = billboard->g;
+    out.b = billboard->b;
+    out.a = billboard->a;
+    out.emissive = billboard->emissive;
+    out.texture_id = billboard->texture_id;
+    out.blend = (billboard->blend_mode == static_cast<uint32_t>(GEAI_BLEND_ADDITIVE))
                     ? geai::gpu::BlendMode::Additive
                     : geai::gpu::BlendMode::Alpha;
-    buf->billboards_3d.push_back(out);
+    frame_buffer->billboards_3d.push_back(out);
 }
 
-void cb_emit_decal_3d(void* user, const GeaiDecal3D* d) {
-    if (!user || !d) return;
-    auto* buf = static_cast<FrameCaptureBuffer*>(user);
-    if (!finite_f32(d->x) || !finite_f32(d->y) || !finite_f32(d->z) ||
-        !finite_f32(d->width) || !finite_f32(d->depth) || !finite_f32(d->rotation_y) ||
-        !finite_f32(d->r) || !finite_f32(d->g) || !finite_f32(d->b) || !finite_f32(d->a)) {
-        record_anomaly(buf, "emit_decal_3d", "non-finite decal parameters");
+void cb_emit_decal_3d(void* user, const GeaiDecal3D* decal) {
+    if (!user || !decal) return;
+    auto* frame_buffer = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(decal->x) || !finite_f32(decal->y) || !finite_f32(decal->z) ||
+        !finite_f32(decal->width) || !finite_f32(decal->depth) || !finite_f32(decal->rotation_y) ||
+        !finite_f32(decal->r) || !finite_f32(decal->g) || !finite_f32(decal->b) || !finite_f32(decal->a)) {
+        record_anomaly(frame_buffer, "emit_decal_3d", "non-finite decal parameters");
         return;
     }
-    if (buf->decals_3d.size() >= 256u) {
-        record_anomaly(buf, "emit_decal_3d", "decals_3d capacity exceeded");
+    if (frame_buffer->decals_3d.size() >= 256u) {
+        record_anomaly(frame_buffer, "emit_decal_3d", "decals_3d capacity exceeded");
         return;
     }
-    geai::gpu::Decal3D dec{};
-    dec.pos = {d->x, d->y, d->z};
-    dec.normal = {0.0f, 1.0f, 0.0f};
-    dec.width = d->width;
-    dec.depth = d->depth;
-    dec.rotation_y = d->rotation_y;
-    dec.r = d->r;
-    dec.g = d->g;
-    dec.b = d->b;
-    dec.a = d->a;
-    dec.texture_id = d->texture_id;
-    buf->decals_3d.push_back(dec);
+    geai::gpu::Decal3D out{};
+    out.pos = {decal->x, decal->y, decal->z};
+    out.normal = {0.0f, 1.0f, 0.0f};
+    out.width = decal->width;
+    out.depth = decal->depth;
+    out.rotation_y = decal->rotation_y;
+    out.r = decal->r;
+    out.g = decal->g;
+    out.b = decal->b;
+    out.a = decal->a;
+    out.texture_id = decal->texture_id;
+    frame_buffer->decals_3d.push_back(out);
 }
 
-void cb_emit_water_3d(void* user, const GeaiWaterPlane3D* w) {
-    if (!user || !w) return;
-    auto* buf = static_cast<FrameCaptureBuffer*>(user);
-    if (!finite_f32(w->cx) || !finite_f32(w->cy) || !finite_f32(w->cz) ||
-        !finite_f32(w->width) || !finite_f32(w->depth) || !finite_f32(w->wave_amp) || !finite_f32(w->wave_freq) ||
-        !finite_f32(w->shallow_r) || !finite_f32(w->shallow_g) || !finite_f32(w->shallow_b) ||
-        !finite_f32(w->deep_r) || !finite_f32(w->deep_g) || !finite_f32(w->deep_b) ||
-        !finite_f32(w->alpha) || w->width <= 0.0f || w->depth <= 0.0f) {
-        record_anomaly(buf, "emit_water_3d", "invalid or non-finite water parameters");
+void cb_emit_water_3d(void* user, const GeaiWaterPlane3D* water) {
+    if (!user || !water) return;
+    auto* frame_buffer = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(water->cx) || !finite_f32(water->cy) || !finite_f32(water->cz) ||
+        !finite_f32(water->width) || !finite_f32(water->depth) || !finite_f32(water->wave_amp) || !finite_f32(water->wave_freq) ||
+        !finite_f32(water->shallow_r) || !finite_f32(water->shallow_g) || !finite_f32(water->shallow_b) ||
+        !finite_f32(water->deep_r) || !finite_f32(water->deep_g) || !finite_f32(water->deep_b) ||
+        !finite_f32(water->alpha) || water->width <= 0.0f || water->depth <= 0.0f) {
+        record_anomaly(frame_buffer, "emit_water_3d", "invalid or non-finite water parameters");
         return;
     }
-    if (buf->waters_3d.size() >= 8u) {
-        record_anomaly(buf, "emit_water_3d", "waters_3d capacity exceeded");
+    if (frame_buffer->waters_3d.size() >= 8u) {
+        record_anomaly(frame_buffer, "emit_water_3d", "waters_3d capacity exceeded");
         return;
     }
-    geai::gpu::WaterPlane3D wp{};
-    wp.center = {w->cx, w->cy, w->cz};
-    wp.width = w->width; wp.depth = w->depth;
-    wp.wave_amp = w->wave_amp; wp.wave_freq = w->wave_freq;
-    wp.shallow_r = w->shallow_r; wp.shallow_g = w->shallow_g; wp.shallow_b = w->shallow_b;
-    wp.deep_r = w->deep_r; wp.deep_g = w->deep_g; wp.deep_b = w->deep_b;
-    wp.alpha = w->alpha;
-    buf->waters_3d.push_back(wp);
+    geai::gpu::WaterPlane3D water_plane{};
+    water_plane.center = {water->cx, water->cy, water->cz};
+    water_plane.width = water->width; water_plane.depth = water->depth;
+    water_plane.wave_amp = water->wave_amp; water_plane.wave_freq = water->wave_freq;
+    water_plane.shallow_r = water->shallow_r; water_plane.shallow_g = water->shallow_g; water_plane.shallow_b = water->shallow_b;
+    water_plane.deep_r = water->deep_r; water_plane.deep_g = water->deep_g; water_plane.deep_b = water->deep_b;
+    water_plane.alpha = water->alpha;
+    frame_buffer->waters_3d.push_back(water_plane);
 }
 
 // ============================================================================
@@ -912,65 +1065,65 @@ void cb_set_directional_light_3d(void* user, const GeaiDirectionalLight3D* light
     buf->has_dir_light_3d_override = true;
 }
 
-void cb_emit_billboard_3d_ex(void* user, const GeaiBillboard3DEx* bb) {
-    if (!user || !bb) {
+void cb_emit_billboard_3d_ex(void* user, const GeaiBillboard3DEx* billboard) {
+    if (!user || !billboard) {
         return;
     }
-    auto* buf = static_cast<FrameCaptureBuffer*>(user);
-    if (!finite_f32(bb->x) || !finite_f32(bb->y) || !finite_f32(bb->z) ||
-        !finite_f32(bb->size) || bb->size <= 0.0f ||
-        !finite_f32(bb->r) || !finite_f32(bb->g) || !finite_f32(bb->b) || !finite_f32(bb->a) ||
-        !finite_f32(bb->emissive) || !finite_f32(bb->rotation) ||
-        !finite_f32(bb->u0) || !finite_f32(bb->v0) ||
-        !finite_f32(bb->u1) || !finite_f32(bb->v1) ||
-        !finite_f32(bb->soft_fade)) {
-        record_anomaly(buf, "emit_billboard_3d_ex", "invalid or non-finite billboard_ex parameters");
+    auto* frame_buffer = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(billboard->x) || !finite_f32(billboard->y) || !finite_f32(billboard->z) ||
+        !finite_f32(billboard->size) || billboard->size <= 0.0f ||
+        !finite_f32(billboard->r) || !finite_f32(billboard->g) || !finite_f32(billboard->b) || !finite_f32(billboard->a) ||
+        !finite_f32(billboard->emissive) || !finite_f32(billboard->rotation) ||
+        !finite_f32(billboard->u0) || !finite_f32(billboard->v0) ||
+        !finite_f32(billboard->u1) || !finite_f32(billboard->v1) ||
+        !finite_f32(billboard->soft_fade)) {
+        record_anomaly(frame_buffer, "emit_billboard_3d_ex", "invalid or non-finite billboard_ex parameters");
         return;
     }
-    if (buf->billboards_3d.size() >= kMaxFrameQuads) {
-        record_anomaly(buf, "emit_billboard_3d_ex", "billboards_3d capacity exceeded");
+    if (frame_buffer->billboards_3d.size() >= kMaxFrameQuads) {
+        record_anomaly(frame_buffer, "emit_billboard_3d_ex", "billboards_3d capacity exceeded");
         return;
     }
     geai::gpu::Billboard3D out{};
-    out.pos = {bb->x, bb->y, bb->z};
-    out.size = bb->size;
-    out.r = bb->r;
-    out.g = bb->g;
-    out.b = bb->b;
-    out.a = bb->a;
-    out.emissive = bb->emissive;
-    out.texture_id = bb->texture_id;
-    out.blend = (bb->blend_mode == static_cast<uint32_t>(GEAI_BLEND_ADDITIVE))
+    out.pos = {billboard->x, billboard->y, billboard->z};
+    out.size = billboard->size;
+    out.r = billboard->r;
+    out.g = billboard->g;
+    out.b = billboard->b;
+    out.a = billboard->a;
+    out.emissive = billboard->emissive;
+    out.texture_id = billboard->texture_id;
+    out.blend = (billboard->blend_mode == static_cast<uint32_t>(GEAI_BLEND_ADDITIVE))
                     ? geai::gpu::BlendMode::Additive
                     : geai::gpu::BlendMode::Alpha;
-    out.rotation = bb->rotation;
-    out.u0 = bb->u0;
-    out.v0 = bb->v0;
-    out.u1 = bb->u1;
-    out.v1 = bb->v1;
-    out.soft_fade = std::max(bb->soft_fade, 0.0f);
-    buf->billboards_3d.push_back(out);
+    out.rotation = billboard->rotation;
+    out.u0 = billboard->u0;
+    out.v0 = billboard->v0;
+    out.u1 = billboard->u1;
+    out.v1 = billboard->v1;
+    out.soft_fade = std::max(billboard->soft_fade, 0.0f);
+    frame_buffer->billboards_3d.push_back(out);
 }
 
-void cb_emit_decal_3d_ex(void* user, const GeaiDecal3DEx* d) {
-    if (!user || !d) {
+void cb_emit_decal_3d_ex(void* user, const GeaiDecal3DEx* decal) {
+    if (!user || !decal) {
         return;
     }
-    auto* buf = static_cast<FrameCaptureBuffer*>(user);
-    if (!finite_f32(d->x) || !finite_f32(d->y) || !finite_f32(d->z) ||
-        !finite_f32(d->nx) || !finite_f32(d->ny) || !finite_f32(d->nz) ||
-        !finite_f32(d->width) || !finite_f32(d->depth) || !finite_f32(d->rotation) ||
-        !finite_f32(d->r) || !finite_f32(d->g) || !finite_f32(d->b) || !finite_f32(d->a)) {
-        record_anomaly(buf, "emit_decal_3d_ex", "non-finite decal_ex parameters");
+    auto* frame_buffer = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(decal->x) || !finite_f32(decal->y) || !finite_f32(decal->z) ||
+        !finite_f32(decal->nx) || !finite_f32(decal->ny) || !finite_f32(decal->nz) ||
+        !finite_f32(decal->width) || !finite_f32(decal->depth) || !finite_f32(decal->rotation) ||
+        !finite_f32(decal->r) || !finite_f32(decal->g) || !finite_f32(decal->b) || !finite_f32(decal->a)) {
+        record_anomaly(frame_buffer, "emit_decal_3d_ex", "non-finite decal_ex parameters");
         return;
     }
-    if (buf->decals_3d.size() >= 256u) {
-        record_anomaly(buf, "emit_decal_3d_ex", "decals_3d capacity exceeded");
+    if (frame_buffer->decals_3d.size() >= 256u) {
+        record_anomaly(frame_buffer, "emit_decal_3d_ex", "decals_3d capacity exceeded");
         return;
     }
-    f32 nx = d->nx;
-    f32 ny = d->ny;
-    f32 nz = d->nz;
+    f32 nx = decal->nx;
+    f32 ny = decal->ny;
+    f32 nz = decal->nz;
     const f32 nlen = std::sqrt(nx * nx + ny * ny + nz * nz);
     if (nlen > 1e-6f) {
         const f32 inv = 1.0f / nlen;
@@ -983,17 +1136,17 @@ void cb_emit_decal_3d_ex(void* user, const GeaiDecal3DEx* d) {
         nz = 0.0f;
     }
     geai::gpu::Decal3D out{};
-    out.pos = {d->x, d->y, d->z};
+    out.pos = {decal->x, decal->y, decal->z};
     out.normal = {nx, ny, nz};
-    out.width = d->width;
-    out.depth = d->depth;
-    out.rotation_y = d->rotation;
-    out.r = d->r;
-    out.g = d->g;
-    out.b = d->b;
-    out.a = d->a;
-    out.texture_id = d->texture_id;
-    buf->decals_3d.push_back(out);
+    out.width = decal->width;
+    out.depth = decal->depth;
+    out.rotation_y = decal->rotation;
+    out.r = decal->r;
+    out.g = decal->g;
+    out.b = decal->b;
+    out.a = decal->a;
+    out.texture_id = decal->texture_id;
+    frame_buffer->decals_3d.push_back(out);
 }
 
 void cb_emit_trail_3d(void* user,
@@ -1060,120 +1213,30 @@ int cb_camera_is_aabb_visible_3d(void* user,
     if (!user) {
         return 0;
     }
-    auto* buf = static_cast<FrameCaptureBuffer*>(user);
-    if (!buf->has_camera_3d) {
+    auto* frame_buffer = static_cast<FrameCaptureBuffer*>(user);
+    if (!frame_buffer->has_camera_3d) {
         return 0;
     }
     if (!finite_f32(min_x) || !finite_f32(min_y) || !finite_f32(min_z) ||
         !finite_f32(max_x) || !finite_f32(max_y) || !finite_f32(max_z)) {
-        record_anomaly(buf, "camera_is_aabb_visible_3d", "non-finite AABB bounds");
+        record_anomaly(frame_buffer, "camera_is_aabb_visible_3d", "non-finite AABB bounds");
         return 0;
     }
-    const auto& c = buf->camera_3d;
-    const f32 fb_w = (buf->window_info.framebuffer_w > 0u && buf->window_info.framebuffer_h > 0u)
-                         ? static_cast<f32>(buf->window_info.framebuffer_w)
+    const f32 fb_w = (frame_buffer->window_info.framebuffer_w > 0u && frame_buffer->window_info.framebuffer_h > 0u)
+                         ? static_cast<f32>(frame_buffer->window_info.framebuffer_w)
                          : 640.0f;
-    const f32 fb_h = (buf->window_info.framebuffer_w > 0u && buf->window_info.framebuffer_h > 0u)
-                         ? static_cast<f32>(buf->window_info.framebuffer_h)
+    const f32 fb_h = (frame_buffer->window_info.framebuffer_w > 0u && frame_buffer->window_info.framebuffer_h > 0u)
+                         ? static_cast<f32>(frame_buffer->window_info.framebuffer_h)
                          : 360.0f;
-    const f32 aspect = (fb_h > 0.0f) ? (fb_w / fb_h) : std::max(buf->target_aspect, 0.1f);
+    const f32 aspect = (fb_h > 0.0f) ? (fb_w / fb_h) : std::max(frame_buffer->target_aspect, 0.1f);
 
-    const f32 fx = c.target.x - c.pos.x;
-    const f32 fy = c.target.y - c.pos.y;
-    const f32 fz = c.target.z - c.pos.z;
-    const f32 fl = std::sqrt(fx * fx + fy * fy + fz * fz);
-    const f32 zx = (fl > 1e-6f) ? (fx / fl) : 0.0f;
-    const f32 zy = (fl > 1e-6f) ? (fy / fl) : 0.0f;
-    const f32 zz = (fl > 1e-6f) ? (fz / fl) : 1.0f;
+    f32 view_proj[16]{};
+    compute_camera_view_proj_lh(frame_buffer->camera_3d, aspect, view_proj);
 
-    f32 ux = c.up.x;
-    f32 uy = c.up.y;
-    f32 uz = c.up.z;
-    f32 rx = uy * zz - uz * zy;
-    f32 ry = uz * zx - ux * zz;
-    f32 rz = ux * zy - uy * zx;
-    f32 rl = std::sqrt(rx * rx + ry * ry + rz * rz);
-    if (rl <= 1e-5f) {
-        ux = 0.0f;
-        uy = (std::fabs(zy) > 0.98f) ? 0.0f : 1.0f;
-        uz = (std::fabs(zy) > 0.98f) ? 1.0f : 0.0f;
-        rx = uy * zz - uz * zy;
-        ry = uz * zx - ux * zz;
-        rz = ux * zy - uy * zx;
-        rl = std::sqrt(rx * rx + ry * ry + rz * rz);
-    }
-    const f32 inv_rl = (rl > 1e-6f) ? (1.0f / rl) : 1.0f;
-    rx *= inv_rl;
-    ry *= inv_rl;
-    rz *= inv_rl;
+    f32 frustum_planes[6][4]{};
+    extract_frustum_planes_lh(view_proj, frustum_planes);
 
-    const f32 yx = zy * rz - zz * ry;
-    const f32 yy = zz * rx - zx * rz;
-    const f32 yz = zx * ry - zy * rx;
-
-    const f32 tx = -(rx * c.pos.x + ry * c.pos.y + rz * c.pos.z);
-    const f32 ty = -(yx * c.pos.x + yy * c.pos.y + yz * c.pos.z);
-    const f32 tz = -(zx * c.pos.x + zy * c.pos.y + zz * c.pos.z);
-
-    const f32 view[16] = {
-        rx, yx, zx, 0.0f,
-        ry, yy, zy, 0.0f,
-        rz, yz, zz, 0.0f,
-        tx, ty, tz, 1.0f,
-    };
-    const f32 fov_rad = std::clamp(c.fov_deg, 10.0f, 150.0f) * 3.1415926535f / 180.0f;
-    const f32 ys = 1.0f / std::tan(fov_rad * 0.5f);
-    const f32 xs = ys / std::max(aspect, 0.1f);
-    const f32 zn = std::max(c.near_z, 0.01f);
-    const f32 zf = std::max(c.far_z, zn + 1.0f);
-    const f32 q = zf / (zf - zn);
-    const f32 proj[16] = {
-        xs,   0.0f, 0.0f,    0.0f,
-        0.0f, ys,   0.0f,    0.0f,
-        0.0f, 0.0f, q,       1.0f,
-        0.0f, 0.0f, -zn * q, 0.0f,
-    };
-    f32 vp[16]{};
-    for (u32 r = 0u; r < 4u; ++r) {
-        for (u32 col = 0u; col < 4u; ++col) {
-            vp[r * 4u + col] =
-                view[r * 4u + 0u] * proj[0u * 4u + col] +
-                view[r * 4u + 1u] * proj[1u * 4u + col] +
-                view[r * 4u + 2u] * proj[2u * 4u + col] +
-                view[r * 4u + 3u] * proj[3u * 4u + col];
-        }
-    }
-
-    // Gribb-Hartmann frustum planes for DX LH row-vector convention (z in [0, w])
-    const f32 planes[6][4] = {
-        {vp[3] + vp[0], vp[7] + vp[4], vp[11] + vp[8],  vp[15] + vp[12]}, // Left
-        {vp[3] - vp[0], vp[7] - vp[4], vp[11] - vp[8],  vp[15] - vp[12]}, // Right
-        {vp[3] + vp[1], vp[7] + vp[5], vp[11] + vp[9],  vp[15] + vp[13]}, // Bottom
-        {vp[3] - vp[1], vp[7] - vp[5], vp[11] - vp[9],  vp[15] - vp[13]}, // Top
-        {vp[2],         vp[6],         vp[10],          vp[14]},          // Near
-        {vp[3] - vp[2], vp[7] - vp[6], vp[11] - vp[10], vp[15] - vp[14]}, // Far
-    };
-
-    const f32 bx0 = std::min(min_x, max_x);
-    const f32 bx1 = std::max(min_x, max_x);
-    const f32 by0 = std::min(min_y, max_y);
-    const f32 by1 = std::max(min_y, max_y);
-    const f32 bz0 = std::min(min_z, max_z);
-    const f32 bz1 = std::max(min_z, max_z);
-
-    for (u32 i = 0u; i < 6u; ++i) {
-        const f32 a = planes[i][0];
-        const f32 b = planes[i][1];
-        const f32 cc = planes[i][2];
-        const f32 d = planes[i][3];
-        const f32 px = (a >= 0.0f) ? bx1 : bx0;
-        const f32 py = (b >= 0.0f) ? by1 : by0;
-        const f32 pz = (cc >= 0.0f) ? bz1 : bz0;
-        if (a * px + b * py + cc * pz + d < 0.0f) {
-            return 0;
-        }
-    }
-    return 1;
+    return is_aabb_inside_frustum(frustum_planes, min_x, min_y, min_z, max_x, max_y, max_z) ? 1 : 0;
 }
 
 int cb_camera_spring_arm_3d(void* user,
@@ -1401,29 +1464,30 @@ void draw_captured_ui(geai::gpu::Dx11Renderer& renderer,
     const f32 sx = static_cast<f32>(renderer.width()) / 640.0f;
     const f32 sy = static_cast<f32>(renderer.height()) / 360.0f;
     const f32 s_uniform = std::min(sx, sy);
-    for (const auto& r : ui_rects) {
-        if (r.texture_id != 0u) {
-            const u32 gpu_tex = resolve_gpu_texture(renderer, capture, r.texture_id);
-            renderer.draw_ui_image_screen(r.x * sx, r.y * sy, r.w * sx, r.h * sy,
-                                          gpu_tex, r.u0, r.v0, r.u1, r.v1,
-                                          r.r, r.g, r.b, r.a);
+    for (const auto& rect : ui_rects) {
+        if (rect.texture_id != 0u) {
+            const u32 gpu_tex = resolve_gpu_texture(renderer, capture, rect.texture_id);
+            renderer.draw_ui_image_screen(rect.x * sx, rect.y * sy, rect.w * sx, rect.h * sy,
+                                          gpu_tex, rect.u0, rect.v0, rect.u1, rect.v1,
+                                          rect.r, rect.g, rect.b, rect.a);
         } else {
-            renderer.draw_ui_rect_screen(r.x * sx, r.y * sy, r.w * sx, r.h * sy, r.r, r.g, r.b, r.a);
+            renderer.draw_ui_rect_screen(rect.x * sx, rect.y * sy, rect.w * sx, rect.h * sy, rect.r, rect.g, rect.b, rect.a);
         }
     }
-    for (const auto& rr : capture.ui_rounded_rects) {
+    for (const auto& rounded_rect : capture.ui_rounded_rects) {
         renderer.draw_ui_rounded_rect_screen(
-            rr.x * sx, rr.y * sy, rr.w * sx, rr.h * sy,
-            rr.radius * s_uniform, rr.r, rr.g, rr.b, rr.a,
-            rr.border_thickness * s_uniform, rr.br, rr.bg, rr.bb, rr.ba);
+            rounded_rect.x * sx, rounded_rect.y * sy, rounded_rect.w * sx, rounded_rect.h * sy,
+            rounded_rect.radius * s_uniform, rounded_rect.r, rounded_rect.g, rounded_rect.b, rounded_rect.a,
+            rounded_rect.border_thickness * s_uniform, rounded_rect.br, rounded_rect.bg, rounded_rect.bb, rounded_rect.ba);
     }
-    for (const auto& c : capture.ui_circles) {
+    for (const auto& circle : capture.ui_circles) {
         renderer.draw_ui_circle_screen(
-            c.cx * sx, c.cy * sy, c.radius * s_uniform,
-            c.r, c.g, c.b, c.a, c.fill_fraction);
+            circle.cx * sx, circle.cy * sy, circle.radius * s_uniform,
+            circle.r, circle.g, circle.b, circle.a, circle.fill_fraction);
     }
-    for (const auto& t : texts) {
-        renderer.draw_text_screen(t.x * sx, t.y * sy, t.scale * s_uniform, t.r, t.g, t.b, t.a, t.text);
+    for (const auto& text_draw : texts) {
+        renderer.draw_text_screen(text_draw.x * sx, text_draw.y * sy, text_draw.scale * s_uniform,
+                                  text_draw.r, text_draw.g, text_draw.b, text_draw.a, text_draw.text);
     }
 }
 
@@ -1562,70 +1626,12 @@ std::vector<SomMark> draw_som_overlay(geai::gpu::Dx11Renderer& renderer,
     }
 
     // Precompute 3D View-Projection matrix (DX LH row-vector) if 3D camera is active.
-    f32 vp[16]{};
+    f32 view_proj[16]{};
     f32 proj_xs = 1.0f;
     f32 proj_ys = 1.0f;
     const f32 aspect = static_cast<f32>(renderer.width()) / static_cast<f32>(renderer.height());
     if (capture.has_camera_3d) {
-        const auto& c = capture.camera_3d;
-        const f32 fx = c.target.x - c.pos.x;
-        const f32 fy = c.target.y - c.pos.y;
-        const f32 fz = c.target.z - c.pos.z;
-        const f32 fl = std::sqrt(fx * fx + fy * fy + fz * fz);
-        const f32 zx = (fl > 1e-6f) ? (fx / fl) : 0.0f;
-        const f32 zy = (fl > 1e-6f) ? (fy / fl) : 0.0f;
-        const f32 zz = (fl > 1e-6f) ? (fz / fl) : 1.0f;
-        f32 ux = c.up.x, uy = c.up.y, uz = c.up.z;
-        f32 rx = uy * zz - uz * zy;
-        f32 ry = uz * zx - ux * zz;
-        f32 rz = ux * zy - uy * zx;
-        f32 rl = std::sqrt(rx * rx + ry * ry + rz * rz);
-        if (rl <= 1e-5f) {
-            ux = 0.0f;
-            uy = (std::fabs(zy) > 0.98f) ? 0.0f : 1.0f;
-            uz = (std::fabs(zy) > 0.98f) ? 1.0f : 0.0f;
-            rx = uy * zz - uz * zy;
-            ry = uz * zx - ux * zz;
-            rz = ux * zy - uy * zx;
-            rl = std::sqrt(rx * rx + ry * ry + rz * rz);
-        }
-        const f32 inv_rl = (rl > 1e-6f) ? (1.0f / rl) : 1.0f;
-        rx *= inv_rl; ry *= inv_rl; rz *= inv_rl;
-        const f32 yx = zy * rz - zz * ry;
-        const f32 yy = zz * rx - zx * rz;
-        const f32 yz = zx * ry - zy * rx;
-
-        const f32 tx = -(rx * c.pos.x + ry * c.pos.y + rz * c.pos.z);
-        const f32 ty = -(yx * c.pos.x + yy * c.pos.y + yz * c.pos.z);
-        const f32 tz = -(zx * c.pos.x + zy * c.pos.y + zz * c.pos.z);
-
-        const f32 view[16] = {
-            rx, yx, zx, 0.0f,
-            ry, yy, zy, 0.0f,
-            rz, yz, zz, 0.0f,
-            tx, ty, tz, 1.0f,
-        };
-        const f32 fov_rad = std::clamp(c.fov_deg, 10.0f, 150.0f) * 3.1415926535f / 180.0f;
-        proj_ys = 1.0f / std::tan(fov_rad * 0.5f);
-        proj_xs = proj_ys / std::max(aspect, 0.1f);
-        const f32 zn = std::max(c.near_z, 0.01f);
-        const f32 zf = std::max(c.far_z, zn + 1.0f);
-        const f32 q = zf / (zf - zn);
-        const f32 proj[16] = {
-            proj_xs, 0.0f,    0.0f,    0.0f,
-            0.0f,    proj_ys, 0.0f,    0.0f,
-            0.0f,    0.0f,    q,       1.0f,
-            0.0f,    0.0f,    -zn * q, 0.0f,
-        };
-        for (u32 r = 0u; r < 4u; ++r) {
-            for (u32 col = 0u; col < 4u; ++col) {
-                vp[r * 4u + col] =
-                    view[r * 4u + 0u] * proj[0u * 4u + col] +
-                    view[r * 4u + 1u] * proj[1u * 4u + col] +
-                    view[r * 4u + 2u] * proj[2u * 4u + col] +
-                    view[r * 4u + 3u] * proj[3u * 4u + col];
-            }
-        }
+        compute_camera_view_proj_lh(capture.camera_3d, aspect, view_proj, &proj_xs, &proj_ys);
     }
 
     const f32 scale_x = static_cast<f32>(renderer.width()) / 640.0f;
@@ -1654,10 +1660,10 @@ std::vector<SomMark> draw_som_overlay(geai::gpu::Dx11Renderer& renderer,
         f32 half_h = 16.0f;
 
         if (capture.has_camera_3d) {
-            const f32 cx = e.x * vp[0] + e.y * vp[4] + e.z * vp[8] + vp[12];
-            const f32 cy = e.x * vp[1] + e.y * vp[5] + e.z * vp[9] + vp[13];
-            const f32 cz = e.x * vp[2] + e.y * vp[6] + e.z * vp[10] + vp[14];
-            const f32 cw = e.x * vp[3] + e.y * vp[7] + e.z * vp[11] + vp[15];
+            const f32 cx = e.x * view_proj[0] + e.y * view_proj[4] + e.z * view_proj[8] + view_proj[12];
+            const f32 cy = e.x * view_proj[1] + e.y * view_proj[5] + e.z * view_proj[9] + view_proj[13];
+            const f32 cz = e.x * view_proj[2] + e.y * view_proj[6] + e.z * view_proj[10] + view_proj[14];
+            const f32 cw = e.x * view_proj[3] + e.y * view_proj[7] + e.z * view_proj[11] + view_proj[15];
             if (cw <= 0.05f) {
                 continue;
             }
@@ -2019,71 +2025,12 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
         renderer.end_shadow_pass();
 
         // Build conservative 3D view frustum (DX LH row-vector convention) for culling
-        auto build_cam_frustum_lh = [&](const geai::gpu::Camera3D& c) -> geai::world_stream::Frustum3D {
-            const f32 aspect = (renderer.height() > 0u)
-                                   ? (static_cast<f32>(renderer.width()) / static_cast<f32>(renderer.height()))
-                                   : capture.target_aspect;
-            const f32 fx = c.target.x - c.pos.x;
-            const f32 fy = c.target.y - c.pos.y;
-            const f32 fz = c.target.z - c.pos.z;
-            const f32 fl = std::sqrt(fx * fx + fy * fy + fz * fz);
-            const f32 zx = (fl > 1e-6f) ? (fx / fl) : 0.0f;
-            const f32 zy = (fl > 1e-6f) ? (fy / fl) : 0.0f;
-            const f32 zz = (fl > 1e-6f) ? (fz / fl) : 1.0f;
-            f32 ux = c.up.x, uy = c.up.y, uz = c.up.z;
-            f32 rx = uy * zz - uz * zy;
-            f32 ry = uz * zx - ux * zz;
-            f32 rz = ux * zy - uy * zx;
-            f32 rl = std::sqrt(rx * rx + ry * ry + rz * rz);
-            if (rl <= 1e-5f) {
-                ux = 0.0f; uy = (std::fabs(zy) > 0.98f) ? 0.0f : 1.0f; uz = (std::fabs(zy) > 0.98f) ? 1.0f : 0.0f;
-                rx = uy * zz - uz * zy;
-                ry = uz * zx - ux * zz;
-                rz = ux * zy - uy * zx;
-                rl = std::sqrt(rx * rx + ry * ry + rz * rz);
-            }
-            const f32 inv_rl = (rl > 1e-6f) ? (1.0f / rl) : 1.0f;
-            rx *= inv_rl; ry *= inv_rl; rz *= inv_rl;
-            const f32 yx = zy * rz - zz * ry;
-            const f32 yy = zz * rx - zx * rz;
-            const f32 yz = zx * ry - zy * rx;
-
-            const f32 tx = -(rx * c.pos.x + ry * c.pos.y + rz * c.pos.z);
-            const f32 ty = -(yx * c.pos.x + yy * c.pos.y + yz * c.pos.z);
-            const f32 tz = -(zx * c.pos.x + zy * c.pos.y + zz * c.pos.z);
-
-            const f32 view[16] = {
-                rx, yx, zx, 0.0f,
-                ry, yy, zy, 0.0f,
-                rz, yz, zz, 0.0f,
-                tx, ty, tz, 1.0f,
-            };
-            const f32 fov_rad = std::clamp(c.fov_deg, 10.0f, 150.0f) * 3.1415926535f / 180.0f;
-            const f32 ys = 1.0f / std::tan(fov_rad * 0.5f);
-            const f32 xs = ys / std::max(aspect, 0.1f);
-            const f32 zn = std::max(c.near_z, 0.01f);
-            const f32 zf = std::max(c.far_z, zn + 1.0f);
-            const f32 q = zf / (zf - zn);
-            const f32 proj[16] = {
-                xs,   0.0f, 0.0f,    0.0f,
-                0.0f, ys,   0.0f,    0.0f,
-                0.0f, 0.0f, q,       1.0f,
-                0.0f, 0.0f, -zn * q, 0.0f,
-            };
-            f32 vp[16]{};
-            for (u32 r = 0u; r < 4u; ++r) {
-                for (u32 col = 0u; col < 4u; ++col) {
-                    vp[r * 4u + col] =
-                        view[r * 4u + 0u] * proj[0u * 4u + col] +
-                        view[r * 4u + 1u] * proj[1u * 4u + col] +
-                        view[r * 4u + 2u] * proj[2u * 4u + col] +
-                        view[r * 4u + 3u] * proj[3u * 4u + col];
-                }
-            }
-            return geai::world_stream::extract_frustum_lh(vp);
-        };
-
-        const geai::world_stream::Frustum3D frustum = build_cam_frustum_lh(cam3d);
+        const f32 frustum_aspect = (renderer.height() > 0u)
+                                       ? (static_cast<f32>(renderer.width()) / static_cast<f32>(renderer.height()))
+                                       : capture.target_aspect;
+        f32 frustum_vp[16]{};
+        compute_camera_view_proj_lh(cam3d, frustum_aspect, frustum_vp);
+        const geai::world_stream::Frustum3D frustum = geai::world_stream::extract_frustum_lh(frustum_vp);
         auto is_bounds_visible = [&](const f32 m[16], const LocalBounds3D& bounds, f32 margin_scale) -> bool {
             const f32 wx = bounds.cx * m[0] + bounds.cy * m[4] + bounds.cz * m[8] + m[12];
             const f32 wy = bounds.cx * m[1] + bounds.cy * m[5] + bounds.cz * m[9] + m[13];
@@ -2537,6 +2484,8 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
         for (const auto& sp : capture.spheres_wire_3d) {
             renderer.draw_3d_sphere_wire(cam3d, sp.center, sp.radius, sp.r, sp.g, sp.b_col, 16u);
         }
+        // Restore the full framebuffer viewport before Pass 2D / UI so HUD rects
+        // and Set-of-Marks overlays are never clipped to a sub-viewport from set_viewport_3d.
         if (capture.has_viewport_3d) {
             renderer.reset_viewport();
         }

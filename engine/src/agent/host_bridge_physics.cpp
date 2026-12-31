@@ -1,3 +1,17 @@
+// ============================================================================
+// File Purpose & Data-Flow Overview: host_bridge_physics.cpp
+// ============================================================================
+// Implements 3D simulation and spatial query callbacks backed by
+// `FrameCaptureBuffer`:
+//   - Lazily initializes `PhysicsWorld3D` inside `physics_3d_arena`
+//     (capacity `kMaxHostPhysics3DBodies = 2048`).
+//   - Exposes rigid bodies (box/sphere/capsule), materials, collision filters,
+//     joints, impulses/forces/torques, sleep state, contact polling, raycasts,
+//     sphere overlaps/casts, and the auto-step-up 3D character controller.
+//   - Provides 3D camera picking (`screen_to_ray_3d`, `world_to_screen_3d`),
+//     dynamic 3D NavMesh pathfinding, and analytical two-bone 3D IK.
+// ============================================================================
+
 #include "agent/host_bridge.hpp"
 #include "agent/agent_common.hpp"
 
@@ -15,22 +29,71 @@ namespace {
 
 constexpr u32 kMaxHostPhysics3DBodies = 2048u;
 
-bool ensure_physics_3d_initialized(FrameCaptureBuffer* buf) noexcept {
-    if (buf == nullptr) {
+struct CameraBasisLH {
+    geai::gpu::Vec3 right{};
+    geai::gpu::Vec3 up{};
+    geai::gpu::Vec3 forward{};
+};
+
+// Computes orthonormal left-handed camera basis vectors with a safe fallback
+// when the camera looks nearly straight along `camera.up`.
+CameraBasisLH compute_camera_basis_lh(const geai::gpu::Camera3D& camera) noexcept {
+    const f32 fx = camera.target.x - camera.pos.x;
+    const f32 fy = camera.target.y - camera.pos.y;
+    const f32 fz = camera.target.z - camera.pos.z;
+    const f32 forward_len = std::sqrt(fx * fx + fy * fy + fz * fz);
+    const f32 zx = (forward_len > 1e-6f) ? (fx / forward_len) : 0.0f;
+    const f32 zy = (forward_len > 1e-6f) ? (fy / forward_len) : 0.0f;
+    const f32 zz = (forward_len > 1e-6f) ? (fz / forward_len) : 1.0f;
+
+    f32 ux = camera.up.x;
+    f32 uy = camera.up.y;
+    f32 uz = camera.up.z;
+    f32 rx = uy * zz - uz * zy;
+    f32 ry = uz * zx - ux * zz;
+    f32 rz = ux * zy - uy * zx;
+    f32 right_len = std::sqrt(rx * rx + ry * ry + rz * rz);
+    if (right_len <= 1e-5f) {
+        ux = 0.0f;
+        uy = (std::fabs(zy) > 0.98f) ? 0.0f : 1.0f;
+        uz = (std::fabs(zy) > 0.98f) ? 1.0f : 0.0f;
+        rx = uy * zz - uz * zy;
+        ry = uz * zx - ux * zz;
+        rz = ux * zy - uy * zx;
+        right_len = std::sqrt(rx * rx + ry * ry + rz * rz);
+    }
+    const f32 inv_right_len = (right_len > 1e-6f) ? (1.0f / right_len) : 1.0f;
+    rx *= inv_right_len;
+    ry *= inv_right_len;
+    rz *= inv_right_len;
+
+    const f32 yx = zy * rz - zz * ry;
+    const f32 yy = zz * rx - zx * rz;
+    const f32 yz = zx * ry - zy * rx;
+
+    return CameraBasisLH{
+        {rx, ry, rz},
+        {yx, yy, yz},
+        {zx, zy, zz},
+    };
+}
+
+bool ensure_physics_3d_initialized(FrameCaptureBuffer* frame_buffer) noexcept {
+    if (frame_buffer == nullptr) {
         return false;
     }
-    if (buf->physics_3d.capacity() == 0u) {
-        if (!buf->physics_3d_arena.is_initialized()) {
-            if (!buf->physics_3d_arena.init(1024ULL * 1024ULL, 256ULL * 1024ULL, geai::memory::MEM_PHYSICS)) {
+    if (frame_buffer->physics_3d.capacity() == 0u) {
+        if (!frame_buffer->physics_3d_arena.is_initialized()) {
+            if (!frame_buffer->physics_3d_arena.init(1024ULL * 1024ULL, 256ULL * 1024ULL, geai::memory::MEM_PHYSICS)) {
                 return false;
             }
         }
-        buf->physics_3d_arena.reset();
-        if (!buf->physics_3d.init(kMaxHostPhysics3DBodies, buf->physics_3d_arena)) {
+        frame_buffer->physics_3d_arena.reset();
+        if (!frame_buffer->physics_3d.init(kMaxHostPhysics3DBodies, frame_buffer->physics_3d_arena)) {
             return false;
         }
-        buf->physics_3d_layers.assign(kMaxHostPhysics3DBodies, 0u);
-        buf->physics_3d_bodies.assign(kMaxHostPhysics3DBodies, HostBodyMeta{});
+        frame_buffer->physics_3d_layers.assign(kMaxHostPhysics3DBodies, 0u);
+        frame_buffer->physics_3d_bodies.assign(kMaxHostPhysics3DBodies, HostBodyMeta{});
     }
     return true;
 }
@@ -1041,97 +1104,66 @@ int cb_camera_screen_to_ray_3d(void* user,
     if (!user) {
         return 0;
     }
-    auto* buf = static_cast<FrameCaptureBuffer*>(user);
-    if (!buf->has_camera_3d) {
-        set_host_error(buf, "camera_screen_to_ray_3d: no active 3D camera");
+    auto* frame_buffer = static_cast<FrameCaptureBuffer*>(user);
+    if (!frame_buffer->has_camera_3d) {
+        set_host_error(frame_buffer, "camera_screen_to_ray_3d: no active 3D camera");
         return 0;
     }
     if (!finite_f32(screen_x) || !finite_f32(screen_y)) {
-        record_anomaly(buf, "camera_screen_to_ray_3d", "non-finite screen coordinates");
-        set_host_error(buf, "camera_screen_to_ray_3d: non-finite screen coordinates");
+        record_anomaly(frame_buffer, "camera_screen_to_ray_3d", "non-finite screen coordinates");
+        set_host_error(frame_buffer, "camera_screen_to_ray_3d: non-finite screen coordinates");
         return 0;
     }
-    const auto& c = buf->camera_3d;
-    if (!finite_f32(c.pos.x) || !finite_f32(c.pos.y) || !finite_f32(c.pos.z) ||
-        !finite_f32(c.target.x) || !finite_f32(c.target.y) || !finite_f32(c.target.z) ||
-        !finite_f32(c.up.x) || !finite_f32(c.up.y) || !finite_f32(c.up.z) ||
-        !finite_f32(c.fov_deg)) {
-        record_anomaly(buf, "camera_screen_to_ray_3d", "non-finite camera parameters");
-        set_host_error(buf, "camera_screen_to_ray_3d: non-finite camera parameters");
+    const auto& camera = frame_buffer->camera_3d;
+    if (!finite_f32(camera.pos.x) || !finite_f32(camera.pos.y) || !finite_f32(camera.pos.z) ||
+        !finite_f32(camera.target.x) || !finite_f32(camera.target.y) || !finite_f32(camera.target.z) ||
+        !finite_f32(camera.up.x) || !finite_f32(camera.up.y) || !finite_f32(camera.up.z) ||
+        !finite_f32(camera.fov_deg)) {
+        record_anomaly(frame_buffer, "camera_screen_to_ray_3d", "non-finite camera parameters");
+        set_host_error(frame_buffer, "camera_screen_to_ray_3d: non-finite camera parameters");
         return 0;
     }
-    const f32 fb_w = (buf->window_info.framebuffer_w > 0u && buf->window_info.framebuffer_h > 0u)
-                         ? static_cast<f32>(buf->window_info.framebuffer_w)
+    const f32 fb_w = (frame_buffer->window_info.framebuffer_w > 0u && frame_buffer->window_info.framebuffer_h > 0u)
+                         ? static_cast<f32>(frame_buffer->window_info.framebuffer_w)
                          : 640.0f;
-    const f32 fb_h = (buf->window_info.framebuffer_w > 0u && buf->window_info.framebuffer_h > 0u)
-                         ? static_cast<f32>(buf->window_info.framebuffer_h)
+    const f32 fb_h = (frame_buffer->window_info.framebuffer_w > 0u && frame_buffer->window_info.framebuffer_h > 0u)
+                         ? static_cast<f32>(frame_buffer->window_info.framebuffer_h)
                          : 360.0f;
-    const f32 aspect = (buf->target_aspect > 0.01f && finite_f32(buf->target_aspect))
-                           ? buf->target_aspect
+    const f32 aspect = (frame_buffer->target_aspect > 0.01f && finite_f32(frame_buffer->target_aspect))
+                           ? frame_buffer->target_aspect
                            : (fb_w / fb_h);
 
     const f32 ndc_x = (screen_x / fb_w) * 2.0f - 1.0f;
     const f32 ndc_y = 1.0f - (screen_y / fb_h) * 2.0f;
 
-    const f32 fx = c.target.x - c.pos.x;
-    const f32 fy = c.target.y - c.pos.y;
-    const f32 fz = c.target.z - c.pos.z;
-    const f32 fl = std::sqrt(fx * fx + fy * fy + fz * fz);
-    const f32 zx = (fl > 1e-6f) ? (fx / fl) : 0.0f;
-    const f32 zy = (fl > 1e-6f) ? (fy / fl) : 0.0f;
-    const f32 zz = (fl > 1e-6f) ? (fz / fl) : 1.0f;
+    const CameraBasisLH basis = compute_camera_basis_lh(camera);
 
-    f32 ux = c.up.x;
-    f32 uy = c.up.y;
-    f32 uz = c.up.z;
-    f32 rx = uy * zz - uz * zy;
-    f32 ry = uz * zx - ux * zz;
-    f32 rz = ux * zy - uy * zx;
-    f32 rl = std::sqrt(rx * rx + ry * ry + rz * rz);
-    if (rl <= 1e-5f) {
-        ux = 0.0f;
-        uy = (std::fabs(zy) > 0.98f) ? 0.0f : 1.0f;
-        uz = (std::fabs(zy) > 0.98f) ? 1.0f : 0.0f;
-        rx = uy * zz - uz * zy;
-        ry = uz * zx - ux * zz;
-        rz = ux * zy - uy * zx;
-        rl = std::sqrt(rx * rx + ry * ry + rz * rz);
-    }
-    const f32 inv_rl = (rl > 1e-6f) ? (1.0f / rl) : 1.0f;
-    rx *= inv_rl;
-    ry *= inv_rl;
-    rz *= inv_rl;
-
-    const f32 yx = zy * rz - zz * ry;
-    const f32 yy = zz * rx - zx * rz;
-    const f32 yz = zx * ry - zy * rx;
-
-    const f32 fov_rad = std::clamp(c.fov_deg, 10.0f, 150.0f) * 3.1415926535f / 180.0f;
+    const f32 fov_rad = std::clamp(camera.fov_deg, 10.0f, 150.0f) * 3.1415926535f / 180.0f;
     const f32 tan_half = std::tan(fov_rad * 0.5f);
-    const f32 vx = ndc_x * tan_half * aspect;
-    const f32 vy = ndc_y * tan_half;
+    const f32 view_x = ndc_x * tan_half * aspect;
+    const f32 view_y = ndc_y * tan_half;
 
-    f32 dx = rx * vx + yx * vy + zx;
-    f32 dy = ry * vx + yy * vy + zy;
-    f32 dz = rz * vx + yz * vy + zz;
-    const f32 dlen = std::sqrt(dx * dx + dy * dy + dz * dz);
-    if (dlen <= 1e-6f || !finite_f32(dlen)) {
-        record_anomaly(buf, "camera_screen_to_ray_3d", "degenerate ray direction");
-        set_host_error(buf, "camera_screen_to_ray_3d: degenerate ray direction");
+    f32 ray_dir_x = basis.right.x * view_x + basis.up.x * view_y + basis.forward.x;
+    f32 ray_dir_y = basis.right.y * view_x + basis.up.y * view_y + basis.forward.y;
+    f32 ray_dir_z = basis.right.z * view_x + basis.up.z * view_y + basis.forward.z;
+    const f32 ray_len = std::sqrt(ray_dir_x * ray_dir_x + ray_dir_y * ray_dir_y + ray_dir_z * ray_dir_z);
+    if (ray_len <= 1e-6f || !finite_f32(ray_len)) {
+        record_anomaly(frame_buffer, "camera_screen_to_ray_3d", "degenerate ray direction");
+        set_host_error(frame_buffer, "camera_screen_to_ray_3d: degenerate ray direction");
         return 0;
     }
-    const f32 inv_dlen = 1.0f / dlen;
-    dx *= inv_dlen;
-    dy *= inv_dlen;
-    dz *= inv_dlen;
+    const f32 inv_ray_len = 1.0f / ray_len;
+    ray_dir_x *= inv_ray_len;
+    ray_dir_y *= inv_ray_len;
+    ray_dir_z *= inv_ray_len;
 
-    if (out_ox) *out_ox = c.pos.x;
-    if (out_oy) *out_oy = c.pos.y;
-    if (out_oz) *out_oz = c.pos.z;
-    if (out_dx) *out_dx = dx;
-    if (out_dy) *out_dy = dy;
-    if (out_dz) *out_dz = dz;
-    clear_host_error(buf);
+    if (out_ox) *out_ox = camera.pos.x;
+    if (out_oy) *out_oy = camera.pos.y;
+    if (out_oz) *out_oz = camera.pos.z;
+    if (out_dx) *out_dx = ray_dir_x;
+    if (out_dy) *out_dy = ray_dir_y;
+    if (out_dz) *out_dz = ray_dir_z;
+    clear_host_error(frame_buffer);
     return 1;
 }
 
@@ -1140,87 +1172,56 @@ int cb_world_to_screen_3d(void* user, float wx, float wy, float wz,
     if (!user) {
         return 0;
     }
-    auto* buf = static_cast<FrameCaptureBuffer*>(user);
-    if (!buf->has_camera_3d) {
-        set_host_error(buf, "world_to_screen_3d: no active 3D camera");
+    auto* frame_buffer = static_cast<FrameCaptureBuffer*>(user);
+    if (!frame_buffer->has_camera_3d) {
+        set_host_error(frame_buffer, "world_to_screen_3d: no active 3D camera");
         return 0;
     }
     if (!finite_f32(wx) || !finite_f32(wy) || !finite_f32(wz)) {
-        record_anomaly(buf, "world_to_screen_3d", "non-finite world coordinates");
-        set_host_error(buf, "world_to_screen_3d: non-finite world coordinates");
+        record_anomaly(frame_buffer, "world_to_screen_3d", "non-finite world coordinates");
+        set_host_error(frame_buffer, "world_to_screen_3d: non-finite world coordinates");
         return 0;
     }
-    const auto& c = buf->camera_3d;
-    if (!finite_f32(c.pos.x) || !finite_f32(c.pos.y) || !finite_f32(c.pos.z) ||
-        !finite_f32(c.target.x) || !finite_f32(c.target.y) || !finite_f32(c.target.z) ||
-        !finite_f32(c.up.x) || !finite_f32(c.up.y) || !finite_f32(c.up.z) ||
-        !finite_f32(c.fov_deg) || !finite_f32(c.near_z) || !finite_f32(c.far_z)) {
-        record_anomaly(buf, "world_to_screen_3d", "non-finite camera parameters");
-        set_host_error(buf, "world_to_screen_3d: non-finite camera parameters");
+    const auto& camera = frame_buffer->camera_3d;
+    if (!finite_f32(camera.pos.x) || !finite_f32(camera.pos.y) || !finite_f32(camera.pos.z) ||
+        !finite_f32(camera.target.x) || !finite_f32(camera.target.y) || !finite_f32(camera.target.z) ||
+        !finite_f32(camera.up.x) || !finite_f32(camera.up.y) || !finite_f32(camera.up.z) ||
+        !finite_f32(camera.fov_deg) || !finite_f32(camera.near_z) || !finite_f32(camera.far_z)) {
+        record_anomaly(frame_buffer, "world_to_screen_3d", "non-finite camera parameters");
+        set_host_error(frame_buffer, "world_to_screen_3d: non-finite camera parameters");
         return 0;
     }
-    const f32 fb_w = (buf->window_info.framebuffer_w > 0u && buf->window_info.framebuffer_h > 0u)
-                         ? static_cast<f32>(buf->window_info.framebuffer_w)
+    const f32 fb_w = (frame_buffer->window_info.framebuffer_w > 0u && frame_buffer->window_info.framebuffer_h > 0u)
+                         ? static_cast<f32>(frame_buffer->window_info.framebuffer_w)
                          : 640.0f;
-    const f32 fb_h = (buf->window_info.framebuffer_w > 0u && buf->window_info.framebuffer_h > 0u)
-                         ? static_cast<f32>(buf->window_info.framebuffer_h)
+    const f32 fb_h = (frame_buffer->window_info.framebuffer_w > 0u && frame_buffer->window_info.framebuffer_h > 0u)
+                         ? static_cast<f32>(frame_buffer->window_info.framebuffer_h)
                          : 360.0f;
-    const f32 aspect = (buf->target_aspect > 0.01f && finite_f32(buf->target_aspect))
-                           ? buf->target_aspect
+    const f32 aspect = (frame_buffer->target_aspect > 0.01f && finite_f32(frame_buffer->target_aspect))
+                           ? frame_buffer->target_aspect
                            : (fb_w / fb_h);
 
-    const f32 fx = c.target.x - c.pos.x;
-    const f32 fy = c.target.y - c.pos.y;
-    const f32 fz = c.target.z - c.pos.z;
-    const f32 fl = std::sqrt(fx * fx + fy * fy + fz * fz);
-    const f32 zx = (fl > 1e-6f) ? (fx / fl) : 0.0f;
-    const f32 zy = (fl > 1e-6f) ? (fy / fl) : 0.0f;
-    const f32 zz = (fl > 1e-6f) ? (fz / fl) : 1.0f;
+    const CameraBasisLH basis = compute_camera_basis_lh(camera);
 
-    f32 ux = c.up.x;
-    f32 uy = c.up.y;
-    f32 uz = c.up.z;
-    f32 rx = uy * zz - uz * zy;
-    f32 ry = uz * zx - ux * zz;
-    f32 rz = ux * zy - uy * zx;
-    f32 rl = std::sqrt(rx * rx + ry * ry + rz * rz);
-    if (rl <= 1e-5f) {
-        ux = 0.0f;
-        uy = (std::fabs(zy) > 0.98f) ? 0.0f : 1.0f;
-        uz = (std::fabs(zy) > 0.98f) ? 1.0f : 0.0f;
-        rx = uy * zz - uz * zy;
-        ry = uz * zx - ux * zz;
-        rz = ux * zy - uy * zx;
-        rl = std::sqrt(rx * rx + ry * ry + rz * rz);
-    }
-    const f32 inv_rl = (rl > 1e-6f) ? (1.0f / rl) : 1.0f;
-    rx *= inv_rl;
-    ry *= inv_rl;
-    rz *= inv_rl;
+    const f32 rel_x = wx - camera.pos.x;
+    const f32 rel_y = wy - camera.pos.y;
+    const f32 rel_z = wz - camera.pos.z;
 
-    const f32 yx = zy * rz - zz * ry;
-    const f32 yy = zz * rx - zx * rz;
-    const f32 yz = zx * ry - zy * rx;
+    const f32 view_x = rel_x * basis.right.x + rel_y * basis.right.y + rel_z * basis.right.z;
+    const f32 view_y = rel_x * basis.up.x + rel_y * basis.up.y + rel_z * basis.up.z;
+    const f32 view_z = rel_x * basis.forward.x + rel_y * basis.forward.y + rel_z * basis.forward.z;
 
-    const f32 rel_x = wx - c.pos.x;
-    const f32 rel_y = wy - c.pos.y;
-    const f32 rel_z = wz - c.pos.z;
-
-    const f32 vx = rel_x * rx + rel_y * ry + rel_z * rz;
-    const f32 vy = rel_x * yx + rel_y * yy + rel_z * yz;
-    const f32 vz = rel_x * zx + rel_y * zy + rel_z * zz;
-
-    const f32 fov_rad = std::clamp(c.fov_deg, 10.0f, 150.0f) * 3.1415926535f / 180.0f;
+    const f32 fov_rad = std::clamp(camera.fov_deg, 10.0f, 150.0f) * 3.1415926535f / 180.0f;
     const f32 proj_y = 1.0f / std::tan(fov_rad * 0.5f);
     const f32 proj_x = proj_y / std::max(aspect, 0.1f);
-    const f32 zn = std::max(c.near_z, 0.01f);
-    const f32 zf = std::max(c.far_z, zn + 1.0f);
-    const f32 q = zf / (zf - zn);
+    const f32 near_z = std::max(camera.near_z, 0.01f);
+    const f32 far_z = std::max(camera.far_z, near_z + 1.0f);
+    const f32 depth_scale = far_z / (far_z - near_z);
 
-    const f32 clip_x = vx * proj_x;
-    const f32 clip_y = vy * proj_y;
-    const f32 clip_z = vz * q - zn * q;
-    const f32 clip_w = vz;
+    const f32 clip_x = view_x * proj_x;
+    const f32 clip_y = view_y * proj_y;
+    const f32 clip_z = view_z * depth_scale - near_z * depth_scale;
+    const f32 clip_w = view_z;
 
     if (clip_w <= 1e-5f || !finite_f32(clip_x) || !finite_f32(clip_y) ||
         !finite_f32(clip_z) || !finite_f32(clip_w)) {
@@ -1237,7 +1238,7 @@ int cb_world_to_screen_3d(void* user, float wx, float wy, float wz,
     if (out_sx) *out_sx = (ndc_x + 1.0f) * 0.5f * fb_w;
     if (out_sy) *out_sy = (1.0f - ndc_y) * 0.5f * fb_h;
     if (out_ndc_z) *out_ndc_z = ndc_z;
-    clear_host_error(buf);
+    clear_host_error(frame_buffer);
     return 1;
 }
 
@@ -1351,27 +1352,27 @@ int cb_ik_solve_two_bone_3d(void* user,
         set_host_error(buf, "ik_solve_two_bone_3d: non-finite IK input coordinates");
         return 0;
     }
-    const geai::ik::TwoBoneIkResult res = geai::ik::solve_two_bone_ik(
+    const geai::ik::TwoBoneIkResult ik_result = geai::ik::solve_two_bone_ik(
         {root_x, root_y, root_z},
         {mid_x, mid_y, mid_z},
         {end_x, end_y, end_z},
         {target_x, target_y, target_z},
         {pole_x, pole_y, pole_z});
-    out_result->mid_x = res.mid_pos.x;
-    out_result->mid_y = res.mid_pos.y;
-    out_result->mid_z = res.mid_pos.z;
-    out_result->end_x = res.end_pos.x;
-    out_result->end_y = res.end_pos.y;
-    out_result->end_z = res.end_pos.z;
-    out_result->root_qx = res.root_rot.x;
-    out_result->root_qy = res.root_rot.y;
-    out_result->root_qz = res.root_rot.z;
-    out_result->root_qw = res.root_rot.w;
-    out_result->mid_qx = res.mid_rot.x;
-    out_result->mid_qy = res.mid_rot.y;
-    out_result->mid_qz = res.mid_rot.z;
-    out_result->mid_qw = res.mid_rot.w;
-    out_result->reachable = res.reachable ? 1u : 0u;
+    out_result->mid_x = ik_result.mid_pos.x;
+    out_result->mid_y = ik_result.mid_pos.y;
+    out_result->mid_z = ik_result.mid_pos.z;
+    out_result->end_x = ik_result.end_pos.x;
+    out_result->end_y = ik_result.end_pos.y;
+    out_result->end_z = ik_result.end_pos.z;
+    out_result->root_qx = ik_result.root_rot.x;
+    out_result->root_qy = ik_result.root_rot.y;
+    out_result->root_qz = ik_result.root_rot.z;
+    out_result->root_qw = ik_result.root_rot.w;
+    out_result->mid_qx = ik_result.mid_rot.x;
+    out_result->mid_qy = ik_result.mid_rot.y;
+    out_result->mid_qz = ik_result.mid_rot.z;
+    out_result->mid_qw = ik_result.mid_rot.w;
+    out_result->reachable = ik_result.reachable ? 1u : 0u;
     clear_host_error(buf);
     return 1;
 }
