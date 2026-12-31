@@ -455,8 +455,11 @@ void print_headless_result_json(const ModuleRunOptions& opts,
               << ",\"ticks\":" << opts.ticks
               << ",\"frames\":" << frame_count
               << ",\"sfx_events\":" << capture.sfx_events
-              << ",\"anomalies\":" << capture.anomalies
-              << ",\"state_hash\":\"" << format_hex_u64(state_hash) << "\"";
+              << ",\"anomalies\":" << capture.anomalies;
+    if (capture.anomalies > 0u) {
+        std::cout << ",\"anomaly_details\":" << serialize_anomaly_details_json(capture, 10u);
+    }
+    std::cout << ",\"state_hash\":\"" << format_hex_u64(state_hash) << "\"";
     if (opts.verify_determinism) {
         std::cout << ",\"deterministic\":" << (deterministic ? "true" : "false");
         if (!deterministic && !det_error.empty()) {
@@ -617,6 +620,7 @@ int run_module_headless(ModuleRunOptions& opts,
         }
 
         apply_headless_tick_input(ctx, capture, scripted_inputs, t, opts.width, opts.height);
+        capture.current_tick = ctx.tick;
 
         if (!opts.record_inputs_path.empty()) {
             recorded_inputs.push_back(GeaiInputRecord{

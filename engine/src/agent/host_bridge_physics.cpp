@@ -21,7 +21,7 @@ bool ensure_physics_3d_initialized(FrameCaptureBuffer* buf) noexcept {
     }
     if (buf->physics_3d.capacity() == 0u) {
         if (!buf->physics_3d_arena.is_initialized()) {
-            if (!buf->physics_3d_arena.init(1024ULL * 1024ULL, 256ULL * 1024ULL, geai::memory::MEM_PHYSICS)) {
+            if (!buf->physics_3d_arena.init(2ULL * 1024ULL * 1024ULL, 512ULL * 1024ULL, geai::memory::MEM_PHYSICS)) {
                 return false;
             }
         }
@@ -55,6 +55,7 @@ void cb_physics_3d_clear(void* user) {
         buf->physics_3d_layers.clear();
         buf->physics_3d_bodies.clear();
     }
+    buf->physics_3d_contacts.clear();
 }
 
 uint32_t cb_physics_3d_add_box(void* user,
@@ -138,6 +139,8 @@ uint32_t cb_physics_3d_add_dynamic_box(void* user,
     desc.shape = geai::physics3d::ShapeType::AABB;
     desc.is_static = 0u;
     desc.inv_mass = 1.0f / mass;
+    desc.friction = 0.68f;
+    desc.restitution = 0.08f;
     desc.layer_mask = (layer_mask == 0u) ? 0xFFFFFFFFu : layer_mask;
     desc.collide_mask = 0xFFFFFFFFu;
 
@@ -185,6 +188,8 @@ uint32_t cb_physics_3d_add_sphere(void* user,
         desc.is_static = 0u;
         desc.inv_mass = 1.0f / mass;
     }
+    desc.friction = 0.55f;
+    desc.restitution = 0.22f;
     desc.layer_mask = (layer_mask == 0u) ? 0xFFFFFFFFu : layer_mask;
     desc.collide_mask = 0xFFFFFFFFu;
 
@@ -289,8 +294,87 @@ void cb_physics_3d_step(void* user, float dt, float gravity_y) {
         set_host_error(buf, "physics_3d_step: failed to initialize scratch allocator");
         return;
     }
-    (void)buf->physics_3d.step(scratch, clamped_dt, {0.0f, gravity_y, 0.0f}, nullptr, 0u);
+    geai::physics3d::Contact3D contacts[512]{};
+    const u32 n_contacts = buf->physics_3d.step(scratch, clamped_dt, {0.0f, gravity_y, 0.0f}, contacts, 512u);
+    constexpr usize kMaxQueuedContacts = 1024u;
+    for (u32 i = 0u; i < n_contacts && buf->physics_3d_contacts.size() < kMaxQueuedContacts; ++i) {
+        GeaiPhysicsContact3D c{};
+        c.body_a = contacts[i].body_a;
+        c.body_b = contacts[i].body_b;
+        c.px = contacts[i].point.x;
+        c.py = contacts[i].point.y;
+        c.pz = contacts[i].point.z;
+        c.nx = contacts[i].normal.x;
+        c.ny = contacts[i].normal.y;
+        c.nz = contacts[i].normal.z;
+        c.impulse = contacts[i].impulse;
+        buf->physics_3d_contacts.push_back(c);
+    }
     clear_host_error(buf);
+}
+
+int cb_physics_3d_get_body_rot(void* user,
+                               uint32_t body_id,
+                               float* out_qx, float* out_qy, float* out_qz, float* out_qw) {
+    if (!user) {
+        return 0;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (buf->physics_3d.capacity() == 0u || !buf->physics_3d.is_active(body_id)) {
+        set_host_error(buf, "physics_3d_get_body_rot: invalid or inactive body id");
+        return 0;
+    }
+    const geai::physics3d::Quat q = buf->physics_3d.rotation(body_id);
+    if (out_qx) *out_qx = q.x;
+    if (out_qy) *out_qy = q.y;
+    if (out_qz) *out_qz = q.z;
+    if (out_qw) *out_qw = q.w;
+    clear_host_error(buf);
+    return 1;
+}
+
+int cb_physics_3d_apply_impulse_at_point(void* user,
+                                         uint32_t body_id,
+                                         float ix, float iy, float iz,
+                                         float px, float py, float pz) {
+    if (!user) {
+        return 0;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(ix) || !finite_f32(iy) || !finite_f32(iz) ||
+        !finite_f32(px) || !finite_f32(py) || !finite_f32(pz)) {
+        record_anomaly(buf, "physics_3d_apply_impulse_at_point", "non-finite argument");
+        set_host_error(buf, "physics_3d_apply_impulse_at_point: non-finite argument");
+        return 0;
+    }
+    if (buf->physics_3d.capacity() == 0u || !buf->physics_3d.is_active(body_id)) {
+        set_host_error(buf, "physics_3d_apply_impulse_at_point: invalid or inactive body id");
+        return 0;
+    }
+    const bool ok = buf->physics_3d.apply_impulse_at_point(body_id, {ix, iy, iz}, {px, py, pz});
+    if (ok) {
+        clear_host_error(buf);
+    }
+    return ok ? 1 : 0;
+}
+
+uint32_t cb_physics_3d_poll_contacts(void* user,
+                                     GeaiPhysicsContact3D* out_contacts,
+                                     uint32_t max_contacts) {
+    if (!user) {
+        return 0u;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    const u32 avail = static_cast<u32>(buf->physics_3d_contacts.size());
+    if (!out_contacts || max_contacts == 0u) {
+        return avail;
+    }
+    const u32 copy_count = std::min(avail, max_contacts);
+    for (u32 i = 0u; i < copy_count; ++i) {
+        out_contacts[i] = buf->physics_3d_contacts[i];
+    }
+    buf->physics_3d_contacts.clear();
+    return copy_count;
 }
 
 int cb_physics_3d_get_body_pos(void* user,
@@ -764,6 +848,91 @@ int cb_camera_screen_to_ray_3d(void* user,
     if (out_dx) *out_dx = dx;
     if (out_dy) *out_dy = dy;
     if (out_dz) *out_dz = dz;
+    clear_host_error(buf);
+    return 1;
+}
+
+int cb_camera_world_to_screen_3d(void* user,
+                                 float wx, float wy, float wz,
+                                 float* out_sx, float* out_sy,
+                                 uint32_t* out_in_front) {
+    if (out_in_front) *out_in_front = 0u;
+    if (!user) {
+        return 0;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!buf->has_camera_3d) {
+        set_host_error(buf, "camera_world_to_screen_3d: no active 3D camera");
+        return 0;
+    }
+    if (!finite_f32(wx) || !finite_f32(wy) || !finite_f32(wz)) {
+        record_anomaly(buf, "camera_world_to_screen_3d", "non-finite world position");
+        set_host_error(buf, "camera_world_to_screen_3d: non-finite world position");
+        return 0;
+    }
+    const auto& c = buf->camera_3d;
+    const f32 fb_w = (buf->window_info.framebuffer_w > 0u && buf->window_info.framebuffer_h > 0u)
+                         ? static_cast<f32>(buf->window_info.framebuffer_w)
+                         : 640.0f;
+    const f32 fb_h = (buf->window_info.framebuffer_w > 0u && buf->window_info.framebuffer_h > 0u)
+                         ? static_cast<f32>(buf->window_info.framebuffer_h)
+                         : 360.0f;
+    const f32 aspect = (buf->target_aspect > 0.01f && finite_f32(buf->target_aspect))
+                           ? buf->target_aspect
+                           : (fb_w / fb_h);
+
+    const f32 fx = c.target.x - c.pos.x;
+    const f32 fy = c.target.y - c.pos.y;
+    const f32 fz = c.target.z - c.pos.z;
+    const f32 fl = std::sqrt(fx * fx + fy * fy + fz * fz);
+    const f32 zx = (fl > 1e-6f) ? (fx / fl) : 0.0f;
+    const f32 zy = (fl > 1e-6f) ? (fy / fl) : 0.0f;
+    const f32 zz = (fl > 1e-6f) ? (fz / fl) : 1.0f;
+
+    f32 ux = c.up.x, uy = c.up.y, uz = c.up.z;
+    f32 rx = uy * zz - uz * zy;
+    f32 ry = uz * zx - ux * zz;
+    f32 rz = ux * zy - uy * zx;
+    f32 rl = std::sqrt(rx * rx + ry * ry + rz * rz);
+    if (rl <= 1e-5f) {
+        ux = 0.0f;
+        uy = (std::fabs(zy) > 0.98f) ? 0.0f : 1.0f;
+        uz = (std::fabs(zy) > 0.98f) ? 1.0f : 0.0f;
+        rx = uy * zz - uz * zy;
+        ry = uz * zx - ux * zz;
+        rz = ux * zy - uy * zx;
+        rl = std::sqrt(rx * rx + ry * ry + rz * rz);
+    }
+    const f32 inv_rl = (rl > 1e-6f) ? (1.0f / rl) : 1.0f;
+    rx *= inv_rl; ry *= inv_rl; rz *= inv_rl;
+    const f32 yx = zy * rz - zz * ry;
+    const f32 yy = zz * rx - zx * rz;
+    const f32 yz = zx * ry - zy * rx;
+
+    const f32 rel_x = wx - c.pos.x;
+    const f32 rel_y = wy - c.pos.y;
+    const f32 rel_z = wz - c.pos.z;
+    const f32 vx = rel_x * rx + rel_y * ry + rel_z * rz;
+    const f32 vy = rel_x * yx + rel_y * yy + rel_z * yz;
+    const f32 vz = rel_x * zx + rel_y * zy + rel_z * zz;
+
+    const bool in_front = (vz > 1e-4f);
+    if (out_in_front) *out_in_front = in_front ? 1u : 0u;
+    if (!in_front) {
+        if (out_sx) *out_sx = -1000.0f;
+        if (out_sy) *out_sy = -1000.0f;
+        clear_host_error(buf);
+        return 1;
+    }
+
+    const f32 fov_rad = std::clamp(c.fov_deg, 10.0f, 150.0f) * 3.1415926535f / 180.0f;
+    const f32 ys = 1.0f / std::tan(fov_rad * 0.5f);
+    const f32 xs = ys / std::max(aspect, 0.1f);
+    const f32 ndc_x = (vx * xs) / vz;
+    const f32 ndc_y = (vy * ys) / vz;
+
+    if (out_sx) *out_sx = (ndc_x * 0.5f + 0.5f) * 640.0f;
+    if (out_sy) *out_sy = (0.5f - ndc_y * 0.5f) * 360.0f;
     clear_host_error(buf);
     return 1;
 }

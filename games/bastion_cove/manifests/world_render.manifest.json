@@ -1,0 +1,11 @@
+{
+  "name": "world_render",
+  "owner_agent": "agent-world-render",
+  "phase": "render",
+  "reads": ["transform", "collider", "health", "inventory", "light", "particles", "camera"],
+  "writes": ["camera"],
+  "after": ["fx_lighting"],
+  "events_published": [],
+  "events_subscribed": [],
+  "owned_files": ["games/bastion_cove/systems/world_render.cpp", "games/bastion_cove/systems/cove_models.hpp"]
+}

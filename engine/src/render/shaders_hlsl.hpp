@@ -251,7 +251,10 @@ cbuffer MeshCB : register(b0) {
     float4 fog_range_pbr;    // x = fog_start, y = fog_end, z = roughness, w = metallic
     float4 pbr_extra;        // x = emissive, y = normal_scale, z = has_normal_map, w = has_orm_map
     float4 shadow_params;    // x = shadow_enabled, y = bias, z = strength, w = inv_shadow_res
-    float4 pbr_extra2;       // x = has_emissive_map, yzw = pad
+    float4 pbr_extra2;       // x = has_emissive_map, y = alpha_cutoff, z = debug_view_mode, w = alpha_mode
+    float4 uv_transform;     // xy = uv_scale, zw = uv_offset
+    float4 dir_light_color;  // rgb = color, w = intensity
+    float4 shading_params;   // x = shading_mode (0=PBR, 1=Toon, 2=Unlit)
     struct {
         float4 pos_radius;
         float4 color_int;
@@ -290,7 +293,7 @@ PSIn main(VSIn input) {
     float wn_len = length(wn);
     o.normal = (wn_len > 1e-5f) ? (wn / wn_len) : float3(0.0f, 1.0f, 0.0f);
     o.color = input.color;
-    o.uv = input.uv;
+    o.uv = input.uv * uv_transform.xy + uv_transform.zw;
     o.shadow_pos = mul(world, light_view_proj);
     return o;
 }
@@ -308,6 +311,9 @@ cbuffer MeshCB : register(b0) {
     float4 pbr_extra;
     float4 shadow_params;
     float4 pbr_extra2;
+    float4 uv_transform;
+    float4 dir_light_color;
+    float4 shading_params;
     struct {
         float4 pos_radius;
         float4 color_int;
@@ -352,7 +358,7 @@ PSIn main(VSIn input) {
     float wn_len = length(wn);
     o.normal = (wn_len > 1e-5f) ? (wn / wn_len) : float3(0.0f, 1.0f, 0.0f);
     o.color = input.color * input.inst_color;
-    o.uv = input.uv;
+    o.uv = input.uv * uv_transform.xy + uv_transform.zw;
     o.shadow_pos = mul(world, light_view_proj);
     return o;
 }
@@ -456,6 +462,9 @@ cbuffer MeshCB : register(b0) {
     float4 pbr_extra;
     float4 shadow_params;
     float4 pbr_extra2;
+    float4 uv_transform;
+    float4 dir_light_color;
+    float4 shading_params;
     struct {
         float4 pos_radius;
         float4 color_int;
@@ -518,7 +527,7 @@ PSIn main(VSIn input) {
     float wn_len = length(wn);
     o.normal = (wn_len > 1e-8f) ? (wn / wn_len) : float3(0.0f, 1.0f, 0.0f);
     o.color = input.color;
-    o.uv = input.uv;
+    o.uv = input.uv * uv_transform.xy + uv_transform.zw;
     o.shadow_pos = mul(world, light_view_proj);
     return o;
 }
@@ -536,6 +545,9 @@ cbuffer MeshCB : register(b0) {
     float4 pbr_extra;        // x = emissive, y = normal_scale, z = has_normal_map, w = has_orm_map
     float4 shadow_params;    // x = shadow_enabled, y = bias, z = strength, w = inv_shadow_res
     float4 pbr_extra2;       // x = has_emissive_map, y = alpha_cutoff (<0 disabled), z = debug_view_mode, w = alpha_mode
+    float4 uv_transform;     // xy = uv_scale, zw = uv_offset
+    float4 dir_light_color;  // rgb = color, w = intensity
+    float4 shading_params;   // x = shading_mode (0=PBR, 1=Toon, 2=Unlit)
     struct {
         float4 pos_radius;
         float4 color_int;
@@ -702,83 +714,120 @@ float4 main(PSIn input) : SV_TARGET {
     float sky_t = saturate(n.y * 0.5f + 0.5f);
     float3 ground_amb = float3(ambient * 0.65f, ambient * 0.62f, ambient * 0.72f);
     float3 sky_amb    = float3(ambient * 1.15f, ambient * 1.25f, ambient * 1.48f);
-    float diffuse_scale = 1.0f - metallic;
-    float3 light_accum = lerp(ground_amb, sky_amb, sky_t) * tex_ao +
-                         float3(ndl, ndl, ndl) * (0.92f * diffuse_scale * shadow);
+    float3 key_tint   = dir_light_color.rgb * max(dir_light_color.w, 0.0f);
+    float3 lit = base.rgb;
 
-    // Cook-Torrance GGX key specular + Procedural IBL Environment Reflection (Split-Sum Fresnel)
-    float3 f0 = lerp(float3(0.04f, 0.04f, 0.04f), base.rgb, metallic);
-    float3 spec_key = ggx_spec(n, view_dir, l, roughness, f0) * (ndl * (0.45f + metallic * 0.45f) * shadow);
-    float ndv = saturate(dot(n, view_dir));
-    float3 r_vec = reflect(-view_dir, n);
-    float r_sky = saturate(r_vec.y * 0.5f + 0.5f);
-    float3 env_sharp = lerp(ground_amb * 1.4f, sky_amb * 1.9f, pow(max(r_sky, 1e-5f), 0.65f));
-    float r_sun = pow(max(dot(r_vec, l), 1e-5f), lerp(64.0f, 4.0f, roughness)) * (1.0f - roughness * 0.7f);
-    float3 env_refl = lerp(env_sharp + float3(r_sun, r_sun * 0.95f, r_sun * 0.85f) * 0.65f,
-                           lerp(ground_amb, sky_amb, sky_t),
-                           roughness * roughness);
-    float omndv = max(1.0f - ndv, 0.0f);
-    float omndv2 = omndv * omndv;
-    float f_ibl_t = omndv2 * omndv2 * omndv;
-    float3 f_ibl = f0 + (max(float3(1.0f - roughness, 1.0f - roughness, 1.0f - roughness), f0) - f0) * f_ibl_t;
-    float3 spec_accum = spec_key + env_refl * f_ibl * (0.55f + metallic * 0.65f);
+    if (shading_params.x > 1.5f) {
+        // Unlit shading mode: bypass lighting/shadows, keep emissive and optional fog.
+        float em_factor = max(pbr_extra.x, 0.0f) * 2.2f;
+        float3 emissive_rgb = (pbr_extra2.x > 0.5f)
+            ? (srgb_to_linear(g_emissive_tex.Sample(g_pbr_samp, input.uv).rgb) * em_factor)
+            : (base.rgb * em_factor);
+        lit = base.rgb + emissive_rgb;
+    } else if (shading_params.x > 0.5f) {
+        // Stylized Toon/Cel shading mode: 3-band quantized diffuse + crisp Fresnel rim.
+        float ndl_s = ndl * shadow;
+        float band = (ndl_s > 0.55f) ? 1.0f : ((ndl_s > 0.15f) ? 0.68f : 0.32f);
+        float3 toon_light = lerp(ground_amb, sky_amb, sky_t) * tex_ao + key_tint * (band * 0.88f);
+        uint count_t = (uint)point_meta.x;
+        for (uint ti = 0u; ti < 64u; ++ti) {
+            if (ti >= count_t) break;
+            float3 to_l = point_lights[ti].pos_radius.xyz - input.world_pos;
+            float rad = max(point_lights[ti].pos_radius.w, 0.0001f);
+            float d2 = dot(to_l, to_l);
+            if (d2 >= rad * rad) continue;
+            float d = sqrt(d2);
+            float att = 1.0f - smoothstep(0.0f, rad, d);
+            float t_ndl = max(dot(n, (d > 0.0001f) ? (to_l / d) : float3(0.0f, 1.0f, 0.0f)), 0.0f);
+            float t_band = (t_ndl > 0.35f) ? 1.0f : 0.35f;
+            toon_light += point_lights[ti].color_int.rgb * (point_lights[ti].color_int.w * att * att * t_band);
+        }
+        float ndv_t = saturate(dot(n, view_dir));
+        float rim = smoothstep(0.62f, 0.72f, 1.0f - ndv_t) * 0.22f;
+        float em_factor = max(pbr_extra.x, 0.0f) * 2.2f;
+        float3 emissive_rgb = (pbr_extra2.x > 0.5f)
+            ? (srgb_to_linear(g_emissive_tex.Sample(g_pbr_samp, input.uv).rgb) * em_factor)
+            : (base.rgb * em_factor);
+        lit = base.rgb * toon_light + base.rgb * rim * key_tint + emissive_rgb;
+    } else {
+        float diffuse_scale = 1.0f - metallic;
+        float3 light_accum = lerp(ground_amb, sky_amb, sky_t) * tex_ao +
+                             key_tint * (ndl * 0.92f * diffuse_scale * shadow);
 
-    uint count = (uint)point_meta.x;
-    for (uint i = 0u; i < 64u; ++i) {
-        if (i >= count) {
-            break;
+        // Cook-Torrance GGX key specular + Procedural IBL Environment Reflection (Split-Sum Fresnel)
+        float3 f0 = lerp(float3(0.04f, 0.04f, 0.04f), base.rgb, metallic);
+        float3 spec_key = ggx_spec(n, view_dir, l, roughness, f0) * key_tint * (ndl * (0.45f + metallic * 0.45f) * shadow);
+        float ndv = saturate(dot(n, view_dir));
+        float3 r_vec = reflect(-view_dir, n);
+        float r_sky = saturate(r_vec.y * 0.5f + 0.5f);
+        float3 env_sharp = lerp(ground_amb * 1.4f, sky_amb * 1.9f, pow(max(r_sky, 1e-5f), 0.65f));
+        float r_sun = pow(max(dot(r_vec, l), 1e-5f), lerp(64.0f, 4.0f, roughness)) * (1.0f - roughness * 0.7f);
+        float3 env_refl = lerp(env_sharp + key_tint * (r_sun * 0.65f),
+                               lerp(ground_amb, sky_amb, sky_t),
+                               roughness * roughness);
+        float omndv = max(1.0f - ndv, 0.0f);
+        float omndv2 = omndv * omndv;
+        float f_ibl_t = omndv2 * omndv2 * omndv;
+        float3 f_ibl = f0 + (max(float3(1.0f - roughness, 1.0f - roughness, 1.0f - roughness), f0) - f0) * f_ibl_t;
+        float3 spec_accum = spec_key + env_refl * f_ibl * (0.55f + metallic * 0.65f);
+
+        uint count = (uint)point_meta.x;
+        for (uint i = 0u; i < 64u; ++i) {
+            if (i >= count) {
+                break;
+            }
+            float3 to_light = point_lights[i].pos_radius.xyz - input.world_pos;
+            float radius = max(point_lights[i].pos_radius.w, 0.0001f);
+            float dist_sq = dot(to_light, to_light);
+            if (dist_sq >= radius * radius) {
+                continue;
+            }
+            float dist = sqrt(dist_sq);
+            float att = 1.0f - smoothstep(0.0f, radius, dist);
+            att = att * att;
+            float3 pl_dir = (dist > 0.0001f) ? (to_light / dist) : float3(0.0f, 1.0f, 0.0f);
+            float pl_ndl = max(dot(n, pl_dir), 0.0f);
+            float3 pl_spec = ggx_spec(n, view_dir, pl_dir, roughness, f0) * (pl_ndl * 0.45f);
+            light_accum += point_lights[i].color_int.rgb * (point_lights[i].color_int.w * att * (0.22f + 0.78f * pl_ndl) * diffuse_scale);
+            spec_accum += point_lights[i].color_int.rgb * (point_lights[i].color_int.w * att) * pl_spec;
         }
-        float3 to_light = point_lights[i].pos_radius.xyz - input.world_pos;
-        float radius = max(point_lights[i].pos_radius.w, 0.0001f);
-        float dist_sq = dot(to_light, to_light);
-        if (dist_sq >= radius * radius) {
-            continue;
+
+        uint spot_count = (uint)spot_meta.x;
+        for (uint s = 0u; s < 16u; ++s) {
+            if (s >= spot_count) {
+                break;
+            }
+            float3 to_spot = spot_lights[s].pos_range.xyz - input.world_pos;
+            float range = max(spot_lights[s].pos_range.w, 0.0001f);
+            float dist_sq = dot(to_spot, to_spot);
+            if (dist_sq >= range * range) {
+                continue;
+            }
+            float dist = sqrt(dist_sq);
+            float att = 1.0f - smoothstep(0.0f, range, dist);
+            att = att * att;
+            float3 sl_dir = (dist > 0.0001f) ? (to_spot / dist) : float3(0.0f, 1.0f, 0.0f);
+            float3 cone_dir = safe_normalize(spot_lights[s].dir_inner.xyz, float3(0.0f, -1.0f, 0.0f));
+            float theta = dot(-sl_dir, cone_dir);
+            float outer_cos = spot_lights[s].color_outer.w;
+            float inner_cos = max(spot_lights[s].dir_inner.w, outer_cos + 0.0001f);
+            float cone = smoothstep(outer_cos, inner_cos, theta);
+            if (cone <= 0.0001f) {
+                continue;
+            }
+            float sl_ndl = max(dot(n, sl_dir), 0.0f);
+            float3 sl_spec = ggx_spec(n, view_dir, sl_dir, roughness, f0) * (sl_ndl * 0.55f);
+            float contrib = spot_lights[s].intensity_pad.x * att * cone;
+            light_accum += spot_lights[s].color_outer.rgb * (contrib * (0.18f + 0.82f * sl_ndl) * diffuse_scale);
+            spec_accum += spot_lights[s].color_outer.rgb * contrib * sl_spec;
         }
-        float dist = sqrt(dist_sq);
-        float att = 1.0f - smoothstep(0.0f, radius, dist);
-        att = att * att;
-        float3 pl_dir = (dist > 0.0001f) ? (to_light / dist) : float3(0.0f, 1.0f, 0.0f);
-        float pl_ndl = max(dot(n, pl_dir), 0.0f);
-        float3 pl_spec = ggx_spec(n, view_dir, pl_dir, roughness, f0) * (pl_ndl * 0.45f);
-        light_accum += point_lights[i].color_int.rgb * (point_lights[i].color_int.w * att * (0.22f + 0.78f * pl_ndl) * diffuse_scale);
-        spec_accum += point_lights[i].color_int.rgb * (point_lights[i].color_int.w * att) * pl_spec;
+
+        float em_factor = max(pbr_extra.x, 0.0f) * 2.2f;
+        float3 emissive_rgb = (pbr_extra2.x > 0.5f)
+            ? (srgb_to_linear(g_emissive_tex.Sample(g_pbr_samp, input.uv).rgb) * em_factor)
+            : (base.rgb * em_factor);
+        lit = base.rgb * light_accum + spec_accum + emissive_rgb;
     }
-
-    uint spot_count = (uint)spot_meta.x;
-    for (uint s = 0u; s < 16u; ++s) {
-        if (s >= spot_count) {
-            break;
-        }
-        float3 to_spot = spot_lights[s].pos_range.xyz - input.world_pos;
-        float range = max(spot_lights[s].pos_range.w, 0.0001f);
-        float dist_sq = dot(to_spot, to_spot);
-        if (dist_sq >= range * range) {
-            continue;
-        }
-        float dist = sqrt(dist_sq);
-        float att = 1.0f - smoothstep(0.0f, range, dist);
-        att = att * att;
-        float3 sl_dir = (dist > 0.0001f) ? (to_spot / dist) : float3(0.0f, 1.0f, 0.0f);
-        float3 cone_dir = safe_normalize(spot_lights[s].dir_inner.xyz, float3(0.0f, -1.0f, 0.0f));
-        float theta = dot(-sl_dir, cone_dir);
-        float outer_cos = spot_lights[s].color_outer.w;
-        float inner_cos = max(spot_lights[s].dir_inner.w, outer_cos + 0.0001f);
-        float cone = smoothstep(outer_cos, inner_cos, theta);
-        if (cone <= 0.0001f) {
-            continue;
-        }
-        float sl_ndl = max(dot(n, sl_dir), 0.0f);
-        float3 sl_spec = ggx_spec(n, view_dir, sl_dir, roughness, f0) * (sl_ndl * 0.55f);
-        float contrib = spot_lights[s].intensity_pad.x * att * cone;
-        light_accum += spot_lights[s].color_outer.rgb * (contrib * (0.18f + 0.82f * sl_ndl) * diffuse_scale);
-        spec_accum += spot_lights[s].color_outer.rgb * contrib * sl_spec;
-    }
-
-    float em_factor = max(pbr_extra.x, 0.0f) * 2.2f;
-    float3 emissive_rgb = (pbr_extra2.x > 0.5f)
-        ? (srgb_to_linear(g_emissive_tex.Sample(g_pbr_samp, input.uv).rgb) * em_factor)
-        : (base.rgb * em_factor);
-    float3 lit = base.rgb * light_accum + spec_accum + emissive_rgb;
 
     if (fog_color_enable.w > 0.5f) {
         float3 to_frag = input.world_pos - point_meta.yzw;
@@ -885,6 +934,8 @@ struct VSIn {
     float4 pos_size : INST_POS;
     float4 color    : INST_COLOR;
     float  emissive : INST_EMISSIVE;
+    float  rotation : INST_ROT;
+    float4 uv_rect  : INST_UVRECT;
     uint   vid      : SV_VertexID;
 };
 
@@ -909,10 +960,13 @@ PSIn main(VSIn input) {
         float2(1.0f, 0.0f),
     };
     float2 c = kCorners[input.vid] * input.pos_size.w;
-    float3 world = input.pos_size.xyz + cam_right.xyz * c.x + cam_up.xyz * c.y;
+    float rs = sin(input.rotation);
+    float rc = cos(input.rotation);
+    float2 rot_c = float2(c.x * rc - c.y * rs, c.x * rs + c.y * rc);
+    float3 world = input.pos_size.xyz + cam_right.xyz * rot_c.x + cam_up.xyz * rot_c.y;
     PSIn o;
     o.sv_pos = mul(float4(world, 1.0f), view_proj);
-    o.uv = kUvs[input.vid];
+    o.uv = lerp(input.uv_rect.xy, input.uv_rect.zw, kUvs[input.vid]);
     o.color = input.color;
     o.emissive = input.emissive;
     return o;

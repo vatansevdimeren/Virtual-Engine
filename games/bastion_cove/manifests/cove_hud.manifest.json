@@ -1,0 +1,9 @@
+{
+  "name": "cove_hud",
+  "owner_agent": "agent-cove-hud",
+  "phase": "ui",
+  "reads": ["transform", "health", "inventory"],
+  "writes": ["ui"],
+  "after": ["world_render"],
+  "owned_files": ["games/bastion_cove/systems/cove_hud.cpp"]
+}

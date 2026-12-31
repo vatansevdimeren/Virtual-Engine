@@ -1,0 +1,91 @@
+{
+  "name": "hover_drone",
+  "scale": 1.0,
+  "pivot": "center",
+  "materials": [
+    {
+      "name": "shell_white",
+      "base_color": [0.84, 0.88, 0.92, 1.0],
+      "metallic": 0.45,
+      "roughness": 0.28
+    },
+    {
+      "name": "frame_slate",
+      "base_color": [0.18, 0.22, 0.28, 1.0],
+      "metallic": 0.82,
+      "roughness": 0.40
+    },
+    {
+      "name": "optic_cyan",
+      "base_color": [0.20, 0.92, 1.0, 1.0],
+      "metallic": 0.1,
+      "roughness": 0.12,
+      "emissive": [0.3, 0.95, 1.0]
+    },
+    {
+      "name": "thruster_amber",
+      "base_color": [1.0, 0.58, 0.16, 1.0],
+      "metallic": 0.1,
+      "roughness": 0.22,
+      "emissive": [1.0, 0.55, 0.15]
+    }
+  ],
+  "parts": [
+    {
+      "shape": "sphere",
+      "pos": [0.0, 0.0, 0.0],
+      "scale": [1.15, 0.62, 1.15],
+      "segments": 20,
+      "material": "shell_white"
+    },
+    {
+      "shape": "torus",
+      "pos": [0.0, -0.02, 0.0],
+      "scale": [1.18, 0.42, 1.18],
+      "segments": 24,
+      "torus_minor": 0.14,
+      "material": "frame_slate"
+    },
+    {
+      "shape": "sphere",
+      "pos": [0.0, 0.02, 0.52],
+      "scale": [0.38, 0.26, 0.28],
+      "segments": 14,
+      "material": "optic_cyan"
+    },
+    {
+      "shape": "prism",
+      "pos": [0.0, 0.34, -0.10],
+      "scale": [0.42, 0.24, 0.62],
+      "segments": 6,
+      "taper": 0.65,
+      "material": "frame_slate"
+    },
+    {
+      "shape": "cylinder",
+      "pos": [0.68, -0.06, 0.42],
+      "scale": [0.36, 0.16, 0.36],
+      "segments": 12,
+      "mirror_x": true,
+      "mirror_z": true,
+      "material": "frame_slate",
+      "children": [
+        {
+          "shape": "torus",
+          "pos": [0.0, 0.02, 0.0],
+          "scale": [1.15, 0.48, 1.15],
+          "segments": 16,
+          "torus_minor": 0.16,
+          "material": "shell_white"
+        },
+        {
+          "shape": "sphere",
+          "pos": [0.0, -0.14, 0.0],
+          "scale": [0.58, 0.28, 0.58],
+          "segments": 10,
+          "material": "thruster_amber"
+        }
+      ]
+    }
+  ]
+}

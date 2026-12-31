@@ -1,0 +1,15 @@
+{
+  "name": "aegis_bastion_smoke",
+  "ticks": 180,
+  "inputs": [
+    { "from_tick": 0,   "to_tick": 60,  "buttons": 4 },
+    { "from_tick": 60,  "to_tick": 120, "buttons": 18 },
+    { "from_tick": 120, "to_tick": 180, "buttons": 20 }
+  ],
+  "asserts": {
+    "min_meshes_3d": 20,
+    "min_lights_3d": 4,
+    "max_anomalies": 0,
+    "verify_determinism": true
+  }
+}

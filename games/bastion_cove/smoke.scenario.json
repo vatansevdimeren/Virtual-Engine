@@ -1,0 +1,19 @@
+{
+  "name": "bastion_cove_smoke",
+  "ticks": 180,
+  "inputs": [
+    { "from_tick": 0,   "to_tick": 32,  "buttons": 4 },
+    { "from_tick": 20,  "to_tick": 28,  "buttons": 16 },
+    { "from_tick": 32,  "to_tick": 65,  "buttons": 2 },
+    { "from_tick": 60,  "to_tick": 68,  "buttons": 16 },
+    { "from_tick": 90,  "to_tick": 120, "buttons": 1 },
+    { "from_tick": 100, "to_tick": 110, "buttons": 32 },
+    { "from_tick": 130, "to_tick": 140, "buttons": 16 }
+  ],
+  "asserts": {
+    "min_meshes_3d": 45,
+    "min_lights_3d": 2,
+    "max_anomalies": 0,
+    "verify_determinism": true
+  }
+}

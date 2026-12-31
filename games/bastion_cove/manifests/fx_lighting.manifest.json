@@ -1,0 +1,11 @@
+{
+  "name": "fx_lighting",
+  "owner_agent": "agent-fx-lighting",
+  "phase": "post_physics",
+  "reads": ["transform", "collider"],
+  "writes": ["light", "particles"],
+  "after": ["combat_physics"],
+  "events_published": [],
+  "events_subscribed": ["cannon_fire", "keg_explode", "prop_break", "raider_hit", "raider_defeat", "beacon_hit", "hero_dash"],
+  "owned_files": ["games/bastion_cove/systems/fx_lighting.cpp"]
+}

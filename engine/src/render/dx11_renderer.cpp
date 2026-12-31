@@ -89,6 +89,31 @@ void Dx11Renderer::add_spot_light_3d(const SpotLight3D& light) {
     impl_->spot_lights_3d.push_back(normalized);
 }
 
+void Dx11Renderer::set_directional_light_3d(const DirectionalLight3D& light) {
+    if (!impl_) {
+        return;
+    }
+    impl_->dir_light_3d = light;
+    impl_->has_dir_light_3d = true;
+}
+
+void Dx11Renderer::measure_text_default(std::string_view text,
+                                        f32 scale,
+                                        f32& out_w,
+                                        f32& out_h) noexcept {
+    static detail::FontAtlas s_atlas{};
+    static bool s_ready = false;
+    if (!s_ready) {
+        s_ready = detail::build_default_font_atlas(s_atlas, 30);
+    }
+    if (!s_ready) {
+        out_w = 0.0f;
+        out_h = 0.0f;
+        return;
+    }
+    detail::measure_text(s_atlas, text, scale, out_w, out_h);
+}
+
 void Dx11Renderer::set_debug_view_mode(DebugViewMode mode) {
     if (impl_) {
         impl_->debug_view_mode = mode;
@@ -428,6 +453,8 @@ void Dx11Renderer::Impl::reset() {
     last_cam_far_z = 200.0f;
     debug_view_mode = DebugViewMode::Lit;
     wireframe_3d = false;
+    dir_light_3d = DirectionalLight3D{};
+    has_dir_light_3d = false;
     stats = {};
 }
 
@@ -588,23 +615,30 @@ bool Dx11Renderer::init(const GpuConfig& config, std::string& out_error) {
         D3D11_TEXTURE2D_DESC td{};
         td.Width = impl_->font_atlas.width;
         td.Height = impl_->font_atlas.height;
-        td.MipLevels = 1u;
+        td.MipLevels = 0u;
         td.ArraySize = 1u;
         td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
         td.SampleDesc.Count = 1u;
-        td.Usage = D3D11_USAGE_IMMUTABLE;
-        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+        td.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
 
-        D3D11_SUBRESOURCE_DATA init_data{};
-        init_data.pSysMem = impl_->font_atlas.rgba.data();
-        init_data.SysMemPitch = impl_->font_atlas.width * 4u;
+        D3D11_SHADER_RESOURCE_VIEW_DESC srvd{};
+        srvd.Format = td.Format;
+        srvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        srvd.Texture2D.MipLevels = static_cast<UINT>(-1);
+        srvd.Texture2D.MostDetailedMip = 0u;
 
-        if (FAILED(impl_->device->CreateTexture2D(&td, &init_data, impl_->font_tex.GetAddressOf())) ||
-            FAILED(impl_->device->CreateShaderResourceView(impl_->font_tex.Get(), nullptr, impl_->font_srv.GetAddressOf()))) {
+        if (FAILED(impl_->device->CreateTexture2D(&td, nullptr, impl_->font_tex.GetAddressOf())) ||
+            FAILED(impl_->device->CreateShaderResourceView(impl_->font_tex.Get(), &srvd, impl_->font_srv.GetAddressOf()))) {
             out_error = "Failed to create UTF-8 font atlas texture.";
             impl_->reset();
             return false;
         }
+        impl_->context->UpdateSubresource(impl_->font_tex.Get(), 0u, nullptr,
+                                          impl_->font_atlas.rgba.data(),
+                                          impl_->font_atlas.width * 4u, 0u);
+        impl_->context->GenerateMips(impl_->font_srv.Get());
     }
 
     // Samplers
@@ -874,6 +908,8 @@ bool Dx11Renderer::init(const GpuConfig& config, std::string& out_error) {
         {"INST_POS", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, static_cast<UINT>(offsetof(GpuBillboard3D, x)), D3D11_INPUT_PER_INSTANCE_DATA, 1},
         {"INST_COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, static_cast<UINT>(offsetof(GpuBillboard3D, r)), D3D11_INPUT_PER_INSTANCE_DATA, 1},
         {"INST_EMISSIVE", 0, DXGI_FORMAT_R32_FLOAT, 0, static_cast<UINT>(offsetof(GpuBillboard3D, emissive)), D3D11_INPUT_PER_INSTANCE_DATA, 1},
+        {"INST_ROT", 0, DXGI_FORMAT_R32_FLOAT, 0, static_cast<UINT>(offsetof(GpuBillboard3D, rotation)), D3D11_INPUT_PER_INSTANCE_DATA, 1},
+        {"INST_UVRECT", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, static_cast<UINT>(offsetof(GpuBillboard3D, u0)), D3D11_INPUT_PER_INSTANCE_DATA, 1},
     };
     if (FAILED(impl_->device->CreateInputLayout(bb_elems,
                                                 static_cast<UINT>(sizeof(bb_elems) / sizeof(bb_elems[0])),

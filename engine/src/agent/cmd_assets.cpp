@@ -120,43 +120,10 @@ fs::path get_current_executable_path(const char* argv0) {
     }
 }
 
-int run_process_stdout_to_stderr(const std::vector<std::string>& args, std::string& out_error) {
+int run_win32_process_impl(const std::wstring& resolved_exe,
+                           std::wstring& cmdline,
+                           std::string& out_error) {
     out_error.clear();
-    if (args.empty() || args[0].empty()) {
-        out_error = "Empty command arguments";
-        return -1;
-    }
-
-    const std::wstring wexe = utf8_to_wide(args[0]);
-    if (wexe.empty()) {
-        out_error = "Invalid UTF-8 executable name: " + args[0];
-        return -1;
-    }
-
-    const DWORD needed = SearchPathW(nullptr, wexe.c_str(), L".exe", 0u, nullptr, nullptr);
-    if (needed == 0u) {
-        out_error = "Executable not found on PATH: " + args[0];
-        return -1;
-    }
-    std::wstring resolved_exe(static_cast<usize>(needed), L'\0');
-    const DWORD written = SearchPathW(nullptr, wexe.c_str(), L".exe", needed, resolved_exe.data(), nullptr);
-    if (written == 0u || written >= needed) {
-        out_error = "Failed to resolve executable path: " + args[0];
-        return -1;
-    }
-    resolved_exe.resize(written);
-
-    std::wstring cmdline = quote_win32_arg(wexe);
-    for (usize i = 1u; i < args.size(); ++i) {
-        const std::wstring warg = args[i].empty() ? std::wstring{} : utf8_to_wide(args[i]);
-        if (!args[i].empty() && warg.empty()) {
-            out_error = "Invalid UTF-8 process argument";
-            return -1;
-        }
-        cmdline.push_back(L' ');
-        cmdline += quote_win32_arg(warg);
-    }
-
     std::cout.flush();
     std::cerr.flush();
 
@@ -237,6 +204,46 @@ int run_process_stdout_to_stderr(const std::vector<std::string>& args, std::stri
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     return static_cast<int>(exit_code);
+}
+
+int run_process_stdout_to_stderr(const std::vector<std::string>& args, std::string& out_error) {
+    out_error.clear();
+    if (args.empty() || args[0].empty()) {
+        out_error = "Empty command arguments";
+        return -1;
+    }
+
+    const std::wstring wexe = utf8_to_wide(args[0]);
+    if (wexe.empty()) {
+        out_error = "Invalid UTF-8 executable name: " + args[0];
+        return -1;
+    }
+
+    const DWORD needed = SearchPathW(nullptr, wexe.c_str(), L".exe", 0u, nullptr, nullptr);
+    if (needed == 0u) {
+        out_error = "Executable not found on PATH: " + args[0];
+        return -1;
+    }
+    std::wstring resolved_exe(static_cast<usize>(needed), L'\0');
+    const DWORD written = SearchPathW(nullptr, wexe.c_str(), L".exe", needed, resolved_exe.data(), nullptr);
+    if (written == 0u || written >= needed) {
+        out_error = "Failed to resolve executable path: " + args[0];
+        return -1;
+    }
+    resolved_exe.resize(written);
+
+    std::wstring cmdline = quote_win32_arg(wexe);
+    for (usize i = 1u; i < args.size(); ++i) {
+        const std::wstring warg = args[i].empty() ? std::wstring{} : utf8_to_wide(args[i]);
+        if (!args[i].empty() && warg.empty()) {
+            out_error = "Invalid UTF-8 process argument";
+            return -1;
+        }
+        cmdline.push_back(L' ');
+        cmdline += quote_win32_arg(warg);
+    }
+
+    return run_win32_process_impl(resolved_exe, cmdline, out_error);
 }
 #else
 fs::path get_current_executable_path(const char* argv0) {
@@ -593,19 +600,19 @@ int cmd_capabilities() {
         << "\"ok\":true,"
         << "\"engine\":\"Virtual Engine (GameEngineForAI)\","
         << "\"version\":\"10.0.1\","
-        << "\"abi_version\":\"5.0\","
+        << "\"abi_version\":\"5.1\","
         << "\"module_abi_version\":" << GEAI_MODULE_API_VERSION << ","
         << "\"zero_mcp\":true,"
         << "\"zero_third_party_deps\":true,"
         << "\"cli_commands\":["
         << "\"capabilities\",\"daemon\",\"style-init\",\"asset-gen\",\"asset-gen-3d\",\"sfx-gen\",\"asset-cook\",\"asset-cook-3d\",\"asset-verify\",\"audit-visual\",\"new-game\",\"build-game\",\"qa-gate\",\"playtest-bot\",\"package\","
-        << "\"scene-validate\",\"scene-patch\",\"input-validate\",\"level-validate\",\"test-scenario\","
+        << "\"scene-validate\",\"scene-patch\",\"input-validate\",\"level-validate\",\"level3d-validate\",\"level3d-preview\",\"level3d-patch\",\"test-scenario\","
         << "\"verify-conflicts\",\"module-run\",\"context-dump\",\"render-3d-demo\","
         << "\"check-shader\",\"diff-png\",\"inspect-dll\",\"benchmark\",\"scaffold\""
         << "],"
         << "\"game_templates\":[\"topdown\",\"platformer\",\"fps3d\",\"racing3d\"],"
         << "\"style_presets\":[\"tactical_clean\",\"pixel_art\",\"noir\",\"cozy_pastel\",\"retro_crt\",\"cyberpunk\",\"custom\"],"
-        << "\"asset_generators\":[\"hd_hero\",\"hd_enemy\",\"hd_orb\",\"hd_tile\",\"hd_crate\",\"vector_json\",\"brick\",\"metal\",\"wood\",\"grass\",\"water\",\"grid\",\"hero_sheet\",\"enemy_sheet\"],"
+        << "\"asset_generators\":[\"hd_hero\",\"hd_enemy\",\"hd_orb\",\"hd_tile\",\"hd_crate\",\"vector_json\",\"mesh_json\",\"brick\",\"metal\",\"wood\",\"grass\",\"water\",\"grid\",\"hero_sheet\",\"enemy_sheet\"],"
         << "\"host_callbacks\":["
         << "\"set_camera_2d\",\"emit_quad\",\"emit_light\",\"emit_occluder_2d\",\"emit_debug_box\",\"emit_text\",\"emit_ui_rect\","
         << "\"set_camera_3d\",\"emit_mesh_3d\",\"emit_mesh_3d_pbr\",\"emit_mesh_3d_pbr_v2\",\"emit_billboard_3d\","
@@ -619,8 +626,8 @@ int cmd_capabilities() {
         << "\"set_cursor_locked\",\"set_window_title\",\"set_fullscreen\",\"set_vsync\",\"request_quit\","
         << "\"play_wav_voice\",\"stop_wav_voice\",\"update_wav_voice_3d\",\"set_audio_bus_volume\","
         << "\"save_write\",\"save_read\",\"report_entity_meta\","
-        << "\"physics_3d_clear\",\"physics_3d_add_box\",\"physics_3d_add_dynamic_box\",\"physics_3d_add_sphere\",\"physics_3d_add_capsule\",\"physics_3d_remove_body\",\"physics_3d_step\",\"physics_3d_get_body_pos\",\"physics_3d_set_body_vel\",\"physics_3d_raycast\",\"physics_3d_sphere_overlap\",\"character_3d_move_and_slide\","
-        << "\"camera_screen_to_ray_3d\",\"nav_3d_clear\",\"nav_3d_add_poly\",\"nav_3d_find_path\","
+        << "\"physics_3d_clear\",\"physics_3d_add_box\",\"physics_3d_add_dynamic_box\",\"physics_3d_add_sphere\",\"physics_3d_add_capsule\",\"physics_3d_remove_body\",\"physics_3d_step\",\"physics_3d_get_body_pos\",\"physics_3d_get_body_rot\",\"physics_3d_set_body_vel\",\"physics_3d_apply_impulse_at_point\",\"physics_3d_poll_contacts\",\"physics_3d_raycast\",\"physics_3d_sphere_overlap\",\"character_3d_move_and_slide\","
+        << "\"camera_screen_to_ray_3d\",\"camera_world_to_screen_3d\",\"emit_mesh_3d_pbr_v3\",\"emit_billboard_3d_ex\",\"set_directional_light_3d\",\"measure_text\",\"emit_ui_image\",\"emit_text_ex\",\"nav_3d_clear\",\"nav_3d_add_poly\",\"nav_3d_find_path\","
         << "\"ui_button\",\"ui_slider\","
         << "\"emit_line_3d\",\"emit_sphere_wire_3d\",\"emit_line_2d\","
         << "\"load_input_map\",\"is_action_down\","
@@ -1016,15 +1023,58 @@ int cmd_build_game(int argc, char** argv) {
     const auto t0 = std::chrono::steady_clock::now();
 
     std::string launch_err;
-    const std::vector<std::string> cfg_args = {
-        "cmake", "-S", root_gen, "-B", build_gen, "-DGEAI_ENGINE_INCLUDE=" + inc_gen
-    };
-    int rc = run_process_stdout_to_stderr(cfg_args, launch_err);
-    if (rc == 0 && launch_err.empty()) {
-        const std::vector<std::string> bld_args = {
-            "cmake", "--build", build_gen, "--config", config
+    bool msvc_env_wrapped = false;
+    int rc = -1;
+#if defined(_WIN32)
+    wchar_t cl_buf[1024]{};
+    const DWORD cl_found = SearchPathW(nullptr, L"cl.exe", nullptr, 1024u, cl_buf, nullptr);
+    std::string vcvars_path;
+    if (cl_found == 0u) {
+        const char* candidates[] = {
+            "C:\\Program Files\\Microsoft Visual Studio\\2022\\Community\\VC\\Auxiliary\\Build\\vcvars64.bat",
+            "C:\\Program Files\\Microsoft Visual Studio\\2022\\Professional\\VC\\Auxiliary\\Build\\vcvars64.bat",
+            "C:\\Program Files\\Microsoft Visual Studio\\2022\\Enterprise\\VC\\Auxiliary\\Build\\vcvars64.bat",
+            "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat",
+            "C:\\Program Files (x86)\\Microsoft Visual Studio\\2019\\Community\\VC\\Auxiliary\\Build\\vcvars64.bat",
+            "C:\\Program Files (x86)\\Microsoft Visual Studio\\2019\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat"
         };
-        rc = run_process_stdout_to_stderr(bld_args, launch_err);
+        for (const char* cand : candidates) {
+            std::error_code v_ec;
+            if (fs::exists(cand, v_ec) && fs::is_regular_file(cand, v_ec)) {
+                vcvars_path = cand;
+                break;
+            }
+        }
+    }
+    if (!vcvars_path.empty()) {
+        msvc_env_wrapped = true;
+        wchar_t cmd_exe_buf[1024]{};
+        const DWORD cmd_len = SearchPathW(nullptr, L"cmd.exe", nullptr, 1024u, cmd_exe_buf, nullptr);
+        if (cmd_len == 0u) {
+            launch_err = "cmd.exe not found on PATH";
+            rc = -1;
+        } else {
+            const std::wstring cmd_exe(cmd_exe_buf, cmd_len);
+            const std::string inner =
+                "call \"" + vcvars_path + "\" >nul && cmake -S \"" + root_gen + "\" -B \"" + build_gen +
+                "\" \"-DGEAI_ENGINE_INCLUDE=" + inc_gen + "\" && cmake --build \"" + build_gen +
+                "\" --config " + config;
+            std::wstring full_cmdline = L"cmd.exe /d /s /c \"" + utf8_to_wide(inner) + L"\"";
+            rc = run_win32_process_impl(cmd_exe, full_cmdline, launch_err);
+        }
+    } else
+#endif
+    {
+        const std::vector<std::string> cfg_args = {
+            "cmake", "-S", root_gen, "-B", build_gen, "-DGEAI_ENGINE_INCLUDE=" + inc_gen
+        };
+        rc = run_process_stdout_to_stderr(cfg_args, launch_err);
+        if (rc == 0 && launch_err.empty()) {
+            const std::vector<std::string> bld_args = {
+                "cmake", "--build", build_gen, "--config", config
+            };
+            rc = run_process_stdout_to_stderr(bld_args, launch_err);
+        }
     }
 
     const auto t1 = std::chrono::steady_clock::now();
@@ -1067,6 +1117,7 @@ int cmd_build_game(int argc, char** argv) {
               << ",\"config\":\"" << json_escape(config) << "\""
               << ",\"build_dir\":\"" << json_escape(normalize_slashes(build_dir.string())) << "\""
               << ",\"dll\":\"" << json_escape(dll_path) << "\""
+              << ",\"msvc_env_wrapped\":" << (msvc_env_wrapped ? "true" : "false")
               << ",\"elapsed_ms\":" << format_double(elapsed_ms);
     if (!launch_err.empty()) {
         std::cout << ",\"error\":\"" << json_escape(launch_err) << "\"";

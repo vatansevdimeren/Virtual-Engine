@@ -531,7 +531,23 @@ int cmd_qa_gate(int argc, char** argv) {
         ctx.mouse_world_y = inputs[t].mouse_world_y;
         ctx.tick = t;
         ctx.dt = 1.0f / 60.0f;
+        capture.current_tick = t;
         sync_input_state_from_buttons(capture, ctx.buttons, ctx.prev_buttons);
+        for (const auto& step : spec.steps) {
+            if (t >= step.start_tick && t <= step.end_tick) {
+                for (u8 vk : step.keys) {
+                    const bool was_down = (capture.input_state.keys[vk] != 0u);
+                    capture.input_state.keys[vk] = 1u;
+                    if (!was_down) capture.input_state.keys_pressed[vk] = 1u;
+                }
+                if (step.has_mouse_screen) {
+                    ctx.mouse_x = step.mouse_x;
+                    ctx.mouse_y = step.mouse_y;
+                    capture.ui_mouse_x = step.mouse_x;
+                    capture.ui_mouse_y = step.mouse_y;
+                }
+            }
+        }
         capture.clear_frame();
         clear_host_error(&capture);
         capture.ui_prev_mouse_buttons = capture.ui_mouse_buttons;
@@ -599,7 +615,11 @@ int cmd_qa_gate(int argc, char** argv) {
               << ",\"deterministic\":" << (deterministic ? "true" : "false")
               << ",\"visual_pass\":" << (visual_pass ? "true" : "false")
               << ",\"visual_score\":" << visual_score
-              << ",\"state_hash\":\"" << format_hex_u64(final_hash) << "\""
+              << ",\"anomalies\":" << capture.anomalies;
+    if (capture.anomalies > 0u) {
+        std::cout << ",\"anomaly_details\":" << serialize_anomaly_details_json(capture, 10u);
+    }
+    std::cout << ",\"state_hash\":\"" << format_hex_u64(final_hash) << "\""
               << ",\"out\":\"" << json_escape(normalize_slashes(out_path)) << "\""
               << ",\"failures\":[";
     for (usize i = 0u; i < gate_failures.size(); ++i) {
@@ -833,7 +853,23 @@ int cmd_test_scenario(int argc, char** argv) {
         ctx.mouse_world_y = inputs[t].mouse_world_y;
         ctx.tick = t;
         ctx.dt = 1.0f / 60.0f;
+        capture.current_tick = t;
         sync_input_state_from_buttons(capture, ctx.buttons, ctx.prev_buttons);
+        for (const auto& step : spec.steps) {
+            if (t >= step.start_tick && t <= step.end_tick) {
+                for (u8 vk : step.keys) {
+                    const bool was_down = (capture.input_state.keys[vk] != 0u);
+                    capture.input_state.keys[vk] = 1u;
+                    if (!was_down) capture.input_state.keys_pressed[vk] = 1u;
+                }
+                if (step.has_mouse_screen) {
+                    ctx.mouse_x = step.mouse_x;
+                    ctx.mouse_y = step.mouse_y;
+                    capture.ui_mouse_x = step.mouse_x;
+                    capture.ui_mouse_y = step.mouse_y;
+                }
+            }
+        }
         capture.clear_frame();
         clear_host_error(&capture);
         capture.ui_prev_mouse_buttons = capture.ui_mouse_buttons;
@@ -884,8 +920,11 @@ int cmd_test_scenario(int argc, char** argv) {
               << ",\"max_meshes_3d\":" << max_meshes
               << ",\"max_lights\":" << max_lights
               << ",\"sfx_events\":" << capture.sfx_events
-              << ",\"anomalies\":" << capture.anomalies
-              << ",\"state_hash\":\"" << format_hex_u64(final_hash) << "\""
+              << ",\"anomalies\":" << capture.anomalies;
+    if (capture.anomalies > 0u) {
+        std::cout << ",\"anomaly_details\":" << serialize_anomaly_details_json(capture, 10u);
+    }
+    std::cout << ",\"state_hash\":\"" << format_hex_u64(final_hash) << "\""
               << ",\"failures\":[";
     for (usize i = 0u; i < failures.size(); ++i) {
         if (i > 0u) std::cout << ',';

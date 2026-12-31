@@ -316,6 +316,9 @@ int dispatch_daemon_subcommand(int argc, char** argv) {
     if (sub == "package") return cmd_package(argc, argv);
     if (sub == "input-validate") return cmd_input_validate(argc, argv);
     if (sub == "level-validate") return cmd_level_validate(argc, argv);
+    if (sub == "level3d-validate") return cmd_level3d_validate(argc, argv);
+    if (sub == "level3d-preview") return cmd_level3d_preview(argc, argv);
+    if (sub == "level3d-patch") return cmd_level3d_patch(argc, argv);
     if (sub == "test-scenario") return cmd_test_scenario(argc, argv);
     if (sub == "playtest-bot") return cmd_playtest_bot(argc, argv);
     if (sub == "verify-conflicts") return cmd_verify_conflicts(argc, argv);

@@ -142,6 +142,13 @@ struct TextDraw {
     f32 b = 1.0f;
     f32 a = 1.0f;
     std::string text;
+    u32 align = 0u;          // 0=left, 1=center, 2=right
+    u32 effect = 0u;         // 0=none, 1=shadow, 2=outline
+    f32 effect_r = 0.0f;
+    f32 effect_g = 0.0f;
+    f32 effect_b = 0.0f;
+    f32 effect_a = 0.85f;
+    f32 effect_offset = 1.0f;
 };
 
 struct DebugBox2D {
@@ -206,6 +213,15 @@ struct Skybox3D {
     u32 env_tex_id = 0u;
 };
 
+struct DirectionalLight3D {
+    Vec3 dir{0.4f, 0.8f, -0.4f};
+    f32 r = 1.0f;
+    f32 g = 1.0f;
+    f32 b = 1.0f;
+    f32 intensity = 1.0f;
+    f32 ambient = 0.22f;
+};
+
 struct Material3D {
     f32 roughness = 0.36f;
     f32 metallic = 0.15f;
@@ -218,6 +234,11 @@ struct Material3D {
     AlphaMode3D alpha_mode = AlphaMode3D::Opaque;
     f32 alpha_cutoff = 0.5f;
     bool double_sided = false;
+    f32 uv_scale_x = 1.0f;
+    f32 uv_scale_y = 1.0f;
+    f32 uv_offset_x = 0.0f;
+    f32 uv_offset_y = 0.0f;
+    u32 shading_mode = 0u;     // 0=PBR, 1=Toon/Cel, 2=Unlit
 };
 
 struct ShadowConfig3D {
@@ -249,6 +270,11 @@ struct Billboard3D {
     f32 emissive = 0.0f;
     u32 texture_id = 0u;
     BlendMode blend = BlendMode::Alpha;
+    f32 rotation = 0.0f;
+    f32 u0 = 0.0f;
+    f32 v0 = 0.0f;
+    f32 u1 = 1.0f;
+    f32 v1 = 1.0f;
 };
 
 struct Decal3D {
@@ -421,6 +447,7 @@ public:
     const Fog3D& fog_3d() const noexcept;
 
     void add_spot_light_3d(const SpotLight3D& light);
+    void set_directional_light_3d(const DirectionalLight3D& light);
 
     void set_debug_view_mode(DebugViewMode mode);
     void set_wireframe_3d(bool enabled);
@@ -583,6 +610,20 @@ public:
                              f32 b,
                              f32 a);
 
+    void draw_ui_image_screen(f32 x_px,
+                              f32 y_px,
+                              f32 w_px,
+                              f32 h_px,
+                              u32 texture_id,
+                              f32 u0,
+                              f32 v0,
+                              f32 u1,
+                              f32 v1,
+                              f32 r,
+                              f32 g,
+                              f32 b,
+                              f32 a);
+
     void draw_text_screen(f32 x_px,
                           f32 y_px,
                           f32 scale,
@@ -591,6 +632,13 @@ public:
                           f32 b,
                           f32 a,
                           std::string_view text);
+
+    void draw_text_screen_ex(const TextDraw& td);
+
+    static void measure_text_default(std::string_view text,
+                                     f32 scale,
+                                     f32& out_w,
+                                     f32& out_h) noexcept;
 
     void end_frame();
 

@@ -228,6 +228,11 @@ struct UiRectDraw {
     f32 g = 1.0f;
     f32 b = 1.0f;
     f32 a = 1.0f;
+    u32 texture_id = 0u;
+    f32 u0 = 0.0f;
+    f32 v0 = 0.0f;
+    f32 u1 = 1.0f;
+    f32 v1 = 1.0f;
 };
 
 struct HudCmd {
@@ -278,6 +283,18 @@ struct alignas(16) MeshCB {
     f32 alpha_cutoff = -1.0f;
     f32 debug_view_mode = 0.0f;
     f32 pbr_alpha_mode = 0.0f;
+    f32 uv_scale_x = 1.0f;
+    f32 uv_scale_y = 1.0f;
+    f32 uv_offset_x = 0.0f;
+    f32 uv_offset_y = 0.0f;
+    f32 dir_light_r = 1.0f;
+    f32 dir_light_g = 1.0f;
+    f32 dir_light_b = 1.0f;
+    f32 dir_light_intensity = 1.0f;
+    f32 shading_mode = 0.0f;
+    f32 shade_pad0 = 0.0f;
+    f32 shade_pad1 = 0.0f;
+    f32 shade_pad2 = 0.0f;
     GpuPointLight3D point_lights[kMaxPointLights3D]{};
 };
 static_assert(sizeof(MeshCB) % 16 == 0, "MeshCB must be 16-byte aligned");
@@ -331,6 +348,8 @@ struct GpuBillboard3D {
     f32 x = 0.0f, y = 0.0f, z = 0.0f, size = 1.0f;
     f32 r = 1.0f, g = 1.0f, b = 1.0f, a = 1.0f;
     f32 emissive = 0.0f;
+    f32 rotation = 0.0f;
+    f32 u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
 };
 
 struct alignas(16) PostCB {
@@ -519,6 +538,8 @@ struct Dx11Renderer::Impl {
     Mat4 light_view_proj = Mat4::identity();
     bool shadow_map_valid = false;
     std::vector<SpotLight3D> spot_lights_3d;
+    DirectionalLight3D dir_light_3d{};
+    bool has_dir_light_3d = false;
     std::vector<TextDraw> pending_texts;
     std::vector<UiRectDraw> pending_ui_rects;
     std::vector<HudCmd> pending_hud_cmds;

@@ -22,3 +22,6 @@ examples/csharp/obj/
 # Pictures and rescued files of the studio
 *_resim*.png
 *_kurtarma*.json
+# Standalone game builds and runtime saves
+games/*/build/
+/saves/

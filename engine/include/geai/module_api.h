@@ -8,7 +8,7 @@ extern "C" {
 #endif
 
 #define GEAI_MODULE_API_VERSION 5u
-#define GEAI_MODULE_ABI_MINOR 0u
+#define GEAI_MODULE_ABI_MINOR 1u
 
 #define GEAI_HOST_HAS(ctx, field) \
     ((ctx) != NULL && (size_t)((ctx)->struct_size) >= (offsetof(GeaiHostContext, field) + sizeof((ctx)->field)))
@@ -510,6 +510,101 @@ typedef struct GeaiCharMoveResult3D {
     uint32_t hit_body_id;
 } GeaiCharMoveResult3D;
 
+/* 3D Physics Collision Contact Event (ABI v5.1) */
+typedef struct GeaiPhysicsContact3D {
+    uint32_t body_a;
+    uint32_t body_b;
+    float px;
+    float py;
+    float pz;
+    float nx;
+    float ny;
+    float nz;
+    float impulse;
+} GeaiPhysicsContact3D;
+
+/* 3D Material Shading Modes (ABI v5.1) */
+typedef enum GeaiShadingMode3D {
+    GEAI_SHADING_PBR   = 0,
+    GEAI_SHADING_TOON  = 1,
+    GEAI_SHADING_UNLIT = 2
+} GeaiShadingMode3D;
+
+/* 3D PBR v3 mesh instance with UV tiling/offset & shading mode (ABI v5.1, append-only) */
+typedef struct GeaiMesh3DPbrV3Instance {
+    uint32_t mesh_id;
+    float model_mat4[16];
+    float r, g, b, a;
+    float roughness;
+    float metallic;
+    float emissive;
+    float normal_scale;
+    uint32_t albedo_tex_id;
+    uint32_t normal_tex_id;
+    uint32_t orm_tex_id;
+    uint32_t emissive_tex_id;
+    uint32_t cast_shadow;
+    uint32_t alpha_mode;   /* 0=Opaque, 1=Mask, 2=Blend */
+    float alpha_cutoff;    /* Default 0.5 */
+    uint32_t double_sided; /* 0=back-face cull, 1=double-sided */
+    float uv_scale_x;      /* Default 1.0 (0 treated as 1.0) */
+    float uv_scale_y;      /* Default 1.0 (0 treated as 1.0) */
+    float uv_offset_x;
+    float uv_offset_y;
+    uint32_t shading_mode; /* GeaiShadingMode3D: 0=PBR, 1=Toon, 2=Unlit */
+} GeaiMesh3DPbrV3Instance;
+
+/* Extended 3D billboard with roll rotation & sprite-sheet UV rect (ABI v5.1, append-only) */
+typedef struct GeaiBillboard3DEx {
+    float x, y, z;
+    float size;
+    float r, g, b, a;
+    float emissive;
+    uint32_t texture_id;
+    uint32_t blend_mode; /* 0 = alpha, 1 = additive */
+    float rotation;      /* Radians around view axis */
+    float u0, v0, u1, v1;
+} GeaiBillboard3DEx;
+
+/* Standalone 3D Directional Light (sun) independent of skybox (ABI v5.1) */
+typedef struct GeaiDirectionalLight3D {
+    float dir_x, dir_y, dir_z;
+    float r, g, b;
+    float intensity;
+    float ambient;
+} GeaiDirectionalLight3D;
+
+/* Screen-space text alignment & effects (ABI v5.1) */
+typedef enum GeaiTextAlign {
+    GEAI_TEXT_ALIGN_LEFT   = 0,
+    GEAI_TEXT_ALIGN_CENTER = 1,
+    GEAI_TEXT_ALIGN_RIGHT  = 2
+} GeaiTextAlign;
+
+typedef enum GeaiTextEffect {
+    GEAI_TEXT_EFFECT_NONE    = 0,
+    GEAI_TEXT_EFFECT_SHADOW  = 1,
+    GEAI_TEXT_EFFECT_OUTLINE = 2
+} GeaiTextEffect;
+
+typedef struct GeaiDrawTextEx {
+    float x;
+    float y;
+    float scale;
+    float r;
+    float g;
+    float b;
+    float a;
+    const char* text;
+    uint32_t align;       /* GeaiTextAlign */
+    uint32_t effect;      /* GeaiTextEffect */
+    float effect_r;
+    float effect_g;
+    float effect_b;
+    float effect_a;
+    float effect_offset;
+} GeaiDrawTextEx;
+
 typedef struct GeaiHostContext {
     uint32_t api_version;
     uint32_t struct_size;
@@ -676,6 +771,31 @@ typedef struct GeaiHostContext {
                                      uint32_t loop,
                                      float* out_bone_matrices_16,
                                      uint32_t max_bones);
+    /* v5.1 3D Rigid Body Physics, Projection, Toon/Unlit, BillboardEx, DirLight & HUD Extensions (append-only, all nullable). */
+    int (*physics_3d_get_body_rot)(void* user,
+                                   uint32_t body_id,
+                                   float* out_qx, float* out_qy, float* out_qz, float* out_qw);
+    int (*physics_3d_apply_impulse_at_point)(void* user,
+                                             uint32_t body_id,
+                                             float ix, float iy, float iz,
+                                             float px, float py, float pz);
+    uint32_t (*physics_3d_poll_contacts)(void* user,
+                                         GeaiPhysicsContact3D* out_contacts,
+                                         uint32_t max_contacts);
+    int (*camera_world_to_screen_3d)(void* user,
+                                     float wx, float wy, float wz,
+                                     float* out_sx, float* out_sy,
+                                     uint32_t* out_in_front);
+    void (*emit_mesh_3d_pbr_v3)(void* user, const GeaiMesh3DPbrV3Instance* mesh);
+    void (*emit_billboard_3d_ex)(void* user, const GeaiBillboard3DEx* bb);
+    void (*set_directional_light_3d)(void* user, const GeaiDirectionalLight3D* light);
+    void (*measure_text)(void* user, const char* text, float scale, float* out_w, float* out_h);
+    void (*emit_ui_image)(void* user,
+                          float x, float y, float w, float h,
+                          uint32_t texture_id,
+                          float u0, float v0, float u1, float v1,
+                          float r, float g, float b, float a);
+    void (*emit_text_ex)(void* user, const GeaiDrawTextEx* text);
 } GeaiHostContext;
 
 /* ============================================================================

@@ -665,6 +665,98 @@ void test_physics3d_regressions() {
     arena.shutdown();
 }
 
+void test_3d_box_stack_stability() {
+    memory::LinearArena arena;
+    CHECK(arena.init(1024ULL * 1024ULL, 64ULL * 1024ULL, memory::MEM_PHYSICS));
+
+    memory::FrameStackAllocator scratch;
+    CHECK(scratch.init(256ULL * 1024ULL, memory::MEM_PHYSICS));
+
+    PhysicsWorld3D world;
+    CHECK(world.init(16u, arena));
+
+    BodyDesc3D floor{};
+    floor.pos = {0.0f, -0.5f, 0.0f};
+    floor.half_extents = {10.0f, 0.5f, 10.0f};
+    floor.shape = ShapeType::AABB;
+    floor.is_static = 1u;
+    floor.friction = 0.7f;
+    floor.restitution = 0.05f;
+    CHECK(world.add_body(floor) != kInvalidBody);
+
+    u32 boxes[4]{};
+    for (u32 i = 0u; i < 4u; ++i) {
+        BodyDesc3D b{};
+        b.pos = {0.0f, 0.5f + static_cast<f32>(i), 0.0f};
+        b.half_extents = {0.5f, 0.5f, 0.5f};
+        b.shape = ShapeType::AABB;
+        b.inv_mass = 1.0f / 4.0f;
+        b.friction = 0.7f;
+        b.restitution = 0.05f;
+        boxes[i] = world.add_body(b);
+        CHECK(boxes[i] != kInvalidBody);
+    }
+
+    Contact3D contacts[32]{};
+    for (u32 tick = 0u; tick < 180u; ++tick) {
+        (void)world.step(scratch, 1.0f / 120.0f, {0.0f, -9.81f, 0.0f}, contacts, 32u);
+        (void)world.step(scratch, 1.0f / 120.0f, {0.0f, -9.81f, 0.0f}, contacts, 32u);
+    }
+
+    for (u32 i = 0u; i < 4u; ++i) {
+        const Vec3 p = world.position(boxes[i]);
+        CHECK(std::fabs(p.x) < 0.08f);
+        CHECK(std::fabs(p.z) < 0.08f);
+        CHECK(approx(p.y, 0.5f + static_cast<f32>(i), 0.08f));
+        CHECK(world.is_sleeping(boxes[i]));
+    }
+
+    scratch.shutdown();
+    arena.shutdown();
+}
+
+void test_3d_fast_sphere_ccd_no_tunnel() {
+    memory::LinearArena arena;
+    CHECK(arena.init(1024ULL * 1024ULL, 64ULL * 1024ULL, memory::MEM_PHYSICS));
+
+    memory::FrameStackAllocator scratch;
+    CHECK(scratch.init(256ULL * 1024ULL, memory::MEM_PHYSICS));
+
+    PhysicsWorld3D world;
+    CHECK(world.init(16u, arena));
+
+    BodyDesc3D wall{};
+    wall.pos = {2.0f, 1.0f, 0.0f};
+    wall.half_extents = {0.2f, 3.0f, 3.0f};
+    wall.shape = ShapeType::AABB;
+    wall.is_static = 1u;
+    wall.restitution = 0.1f;
+    CHECK(world.add_body(wall) != kInvalidBody);
+
+    BodyDesc3D ball{};
+    ball.pos = {0.0f, 1.0f, 0.0f};
+    ball.vel = {60.0f, 0.0f, 0.0f};
+    ball.radius = 0.4f;
+    ball.shape = ShapeType::Sphere;
+    ball.inv_mass = 1.0f;
+    ball.restitution = 0.1f;
+    const u32 ball_id = world.add_body(ball);
+    CHECK(ball_id != kInvalidBody);
+
+    Contact3D contacts[16]{};
+    bool hit = false;
+    for (u32 tick = 0u; tick < 10u; ++tick) {
+        if (world.step(scratch, 1.0f / 60.0f, {0.0f, 0.0f, 0.0f}, contacts, 16u) > 0u) {
+            hit = true;
+        }
+        CHECK(world.position(ball_id).x < 2.0f);
+    }
+    CHECK(hit);
+
+    scratch.shutdown();
+    arena.shutdown();
+}
+
 }  // namespace
 
 int main() {
@@ -676,5 +768,7 @@ int main() {
     test_physics3d_determinism();
     test_particle_pool();
     test_physics3d_regressions();
+    test_3d_box_stack_stability();
+    test_3d_fast_sphere_ccd_no_tunnel();
     return test::finish("test_physics3d_particles");
 }

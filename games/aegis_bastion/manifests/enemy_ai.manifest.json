@@ -1,0 +1,10 @@
+{
+  "name": "enemy_ai",
+  "owner_agent": "agent-enemy-ai",
+  "phase": "ai",
+  "reads": ["transform", "collider", "ai"],
+  "writes": ["ai", "velocity", "health", "audio"],
+  "after": ["world_sim"],
+  "events_published": ["enemy_killed", "player_damage"],
+  "owned_files": ["games/aegis_bastion/systems/enemy_ai.cpp"]
+}

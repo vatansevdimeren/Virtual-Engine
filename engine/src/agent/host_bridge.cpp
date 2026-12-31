@@ -38,16 +38,92 @@ void cb_emit_ui_rect(void* user, float x, float y, float w, float h, float r, fl
     }
     auto* buf = static_cast<FrameCaptureBuffer*>(user);
     if (!finite_f32(x) || !finite_f32(y) || !finite_f32(w) || !finite_f32(h) ||
-        !finite_f32(r) || !finite_f32(g) || !finite_f32(b) || !finite_f32(a) ||
-        w <= 0.0f || h <= 0.0f) {
-        ++buf->anomalies;
+        !finite_f32(r) || !finite_f32(g) || !finite_f32(b) || !finite_f32(a)) {
+        record_anomaly(buf, "emit_ui_rect", "non-finite argument");
+        return;
+    }
+    if (w <= 0.0f || h <= 0.0f) {
+        record_anomaly(buf, "emit_ui_rect", w <= 0.0f ? "w <= 0" : "h <= 0");
         return;
     }
     if (buf->ui_rects.size() >= kMaxFrameQuads) {
-        ++buf->anomalies;
+        record_anomaly(buf, "emit_ui_rect", "capacity reached");
         return;
     }
-    buf->ui_rects.push_back(UiRectDraw{x, y, w, h, r, g, b, a});
+    buf->ui_rects.push_back(UiRectDraw{x, y, w, h, r, g, b, a, 0u, 0.0f, 0.0f, 1.0f, 1.0f});
+}
+
+void cb_emit_ui_image(void* user,
+                      float x, float y, float w, float h,
+                      uint32_t texture_id,
+                      float u0, float v0, float u1, float v1,
+                      float r, float g, float b, float a) {
+    if (!user) {
+        return;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(x) || !finite_f32(y) || !finite_f32(w) || !finite_f32(h) ||
+        !finite_f32(u0) || !finite_f32(v0) || !finite_f32(u1) || !finite_f32(v1) ||
+        !finite_f32(r) || !finite_f32(g) || !finite_f32(b) || !finite_f32(a)) {
+        record_anomaly(buf, "emit_ui_image", "non-finite argument");
+        return;
+    }
+    if (w <= 0.0f || h <= 0.0f) {
+        record_anomaly(buf, "emit_ui_image", w <= 0.0f ? "w <= 0" : "h <= 0");
+        return;
+    }
+    if (buf->ui_rects.size() >= kMaxFrameQuads) {
+        record_anomaly(buf, "emit_ui_image", "capacity reached");
+        return;
+    }
+    buf->ui_rects.push_back(UiRectDraw{x, y, w, h, r, g, b, a, texture_id, u0, v0, u1, v1});
+}
+
+void cb_measure_text(void* user, const char* text, float scale, float* out_w, float* out_h) {
+    (void)user;
+    f32 w = 0.0f;
+    f32 h = 0.0f;
+    if (text && text[0] != '\0' && finite_f32(scale) && scale > 0.0f) {
+        geai::gpu::Dx11Renderer::measure_text_default(text, scale, w, h);
+    }
+    if (out_w) *out_w = w;
+    if (out_h) *out_h = h;
+}
+
+void cb_emit_text_ex(void* user, const GeaiDrawTextEx* text) {
+    if (!user || !text || !text->text || text->text[0] == '\0') {
+        return;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(text->x) || !finite_f32(text->y) || !finite_f32(text->scale) ||
+        !finite_f32(text->r) || !finite_f32(text->g) || !finite_f32(text->b) || !finite_f32(text->a) ||
+        !finite_f32(text->effect_r) || !finite_f32(text->effect_g) ||
+        !finite_f32(text->effect_b) || !finite_f32(text->effect_a) ||
+        !finite_f32(text->effect_offset)) {
+        record_anomaly(buf, "emit_text_ex", "non-finite argument");
+        return;
+    }
+    if (buf->texts.size() >= kMaxFrameTexts) {
+        record_anomaly(buf, "emit_text_ex", "capacity reached");
+        return;
+    }
+    geai::gpu::TextDraw out{};
+    out.x = text->x;
+    out.y = text->y;
+    out.scale = text->scale;
+    out.r = text->r;
+    out.g = text->g;
+    out.b = text->b;
+    out.a = text->a;
+    out.text = text->text;
+    out.align = (text->align <= 2u) ? text->align : 0u;
+    out.effect = (text->effect <= 2u) ? text->effect : 0u;
+    out.effect_r = text->effect_r;
+    out.effect_g = text->effect_g;
+    out.effect_b = text->effect_b;
+    out.effect_a = text->effect_a;
+    out.effect_offset = (text->effect_offset > 0.0f) ? text->effect_offset : 1.0f;
+    buf->texts.push_back(std::move(out));
 }
 
 void cb_emit_quad(void* user, const GeaiDrawQuad* q) {
@@ -287,14 +363,79 @@ void cb_emit_mesh_3d_pbr_v2(void* user, const GeaiMesh3DPbrV2Instance* mesh) {
         }
     }
     if (!ok) {
-        ++buf->anomalies;
+        record_anomaly(buf, "emit_mesh_3d_pbr_v2", "non-finite field");
         return;
     }
     if (buf->meshes_3d_pbr_v2.size() >= kMaxFrameMeshes3D * 4u) {
-        ++buf->anomalies;
+        record_anomaly(buf, "emit_mesh_3d_pbr_v2", "capacity reached");
         return;
     }
-    buf->meshes_3d_pbr_v2.push_back(*mesh);
+    GeaiMesh3DPbrV3Instance v3{};
+    v3.mesh_id = mesh->mesh_id;
+    std::memcpy(v3.model_mat4, mesh->model_mat4, sizeof(v3.model_mat4));
+    v3.r = mesh->r; v3.g = mesh->g; v3.b = mesh->b; v3.a = mesh->a;
+    v3.roughness = mesh->roughness; v3.metallic = mesh->metallic;
+    v3.emissive = mesh->emissive; v3.normal_scale = mesh->normal_scale;
+    v3.albedo_tex_id = mesh->albedo_tex_id; v3.normal_tex_id = mesh->normal_tex_id;
+    v3.orm_tex_id = mesh->orm_tex_id; v3.emissive_tex_id = mesh->emissive_tex_id;
+    v3.cast_shadow = mesh->cast_shadow;
+    v3.alpha_mode = mesh->alpha_mode; v3.alpha_cutoff = mesh->alpha_cutoff;
+    v3.double_sided = mesh->double_sided;
+    v3.uv_scale_x = 1.0f; v3.uv_scale_y = 1.0f;
+    v3.uv_offset_x = 0.0f; v3.uv_offset_y = 0.0f;
+    v3.shading_mode = 0u;
+    buf->meshes_3d_pbr_v2.push_back(v3);
+}
+
+void cb_emit_mesh_3d_pbr_v3(void* user, const GeaiMesh3DPbrV3Instance* mesh) {
+    if (!user || !mesh) {
+        return;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    bool ok = finite_f32(mesh->r) && finite_f32(mesh->g) && finite_f32(mesh->b) && finite_f32(mesh->a) &&
+              finite_f32(mesh->roughness) && finite_f32(mesh->metallic) &&
+              finite_f32(mesh->emissive) && finite_f32(mesh->normal_scale) &&
+              finite_f32(mesh->alpha_cutoff) &&
+              finite_f32(mesh->uv_scale_x) && finite_f32(mesh->uv_scale_y) &&
+              finite_f32(mesh->uv_offset_x) && finite_f32(mesh->uv_offset_y);
+    for (int i = 0; i < 16 && ok; ++i) {
+        if (!finite_f32(mesh->model_mat4[i])) {
+            ok = false;
+        }
+    }
+    if (!ok) {
+        record_anomaly(buf, "emit_mesh_3d_pbr_v3", "non-finite field");
+        return;
+    }
+    if (buf->meshes_3d_pbr_v2.size() >= kMaxFrameMeshes3D * 4u) {
+        record_anomaly(buf, "emit_mesh_3d_pbr_v3", "capacity reached");
+        return;
+    }
+    GeaiMesh3DPbrV3Instance v3 = *mesh;
+    if (v3.uv_scale_x == 0.0f) v3.uv_scale_x = 1.0f;
+    if (v3.uv_scale_y == 0.0f) v3.uv_scale_y = 1.0f;
+    if (v3.shading_mode > 2u) v3.shading_mode = 0u;
+    buf->meshes_3d_pbr_v2.push_back(v3);
+}
+
+void cb_set_directional_light_3d(void* user, const GeaiDirectionalLight3D* light) {
+    if (!user || !light) {
+        return;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(light->dir_x) || !finite_f32(light->dir_y) || !finite_f32(light->dir_z) ||
+        !finite_f32(light->r) || !finite_f32(light->g) || !finite_f32(light->b) ||
+        !finite_f32(light->intensity) || !finite_f32(light->ambient)) {
+        record_anomaly(buf, "set_directional_light_3d", "non-finite field");
+        return;
+    }
+    buf->dir_light_3d_override.dir = {light->dir_x, light->dir_y, light->dir_z};
+    buf->dir_light_3d_override.r = std::max(light->r, 0.0f);
+    buf->dir_light_3d_override.g = std::max(light->g, 0.0f);
+    buf->dir_light_3d_override.b = std::max(light->b, 0.0f);
+    buf->dir_light_3d_override.intensity = std::max(light->intensity, 0.0f);
+    buf->dir_light_3d_override.ambient = std::clamp(light->ambient, 0.0f, 2.0f);
+    buf->has_dir_light_3d_override = true;
 }
 
 void cb_emit_mesh_3d_skinned(void* user, const GeaiSkinnedMesh3DInstance* inst) {
@@ -494,6 +635,43 @@ void cb_emit_billboard_3d(void* user, const GeaiBillboard3D* bb) {
     out.blend = (bb->blend_mode == static_cast<uint32_t>(GEAI_BLEND_ADDITIVE))
                     ? geai::gpu::BlendMode::Additive
                     : geai::gpu::BlendMode::Alpha;
+    buf->billboards_3d.push_back(out);
+}
+
+void cb_emit_billboard_3d_ex(void* user, const GeaiBillboard3DEx* bb) {
+    if (!user || !bb) {
+        return;
+    }
+    auto* buf = static_cast<FrameCaptureBuffer*>(user);
+    if (!finite_f32(bb->x) || !finite_f32(bb->y) || !finite_f32(bb->z) ||
+        !finite_f32(bb->size) || bb->size <= 0.0f ||
+        !finite_f32(bb->r) || !finite_f32(bb->g) || !finite_f32(bb->b) || !finite_f32(bb->a) ||
+        !finite_f32(bb->emissive) || !finite_f32(bb->rotation) ||
+        !finite_f32(bb->u0) || !finite_f32(bb->v0) || !finite_f32(bb->u1) || !finite_f32(bb->v1)) {
+        record_anomaly(buf, "emit_billboard_3d_ex", bb->size <= 0.0f ? "size <= 0" : "non-finite field");
+        return;
+    }
+    if (buf->billboards_3d.size() >= kMaxFrameQuads) {
+        record_anomaly(buf, "emit_billboard_3d_ex", "capacity reached");
+        return;
+    }
+    geai::gpu::Billboard3D out{};
+    out.pos = {bb->x, bb->y, bb->z};
+    out.size = bb->size;
+    out.r = bb->r;
+    out.g = bb->g;
+    out.b = bb->b;
+    out.a = bb->a;
+    out.emissive = bb->emissive;
+    out.texture_id = bb->texture_id;
+    out.blend = (bb->blend_mode == static_cast<uint32_t>(GEAI_BLEND_ADDITIVE))
+                    ? geai::gpu::BlendMode::Additive
+                    : geai::gpu::BlendMode::Alpha;
+    out.rotation = bb->rotation;
+    out.u0 = bb->u0;
+    out.v0 = bb->v0;
+    out.u1 = bb->u1;
+    out.v1 = bb->v1;
     buf->billboards_3d.push_back(out);
 }
 
@@ -821,6 +999,16 @@ void init_host_context(GeaiHostContext& ctx, FrameCaptureBuffer& capture) noexce
     ctx.physics_3d_add_capsule = &cb_physics_3d_add_capsule;
     ctx.character_3d_move_and_slide = &cb_character_3d_move_and_slide;
     ctx.blend_glb_animations = &cb_blend_glb_animations;
+    ctx.physics_3d_get_body_rot = &cb_physics_3d_get_body_rot;
+    ctx.physics_3d_apply_impulse_at_point = &cb_physics_3d_apply_impulse_at_point;
+    ctx.physics_3d_poll_contacts = &cb_physics_3d_poll_contacts;
+    ctx.camera_world_to_screen_3d = &cb_camera_world_to_screen_3d;
+    ctx.emit_mesh_3d_pbr_v3 = &cb_emit_mesh_3d_pbr_v3;
+    ctx.emit_billboard_3d_ex = &cb_emit_billboard_3d_ex;
+    ctx.set_directional_light_3d = &cb_set_directional_light_3d;
+    ctx.measure_text = &cb_measure_text;
+    ctx.emit_ui_image = &cb_emit_ui_image;
+    ctx.emit_text_ex = &cb_emit_text_ex;
 }
 
 // ============================================================================
@@ -828,16 +1016,29 @@ void init_host_context(GeaiHostContext& ctx, FrameCaptureBuffer& capture) noexce
 // ============================================================================
 
 void draw_captured_ui(geai::gpu::Dx11Renderer& renderer,
+                      FrameCaptureBuffer& capture,
                       const std::vector<UiRectDraw>& ui_rects,
                       const std::vector<geai::gpu::TextDraw>& texts) {
     const f32 sx = static_cast<f32>(renderer.width()) / 640.0f;
     const f32 sy = static_cast<f32>(renderer.height()) / 360.0f;
     const f32 s_uniform = std::min(sx, sy);
     for (const auto& r : ui_rects) {
-        renderer.draw_ui_rect_screen(r.x * sx, r.y * sy, r.w * sx, r.h * sy, r.r, r.g, r.b, r.a);
+        if (r.texture_id != 0u) {
+            const u32 gpu_tex = resolve_gpu_texture(renderer, capture, r.texture_id);
+            renderer.draw_ui_image_screen(r.x * sx, r.y * sy, r.w * sx, r.h * sy,
+                                          gpu_tex, r.u0, r.v0, r.u1, r.v1,
+                                          r.r, r.g, r.b, r.a);
+        } else {
+            renderer.draw_ui_rect_screen(r.x * sx, r.y * sy, r.w * sx, r.h * sy, r.r, r.g, r.b, r.a);
+        }
     }
     for (const auto& t : texts) {
-        renderer.draw_text_screen(t.x * sx, t.y * sy, t.scale * s_uniform, t.r, t.g, t.b, t.a, t.text);
+        geai::gpu::TextDraw scaled = t;
+        scaled.x *= sx;
+        scaled.y *= sy;
+        scaled.scale *= s_uniform;
+        scaled.effect_offset *= s_uniform;
+        renderer.draw_text_screen_ex(scaled);
     }
 }
 
@@ -1199,6 +1400,26 @@ std::string serialize_som_marks_json(const std::vector<SomMark>& marks) {
     return out;
 }
 
+std::string serialize_anomaly_details_json(const FrameCaptureBuffer& capture, usize max_items) {
+    const usize count = std::min(capture.anomaly_details.size(), max_items);
+    std::string out;
+    out.reserve(count * 80u + 2u);
+    out.push_back('[');
+    for (usize i = 0u; i < count; ++i) {
+        const auto& a = capture.anomaly_details[i];
+        if (i > 0u) out.push_back(',');
+        out += "{\"tick\":";
+        out += std::to_string(a.tick);
+        out += ",\"callback\":\"";
+        out += json_escape(a.callback);
+        out += "\",\"reason\":\"";
+        out += json_escape(a.reason);
+        out += "\"}";
+    }
+    out.push_back(']');
+    return out;
+}
+
 std::string serialize_entities_meta_json(const FrameCaptureBuffer& capture) {
     std::string out;
     out.reserve(capture.entities_meta.size() * 128u + 2u);
@@ -1295,9 +1516,18 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
     if (has_any_3d) {
         mesh_cache.init();
         const geai::gpu::Camera3D cam3d = capture.has_camera_3d ? capture.camera_3d : geai::gpu::Camera3D{};
-        const geai::gpu::Vec3 sun_dir = capture.has_skybox_3d_override
-                                            ? capture.skybox_3d_override.sun_dir
-                                            : geai::gpu::Vec3{0.45f, 0.85f, -0.45f};
+        const geai::gpu::Vec3 sun_dir = capture.has_dir_light_3d_override
+                                            ? capture.dir_light_3d_override.dir
+                                            : (capture.has_skybox_3d_override
+                                                   ? capture.skybox_3d_override.sun_dir
+                                                   : geai::gpu::Vec3{0.45f, 0.85f, -0.45f});
+        if (capture.has_dir_light_3d_override) {
+            renderer.set_directional_light_3d(capture.dir_light_3d_override);
+        } else {
+            geai::gpu::DirectionalLight3D def_dl{};
+            def_dl.dir = sun_dir;
+            renderer.set_directional_light_3d(def_dl);
+        }
 
         // 1. Directional Shadow Map Pass
         geai::gpu::ShadowConfig3D scfg = capture.has_shadow_config_override
@@ -1646,7 +1876,7 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
                 visible_pbr_v2_opaque.push_back(&inst);
             }
         }
-        auto render_pbr_v2_list = [&](const std::vector<const GeaiMesh3DPbrV2Instance*>& list) {
+        auto render_pbr_v2_list = [&](const std::vector<const GeaiMesh3DPbrV3Instance*>& list) {
             usize idx = 0u;
             while (idx < list.size()) {
                 const auto& first = *list[idx];
@@ -1664,7 +1894,12 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
                         cur.normal_scale != first.normal_scale ||
                         cur.alpha_mode != first.alpha_mode ||
                         cur.alpha_cutoff != first.alpha_cutoff ||
-                        cur.double_sided != first.double_sided) {
+                        cur.double_sided != first.double_sided ||
+                        cur.uv_scale_x != first.uv_scale_x ||
+                        cur.uv_scale_y != first.uv_scale_y ||
+                        cur.uv_offset_x != first.uv_offset_x ||
+                        cur.uv_offset_y != first.uv_offset_y ||
+                        cur.shading_mode != first.shading_mode) {
                         break;
                     }
                     ++end_idx;
@@ -1685,6 +1920,11 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
                                                                  : geai::gpu::AlphaMode3D::Opaque);
                 mat.alpha_cutoff = std::clamp(first.alpha_cutoff, 0.0f, 1.0f);
                 mat.double_sided = (first.double_sided != 0u);
+                mat.uv_scale_x = (first.uv_scale_x == 0.0f) ? 1.0f : first.uv_scale_x;
+                mat.uv_scale_y = (first.uv_scale_y == 0.0f) ? 1.0f : first.uv_scale_y;
+                mat.uv_offset_x = first.uv_offset_x;
+                mat.uv_offset_y = first.uv_offset_y;
+                mat.shading_mode = (first.shading_mode <= 2u) ? first.shading_mode : 0u;
 
                 const usize batch_count = end_idx - idx;
                 if (batch_count >= 2u) {
@@ -1798,7 +2038,7 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
         // 5a. v4.6 PBR v2 transparent/blended 3D meshes (sorted back-to-front after opaque/water/billboards)
         if (visible_pbr_v2_blend.size() > 1u) {
             std::sort(visible_pbr_v2_blend.begin(), visible_pbr_v2_blend.end(),
-                      [&](const GeaiMesh3DPbrV2Instance* a, const GeaiMesh3DPbrV2Instance* b) noexcept {
+                      [&](const GeaiMesh3DPbrV3Instance* a, const GeaiMesh3DPbrV3Instance* b) noexcept {
                           const f32 dax = a->model_mat4[12] - cam3d.pos.x;
                           const f32 day = a->model_mat4[13] - cam3d.pos.y;
                           const f32 daz = a->model_mat4[14] - cam3d.pos.z;
@@ -1848,7 +2088,7 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
         renderer.draw_2d_line(capture.camera, ln.x0, ln.y0, ln.x1, ln.y1, ln.r, ln.g, ln.b_col);
     }
 
-    draw_captured_ui(renderer, capture.ui_rects, capture.texts);
+    draw_captured_ui(renderer, capture, capture.ui_rects, capture.texts);
     if (draw_som) {
         std::vector<SomMark> marks = draw_som_overlay(renderer, capture);
         if (out_som_marks != nullptr) {

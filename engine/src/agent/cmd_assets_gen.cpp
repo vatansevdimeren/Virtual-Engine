@@ -8,6 +8,7 @@
 #include "geai/image.hpp"
 #include "geai/json.hpp"
 #include "geai/materials_assets.hpp"
+#include "geai/procedural_mesh_3d.hpp"
 #include "geai/style.hpp"
 #include "geai/vector_art.hpp"
 
@@ -807,9 +808,171 @@ struct SfxRng {
 // Command: asset-gen-3d (Procedural Multi-Part 3D Mesh .glb Generator)
 // ============================================================================
 
+namespace {
+
+bool render_turntable_preview_png(const std::vector<geai::gpu::MeshVertex3D>& verts,
+                                  const std::vector<u32>& indices,
+                                  f32 metallic,
+                                  f32 roughness,
+                                  const f32 bmin[3],
+                                  const f32 bmax[3],
+                                  u32 panel_size,
+                                  const std::string& preview_out,
+                                  std::string& out_error) {
+    if (verts.empty() || indices.empty()) {
+        out_error = "Cannot render turntable preview for empty mesh";
+        return false;
+    }
+
+    geai::gpu::Dx11Renderer renderer;
+    geai::gpu::GpuConfig gcfg{};
+    gcfg.width = panel_size;
+    gcfg.height = panel_size;
+    gcfg.headless = true;
+    if (!renderer.init(gcfg, out_error)) {
+        return false;
+    }
+
+    // Studio skybox & lighting
+    geai::gpu::Skybox3D sky{};
+    sky.enabled = true;
+    sky.zenith_r = 0.14f; sky.zenith_g = 0.22f; sky.zenith_b = 0.34f;
+    sky.horizon_r = 0.42f; sky.horizon_g = 0.47f; sky.horizon_b = 0.54f;
+    sky.ground_r = 0.12f; sky.ground_g = 0.14f; sky.ground_b = 0.18f;
+    sky.sun_dir = {0.55f, 0.72f, 0.42f};
+    sky.sun_r = 1.0f; sky.sun_g = 0.94f; sky.sun_b = 0.85f;
+    sky.sun_intensity = 1.6f;
+    renderer.set_skybox_3d(sky);
+
+    geai::gpu::PostProcessConfig pp{};
+    pp.enable_bloom = true;
+    pp.bloom_threshold = 0.90f;
+    pp.bloom_intensity = 0.35f;
+    pp.exposure = 1.15f;
+    pp.vignette = 0.14f;
+    pp.ssao_strength = 0.38f;
+    pp.sharpen_strength = 0.28f;
+    renderer.set_post_process(pp);
+
+    const f32 cx = (bmin[0] + bmax[0]) * 0.5f;
+    const f32 cy = (bmin[1] + bmax[1]) * 0.5f;
+    const f32 cz = (bmin[2] + bmax[2]) * 0.5f;
+    const f32 dx = bmax[0] - bmin[0];
+    const f32 dy = bmax[1] - bmin[1];
+    const f32 dz = bmax[2] - bmin[2];
+    const f32 radius = std::max(0.5f, 0.5f * std::sqrt(dx * dx + dy * dy + dz * dz));
+    const f32 dist = radius * 2.55f;
+
+    // Ground pedestal plane
+    std::vector<geai::gpu::MeshVertex3D> floor_v;
+    std::vector<u32> floor_i;
+    geai::gpu::build_plane_mesh(1.0f, 1.0f, 0.24f, 0.27f, 0.32f, floor_v, floor_i);
+    geai::gpu::Mat4 floor_m{};
+    const f32 pad_s = std::max(4.0f, radius * 4.5f);
+    floor_m.m[0] = pad_s;
+    floor_m.m[5] = 1.0f;
+    floor_m.m[10] = pad_s;
+    floor_m.m[12] = cx;
+    floor_m.m[13] = bmin[1] - 0.005f;
+    floor_m.m[14] = cz;
+    floor_m.m[15] = 1.0f;
+
+    geai::gpu::Material3D mat{};
+    mat.roughness = roughness;
+    mat.metallic = metallic;
+    mat.emissive = 0.0f;
+
+    geai::gpu::Material3D floor_mat{};
+    floor_mat.roughness = 0.78f;
+    floor_mat.metallic = 0.15f;
+
+    const geai::gpu::Vec3 key_dir{0.55f, 0.78f, 0.45f};
+    const geai::gpu::PointLight3D lights[2] = {
+        {cx + dist * 0.75f, cy + radius * 1.1f, cz + dist * 0.5f, dist * 4.0f, 1.0f, 0.94f, 0.85f, 1.8f},
+        {cx - dist * 0.85f, cy + radius * 0.7f, cz - dist * 0.6f, dist * 4.0f, 0.52f, 0.78f, 1.0f, 1.5f},
+    };
+
+    geai::gpu::ShadowConfig3D scfg{};
+    scfg.enabled = true;
+    scfg.light_dir = key_dir;
+    scfg.focus_pos = {cx, cy, cz};
+    scfg.ortho_half_size = std::max(2.0f, radius * 1.8f);
+    scfg.near_z = 0.2f;
+    scfg.far_z = std::max(25.0f, dist * 4.0f);
+    scfg.bias = 0.0025f;
+    scfg.strength = 0.68f;
+
+    struct ViewAngle {
+        const char* label;
+        f32 px, py, pz;
+    };
+    const ViewAngle views[4] = {
+        {"FRONT",   cx,                cy + radius * 0.30f, cz + dist},
+        {"RIGHT",   cx + dist,         cy + radius * 0.30f, cz},
+        {"BACK",    cx,                cy + radius * 0.30f, cz - dist},
+        {"ISO 3/4", cx + dist * 0.72f, cy + dist * 0.55f,   cz + dist * 0.72f},
+    };
+
+    geai::gpu::KeyframeStrip strip;
+    strip.init(panel_size, panel_size, 4u);
+    std::vector<u8> rgb24;
+
+    for (u32 vi = 0u; vi < 4u; ++vi) {
+        geai::gpu::Camera3D cam{};
+        cam.pos = {views[vi].px, views[vi].py, views[vi].pz};
+        cam.target = {cx, cy, cz};
+        cam.up = {0.0f, 1.0f, 0.0f};
+        cam.fov_deg = 42.0f;
+        cam.near_z = 0.1f;
+        cam.far_z = std::max(80.0f, dist * 10.0f);
+
+        renderer.begin_shadow_pass(scfg);
+        renderer.draw_shadow_caster(verts.data(), static_cast<u32>(verts.size()),
+                                    indices.data(), static_cast<u32>(indices.size()), nullptr);
+        renderer.end_shadow_pass();
+
+        renderer.begin_frame(0.10f, 0.13f, 0.18f);
+        renderer.draw_skybox_3d(cam);
+        renderer.draw_3d_mesh_pbr(cam, floor_v.data(), static_cast<u32>(floor_v.size()),
+                                  floor_i.data(), static_cast<u32>(floor_i.size()),
+                                  floor_mat, key_dir, lights, 2u, &floor_m);
+        renderer.draw_3d_mesh_pbr(cam, verts.data(), static_cast<u32>(verts.size()),
+                                  indices.data(), static_cast<u32>(indices.size()),
+                                  mat, key_dir, lights, 2u, nullptr);
+        renderer.draw_ui_rect_screen(8.0f, 8.0f, 76.0f, 22.0f, 0.05f, 0.08f, 0.12f, 0.78f);
+        renderer.draw_text_screen(16.0f, 13.0f, 0.95f, 0.35f, 0.92f, 1.0f, 1.0f, views[vi].label);
+        renderer.end_frame();
+
+        if (!renderer.readback_rgb24(rgb24)) {
+            renderer.shutdown();
+            out_error = "Failed to read back DX11 turntable frame";
+            return false;
+        }
+        strip.push_frame(rgb24.data());
+    }
+
+    renderer.shutdown();
+
+    const fs::path dst(preview_out);
+    std::error_code ec;
+    if (dst.has_parent_path()) {
+        fs::create_directories(dst.parent_path(), ec);
+    }
+    if (!strip.save_png(preview_out)) {
+        out_error = "Failed to save turntable preview PNG: " + preview_out;
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
 int cmd_asset_gen_3d(int argc, char** argv) {
     std::string out_path;
     std::string kind = "crate";
+    std::string mesh_json_path;
+    std::string preview_out_path;
+    u32 preview_size = 512u;
     bool has_color = false;
     RgbColor color{};
     f32 scale = 1.0f;
@@ -822,6 +985,15 @@ int cmd_asset_gen_3d(int argc, char** argv) {
         const std::string_view arg = argv[i];
         if (arg == "--kind" && i + 1 < argc) {
             kind = argv[++i];
+        } else if (arg == "--mesh-json" && i + 1 < argc) {
+            mesh_json_path = argv[++i];
+        } else if (arg == "--preview-out" && i + 1 < argc) {
+            preview_out_path = argv[++i];
+        } else if (arg == "--size" && i + 1 < argc) {
+            if (!parse_u32_arg(argv[++i], preview_size) || preview_size < 128u || preview_size > 1024u) {
+                print_json_error("Invalid --size value (expected 128..1024)");
+                return 1;
+            }
         } else if (arg == "--color" && i + 1 < argc) {
             if (!parse_hex_color(argv[++i], color)) {
                 print_json_error("Invalid --color value (expected #RRGGBB)");
@@ -863,23 +1035,72 @@ int cmd_asset_gen_3d(int argc, char** argv) {
     }
 
     if (out_path.empty()) {
-        print_json_error("Usage: geai_agent asset-gen-3d <out.glb> --kind <pillar|crate|tree|rock|building|vehicle|sword|character> [--color #RRGGBB] [--scale S] [--metallic M] [--roughness R]");
+        print_json_error("Usage: geai_agent asset-gen-3d <out.glb> [--kind <pillar|crate|tree|rock|building|vehicle|sword|character> | --mesh-json <recipe.json>] [--preview-out <turntable.png>] [--size 512] [--color #RRGGBB] [--scale S] [--metallic M] [--roughness R]");
         return 1;
     }
 
     std::vector<geai::gpu::MeshVertex3D> verts;
     std::vector<u32> indices;
-    f32 def_metallic = 0.15f;
-    f32 def_roughness = 0.65f;
-    if (!build_procedural_mesh_3d(kind, has_color, color, scale, verts, indices, def_metallic, def_roughness)) {
-        print_json_error("Invalid --kind: " + kind +
-                         " (valid: pillar, crate, tree, rock, building, vehicle, sword, character)");
-        return 1;
-    }
+    std::vector<u8> glb;
+    f32 final_metallic = has_metallic ? metallic : 0.15f;
+    f32 final_roughness = has_roughness ? roughness : 0.65f;
+    f32 bmin[3] = {0.0f, 0.0f, 0.0f};
+    f32 bmax[3] = {0.0f, 0.0f, 0.0f};
+    f32 dims[3] = {0.0f, 0.0f, 0.0f};
+    std::string source_label = kind;
 
-    const f32 final_metallic = has_metallic ? metallic : def_metallic;
-    const f32 final_roughness = has_roughness ? roughness : def_roughness;
-    const std::vector<u8> glb = export_pbr_glb_bytes(kind, verts, indices, final_metallic, final_roughness);
+    if (!mesh_json_path.empty()) {
+        std::string recipe_text;
+        std::string read_err;
+        if (!read_text_file(mesh_json_path, recipe_text, read_err)) {
+            print_json_error("Failed to read --mesh-json: " + read_err);
+            return 1;
+        }
+        geai::proc3d::CompiledMesh compiled;
+        std::string comp_err;
+        if (!geai::proc3d::compile_recipe_json(recipe_text, compiled, comp_err)) {
+            print_json_error("Failed to compile --mesh-json: " + comp_err);
+            return 1;
+        }
+        if (!geai::proc3d::export_glb_bytes(compiled, glb, comp_err)) {
+            print_json_error("Failed to export GLB: " + comp_err);
+            return 1;
+        }
+        verts = std::move(compiled.verts);
+        indices = std::move(compiled.indices);
+        for (int i = 0; i < 3; ++i) {
+            bmin[i] = compiled.bounds_min[i];
+            bmax[i] = compiled.bounds_max[i];
+            dims[i] = compiled.dimensions[i];
+        }
+        if (!compiled.materials.empty()) {
+            final_metallic = has_metallic ? metallic : compiled.materials[0].metallic;
+            final_roughness = has_roughness ? roughness : compiled.materials[0].roughness;
+        }
+        source_label = "mesh_json";
+    } else {
+        f32 def_metallic = 0.15f;
+        f32 def_roughness = 0.65f;
+        if (!build_procedural_mesh_3d(kind, has_color, color, scale, verts, indices, def_metallic, def_roughness)) {
+            print_json_error("Invalid --kind: " + kind +
+                             " (valid: pillar, crate, tree, rock, building, vehicle, sword, character)");
+            return 1;
+        }
+        final_metallic = has_metallic ? metallic : def_metallic;
+        final_roughness = has_roughness ? roughness : def_roughness;
+        glb = export_pbr_glb_bytes(kind, verts, indices, final_metallic, final_roughness);
+        if (!verts.empty()) {
+            bmin[0] = bmax[0] = verts[0].px;
+            bmin[1] = bmax[1] = verts[0].py;
+            bmin[2] = bmax[2] = verts[0].pz;
+            for (const auto& v : verts) {
+                bmin[0] = std::min(bmin[0], v.px); bmax[0] = std::max(bmax[0], v.px);
+                bmin[1] = std::min(bmin[1], v.py); bmax[1] = std::max(bmax[1], v.py);
+                bmin[2] = std::min(bmin[2], v.pz); bmax[2] = std::max(bmax[2], v.pz);
+            }
+            for (int i = 0; i < 3; ++i) dims[i] = bmax[i] - bmin[i];
+        }
+    }
 
     const fs::path dst(out_path);
     std::error_code ec;
@@ -911,13 +1132,30 @@ int cmd_asset_gen_3d(int argc, char** argv) {
         return 1;
     }
 
+    if (!preview_out_path.empty()) {
+        std::string prev_err;
+        if (!render_turntable_preview_png(verts, indices, final_metallic, final_roughness,
+                                          bmin, bmax, preview_size, preview_out_path, prev_err)) {
+            print_json_error("Turntable preview failed: " + prev_err);
+            return 1;
+        }
+    }
+
     std::cout << "{\"ok\":true"
               << ",\"command\":\"asset-gen-3d\""
-              << ",\"kind\":\"" << json_escape(kind) << "\""
+              << ",\"kind\":\"" << json_escape(source_label) << "\""
               << ",\"vertices\":" << verts.size()
+              << ",\"vertex_count\":" << verts.size()
               << ",\"triangles\":" << (indices.size() / 3u)
+              << ",\"triangle_count\":" << (indices.size() / 3u)
               << ",\"bytes\":" << glb.size()
-              << ",\"out\":\"" << json_escape(normalize_slashes(out_path)) << "\"}\n";
+              << ",\"bounds_min\":[" << format_double(bmin[0]) << "," << format_double(bmin[1]) << "," << format_double(bmin[2]) << "]"
+              << ",\"bounds_max\":[" << format_double(bmax[0]) << "," << format_double(bmax[1]) << "," << format_double(bmax[2]) << "]"
+              << ",\"dimensions\":[" << format_double(dims[0]) << "," << format_double(dims[1]) << "," << format_double(dims[2]) << "]";
+    if (!preview_out_path.empty()) {
+        std::cout << ",\"preview_out\":\"" << json_escape(normalize_slashes(preview_out_path)) << "\"";
+    }
+    std::cout << ",\"out\":\"" << json_escape(normalize_slashes(out_path)) << "\"}\n";
     return 0;
 }
 

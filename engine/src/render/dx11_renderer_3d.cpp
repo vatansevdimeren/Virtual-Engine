@@ -150,7 +150,7 @@ void Dx11Renderer::Impl::draw_3d_mesh_instanced_internal(const Camera3D& cam,
     cb.light_dir_x = norm_light.x;
     cb.light_dir_y = norm_light.y;
     cb.light_dir_z = norm_light.z;
-    cb.ambient = 0.22f;
+    cb.ambient = has_dir_light_3d ? dir_light_3d.ambient : 0.22f;
     cb.point_light_count = static_cast<f32>(active_pl);
     cb.cam_pos_x = cam.pos.x;
     cb.cam_pos_y = cam.pos.y;
@@ -177,6 +177,15 @@ void Dx11Renderer::Impl::draw_3d_mesh_instanced_internal(const Camera3D& cam,
     cb.alpha_cutoff = (material.alpha_mode == AlphaMode3D::Mask) ? material.alpha_cutoff : -1.0f;
     cb.debug_view_mode = static_cast<f32>(static_cast<u32>(debug_view_mode));
     cb.pbr_alpha_mode = static_cast<f32>(static_cast<u32>(material.alpha_mode));
+    cb.uv_scale_x = material.uv_scale_x;
+    cb.uv_scale_y = material.uv_scale_y;
+    cb.uv_offset_x = material.uv_offset_x;
+    cb.uv_offset_y = material.uv_offset_y;
+    cb.dir_light_r = has_dir_light_3d ? dir_light_3d.r : 1.0f;
+    cb.dir_light_g = has_dir_light_3d ? dir_light_3d.g : 1.0f;
+    cb.dir_light_b = has_dir_light_3d ? dir_light_3d.b : 1.0f;
+    cb.dir_light_intensity = has_dir_light_3d ? dir_light_3d.intensity : 1.0f;
+    cb.shading_mode = static_cast<f32>(material.shading_mode);
     for (u32 i = 0; i < active_pl; ++i) {
         cb.point_lights[i].pos_x = lights[i].pos.x;
         cb.point_lights[i].pos_y = lights[i].pos.y;
@@ -594,7 +603,7 @@ void Dx11Renderer::draw_3d_mesh_pbr(const Camera3D& cam,
     cb.light_dir_x = norm_light.x;
     cb.light_dir_y = norm_light.y;
     cb.light_dir_z = norm_light.z;
-    cb.ambient = 0.22f;
+    cb.ambient = impl_->has_dir_light_3d ? impl_->dir_light_3d.ambient : 0.22f;
     cb.point_light_count = static_cast<f32>(active_pl);
     cb.cam_pos_x = cam.pos.x;
     cb.cam_pos_y = cam.pos.y;
@@ -619,6 +628,15 @@ void Dx11Renderer::draw_3d_mesh_pbr(const Camera3D& cam,
     cb.alpha_cutoff = (material.alpha_mode == AlphaMode3D::Mask) ? material.alpha_cutoff : -1.0f;
     cb.debug_view_mode = static_cast<f32>(static_cast<u32>(impl_->debug_view_mode));
     cb.pbr_alpha_mode = static_cast<f32>(static_cast<u32>(material.alpha_mode));
+    cb.uv_scale_x = material.uv_scale_x;
+    cb.uv_scale_y = material.uv_scale_y;
+    cb.uv_offset_x = material.uv_offset_x;
+    cb.uv_offset_y = material.uv_offset_y;
+    cb.dir_light_r = impl_->has_dir_light_3d ? impl_->dir_light_3d.r : 1.0f;
+    cb.dir_light_g = impl_->has_dir_light_3d ? impl_->dir_light_3d.g : 1.0f;
+    cb.dir_light_b = impl_->has_dir_light_3d ? impl_->dir_light_3d.b : 1.0f;
+    cb.dir_light_intensity = impl_->has_dir_light_3d ? impl_->dir_light_3d.intensity : 1.0f;
+    cb.shading_mode = static_cast<f32>(material.shading_mode);
     for (u32 i = 0; i < active_pl; ++i) {
         cb.point_lights[i].pos_x = lights[i].pos.x;
         cb.point_lights[i].pos_y = lights[i].pos.y;
@@ -764,7 +782,7 @@ void Dx11Renderer::draw_3d_mesh_skinned(const Camera3D& cam,
     cb.view_proj = Mat4::multiply(view, proj);
     cb.light_view_proj = impl_->light_view_proj;
     cb.light_dir_x = norm_light.x; cb.light_dir_y = norm_light.y; cb.light_dir_z = norm_light.z;
-    cb.ambient = 0.22f;
+    cb.ambient = impl_->has_dir_light_3d ? impl_->dir_light_3d.ambient : 0.22f;
     cb.point_light_count = static_cast<f32>(active_pl);
     cb.cam_pos_x = cam.pos.x; cb.cam_pos_y = cam.pos.y; cb.cam_pos_z = cam.pos.z;
     cb.fog_r = impl_->fog_3d.r; cb.fog_g = impl_->fog_3d.g; cb.fog_b = impl_->fog_3d.b;
@@ -784,6 +802,15 @@ void Dx11Renderer::draw_3d_mesh_skinned(const Camera3D& cam,
     cb.alpha_cutoff = (material.alpha_mode == AlphaMode3D::Mask) ? material.alpha_cutoff : -1.0f;
     cb.debug_view_mode = static_cast<f32>(static_cast<u32>(impl_->debug_view_mode));
     cb.pbr_alpha_mode = static_cast<f32>(static_cast<u32>(material.alpha_mode));
+    cb.uv_scale_x = material.uv_scale_x;
+    cb.uv_scale_y = material.uv_scale_y;
+    cb.uv_offset_x = material.uv_offset_x;
+    cb.uv_offset_y = material.uv_offset_y;
+    cb.dir_light_r = impl_->has_dir_light_3d ? impl_->dir_light_3d.r : 1.0f;
+    cb.dir_light_g = impl_->has_dir_light_3d ? impl_->dir_light_3d.g : 1.0f;
+    cb.dir_light_b = impl_->has_dir_light_3d ? impl_->dir_light_3d.b : 1.0f;
+    cb.dir_light_intensity = impl_->has_dir_light_3d ? impl_->dir_light_3d.intensity : 1.0f;
+    cb.shading_mode = static_cast<f32>(material.shading_mode);
     for (u32 i = 0; i < active_pl; ++i) {
         cb.point_lights[i].pos_x = lights[i].pos.x; cb.point_lights[i].pos_y = lights[i].pos.y; cb.point_lights[i].pos_z = lights[i].pos.z;
         cb.point_lights[i].radius = lights[i].radius;
@@ -877,6 +904,8 @@ void Dx11Renderer::draw_3d_billboards(const Camera3D& cam,
             bb.pos.x, bb.pos.y, bb.pos.z, bb.size,
             bb.r, bb.g, bb.b, bb.a,
             bb.emissive,
+            bb.rotation,
+            bb.u0, bb.v0, bb.u1, bb.v1,
         };
     }
 

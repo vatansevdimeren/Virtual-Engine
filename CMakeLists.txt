@@ -227,6 +227,7 @@ if(GEAI_BUILD_CLI AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/main_agent.
         "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/cmd_assets_gen.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/cmd_assets_cook.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/cmd_qa.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/cmd_level3d.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/cmd_daemon.cpp"
     )
     target_include_directories(geai_agent PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/engine/src")
@@ -394,6 +395,17 @@ if(GEAI_BUILD_TESTS)
             add_test(NAME test_v81_runtime COMMAND test_v81_runtime)
             set_tests_properties(test_v81_runtime PROPERTIES FAIL_REGULAR_EXPRESSION "Detected memory leaks")
         endif()
+
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_abi_v51.cpp")
+            add_executable(test_abi_v51
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_abi_v51.cpp"
+                ${GEAI_HOST_BRIDGE_SOURCES}
+                "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/agent_common.cpp")
+            target_include_directories(test_abi_v51 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/engine/src")
+            target_link_libraries(test_abi_v51 PRIVATE geai_core geai_gpu geai_platform geai_module geai_build_options)
+            add_test(NAME test_abi_v51 COMMAND test_abi_v51)
+            set_tests_properties(test_abi_v51 PROPERTIES FAIL_REGULAR_EXPRESSION "Detected memory leaks")
+        endif()
     endif()
 
     geai_add_test(test_physics3d_particles "tests/test_physics3d_particles.cpp")
@@ -435,6 +447,8 @@ if(GEAI_BUILD_TESTS)
     geai_add_test(test_prefab "tests/test_prefab.cpp")
     geai_add_test(test_audio_3d "tests/test_audio_3d.cpp")
     geai_add_test(test_trace_export "tests/test_trace_export.cpp")
+    geai_add_test(test_procedural_mesh_3d "tests/test_procedural_mesh_3d.cpp")
+    geai_add_test(test_level_3d "tests/test_level_3d.cpp")
     geai_add_test(test_navmesh_3d "tests/test_navmesh_3d.cpp")
     geai_add_test(test_ai_tactical "tests/test_ai_tactical.cpp")
     geai_add_test(test_world_streaming "tests/test_world_streaming.cpp")
@@ -562,6 +576,20 @@ if(GEAI_BUILD_TESTS)
                 add_test(NAME test_agent_cli_security COMMAND test_agent_cli_security)
                 set_tests_properties(test_agent_cli_security PROPERTIES FAIL_REGULAR_EXPRESSION "Detected memory leaks")
             endif()
+        endif()
+        if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/games/aegis_bastion/assets/turret_tower.mesh.json")
+            add_test(NAME agent_gen3d_turret_tower
+                COMMAND geai_agent asset-gen-3d "${CMAKE_CURRENT_SOURCE_DIR}/games/aegis_bastion/assets/turret_tower.glb" --mesh-json "${CMAKE_CURRENT_SOURCE_DIR}/games/aegis_bastion/assets/turret_tower.mesh.json" --preview-out "${CMAKE_CURRENT_BINARY_DIR}/turret_tower_turntable.png" --size 512)
+            add_test(NAME agent_gen3d_hover_drone
+                COMMAND geai_agent asset-gen-3d "${CMAKE_CURRENT_SOURCE_DIR}/games/aegis_bastion/assets/hover_drone.glb" --mesh-json "${CMAKE_CURRENT_SOURCE_DIR}/games/aegis_bastion/assets/hover_drone.mesh.json" --preview-out "${CMAKE_CURRENT_BINARY_DIR}/hover_drone_turntable.png" --size 512)
+            add_test(NAME agent_gen3d_bastion_mech
+                COMMAND geai_agent asset-gen-3d "${CMAKE_CURRENT_SOURCE_DIR}/games/aegis_bastion/assets/bastion_mech.glb" --mesh-json "${CMAKE_CURRENT_SOURCE_DIR}/games/aegis_bastion/assets/bastion_mech.mesh.json" --preview-out "${CMAKE_CURRENT_BINARY_DIR}/bastion_mech_turntable.png" --size 512)
+            add_test(NAME agent_level3d_validate_bastion
+                COMMAND geai_agent level3d-validate "${CMAKE_CURRENT_SOURCE_DIR}/games/aegis_bastion/assets/bastion_arena.level3d.json")
+            set_tests_properties(agent_level3d_validate_bastion PROPERTIES DEPENDS "agent_gen3d_turret_tower;agent_gen3d_hover_drone;agent_gen3d_bastion_mech")
+            add_test(NAME agent_level3d_preview_bastion
+                COMMAND geai_agent level3d-preview "${CMAKE_CURRENT_SOURCE_DIR}/games/aegis_bastion/assets/bastion_arena.level3d.json" --out "${CMAKE_CURRENT_BINARY_DIR}/bastion_arena_multicam.png" --multi-cam --som --audit-visual)
+            set_tests_properties(agent_level3d_preview_bastion PROPERTIES DEPENDS agent_level3d_validate_bastion)
         endif()
     endif()
 

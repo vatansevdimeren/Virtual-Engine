@@ -1,0 +1,11 @@
+{
+  "name": "hero_input",
+  "owner_agent": "agent-hero-input",
+  "phase": "input",
+  "reads": ["transform", "inventory"],
+  "writes": ["ai", "camera"],
+  "after": [],
+  "owned_files": ["games/bastion_cove/systems/hero_input.cpp"],
+  "events_published": [],
+  "events_subscribed": []
+}

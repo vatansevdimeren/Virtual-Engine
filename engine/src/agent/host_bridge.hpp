@@ -109,6 +109,17 @@ struct UiRectDraw {
     f32 g = 1.0f;
     f32 b = 1.0f;
     f32 a = 1.0f;
+    u32 texture_id = 0u;
+    f32 u0 = 0.0f;
+    f32 v0 = 0.0f;
+    f32 u1 = 1.0f;
+    f32 v1 = 1.0f;
+};
+
+struct AnomalyRecord {
+    u64 tick = 0u;
+    std::string callback;
+    std::string reason;
 };
 
 struct DeferredTexture {
@@ -192,12 +203,16 @@ struct FrameCaptureBuffer {
     geai::gpu::Fog3D fog_3d_override{};
     bool has_skybox_3d_override = false;
     geai::gpu::Skybox3D skybox_3d_override{};
+    bool has_dir_light_3d_override = false;
+    geai::gpu::DirectionalLight3D dir_light_3d_override{};
     GeaiArtStyle art_style{};
     bool has_art_style = false;
     u32 music_track_id = geai::audio::Mixer::kNoMusic;
     f32 music_intensity = 0.0f;
     u64 sfx_events = 0u;
     u64 anomalies = 0u;
+    u64 current_tick = 0u;
+    std::vector<AnomalyRecord> anomaly_details;
     u32 culled_3d_count = 0u;
     geai::audio::Mixer* mixer = nullptr;  // Non-null in --window or --export-wav mode
     // v4.5 Full Input, Window Control & Sandboxed Save-Load state
@@ -218,6 +233,7 @@ struct FrameCaptureBuffer {
     geai::physics3d::PhysicsWorld3D physics_3d;
     std::vector<u32> physics_3d_layers;
     std::vector<HostBodyMeta> physics_3d_bodies;
+    std::vector<GeaiPhysicsContact3D> physics_3d_contacts;
     // v4.9 Dynamic 3D NavMesh
     geai::nav3d::NavMesh3D nav_3d;
     bool nav_3d_dirty = false;
@@ -226,7 +242,7 @@ struct FrameCaptureBuffer {
     std::vector<Line3DDraw> lines_3d;
     std::vector<SphereWire3DDraw> spheres_wire_3d;
     std::vector<Line2DDraw> lines_2d;
-    std::vector<GeaiMesh3DPbrV2Instance> meshes_3d_pbr_v2;
+    std::vector<GeaiMesh3DPbrV3Instance> meshes_3d_pbr_v2;
     u32 ui_prev_mouse_buttons = 0u;
     u32 ui_active_button_id = 0u;
     u32 ui_active_slider_id = 0u;
@@ -241,8 +257,8 @@ struct FrameCaptureBuffer {
     std::vector<geai::gpu::PointLight3D> scratch_lights_3d;
     std::vector<const GeaiMesh3DPbrInstance*> scratch_visible_pbr;
     std::vector<geai::gpu::MeshInstance3D> scratch_inst_batch;
-    std::vector<const GeaiMesh3DPbrV2Instance*> scratch_visible_pbr_v2_opaque;
-    std::vector<const GeaiMesh3DPbrV2Instance*> scratch_visible_pbr_v2_blend;
+    std::vector<const GeaiMesh3DPbrV3Instance*> scratch_visible_pbr_v2_opaque;
+    std::vector<const GeaiMesh3DPbrV3Instance*> scratch_visible_pbr_v2_blend;
 
     void clear_frame() noexcept {
         quads.clear();
@@ -285,6 +301,24 @@ inline void clear_host_error(FrameCaptureBuffer* buf) noexcept {
         buf->last_error.clear();
     }
 }
+
+inline void record_anomaly(FrameCaptureBuffer* buf,
+                           std::string_view callback,
+                           std::string_view reason) {
+    if (!buf) {
+        return;
+    }
+    ++buf->anomalies;
+    if (buf->anomaly_details.size() < 32u) {
+        buf->anomaly_details.push_back(AnomalyRecord{
+            buf->current_tick,
+            std::string(callback),
+            std::string(reason),
+        });
+    }
+}
+
+std::string serialize_anomaly_details_json(const FrameCaptureBuffer& capture, usize max_items = 10u);
 
 inline void sync_input_state_from_buttons(FrameCaptureBuffer& capture,
                                           u32 buttons,
@@ -459,12 +493,37 @@ uint32_t cb_blend_glb_animations(void* user,
                                  uint32_t loop,
                                  float* out_bone_matrices_16,
                                  uint32_t max_bones);
+int cb_physics_3d_get_body_rot(void* user,
+                               uint32_t body_id,
+                               float* out_qx, float* out_qy, float* out_qz, float* out_qw);
+int cb_physics_3d_apply_impulse_at_point(void* user,
+                                         uint32_t body_id,
+                                         float ix, float iy, float iz,
+                                         float px, float py, float pz);
+uint32_t cb_physics_3d_poll_contacts(void* user,
+                                     GeaiPhysicsContact3D* out_contacts,
+                                     uint32_t max_contacts);
+int cb_camera_world_to_screen_3d(void* user,
+                                 float wx, float wy, float wz,
+                                 float* out_sx, float* out_sy,
+                                 uint32_t* out_in_front);
+void cb_emit_mesh_3d_pbr_v3(void* user, const GeaiMesh3DPbrV3Instance* mesh);
+void cb_emit_billboard_3d_ex(void* user, const GeaiBillboard3DEx* bb);
+void cb_set_directional_light_3d(void* user, const GeaiDirectionalLight3D* light);
+void cb_measure_text(void* user, const char* text, float scale, float* out_w, float* out_h);
+void cb_emit_ui_image(void* user,
+                      float x, float y, float w, float h,
+                      uint32_t texture_id,
+                      float u0, float v0, float u1, float v1,
+                      float r, float g, float b, float a);
+void cb_emit_text_ex(void* user, const GeaiDrawTextEx* text);
 
 void mix_wav_clips_into_pcm(FrameCaptureBuffer& capture, std::span<i16> stereo_pcm) noexcept;
 
 void init_host_context(GeaiHostContext& ctx, FrameCaptureBuffer& capture) noexcept;
 
 void draw_captured_ui(geai::gpu::Dx11Renderer& renderer,
+                      FrameCaptureBuffer& capture,
                       const std::vector<UiRectDraw>& ui_rects,
                       const std::vector<geai::gpu::TextDraw>& texts);
 
