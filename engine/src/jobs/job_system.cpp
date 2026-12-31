@@ -115,8 +115,11 @@ struct WorkerTls {
 
 thread_local WorkerTls g_worker_tls{};
 
-inline void execute_item(const JobItem& item) noexcept {
+inline void execute_item(const JobItem& item, std::atomic<u64>& jobs_executed) noexcept {
     item.fn(item.user_data, item.start_index, item.end_index);
+    // Increment jobs_executed BEFORE releasing item.counter so any thread observing
+    // counter.is_complete() via acquire is guaranteed to see the updated stat.
+    jobs_executed.fetch_add(1u, std::memory_order_relaxed);
     if (item.counter != nullptr) {
         item.counter->pending.fetch_sub(1u, std::memory_order_release);
     }
@@ -220,8 +223,7 @@ struct JobSystem::Impl {
         // so hot-path submission never allocates, drops jobs, or deadlocks.
         pending_jobs.value.fetch_sub(1u, std::memory_order_release);
         jobs_submitted.value.fetch_add(1u, std::memory_order_relaxed);
-        execute_item(item);
-        jobs_executed.value.fetch_add(1u, std::memory_order_relaxed);
+        execute_item(item, jobs_executed.value);
     }
 
     void worker_loop(u32 worker_index) noexcept {
@@ -239,8 +241,7 @@ struct JobSystem::Impl {
                 if (stole) {
                     steals_performed.value.fetch_add(1u, std::memory_order_relaxed);
                 }
-                execute_item(item);
-                jobs_executed.value.fetch_add(1u, std::memory_order_relaxed);
+                execute_item(item, jobs_executed.value);
                 continue;
             }
 
@@ -261,8 +262,7 @@ struct JobSystem::Impl {
                 if (stole) {
                     steals_performed.value.fetch_add(1u, std::memory_order_relaxed);
                 }
-                execute_item(item);
-                jobs_executed.value.fetch_add(1u, std::memory_order_relaxed);
+                execute_item(item, jobs_executed.value);
                 continue;
             }
 
@@ -457,8 +457,7 @@ void JobSystem::wait(const JobCounter& counter) noexcept {
             if (stole) {
                 impl->steals_performed.value.fetch_add(1u, std::memory_order_relaxed);
             }
-            execute_item(item);
-            impl->jobs_executed.value.fetch_add(1u, std::memory_order_relaxed);
+            execute_item(item, impl->jobs_executed.value);
             continue;
         }
 

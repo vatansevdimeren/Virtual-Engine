@@ -136,6 +136,158 @@ void apply_reverb_zone_for_listener(FrameCaptureBuffer& frame_buffer,
     }
 }
 
+void sync_host_wav_reset_if_needed(FrameCaptureBuffer& buf) noexcept {
+    if (buf.wav_mixer.clip_count() == 0u && !buf.host_wav_clips.empty()) {
+        buf.host_wav_clips.clear();
+        buf.host_wav_voices.fill(HostWavVoice{});
+        buf.host_bus_volumes.fill(1.0f);
+        buf.host_wav_next_age = 1u;
+        buf.host_wav_next_handle = 1u;
+    }
+}
+
+u32 host_wav_play_voice_mirror(FrameCaptureBuffer& buf,
+                               u32 clip_index,
+                               f32 volume,
+                               f32 pan,
+                               f32 pitch,
+                               bool loop,
+                               u32 bus_id,
+                               u32 handle_hint) noexcept {
+    if (clip_index >= buf.host_wav_clips.size() || buf.host_wav_clips[clip_index].empty()) {
+        return 0u;
+    }
+    const f32 clamped_pan = std::clamp(pan, -1.0f, 1.0f);
+    const f32 clamped_pitch = std::clamp(pitch, 0.0625f, 16.0f);
+    const f32 left_gain = volume * std::clamp(1.0f - clamped_pan, 0.0f, 1.0f);
+    const f32 right_gain = volume * std::clamp(1.0f + clamped_pan, 0.0f, 1.0f);
+
+    usize slot = buf.host_wav_voices.size();
+    u64 oldest_age = static_cast<u64>(-1);
+    usize oldest_slot = 0u;
+    for (usize i = 0u; i < buf.host_wav_voices.size(); ++i) {
+        if (!buf.host_wav_voices[i].active) {
+            slot = i;
+            break;
+        }
+        if (buf.host_wav_voices[i].age < oldest_age) {
+            oldest_age = buf.host_wav_voices[i].age;
+            oldest_slot = i;
+        }
+    }
+    if (slot == buf.host_wav_voices.size()) {
+        slot = oldest_slot;
+    }
+    const u32 assigned_handle = (handle_hint != 0u) ? handle_hint : buf.host_wav_next_handle++;
+    if (buf.host_wav_next_handle == 0u) {
+        buf.host_wav_next_handle = 1u;
+    }
+    HostWavVoice& v = buf.host_wav_voices[slot];
+    v.handle = assigned_handle;
+    v.clip_id = clip_index;
+    v.bus_id = (bus_id < kMaxAudioBuses) ? bus_id : 0u;
+    v.position = 0.0;
+    v.gain_left = left_gain;
+    v.gain_right = right_gain;
+    v.pitch = clamped_pitch;
+    v.age = buf.host_wav_next_age++;
+    v.loop = loop;
+    v.active = true;
+    return assigned_handle;
+}
+
+void host_wav_stop_voice_mirror(FrameCaptureBuffer& buf, u32 voice_handle) noexcept {
+    if (voice_handle == 0u) {
+        return;
+    }
+    for (HostWavVoice& v : buf.host_wav_voices) {
+        if (v.active && v.handle == voice_handle) {
+            v = HostWavVoice{};
+            return;
+        }
+    }
+}
+
+void host_wav_set_voice_params_mirror(FrameCaptureBuffer& buf,
+                                      u32 voice_handle,
+                                      f32 volume,
+                                      f32 pan,
+                                      f32 pitch) noexcept {
+    if (voice_handle == 0u || !std::isfinite(volume) || !std::isfinite(pan) || volume < 0.0f) {
+        return;
+    }
+    for (HostWavVoice& v : buf.host_wav_voices) {
+        if (v.active && v.handle == voice_handle) {
+            const f32 clamped_pan = std::clamp(pan, -1.0f, 1.0f);
+            v.gain_left = volume * std::clamp(1.0f - clamped_pan, 0.0f, 1.0f);
+            v.gain_right = volume * std::clamp(1.0f + clamped_pan, 0.0f, 1.0f);
+            if (pitch > 0.0f && std::isfinite(pitch)) {
+                v.pitch = std::clamp(pitch, 0.0625f, 16.0f);
+            }
+            return;
+        }
+    }
+}
+
+void mix_host_wav_voices_per_bus(FrameCaptureBuffer& capture,
+                                 f32 bus_bufs[kMaxAudioBuses][1024],
+                                 usize frames) noexcept {
+    for (usize i = 0u; i < frames; ++i) {
+        for (HostWavVoice& v : capture.host_wav_voices) {
+            if (!v.active) {
+                continue;
+            }
+            if (v.clip_id >= capture.host_wav_clips.size()) {
+                v.active = false;
+                continue;
+            }
+            const auto& clip = capture.host_wav_clips[v.clip_id];
+            const usize clip_frames = clip.frame_count();
+            if (clip_frames == 0u) {
+                v.active = false;
+                continue;
+            }
+            const f64 clip_len = static_cast<f64>(clip_frames);
+            if (v.position >= clip_len) {
+                if (v.loop) {
+                    v.position = std::fmod(v.position, clip_len);
+                } else {
+                    v.active = false;
+                    continue;
+                }
+            }
+            const usize idx0 = std::min<usize>(static_cast<usize>(v.position), clip_frames - 1u);
+            const f32 frac = static_cast<f32>(std::clamp(v.position - static_cast<f64>(idx0), 0.0, 1.0));
+            const f32 s0_l = clip.stereo_pcm[idx0 * 2u];
+            const f32 s0_r = clip.stereo_pcm[idx0 * 2u + 1u];
+            f32 s1_l = 0.0f;
+            f32 s1_r = 0.0f;
+            if (idx0 + 1u < clip_frames) {
+                s1_l = clip.stereo_pcm[(idx0 + 1u) * 2u];
+                s1_r = clip.stereo_pcm[(idx0 + 1u) * 2u + 1u];
+            } else if (v.loop) {
+                s1_l = clip.stereo_pcm[0u];
+                s1_r = clip.stereo_pcm[1u];
+            }
+            const f32 sample_l = s0_l + (s1_l - s0_l) * frac;
+            const f32 sample_r = s0_r + (s1_r - s0_r) * frac;
+            const u32 bus = (v.bus_id < kMaxAudioBuses) ? v.bus_id : 0u;
+            const f32 bus_gain = capture.host_bus_volumes[bus];
+            bus_bufs[bus][i * 2u] += sample_l * v.gain_left * bus_gain;
+            bus_bufs[bus][i * 2u + 1u] += sample_r * v.gain_right * bus_gain;
+
+            v.position += static_cast<f64>(v.pitch);
+            if (v.position >= clip_len) {
+                if (v.loop) {
+                    v.position = std::fmod(v.position, clip_len);
+                } else {
+                    v.active = false;
+                }
+            }
+        }
+    }
+}
+
 // Computes the relative-velocity Doppler pitch shift multiplier clamped to [0.5, 2.0].
 f32 compute_doppler_pitch_multiplier(const geai::audio3d::Listener3D& listener,
                                      f32 x, f32 y, f32 z,
@@ -300,11 +452,13 @@ uint32_t cb_load_wav_clip(void* user, const char* path_utf8) {
         return 0u;
     }
     std::scoped_lock lock(buf->audio_mutex);
+    sync_host_wav_reset_if_needed(*buf);
     if (buf->wav_mixer.clip_count() >= 128u) {
         set_host_error(buf, "load_wav_clip: clip slot limit (128) reached");
         return 0u;
     }
     clear_host_error(buf);
+    buf->host_wav_clips.push_back(clip);
     return buf->wav_mixer.add_clip(std::move(clip)) + 1u;  // 1-based handle
 }
 
@@ -314,7 +468,11 @@ void cb_play_wav_clip(void* user, uint32_t clip_id, float volume, float pan) {
     }
     auto* buf = static_cast<FrameCaptureBuffer*>(user);
     std::scoped_lock lock(buf->audio_mutex);
-    if (buf->wav_mixer.play(clip_id - 1u, std::clamp(volume, 0.0f, 2.0f), std::clamp(pan, -1.0f, 1.0f), 1.0f, false)) {
+    const f32 v = std::clamp(volume, 0.0f, 2.0f);
+    const f32 p = std::clamp(pan, -1.0f, 1.0f);
+    const u32 handle = buf->wav_mixer.play_voice(clip_id - 1u, v, p, 1.0f, false, 0u);
+    if (handle != 0u) {
+        (void)host_wav_play_voice_mirror(*buf, clip_id - 1u, v, p, 1.0f, false, 0u, handle);
         ++buf->sfx_events;
     }
 }
@@ -324,6 +482,11 @@ void mix_wav_clips_into_pcm(FrameCaptureBuffer& capture, std::span<i16> stereo_p
         return;
     }
     std::scoped_lock lock(capture.audio_mutex);
+    sync_host_wav_reset_if_needed(capture);
+    const bool any_non_master_lp =
+        capture.bus_lowpass_enabled[1u] ||
+        capture.bus_lowpass_enabled[2u] ||
+        capture.bus_lowpass_enabled[3u];
     const bool has_wav = (capture.wav_mixer.active_voices() > 0u);
     const bool has_master_lowpass = capture.bus_lowpass_enabled[0u];
     if (!has_wav && !capture.live_reverb_enabled && !has_master_lowpass) {
@@ -338,20 +501,45 @@ void mix_wav_clips_into_pcm(FrameCaptureBuffer& capture, std::span<i16> stereo_p
         if (aligned == 0u) {
             break;
         }
+        const usize frames = aligned / 2u;
         if (has_wav) {
-            std::span<i16> chunk_span(chunk, aligned);
-            capture.wav_mixer.render(chunk_span);
-            if (vol > 0.0f) {
-                for (usize i = 0u; i < aligned; ++i) {
-                    const i32 scaled = static_cast<i32>(std::lround(static_cast<f32>(chunk[i]) * vol));
-                    const i32 mixed = static_cast<i32>(stereo_pcm[offset + i]) + scaled;
-                    stereo_pcm[offset + i] = static_cast<i16>(std::clamp(mixed, -32768, 32767));
+            if (!any_non_master_lp) {
+                std::span<i16> chunk_span(chunk, aligned);
+                capture.wav_mixer.render(chunk_span);
+                if (vol > 0.0f) {
+                    for (usize i = 0u; i < aligned; ++i) {
+                        const i32 scaled = static_cast<i32>(std::lround(static_cast<f32>(chunk[i]) * vol));
+                        const i32 mixed = static_cast<i32>(stereo_pcm[offset + i]) + scaled;
+                        stereo_pcm[offset + i] = static_cast<i16>(std::clamp(mixed, -32768, 32767));
+                    }
+                }
+            } else {
+                // Keep wav_mixer voice clocks in sync while mixing per-bus for DSP filtering.
+                std::span<i16> discard_span(chunk, aligned);
+                capture.wav_mixer.render(discard_span);
+
+                f32 bus_bufs[kMaxAudioBuses][1024]{};
+                mix_host_wav_voices_per_bus(capture, bus_bufs, frames);
+
+                for (u32 bus_id = 1u; bus_id < kMaxAudioBuses; ++bus_id) {
+                    if (capture.bus_lowpass_enabled[bus_id]) {
+                        capture.bus_lowpass[bus_id].process_stereo(bus_bufs[bus_id], frames);
+                    }
+                }
+                if (vol > 0.0f) {
+                    for (usize i = 0u; i < aligned; ++i) {
+                        const f32 summed = bus_bufs[0u][i] + bus_bufs[1u][i] +
+                                           bus_bufs[2u][i] + bus_bufs[3u][i];
+                        const f32 soft = std::isfinite(summed) ? std::tanh(summed) : 0.0f;
+                        const i32 scaled = static_cast<i32>(std::lround(soft * 32767.0f * vol));
+                        const i32 mixed = static_cast<i32>(stereo_pcm[offset + i]) + scaled;
+                        stereo_pcm[offset + i] = static_cast<i16>(std::clamp(mixed, -32768, 32767));
+                    }
                 }
             }
         }
         if (capture.live_reverb_enabled || has_master_lowpass) {
             f32 fbuf[1024]{};
-            const usize frames = aligned / 2u;
             for (usize i = 0u; i < aligned; ++i) {
                 fbuf[i] = static_cast<f32>(stereo_pcm[offset + i]) / 32768.0f;
             }
@@ -392,8 +580,12 @@ void cb_play_wav_clip_ex(void* user, uint32_t clip_id, float volume, float pan, 
     if (!user || clip_id == 0u || !finite_f32(volume) || !finite_f32(pan) || !finite_f32(pitch)) return;
     auto* buf = static_cast<FrameCaptureBuffer*>(user);
     std::scoped_lock lock(buf->audio_mutex);
-    if (buf->wav_mixer.play(clip_id - 1u, std::clamp(volume, 0.0f, 2.0f), std::clamp(pan, -1.0f, 1.0f),
-                            std::clamp(pitch, 0.25f, 4.0f), loop != 0u)) {
+    const f32 v = std::clamp(volume, 0.0f, 2.0f);
+    const f32 p = std::clamp(pan, -1.0f, 1.0f);
+    const f32 pt = std::clamp(pitch, 0.25f, 4.0f);
+    const u32 handle = buf->wav_mixer.play_voice(clip_id - 1u, v, p, pt, loop != 0u, 0u);
+    if (handle != 0u) {
+        (void)host_wav_play_voice_mirror(*buf, clip_id - 1u, v, p, pt, loop != 0u, 0u, handle);
         ++buf->sfx_events;
     }
 }
@@ -414,7 +606,9 @@ void cb_play_wav_clip_3d(void* user, uint32_t clip_id, float x, float y, float z
     const auto mix = geai::audio3d::solve_spatial_3d(buf->audio_listener_3d, em);
     if (mix.audible) {
         std::scoped_lock lock(buf->audio_mutex);
-        if (buf->wav_mixer.play(clip_id - 1u, mix.gain, mix.pan, mix.pitch, loop != 0u)) {
+        const u32 handle = buf->wav_mixer.play_voice(clip_id - 1u, mix.gain, mix.pan, mix.pitch, loop != 0u, 0u);
+        if (handle != 0u) {
+            (void)host_wav_play_voice_mirror(*buf, clip_id - 1u, mix.gain, mix.pan, mix.pitch, loop != 0u, 0u, handle);
             ++buf->sfx_events;
         }
     }
@@ -443,14 +637,12 @@ uint32_t cb_play_wav_voice(void* user,
     }
     auto* buf = static_cast<FrameCaptureBuffer*>(user);
     std::scoped_lock lock(buf->audio_mutex);
-    const u32 voice = buf->wav_mixer.play_voice(
-        clip_id - 1u,
-        std::clamp(volume, 0.0f, 2.0f),
-        std::clamp(pan, -1.0f, 1.0f),
-        std::clamp(pitch, 0.25f, 4.0f),
-        loop != 0u,
-        bus_id);
+    const f32 v = std::clamp(volume, 0.0f, 2.0f);
+    const f32 p = std::clamp(pan, -1.0f, 1.0f);
+    const f32 pt = std::clamp(pitch, 0.25f, 4.0f);
+    const u32 voice = buf->wav_mixer.play_voice(clip_id - 1u, v, p, pt, loop != 0u, bus_id);
     if (voice != 0u) {
+        (void)host_wav_play_voice_mirror(*buf, clip_id - 1u, v, p, pt, loop != 0u, bus_id, voice);
         ++buf->sfx_events;
     }
     return voice;
@@ -462,6 +654,7 @@ void cb_stop_wav_voice(void* user, uint32_t voice_id) {
     }
     auto* buf = static_cast<FrameCaptureBuffer*>(user);
     std::scoped_lock lock(buf->audio_mutex);
+    host_wav_stop_voice_mirror(*buf, voice_id);
     (void)buf->wav_mixer.stop_voice(voice_id);
 }
 
@@ -490,6 +683,7 @@ void cb_update_wav_voice_3d(void* user,
     const auto mix = geai::audio3d::solve_spatial_3d(buf->audio_listener_3d, em);
     const f32 eff_gain = mix.audible ? mix.gain : 0.0f;
     std::scoped_lock lock(buf->audio_mutex);
+    host_wav_set_voice_params_mirror(*buf, voice_id, eff_gain, mix.pan, mix.pitch);
     (void)buf->wav_mixer.set_voice_params(voice_id, eff_gain, mix.pan, mix.pitch);
 }
 
@@ -527,6 +721,7 @@ int cb_update_wav_voice_3d_ex(void* user,
 
     // Guard live voice parameters shared with the WASAPI mixing thread.
     std::scoped_lock lock(frame_buffer->audio_mutex);
+    host_wav_set_voice_params_mirror(*frame_buffer, voice_id, effective_gain, mix.pan, doppler_pitch);
     return frame_buffer->wav_mixer.set_voice_params(voice_id, effective_gain, mix.pan, doppler_pitch) ? 1 : 0;
 }
 
@@ -601,7 +796,11 @@ void cb_set_audio_bus_volume(void* user, uint32_t bus_id, float volume) {
     }
     auto* buf = static_cast<FrameCaptureBuffer*>(user);
     std::scoped_lock lock(buf->audio_mutex);
-    buf->wav_mixer.set_bus_volume(bus_id, std::clamp(volume, 0.0f, 2.0f));
+    const f32 clamped_vol = std::clamp(volume, 0.0f, 2.0f);
+    buf->wav_mixer.set_bus_volume(bus_id, clamped_vol);
+    if (bus_id < kMaxAudioBuses) {
+        buf->host_bus_volumes[bus_id] = clamped_vol;
+    }
 }
 
 void cb_audio_set_bus_lowpass(void* user, uint32_t bus_id, float cutoff_hz, float resonance_q) {

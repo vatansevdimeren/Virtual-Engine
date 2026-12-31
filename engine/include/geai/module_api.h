@@ -8,7 +8,7 @@ extern "C" {
 #endif
 
 #define GEAI_MODULE_API_VERSION 5u
-#define GEAI_MODULE_ABI_MINOR 5u
+#define GEAI_MODULE_ABI_MINOR 6u
 
 #define GEAI_HOST_HAS(ctx, field) \
     ((ctx) != NULL && (size_t)((ctx)->struct_size) >= (offsetof(GeaiHostContext, field) + sizeof((ctx)->field)))
@@ -524,11 +524,13 @@ typedef struct GeaiPhysicsContact3D {
     float normal_impulse;
 } GeaiPhysicsContact3D;
 
-/* 3D Shading Mode (ABI v5.1) */
+/* 3D Shading Mode (ABI v5.1 / v5.6) */
 typedef enum GeaiShadingMode3D {
-    GEAI_SHADING_PBR   = 0,
-    GEAI_SHADING_TOON  = 1,
-    GEAI_SHADING_UNLIT = 2
+    GEAI_SHADING_PBR           = 0,
+    GEAI_SHADING_TOON          = 1,
+    GEAI_SHADING_UNLIT         = 2,
+    GEAI_SHADING_FOLIAGE       = 3, /* Wind-swaying vegetation with subsurface translucency (ABI v5.6) */
+    GEAI_SHADING_TERRAIN_SPLAT = 4  /* Height/slope triplanar rock/grass/snow splatting (ABI v5.6) */
 } GeaiShadingMode3D;
 
 /* Extended 3D PBR Material instance with UV transform & shading mode (ABI v5.1) */
@@ -834,6 +836,24 @@ typedef struct GeaiAtmosphereOut3D {
     float lightning_flash;
 } GeaiAtmosphereOut3D;
 
+/* Mesh LOD Group Descriptor with Distance Thresholds & Hysteresis (ABI v5.6) */
+typedef struct GeaiMeshLodGroup3D {
+    uint32_t lod_mesh_ids[4]; /* Mesh IDs for LOD 0 (highest) .. LOD 3 (lowest) */
+    float lod_distances[4];   /* Max camera distance for each LOD level */
+    uint32_t lod_count;       /* Number of valid LODs in [1..4] */
+    float hysteresis;         /* Distance hysteresis band in meters (default 1.5f) */
+} GeaiMeshLodGroup3D;
+
+/* Received UDP Packet Metadata (ABI v5.6) */
+typedef struct GeaiNetPacketOut {
+    uint32_t sender_ipv4;     /* Host byte order IPv4 (0x7F000001 = 127.0.0.1) */
+    uint16_t sender_port;
+    uint8_t msg_type;
+    uint8_t reserved;
+    uint32_t seq;
+    uint32_t payload_bytes;
+} GeaiNetPacketOut;
+
 typedef struct GeaiHostContext {
     uint32_t api_version;
     uint32_t struct_size;
@@ -1072,6 +1092,23 @@ typedef struct GeaiHostContext {
     int (*ik_solve_fabrik_3d)(void* user, float* io_xyz_joints, uint32_t joint_count, float target_x, float target_y, float target_z, uint32_t max_iters, float tolerance);
     int (*set_time_of_day_3d)(void* user, const GeaiTimeOfDay3D* tod, GeaiAtmosphereOut3D* out_atmo);
     void (*audio_set_bus_lowpass)(void* user, uint32_t bus_id, float cutoff_hz, float resonance_q);
+    /* v5.6 Mesh LOD + Auto-Frustum Culling, Verlet Rope/Cloth Chains, Dynamic Atmosphere Step & Deterministic Rollback/UDP Netcode (append-only, all nullable). */
+    uint32_t (*mesh_lod_group_create)(void* user, const GeaiMeshLodGroup3D* desc);
+    int (*emit_mesh_3d_lod)(void* user, uint32_t lod_group_id, const GeaiMesh3DMaterialExt* mesh, float bounding_radius, uint32_t* out_selected_lod);
+    int (*mesh_lod_group_destroy)(void* user, uint32_t lod_group_id);
+    uint32_t (*verlet_chain_3d_create)(void* user, const float* xyz_nodes, uint32_t node_count, float gravity_y, float damping, uint32_t iterations);
+    int (*verlet_chain_3d_set_pin)(void* user, uint32_t chain_id, uint32_t node_index, uint32_t pinned, float x, float y, float z);
+    int (*verlet_chain_3d_step)(void* user, uint32_t chain_id, float dt, float* out_xyz_nodes, uint32_t max_nodes);
+    int (*verlet_chain_3d_destroy)(void* user, uint32_t chain_id);
+    int (*step_atmosphere_3d)(void* user, float dt, float day_length_sec, uint32_t target_weather, float weather_blend_sec, uint32_t apply_to_scene, GeaiAtmosphereOut3D* out_atmo);
+    uint32_t (*net_udp_bind)(void* user, uint16_t port);
+    int (*net_udp_send)(void* user, uint32_t socket_id, const char* ipv4, uint16_t port, uint8_t msg_type, uint32_t seq, const void* payload, uint32_t payload_bytes);
+    int (*net_udp_recv)(void* user, uint32_t socket_id, GeaiNetPacketOut* out_packet, void* out_payload, uint32_t max_payload_bytes);
+    int (*net_udp_close)(void* user, uint32_t socket_id);
+    uint32_t (*net_rollback_create)(void* user, uint32_t player_count, uint32_t input_delay, uint32_t max_rollback_frames);
+    int (*net_rollback_submit_input)(void* user, uint32_t session_id, uint32_t frame, uint32_t player_id, uint32_t buttons_mask, float axis_x, float axis_y, uint32_t is_remote);
+    int (*net_rollback_step)(void* user, uint32_t session_id, uint32_t* out_frame, uint32_t* out_rollbacks, uint32_t* out_desyncs);
+    int (*net_rollback_destroy)(void* user, uint32_t session_id);
 } GeaiHostContext;
 
 /* ============================================================================

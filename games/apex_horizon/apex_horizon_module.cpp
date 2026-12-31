@@ -1,5 +1,5 @@
 // ============================================================================
-// Apex Horizon 3D — Hot-Reloadable 3D Showcase C++20 Module (ABI v4.2)
+// Apex Horizon 3D — Hot-Reloadable 3D Showcase C++20 Module (ABI v5.6)
 // ============================================================================
 // Rules:
 // - Pure C++20, zero third-party dependencies, zero mutable global state.
@@ -81,7 +81,7 @@ static int mod_on_init(GeaiHostContext* ctx) {
         return -1;
     }
     init_fresh_state(s);
-    log_line(ctx, "apex_horizon: initialized ABI v4.2 3D terrain showcase state");
+    log_line(ctx, "apex_horizon: initialized ABI v5.6 3D terrain showcase state");
     return 0;
 }
 

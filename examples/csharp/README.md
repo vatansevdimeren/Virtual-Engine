@@ -1,6 +1,6 @@
 # GameEngineForAI C# SDK (`GeaiAgentClient`)
 
-Zero-dependency .NET 8+ client library for `geai_agent` (Virtual Engine **v10.0.1** / gameplay module **ABI v5.0**, CLI & persistent JSON-RPC daemon). Uses only `System.Diagnostics.Process` and `System.Text.Json`.
+Zero-dependency .NET 8+ client library for `geai_agent` (Virtual Engine **v11.0.0** / gameplay module **ABI v5.6**, 32 `geai_agent` commands, CLI & persistent JSON-RPC daemon). Uses only `System.Diagnostics.Process` and `System.Text.Json`.
 
 ## Build
 

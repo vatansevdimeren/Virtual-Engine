@@ -253,11 +253,18 @@ cbuffer MeshCB : register(b0) {
     float4 shadow_params;    // x = shadow_enabled, y = bias, z = strength, w = inv_shadow_res
     float4 pbr_extra2;       // x = has_emissive_map, yzw = pad
     float4 uv_xform;         // xy = uv_scale, zw = uv_offset
-    float4 shading_params;   // x = shading_mode (0=Pbr, 1=Toon, 2=Unlit), y = outline_width, zw = pad
+    float4 shading_params;   // x = shading_mode (0=Pbr, 1=Toon, 2=Unlit, 3=Foliage, 4=TerrainSplat), y = outline_width, zw = pad
     struct {
         float4 pos_radius;
         float4 color_int;
     } point_lights[64];
+};
+
+cbuffer V105Extra3DVS : register(b4) {
+    float4 toon_outline_color;     // rgb = custom toon ink color, w = pad
+    row_major float4x4 spot_shadow_vp;
+    float4 spot_shadow_params;     // x = enabled (0/1), y = inv_res, z = bias, w = pad
+    float4 env_anim_params;        // x = env_time_sec, y = wind_strength, z = wind_dir_x, w = wind_dir_z
 };
 
 struct VSIn {
@@ -291,6 +298,21 @@ PSIn main(VSIn input) {
     o.normal = (wn_len > 1e-5f) ? (wn / wn_len) : float3(0.0f, 1.0f, 0.0f);
     if (shading_params.z > 0.0f) {
         world.xyz += o.normal * shading_params.z;
+    } else if (shading_params.x > 2.5f && shading_params.x < 3.5f) {
+        // Multi-frequency foliage/grass wind sway anchored at local y <= 0.
+        float height_w = saturate(input.pos.y);
+        float sway_w = height_w * height_w;
+        float t = env_anim_params.x;
+        float strength = max(env_anim_params.y, 0.0f);
+        float2 wdir = env_anim_params.zw;
+        float wlen = length(wdir);
+        wdir = (wlen > 1e-4f) ? (wdir / wlen) : float2(1.0f, 0.0f);
+        float2 wperp = float2(-wdir.y, wdir.x);
+        float phase = world.x * 0.73f + world.z * 0.61f;
+        float gust = sin(t * 2.1f + phase) * 0.65f +
+                     sin(t * 4.3f + phase * 1.7f) * 0.35f;
+        float flutter = cos(t * 3.4f + phase * 2.3f + input.pos.y * 1.9f) * 0.22f;
+        world.xz += (wdir * gust + wperp * flutter) * (strength * sway_w);
     }
     o.sv_pos = mul(world, view_proj);
     o.world_pos = world.xyz;
@@ -577,6 +599,7 @@ cbuffer V105Extra3DCB : register(b4) {
     float4 toon_outline_color;     // rgb = custom toon ink color, w = pad
     row_major float4x4 spot_shadow_vp;
     float4 spot_shadow_params;     // x = enabled (0/1), y = inv_res, z = bias, w = pad
+    float4 env_anim_params;        // x = env_time_sec, y = wind_strength, z = wind_dir_x, w = wind_dir_z
 };
 
 Texture2D g_mesh_tex        : register(t0);
@@ -768,6 +791,30 @@ float3 ggx_spec(float3 n, float3 v, float3 l, float roughness, float3 f0) {
     return (d * g * f) / max(4.0f * ndv * ndl, 0.001f);
 }
 
+float terrain_hash21(float2 p) {
+    p = frac(p * float2(123.34f, 456.21f));
+    p += dot(p, p + 45.32f);
+    return frac(p.x * p.y);
+}
+
+float terrain_value_noise(float2 p) {
+    float2 i = floor(p);
+    float2 f = frac(p);
+    f = f * f * (3.0f - 2.0f * f);
+    float a = terrain_hash21(i);
+    float b = terrain_hash21(i + float2(1.0f, 0.0f));
+    float c = terrain_hash21(i + float2(0.0f, 1.0f));
+    float d = terrain_hash21(i + float2(1.0f, 1.0f));
+    return lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y);
+}
+
+float terrain_strata_noise(float2 p) {
+    float n1 = terrain_value_noise(p * 0.45f);
+    float n2 = terrain_value_noise(p * 1.15f + float2(3.7f, 1.9f));
+    float bands = 0.5f + 0.5f * sin(p.y * 2.4f + n1 * 4.5f);
+    return saturate(n1 * 0.42f + n2 * 0.28f + bands * 0.30f);
+}
+
 float4 main(PSIn input) : SV_TARGET {
     float2 uv = input.uv * uv_xform.xy + uv_xform.zw;
     float4 tex_sample = g_mesh_tex.Sample(g_mesh_samp, uv);
@@ -799,10 +846,10 @@ float4 main(PSIn input) : SV_TARGET {
     if (shading_params.z > 0.0f) {
         // Inverted-hull back-face toon outline pass (custom ink silhouette, fog-aware).
         lit = toon_outline_color.rgb;
-    } else if (shading_params.x > 1.5f) {
+    } else if (shading_params.x > 1.5f && shading_params.x < 2.5f) {
         // Unlit shading mode: output linear albedo + emissive directly.
         lit = base.rgb + emissive_rgb;
-    } else if (shading_params.x > 0.5f) {
+    } else if (shading_params.x > 0.5f && shading_params.x < 1.5f) {
         // Toon / cel-shading mode: 3 crisp quantized bands + hemisphere ambient + ink silhouette rim.
         float roughness = clamp(fog_range_pbr.z, 0.08f, 0.98f);
         float tex_ao = 1.0f;
@@ -892,7 +939,9 @@ float4 main(PSIn input) : SV_TARGET {
         float rim = (1.0f - smoothstep(0.18f, 0.34f, ndv)) * saturate(rim_scale);
         float3 ink_color = toon_outline_color.rgb;
         lit = lerp(base.rgb * toon_accum + float3(toon_spec, toon_spec, toon_spec) + emissive_rgb, ink_color, rim);
+)HLSL" R"HLSL(
     } else {
+        float3 albedo_col = base.rgb;
         float roughness = clamp(fog_range_pbr.z, 0.08f, 0.98f);
         float metallic  = clamp(fog_range_pbr.w, 0.0f, 1.0f);
         float tex_ao    = 1.0f;
@@ -901,6 +950,45 @@ float4 main(PSIn input) : SV_TARGET {
             tex_ao    = orm.r;
             roughness = clamp(orm.g * roughness, 0.08f, 0.98f);
             metallic  = clamp(orm.b * metallic,  0.0f, 1.0f);
+        }
+
+        if (shading_params.x > 3.5f && shading_params.x < 4.5f) {
+            // Height & slope triplanar procedural terrain splatting (grass/soil, stratified rock, snow cap).
+            float slope = 1.0f - saturate(n.y);
+            float height_y = input.world_pos.y;
+
+            float3 tri_w = abs(n);
+            tri_w = max(tri_w - 0.2f, 0.0f);
+            tri_w /= max(tri_w.x + tri_w.y + tri_w.z, 1e-5f);
+
+            float rock_xy = terrain_strata_noise(input.world_pos.xy);
+            float rock_zy = terrain_strata_noise(input.world_pos.zy);
+            float rock_xz = terrain_strata_noise(input.world_pos.xz);
+            float rock_pattern = rock_xy * tri_w.z + rock_zy * tri_w.x + rock_xz * tri_w.y;
+
+            float3 grass_col = albedo_col * float3(0.42f, 0.68f, 0.28f);
+            float3 soil_col  = albedo_col * float3(0.40f, 0.30f, 0.20f);
+            float grass_var  = terrain_value_noise(input.world_pos.xz * 0.28f);
+            float3 flat_col  = lerp(soil_col, grass_col, smoothstep(0.25f, 0.72f, grass_var));
+
+            float3 rock_dark  = float3(0.20f, 0.19f, 0.18f);
+            float3 rock_light = float3(0.46f, 0.43f, 0.39f);
+            float3 rock_col   = lerp(rock_dark, rock_light, rock_pattern);
+
+            float rock_mask   = smoothstep(0.22f, 0.55f, slope);
+            float3 splat_col  = lerp(flat_col, rock_col, rock_mask);
+            float splat_rough = lerp(0.86f, 0.72f, rock_mask);
+
+            float snow_alt    = smoothstep(8.0f, 18.0f, height_y);
+            float snow_flat   = 1.0f - smoothstep(0.30f, 0.62f, slope);
+            float snow_mask   = saturate(snow_alt * snow_flat);
+            float3 snow_col   = float3(0.86f, 0.90f, 0.96f);
+            splat_col         = lerp(splat_col, snow_col, snow_mask);
+            splat_rough       = lerp(splat_rough, 0.25f, snow_mask);
+
+            albedo_col = splat_col;
+            roughness  = clamp(splat_rough, 0.08f, 0.98f);
+            metallic   = 0.0f;
         }
 
         float3 l = safe_normalize(light_dir.xyz, float3(0.0f, 1.0f, 0.0f));
@@ -923,7 +1011,7 @@ float4 main(PSIn input) : SV_TARGET {
                              dir_light_color.rgb * (ndl * 0.92f * diffuse_scale * shadow);
 
         // Cook-Torrance GGX key specular + Fresnel sky/horizon/ground IBL reflection.
-        float3 f0 = lerp(float3(0.04f, 0.04f, 0.04f), base.rgb, metallic);
+        float3 f0 = lerp(float3(0.04f, 0.04f, 0.04f), albedo_col, metallic);
         float3 spec_key = ggx_spec(n, view_dir, l, roughness, f0) *
                           dir_light_color.rgb * (ndl * (0.45f + metallic * 0.45f) * shadow);
         float ndv = saturate(dot(n, view_dir));
@@ -995,7 +1083,12 @@ float4 main(PSIn input) : SV_TARGET {
             spec_accum += spot_lights[s].color_outer.rgb * contrib * sl_spec;
         }
 
-        lit = base.rgb * light_accum + spec_accum + emissive_rgb;
+        lit = albedo_col * light_accum + spec_accum + emissive_rgb;
+        if (shading_params.x > 2.5f && shading_params.x < 3.5f) {
+            // Subtle warm sun-backlit subsurface translucency for foliage/grass.
+            float sss = pow(saturate(dot(-view_dir, l)), 3.0f);
+            lit += albedo_col * dir_light_color.rgb * (sss * 0.35f);
+        }
     }
 
     if (fog_color_enable.w > 0.5f) {

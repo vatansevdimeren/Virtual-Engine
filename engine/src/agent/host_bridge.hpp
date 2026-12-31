@@ -22,20 +22,25 @@
 #include "geai/audio_3d.hpp"
 #include "geai/audio_dsp.hpp"
 #include "geai/camera_i18n.hpp"
+#include "geai/character_joints.hpp"
 #include "geai/gltf.hpp"
 #include "geai/gpu_renderer.hpp"
 #include "geai/ik_solver.hpp"
 #include "geai/input_map.hpp"
 #include "geai/module_api.h"
 #include "geai/navmesh_3d.hpp"
+#include "geai/netcode.hpp"
 #include "geai/pak_archive.hpp"
 #include "geai/physics3d.hpp"
 #include "geai/splines_triggers.hpp"
 #include "geai/terrain.hpp"
 #include "geai/types.hpp"
+#include "geai/udp_transport.hpp"
 #include "geai/vehicle.hpp"
 #include "geai/wav_loader.hpp"
+#include "geai/world_streaming.hpp"
 
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <memory>
@@ -274,6 +279,49 @@ inline constexpr u32 kMaxVehicles3D = 32u;
 inline constexpr u32 kMaxCameraRigs3D = 16u;
 inline constexpr u32 kMaxAudioBuses = 4u;
 
+// Persistent ABI v5.6 Mesh LOD, Verlet Chain, UDP Socket & Rollback Netcode limits
+inline constexpr u32 kMaxMeshLodGroups3D = 64u;
+inline constexpr u32 kMaxVerletChains3D = 32u;
+inline constexpr u32 kMaxUdpSockets = 16u;
+inline constexpr u32 kMaxRollbackSessions = 8u;
+
+struct HostWavVoice {
+    u32 handle = 0u;
+    u32 clip_id = 0u;
+    u32 bus_id = 0u;
+    f64 position = 0.0;
+    f32 gain_left = 0.0f;
+    f32 gain_right = 0.0f;
+    f32 pitch = 1.0f;
+    u64 age = 0u;
+    bool loop = false;
+    bool active = false;
+};
+
+struct MeshLodGroup3DSlot {
+    bool active = false;
+    u32 lod_mesh_ids[4]{0u, 0u, 0u, 0u};
+    geai::world_stream::LodThresholds thresholds{};
+    u32 prev_lod = 0u;
+};
+
+struct VerletChain3DSlot {
+    bool active = false;
+    geai::joints::VerletChainT<128u> chain{};
+};
+
+struct UdpSocketSlot {
+    bool active = false;
+    geai::net::udp::UdpSocket socket{};
+};
+
+struct RollbackSessionSlot {
+    bool active = false;
+    std::unique_ptr<geai::netcode::RollbackSession> session;
+    u64 sim_hash = kFnv1aOffsetBasis64;
+    u32 sim_ticks = 0u;
+};
+
 struct Vehicle3DSlot {
     bool active = false;
     geai::vehicle::VehicleBody body{};
@@ -322,6 +370,11 @@ struct FrameCaptureBuffer {
     mutable std::mutex audio_mutex;
     std::atomic<f32> master_volume{1.0f};
     geai::audio::wav::SampleMixer wav_mixer;
+    std::vector<geai::audio::wav::AudioClip> host_wav_clips;
+    std::array<HostWavVoice, geai::audio::wav::SampleMixer::kMaxVoices> host_wav_voices{};
+    std::array<f32, kMaxAudioBuses> host_bus_volumes{1.0f, 1.0f, 1.0f, 1.0f};
+    u64 host_wav_next_age = 1u;
+    u32 host_wav_next_handle = 1u;
     geai::audio3d::Listener3D audio_listener_3d{};
     geai::audio::dsp::SchroederReverb live_reverb{};
     bool live_reverb_enabled = false;
@@ -350,6 +403,26 @@ struct FrameCaptureBuffer {
     geai::PCG32 atmosphere_rng{0xA7405EEDULL};
     geai::audio::dsp::BiquadFilter bus_lowpass[kMaxAudioBuses]{};
     bool bus_lowpass_enabled[kMaxAudioBuses]{};
+    f32 env_time_sec = 0.0f;
+    std::vector<MeshLodGroup3DSlot> mesh_lod_groups_3d;      // 1-based handles, cap 64
+    std::vector<VerletChain3DSlot> verlet_chains_3d;         // 1-based handles, cap 32
+    std::array<UdpSocketSlot, kMaxUdpSockets> udp_sockets{}; // 1-based handles, cap 16
+    std::array<RollbackSessionSlot, kMaxRollbackSessions> rollback_sessions{}; // 1-based handles, cap 8
+
+    FrameCaptureBuffer() = default;
+    FrameCaptureBuffer(const FrameCaptureBuffer&) = delete;
+    FrameCaptureBuffer& operator=(const FrameCaptureBuffer&) = delete;
+    FrameCaptureBuffer(FrameCaptureBuffer&&) = delete;
+    FrameCaptureBuffer& operator=(FrameCaptureBuffer&&) = delete;
+
+    ~FrameCaptureBuffer() noexcept {
+        for (auto& slot : udp_sockets) {
+            if (slot.active) {
+                slot.socket.close();
+                slot.active = false;
+            }
+        }
+    }
     bool has_sharpen_override = false;
     f32 sharpen_override = 0.22f;
     bool has_bloom_user_override = false;
@@ -734,6 +807,23 @@ int cb_camera_rig_3d_destroy(void* user, uint32_t rig_id);
 int cb_ik_solve_fabrik_3d(void* user, float* io_xyz_joints, uint32_t joint_count, float target_x, float target_y, float target_z, uint32_t max_iters, float tolerance);
 int cb_set_time_of_day_3d(void* user, const GeaiTimeOfDay3D* tod, GeaiAtmosphereOut3D* out_atmo);
 void cb_audio_set_bus_lowpass(void* user, uint32_t bus_id, float cutoff_hz, float resonance_q);
+/* ABI v5.6 callbacks */
+uint32_t cb_mesh_lod_group_create(void* user, const GeaiMeshLodGroup3D* desc);
+int cb_emit_mesh_3d_lod(void* user, uint32_t lod_group_id, const GeaiMesh3DMaterialExt* mesh, float bounding_radius, uint32_t* out_selected_lod);
+int cb_mesh_lod_group_destroy(void* user, uint32_t lod_group_id);
+uint32_t cb_verlet_chain_3d_create(void* user, const float* xyz_nodes, uint32_t node_count, float gravity_y, float damping, uint32_t iterations);
+int cb_verlet_chain_3d_set_pin(void* user, uint32_t chain_id, uint32_t node_index, uint32_t pinned, float x, float y, float z);
+int cb_verlet_chain_3d_step(void* user, uint32_t chain_id, float dt, float* out_xyz_nodes, uint32_t max_nodes);
+int cb_verlet_chain_3d_destroy(void* user, uint32_t chain_id);
+int cb_step_atmosphere_3d(void* user, float dt, float day_length_sec, uint32_t target_weather, float weather_blend_sec, uint32_t apply_to_scene, GeaiAtmosphereOut3D* out_atmo);
+uint32_t cb_net_udp_bind(void* user, uint16_t port);
+int cb_net_udp_send(void* user, uint32_t socket_id, const char* ipv4, uint16_t port, uint8_t msg_type, uint32_t seq, const void* payload, uint32_t payload_bytes);
+int cb_net_udp_recv(void* user, uint32_t socket_id, GeaiNetPacketOut* out_packet, void* out_payload, uint32_t max_payload_bytes);
+int cb_net_udp_close(void* user, uint32_t socket_id);
+uint32_t cb_net_rollback_create(void* user, uint32_t player_count, uint32_t input_delay, uint32_t max_rollback_frames);
+int cb_net_rollback_submit_input(void* user, uint32_t session_id, uint32_t frame, uint32_t player_id, uint32_t buttons_mask, float axis_x, float axis_y, uint32_t is_remote);
+int cb_net_rollback_step(void* user, uint32_t session_id, uint32_t* out_frame, uint32_t* out_rollbacks, uint32_t* out_desyncs);
+int cb_net_rollback_destroy(void* user, uint32_t session_id);
 
 void mix_wav_clips_into_pcm(FrameCaptureBuffer& capture, std::span<i16> stereo_pcm) noexcept;
 

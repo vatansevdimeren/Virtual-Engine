@@ -411,7 +411,7 @@ void test_module_host_and_orchestrator() {
     ctx.abi_minor = GEAI_MODULE_ABI_MINOR;
     ctx.dt = 1.0f / 60.0f;
     static_assert(GEAI_MODULE_API_VERSION == 5u, "Expected ABI v5");
-    static_assert(GEAI_MODULE_ABI_MINOR == 5u, "Expected ABI minor 5");
+    static_assert(GEAI_MODULE_ABI_MINOR == 6u, "Expected ABI minor 6");
     CHECK(GEAI_HOST_HAS(&ctx, struct_size));
     CHECK(GEAI_HOST_HAS(&ctx, abi_minor));
     CHECK(GEAI_HOST_HAS(&ctx, get_last_error));
