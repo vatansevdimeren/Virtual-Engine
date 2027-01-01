@@ -12,7 +12,8 @@ Operational manual for **any** AI coding agent (Claude Code, Gemini CLI, Antigra
 - **Standard**: C++20, MSVC `/W4 /WX /permissive- /fp:precise`.
 - **Quality bar**: **ZERO** warnings, **ZERO** memory leaks, **ZERO** third-party dependencies.
 - **Reuse existing engine headers** under `engine/include/geai/`:
-  - `types.hpp`, `memory.hpp`, `jobs.hpp`, `ecs.hpp`, `physics.hpp`, `physics3d.hpp`, `particles.hpp`, `nav.hpp`, `procgen.hpp`, `anim.hpp`, `ui.hpp`, `save.hpp`, `net.hpp`, `sprite_atlas.hpp`, `json.hpp`, `image.hpp`, `observer.hpp`, `audio.hpp`, `audio_output.hpp`, `blueprint.hpp`, `game.hpp`, `game_view.hpp`, `playtest.hpp`, `engine_api.h`, `module_api.h`, `module_host.hpp`, `gpu_renderer.hpp`, `conflict_checker.hpp`, `picture.hpp`, `window.hpp`, `trace_export.hpp`, `level_3d.hpp`, `procedural_mesh_3d.hpp`.
+  - `types.hpp`, `memory.hpp`, `jobs.hpp`, `ecs.hpp`, `physics.hpp`, `physics3d.hpp`, `particles.hpp`, `nav.hpp`, `procgen.hpp`, `anim.hpp`, `ui.hpp`, `save.hpp`, `net.hpp`, `sprite_atlas.hpp`, `json.hpp`, `image.hpp`, `observer.hpp`, `audio.hpp`, `audio_output.hpp`, `blueprint.hpp`, `game.hpp`, `game_view.hpp`, `playtest.hpp`, `engine_api.h`, `module_api.h`, `module_host.hpp`, `gpu_renderer.hpp`, `conflict_checker.hpp`, `picture.hpp`, `window.hpp`, `trace_export.hpp`, `level_3d.hpp`, `procedural_mesh_3d.hpp`, `vfx_lab.hpp`, `material_lab.hpp`, `postfx_lab.hpp`.
+- **Look-Dev First Rule**: When authoring particles, materials, or post-FX, iterate and visually verify them in the isolated Visual Labs (`vfx-preview`, `mat-preview`, `fx-preview` with `--audit-visual`) before wiring them into gameplay DLLs.
 - **Namespace & style**: All engine symbols live in `geai::` (C ABI in `engine_api.h` and `module_api.h` uses `extern "C"`).
 - **Minimal edits**: Only touch files explicitly assigned to your task. Never edit `CMakeLists.txt` or core headers unless your task owns them.
 
@@ -74,11 +75,11 @@ cmake --build --preset debug-asan
 
 ## 4. CLI Reference
 
-### 4.1 `geai_agent` (v11.0.0 / ABI v5.6 Agent, Vision-QA & Swarm Gatekeeper — 32 Commands)
+### 4.1 `geai_agent` (v11.0.0 / ABI v5.6 Agent, Vision-QA & Swarm Gatekeeper — 41 Commands)
 
 | Command | Purpose |
 |---|---|
-| `geai_agent capabilities` | Print compact JSON listing version `11.0.0` / ABI `5.6`, all 32 CLI commands, all 166 ABI v5.6 callbacks, style presets, asset generators, templates, and anti-slop gates. |
+| `geai_agent capabilities` | Print compact JSON listing version `11.0.0` / ABI `5.6`, all 41 CLI commands, all 166 ABI v5.6 callbacks, style presets, asset generators, templates, and anti-slop gates. |
 | `geai_agent daemon` | Run a persistent zero-cold-start JSON-RPC session (`ping`, `capabilities`, `exec`, `session_open`, `session_step`, `session_inspect`, `session_screenshot`, `session_snapshot_save`, `session_snapshot_restore`, `session_close`, `quit`). |
 | `geai_agent style-init <out.style.json> [--preset <name>]` | Create a user-editable art direction & anti-slop QA contract (`tactical_clean`, `pixel_art`, `noir`, `cozy_pastel`, `retro_crt`, `cyberpunk`, `custom`). |
 | `geai_agent new-game <dir> --name <game> [--template topdown\|platformer\|fps3d\|racing3d] [--style <preset>] [--3d]` | Scaffold a complete non-slop multi-agent starter game with `style.json`, ABI v5.6 module, manifest, and `smoke.scenario.json`. |
@@ -94,6 +95,9 @@ cmake --build --preset debug-asan
 | `geai_agent scene-validate <scene.json>` / `scene-patch <scene.json> <patch.json> [--out <out.json>]` | Validate UUID scene graph DAGs and apply atomic RFC 6902 JSON patches with cycle & schema rejection. |
 | `geai_agent input-validate <input_map.json>` / `level-validate <level.json>` | Validate declarative input action maps and tilemap levels (4-bit autotile + BFS spawn-to-goal reachability). |
 | `geai_agent level3d-validate <level3d.json>` / `level3d-preview <level3d.json> --out <png>` / `level3d-patch <level3d.json> <patch.json> [--out <out.json>]` | Validate, render headless previews of, and apply RFC 6902 JSON patches to declarative 3D levels (`geai/level_3d.hpp`). |
+| `geai_agent vfx-init <out.vfx.json> [--preset <name>]` / `vfx-validate <file.vfx.json>` / `vfx-preview <file.vfx.json> --out <strip.png> [--frames N] [--width W] [--height H] [--backdrop <name>] [--audit-visual] [--style <preset\|file>]` | Isolated Particle/VFX Lab (`geai/vfx_lab.hpp`, shared `lookdev_stage.hpp`): author & validate declarative multi-layer `*.vfx.json` recipes (`fire`, `explosion`, `magic_portal`, `sparks`, `smoke`), render headless DX11 timeline contact strips with live dynamic glow, and convert 1-to-1 to ABI v5.6 `GeaiParticleEmitter3DDesc` via `to_abi_emitter_desc`. |
+| `geai_agent mat-init <out.mat.json> [--preset <name>]` / `mat-validate <file.mat.json>` / `mat-preview <file.mat.json> --out <strip.png> [--width W] [--height H] [--backdrop <name>] [--audit-visual] [--style <preset\|file>]` | Isolated Material/PBR Shaderball Lab (`geai/material_lab.hpp`, shared `lookdev_stage.hpp`): author & validate declarative `*.mat.json` recipes (`brushed_steel`, `obsidian_stone`, `neon_emissive`, `toon_hero`, `gold_alloy`, `matte_wood`) with procedural patterns (`checker`, `brushed`, `stone`, `wood`, `grid`), `pbr`/`toon`/`unlit` modes, and 3-panel (`SHADERBALL`, `LIGHT ROTATED`, `MULTI-SHAPE`) DX11 preview strips. |
+| `geai_agent fx-init <out.fx.json> [--preset <name>]` / `fx-validate <file.fx.json>` / `fx-preview <file.fx.json> --out <strip.png> [--width W] [--height H] [--backdrop <name>] [--audit-visual] [--style <preset\|file>]` | Isolated Post-FX/Shader Lab (`geai/postfx_lab.hpp`, shared `lookdev_stage.hpp`): author & validate declarative `*.fx.json` recipes (`cinematic_agx`, `cyberpunk_bloom`, `noir_contrast`, `retro_warm`, `clean_tactical`) with `aces`/`agx`/`neutral` tonemapping, bloom, SSAO, DoF, SSR, optional `custom_hlsl` (`ps_5_0`), and 2-panel `BEFORE / AFTER` DX11 preview strips. |
 | `geai_agent test-scenario <dll> <scenario.json>` | Run scripted input playtest scenarios (`keys`, `mouse_x/y`, `lmb`/`rmb`) and enforce draw/light/SFX/anomaly (`anomaly_details`)/determinism assertions. |
 | `geai_agent playtest-bot <dll> --persona <explorer\|combat\|speedrunner> --ticks N [--visual-audit] [--out heatmap.json]` | Run an autonomous persona-driven QA bot against a gameplay DLL (optional `--visual-audit` anti-slop gate and `--out heatmap.json` coverage heatmap export). |
 | `geai_agent qa-gate <dll> --manifests <dir> --scenario <file.json> [--style <preset\|file>] [--repo-root <dir>]` | All-in-one master gatekeeper combining conflict DAG + determinism + scenario assertions + structured `anomaly_details` + visual anti-slop audit. |
