@@ -1,0 +1,9 @@
+{
+  "name": "world_render",
+  "owner_agent": "agent-world-render",
+  "phase": "render",
+  "reads": ["transform", "health", "ai", "light", "particles", "camera"],
+  "writes": ["camera"],
+  "after": ["fx_lighting"],
+  "owned_files": ["games/aegis_bastion/systems/world_render.cpp"]
+}

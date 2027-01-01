@@ -1,0 +1,9 @@
+{
+  "name": "tactical_hud",
+  "owner_agent": "agent-tactical-hud",
+  "phase": "ui",
+  "reads": ["transform", "health", "inventory", "ai"],
+  "writes": ["ui"],
+  "after": ["world_render"],
+  "owned_files": ["games/aegis_bastion/systems/tactical_hud.cpp"]
+}

@@ -1,0 +1,11 @@
+{
+  "name": "raider_nav_ai",
+  "owner_agent": "agent-raider-nav-ai",
+  "phase": "ai",
+  "reads": ["transform", "health", "ai"],
+  "writes": ["ai", "velocity"],
+  "after": ["hero_input"],
+  "owned_files": ["games/bastion_cove/systems/raider_nav_ai.cpp"],
+  "events_published": [],
+  "events_subscribed": []
+}

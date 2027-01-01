@@ -200,7 +200,9 @@ inline bool read_finite_f32(const json::Value& v, f32& out) noexcept {
     if (!v.is_number()) return false;
     const f64 d = v.as_number();
     if (!std::isfinite(d)) return false;
-    out = static_cast<f32>(d);
+    const f32 f = static_cast<f32>(d);
+    if (!std::isfinite(f)) return false;
+    out = f;
     return true;
 }
 
@@ -382,6 +384,10 @@ inline bool parse_part(const json::Value& obj,
     if (const auto* ch = obj.find("children")) {
         if (!ch->is_array()) {
             out_error = "Part 'children' must be an array";
+            return false;
+        }
+        if (part_counter + ch->size() > static_cast<usize>(kMaxParts)) {
+            out_error = "Part count exceeds maximum limit (" + std::to_string(kMaxParts) + ")";
             return false;
         }
         out.children.resize(ch->size());
@@ -602,11 +608,11 @@ inline void build_torus(RawMesh& m, u32 segs, f32 minor_r, const f32 col[4]) {
             const u32 a = base + i * row + j;
             const u32 b = a + row;
             m.indices.push_back(a);
-            m.indices.push_back(b);
-            m.indices.push_back(a + 1u);
             m.indices.push_back(a + 1u);
             m.indices.push_back(b);
+            m.indices.push_back(a + 1u);
             m.indices.push_back(b + 1u);
+            m.indices.push_back(b);
         }
     }
 }
@@ -918,6 +924,10 @@ inline bool parse_recipe_json(std::string_view json_text,
     }
 
     u32 part_counter = 0u;
+    if (parts->size() > static_cast<usize>(kMaxParts)) {
+        out_error = "Part count exceeds maximum limit (" + std::to_string(kMaxParts) + ")";
+        return false;
+    }
     out_recipe.parts.resize(parts->size());
     for (usize i = 0u; i < parts->size(); ++i) {
         if (!detail::parse_part((*parts)[i], out_recipe.parts[i], 0u, part_counter, out_error)) {

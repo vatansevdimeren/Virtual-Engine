@@ -1,0 +1,11 @@
+{
+  "name": "citadel_physics",
+  "owner_agent": "agent-gameplay",
+  "phase": "physics",
+  "reads": ["transform", "velocity", "ai", "camera"],
+  "writes": ["transform", "velocity", "collider", "health", "inventory", "audio"],
+  "after": ["sentinel_nav_ai"],
+  "owned_files": ["games/solaris_citadel/systems/citadel_physics.cpp"],
+  "events_published": ["impact_fx", "explosion_fx", "floating_text"],
+  "events_subscribed": ["ability_cast", "interact"]
+}

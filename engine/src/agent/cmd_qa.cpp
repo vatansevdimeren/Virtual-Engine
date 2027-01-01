@@ -745,7 +745,7 @@ int cmd_qa_gate(int argc, char** argv) {
             return 1;
         }
         max_quads = std::max<u32>(max_quads, static_cast<u32>(capture.quads.size() + capture.billboards_3d.size()));
-        max_meshes = std::max<u32>(max_meshes, static_cast<u32>(capture.meshes_3d.size() + capture.meshes_3d_pbr.size() + capture.meshes_3d_pbr_v2.size() + capture.skinned_meshes_3d.size()));
+        max_meshes = std::max<u32>(max_meshes, static_cast<u32>(capture.meshes_3d.size() + capture.meshes_3d_pbr.size() + capture.meshes_3d_pbr_v2.size() + capture.meshes_3d_pbr_v3.size() + capture.skinned_meshes_3d.size()));
         max_lights = std::max<u32>(max_lights, static_cast<u32>(capture.lights.size() + capture.lights_3d.size()));
         if (strip.frame_count() < 4u && (t == 0u || ((t + 1u) % stride == 0u))) {
             render_captured_frame(renderer, capture, mesh_cache, false, static_cast<f32>(t) / 60.0f);
@@ -773,7 +773,7 @@ int cmd_qa_gate(int argc, char** argv) {
     if (spec.assertions.require_state_change && final_hash == init_hash) gate_failures.emplace_back("state unchanged");
 
     std::string det_err;
-    const bool deterministic = run_determinism_check({dll_path}, spec.ticks, inputs, &capture.art_style, final_hash, det_err);
+    const bool deterministic = run_determinism_check({dll_path}, spec.ticks, inputs, &capture.art_style, final_hash, det_err, &spec.steps);
     if (!deterministic) gate_failures.push_back("determinism failed: " + det_err);
 
     // Gate 3: Anti-slop visual audit on captured 4-frame strip
@@ -1039,7 +1039,7 @@ int cmd_test_scenario(int argc, char** argv) {
             return 1;
         }
         max_quads = std::max<u32>(max_quads, static_cast<u32>(capture.quads.size() + capture.billboards_3d.size()));
-        max_meshes = std::max<u32>(max_meshes, static_cast<u32>(capture.meshes_3d.size() + capture.meshes_3d_pbr.size() + capture.meshes_3d_pbr_v2.size() + capture.skinned_meshes_3d.size()));
+        max_meshes = std::max<u32>(max_meshes, static_cast<u32>(capture.meshes_3d.size() + capture.meshes_3d_pbr.size() + capture.meshes_3d_pbr_v2.size() + capture.meshes_3d_pbr_v3.size() + capture.skinned_meshes_3d.size()));
         max_lights = std::max<u32>(max_lights, static_cast<u32>(capture.lights.size() + capture.lights_3d.size()));
     }
 
@@ -1061,7 +1061,7 @@ int cmd_test_scenario(int argc, char** argv) {
         failures.emplace_back("Simulation state did not change from initial_hash");
     if (spec.assertions.require_deterministic) {
         std::string det_err;
-        if (!run_determinism_check({dll_path}, spec.ticks, inputs, nullptr, final_hash, det_err)) {
+        if (!run_determinism_check({dll_path}, spec.ticks, inputs, nullptr, final_hash, det_err, &spec.steps)) {
             failures.push_back("Determinism check failed: " + det_err);
         }
     }
@@ -1403,6 +1403,7 @@ int cmd_playtest_bot(int argc, char** argv) {
         sync_key(0x20u, (btns & (GEAI_BTN_JUMP | GEAI_BTN_ACTION)) != 0u);  // VK_SPACE
         sync_key(0x10u, (btns & GEAI_BTN_DASH) != 0u);                      // VK_SHIFT
 
+        capture.current_tick = t;
         capture.clear_frame();
         clear_host_error(&capture);
         capture.ui_prev_mouse_buttons = capture.ui_mouse_buttons;

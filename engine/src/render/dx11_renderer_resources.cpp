@@ -305,8 +305,22 @@ void Dx11Renderer::destroy_texture(u32 texture_id) {
 // ============================================================================
 
 bool Dx11Renderer::readback_rgb24(std::vector<u8>& out_rgb24) {
-    if (!is_initialized() || !impl_->rt_tex || !impl_->staging_tex) {
+    if (!is_initialized() || !impl_->rt_tex) {
         return false;
+    }
+    if (!impl_->staging_tex) {
+        D3D11_TEXTURE2D_DESC st_desc{};
+        st_desc.Width = impl_->width;
+        st_desc.Height = impl_->height;
+        st_desc.MipLevels = 1u;
+        st_desc.ArraySize = 1u;
+        st_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        st_desc.SampleDesc.Count = 1u;
+        st_desc.Usage = D3D11_USAGE_STAGING;
+        st_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        if (FAILED(impl_->device->CreateTexture2D(&st_desc, nullptr, impl_->staging_tex.GetAddressOf()))) {
+            return false;
+        }
     }
     if (!impl_->frame_finalized) {
         end_frame();

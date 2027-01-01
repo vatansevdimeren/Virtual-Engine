@@ -1,0 +1,11 @@
+{
+  "name": "sentinel_nav_ai",
+  "owner_agent": "agent-gameplay",
+  "phase": "ai",
+  "reads": ["transform", "health"],
+  "writes": ["ai", "velocity"],
+  "after": ["citadel_input"],
+  "owned_files": ["games/solaris_citadel/systems/sentinel_nav_ai.cpp"],
+  "events_published": ["wave_started"],
+  "events_subscribed": ["mode_changed"]
+}

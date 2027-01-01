@@ -347,7 +347,16 @@ std::string find_vcvars64_bat() {
 
 int run_cmd_shell_stdout_to_stderr(const std::string& shell_cmd, std::string& out_error) {
     out_error.clear();
-    const std::wstring wcmd = L"cmd.exe /c \"" + utf8_to_wide(shell_cmd) + L"\"";
+    if (shell_cmd.empty() || shell_cmd.size() >= 1024u) {
+        out_error = "Invalid shell command length";
+        return -1;
+    }
+    const std::wstring inner = utf8_to_wide(shell_cmd);
+    if (inner.empty()) {
+        out_error = "Failed to convert shell command to UTF-16";
+        return -1;
+    }
+    const std::wstring wcmd = L"cmd.exe /c \"" + inner + L"\"";
     std::wstring mutable_cmd = wcmd;
 
     std::cout.flush();

@@ -1,0 +1,11 @@
+{
+  "name": "player_ctrl",
+  "owner_agent": "agent-player-ctrl",
+  "phase": "simulation",
+  "reads": ["collider", "camera", "ai"],
+  "writes": ["transform", "velocity", "health", "inventory", "audio"],
+  "after": ["world_sim", "enemy_ai"],
+  "events_published": ["shot_fired", "enemy_hit", "enemy_killed", "explosion"],
+  "events_subscribed": [],
+  "owned_files": ["games/aegis_bastion/systems/player_ctrl.cpp"]
+}

@@ -6,6 +6,7 @@
 #include "geai/types.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -65,6 +66,10 @@ struct ScriptedStep {
     u32 mouse_buttons = 0u;
     f32 mouse_world_x = 0.0f;
     f32 mouse_world_y = 0.0f;
+    std::vector<u8> keys;
+    bool has_mouse_screen = false;
+    f32 mouse_x = 0.0f;
+    f32 mouse_y = 0.0f;
 };
 
 struct ScenarioAssertions {
@@ -105,8 +110,12 @@ inline bool parse_scenario_json(std::string_view text, ScenarioSpec& out, std::s
             const json::Value& sv = (*steps)[i];
             if (!sv.is_object()) continue;
             ScriptedStep st{};
-            st.start_tick = sv.find("start_tick") ? static_cast<u32>(std::max(0.0, sv.find("start_tick")->as_number())) : 0u;
-            st.end_tick = sv.find("end_tick") ? static_cast<u32>(std::max(0.0, sv.find("end_tick")->as_number())) : st.start_tick;
+            auto read_clamped_u32 = [](const json::Value* v, u32 fallback) noexcept -> u32 {
+                if (!v || !v->is_number() || !std::isfinite(v->as_number())) return fallback;
+                return static_cast<u32>(std::clamp(v->as_number(), 0.0, 4294967295.0));
+            };
+            st.start_tick = read_clamped_u32(sv.find("start_tick"), 0u);
+            st.end_tick = read_clamped_u32(sv.find("end_tick"), st.start_tick);
             if (const json::Value* acts = sv.find("actions"); acts && acts->is_array()) {
                 for (usize j = 0u; j < acts->size(); ++j) {
                     if (!(*acts)[j].is_string()) continue;
@@ -117,27 +126,92 @@ inline bool parse_scenario_json(std::string_view text, ScenarioSpec& out, std::s
                     }
                 }
             }
+            if (const json::Value* bv = sv.find("buttons"); bv && bv->is_number()) {
+                st.buttons |= read_clamped_u32(bv, 0u);
+            }
+            if (const json::Value* mb = sv.find("mouse_buttons")) {
+                if (mb->is_number()) {
+                    st.mouse_buttons |= read_clamped_u32(mb, 0u);
+                } else if (mb->is_array()) {
+                    for (usize j = 0u; j < mb->size(); ++j) {
+                        if (!(*mb)[j].is_string()) continue;
+                        const std::string& name = (*mb)[j].as_string();
+                        if (name == "lmb" || name == "LMB" || name == "left") st.mouse_buttons |= 1u;
+                        else if (name == "rmb" || name == "RMB" || name == "right") st.mouse_buttons |= 2u;
+                        else if (name == "mmb" || name == "MMB" || name == "middle") st.mouse_buttons |= 4u;
+                    }
+                }
+            }
+            if (const json::Value* kv = sv.find("keys"); kv && kv->is_array()) {
+                for (usize j = 0u; j < kv->size(); ++j) {
+                    const json::Value& k = (*kv)[j];
+                    if (k.is_number()) {
+                        const double vk = k.as_number();
+                        if (std::isfinite(vk) && vk >= 0.0 && vk <= 255.0) {
+                            st.keys.push_back(static_cast<u8>(vk));
+                        }
+                    } else if (k.is_string()) {
+                        const std::string& s = k.as_string();
+                        if (s.size() == 1u) {
+                            unsigned char ch = static_cast<unsigned char>(s[0]);
+                            if (ch >= 'a' && ch <= 'z') ch = static_cast<unsigned char>(ch - 'a' + 'A');
+                            if ((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == ' ') {
+                                st.keys.push_back(static_cast<u8>(ch));
+                            }
+                        } else if (s == "SPACE" || s == "space") st.keys.push_back(0x20u);
+                        else if (s == "ENTER" || s == "enter" || s == "RETURN") st.keys.push_back(0x0Du);
+                        else if (s == "ESC" || s == "ESCAPE" || s == "esc") st.keys.push_back(0x1Bu);
+                        else if (s == "TAB" || s == "tab") st.keys.push_back(0x09u);
+                        else if (s == "SHIFT" || s == "shift") st.keys.push_back(0x10u);
+                        else if (s == "CTRL" || s == "ctrl") st.keys.push_back(0x11u);
+                        else if (s == "ALT" || s == "alt") st.keys.push_back(0x12u);
+                        else if (s == "LEFT" || s == "left") st.keys.push_back(0x25u);
+                        else if (s == "UP" || s == "up") st.keys.push_back(0x26u);
+                        else if (s == "RIGHT" || s == "right") st.keys.push_back(0x27u);
+                        else if (s == "DOWN" || s == "down") st.keys.push_back(0x28u);
+                    }
+                }
+            }
+            if (const json::Value* msx = sv.find("mouse_x"); msx && msx->is_number()) {
+                const f32 fx = static_cast<f32>(msx->as_number());
+                if (std::isfinite(fx)) {
+                    st.mouse_x = fx;
+                    st.has_mouse_screen = true;
+                }
+            }
+            if (const json::Value* msy = sv.find("mouse_y"); msy && msy->is_number()) {
+                const f32 fy = static_cast<f32>(msy->as_number());
+                if (std::isfinite(fy)) {
+                    st.mouse_y = fy;
+                    st.has_mouse_screen = true;
+                }
+            }
             if (const json::Value* mx = sv.find("mouse_world_x"); mx && mx->is_number()) {
-                st.mouse_world_x = static_cast<f32>(mx->as_number());
+                const f32 fx = static_cast<f32>(mx->as_number());
+                if (std::isfinite(fx)) st.mouse_world_x = fx;
             }
             if (const json::Value* my = sv.find("mouse_world_y"); my && my->is_number()) {
-                st.mouse_world_y = static_cast<f32>(my->as_number());
+                const f32 fy = static_cast<f32>(my->as_number());
+                if (std::isfinite(fy)) st.mouse_world_y = fy;
             }
             out.steps.push_back(st);
         }
     }
 
     if (const json::Value* asrt = root.find("assertions"); asrt && asrt->is_object()) {
-        if (const json::Value* v = asrt->find("min_quads"); v && v->is_number())
-            out.assertions.min_quads = static_cast<u32>(std::max(0.0, v->as_number()));
-        if (const json::Value* v = asrt->find("min_meshes_3d"); v && v->is_number())
-            out.assertions.min_meshes_3d = static_cast<u32>(std::max(0.0, v->as_number()));
-        if (const json::Value* v = asrt->find("min_lights"); v && v->is_number())
-            out.assertions.min_lights = static_cast<u32>(std::max(0.0, v->as_number()));
-        if (const json::Value* v = asrt->find("min_sfx"); v && v->is_number())
-            out.assertions.min_sfx = static_cast<u32>(std::max(0.0, v->as_number()));
-        if (const json::Value* v = asrt->find("max_anomalies"); v && v->is_number())
-            out.assertions.max_anomalies = static_cast<u32>(std::max(0.0, v->as_number()));
+        auto read_assert_u32 = [](const json::Value* v) noexcept -> u32 {
+            return static_cast<u32>(std::clamp(v->as_number(), 0.0, 4294967295.0));
+        };
+        if (const json::Value* v = asrt->find("min_quads"); v && v->is_number() && std::isfinite(v->as_number()))
+            out.assertions.min_quads = read_assert_u32(v);
+        if (const json::Value* v = asrt->find("min_meshes_3d"); v && v->is_number() && std::isfinite(v->as_number()))
+            out.assertions.min_meshes_3d = read_assert_u32(v);
+        if (const json::Value* v = asrt->find("min_lights"); v && v->is_number() && std::isfinite(v->as_number()))
+            out.assertions.min_lights = read_assert_u32(v);
+        if (const json::Value* v = asrt->find("min_sfx"); v && v->is_number() && std::isfinite(v->as_number()))
+            out.assertions.min_sfx = read_assert_u32(v);
+        if (const json::Value* v = asrt->find("max_anomalies"); v && v->is_number() && std::isfinite(v->as_number()))
+            out.assertions.max_anomalies = read_assert_u32(v);
         if (const json::Value* v = asrt->find("require_state_change"); v && v->is_bool())
             out.assertions.require_state_change = v->as_bool();
         if (const json::Value* v = asrt->find("require_deterministic"); v && v->is_bool())

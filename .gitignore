@@ -33,3 +33,6 @@ examples/csharp/obj/
 *.kayit.json
 *_resim*.png
 *_kurtarma*.json
+# Standalone game builds and runtime saves
+games/*/build/
+/saves/

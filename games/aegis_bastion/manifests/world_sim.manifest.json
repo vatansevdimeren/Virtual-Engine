@@ -1,0 +1,10 @@
+{
+  "name": "world_sim",
+  "owner_agent": "agent-world-sim",
+  "phase": "input",
+  "reads": [],
+  "writes": ["collider", "camera", "audio"],
+  "after": [],
+  "events_published": ["wave_started"],
+  "owned_files": ["games/aegis_bastion/systems/world_sim.cpp"]
+}

@@ -711,6 +711,7 @@ void populate_window_tick_input(HWND hwnd,
     ctx.mouse_world_y = capture.camera.center_y + ny * capture.camera.view_height;
     ctx.tick = total_ticks;
     ctx.dt = dt;
+    capture.current_tick = static_cast<u32>(total_ticks);
     capture.clear_frame();
     clear_host_error(&capture);
     capture.ui_prev_mouse_buttons = capture.ui_mouse_buttons;
@@ -774,8 +775,19 @@ void print_window_result_json(const ModuleRunOptions& opts,
               << ",\"ticks\":" << total_ticks
               << ",\"reloads\":" << total_reloads
               << ",\"sfx_events\":" << capture.sfx_events
-              << ",\"anomalies\":" << capture.anomalies
-              << ",\"state_hash\":\"" << format_hex_u64(state_hash) << "\""
+              << ",\"anomalies\":" << capture.anomalies;
+    if (!capture.anomaly_log.empty()) {
+        std::cout << ",\"anomaly_details\":[";
+        for (usize i = 0u; i < capture.anomaly_log.size(); ++i) {
+            if (i > 0u) std::cout << ',';
+            const auto& ae = capture.anomaly_log[i];
+            std::cout << "{\"tick\":" << ae.tick
+                      << ",\"callback\":\"" << json_escape(ae.callback) << "\""
+                      << ",\"reason\":\"" << json_escape(ae.reason) << "\"}";
+        }
+        std::cout << "]";
+    }
+    std::cout << ",\"state_hash\":\"" << format_hex_u64(state_hash) << "\""
               << ",\"used_warp\":" << (used_warp ? "true" : "false")
               << ",\"window\":true"
               << "}\n";
@@ -796,6 +808,36 @@ int run_module_window(const ModuleRunOptions& opts,
                       u32 systems_scheduled) {
 #if defined(_WIN32)
     enable_dpi_awareness();
+
+    struct ScopedHighResTimer {
+        using TimePeriodFn = UINT(WINAPI*)(UINT);
+        HMODULE winmm = nullptr;
+        TimePeriodFn end_fn = nullptr;
+        ScopedHighResTimer() noexcept {
+            winmm = LoadLibraryExA("winmm.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+            if (winmm) {
+                auto begin_fn = reinterpret_cast<TimePeriodFn>(
+                    reinterpret_cast<void*>(GetProcAddress(winmm, "timeBeginPeriod")));
+                end_fn = reinterpret_cast<TimePeriodFn>(
+                    reinterpret_cast<void*>(GetProcAddress(winmm, "timeEndPeriod")));
+                if (begin_fn && end_fn) {
+                    (void)begin_fn(1u);
+                } else {
+                    end_fn = nullptr;
+                }
+            }
+        }
+        ~ScopedHighResTimer() {
+            if (end_fn) {
+                (void)end_fn(1u);
+            }
+            if (winmm) {
+                FreeLibrary(winmm);
+            }
+        }
+        ScopedHighResTimer(const ScopedHighResTimer&) = delete;
+        ScopedHighResTimer& operator=(const ScopedHighResTimer&) = delete;
+    } high_res_timer;
 
     const wchar_t* kClassName = L"GeaiAgentWindowClassV10";
     HINSTANCE hinst = GetModuleHandleW(nullptr);
@@ -1143,10 +1185,13 @@ int run_module_window(const ModuleRunOptions& opts,
         }
         accumulator = std::min(accumulator + elapsed, kMaxAccumulator);
 
-        // Fixed-timestep simulation loop (60 Hz)
+        // Fixed-timestep simulation loop (60 Hz), capped to prevent spiral of death
+        constexpr u32 kMaxTicksPerFrame = 2u;
+        u32 ticks_this_frame = 0u;
         bool should_render = false;
-        while (accumulator >= kDt) {
+        while (accumulator >= kDt && ticks_this_frame < kMaxTicksPerFrame) {
             accumulator -= kDt;
+            ++ticks_this_frame;
             should_render = true;
 
             if (paused && !step_once) {
@@ -1201,6 +1246,9 @@ int run_module_window(const ModuleRunOptions& opts,
             if (stepping_while_paused) {
                 break;
             }
+        }
+        if (ticks_this_frame >= kMaxTicksPerFrame) {
+            accumulator = std::min(accumulator, kDt * static_cast<double>(kMaxTicksPerFrame));
         }
 
         // Frame rendering & overlays

@@ -1,0 +1,10 @@
+{
+  "name": "fx_lighting",
+  "owner_agent": "agent-fx-lighting",
+  "phase": "post_physics",
+  "reads": ["transform", "health", "ai"],
+  "writes": ["light", "particles"],
+  "after": ["player_ctrl", "enemy_ai"],
+  "events_subscribed": ["shot_fired", "enemy_hit", "enemy_killed", "explosion"],
+  "owned_files": ["games/aegis_bastion/systems/fx_lighting.cpp", "games/aegis_bastion/shaders/aegis_bastion.hlsl"]
+}

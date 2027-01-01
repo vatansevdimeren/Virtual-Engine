@@ -547,12 +547,12 @@ public:
             return kInvalidBody;
         }
 
-        pos_x_[id] = desc.pos.x;
-        pos_y_[id] = desc.pos.y;
-        pos_z_[id] = desc.pos.z;
-        vel_x_[id] = desc.vel.x;
-        vel_y_[id] = desc.vel.y;
-        vel_z_[id] = desc.vel.z;
+        pos_x_[id] = std::isfinite(desc.pos.x) ? desc.pos.x : 0.0f;
+        pos_y_[id] = std::isfinite(desc.pos.y) ? desc.pos.y : 0.0f;
+        pos_z_[id] = std::isfinite(desc.pos.z) ? desc.pos.z : 0.0f;
+        vel_x_[id] = std::isfinite(desc.vel.x) ? desc.vel.x : 0.0f;
+        vel_y_[id] = std::isfinite(desc.vel.y) ? desc.vel.y : 0.0f;
+        vel_z_[id] = std::isfinite(desc.vel.z) ? desc.vel.z : 0.0f;
         rot_x_[id] = 0.0f;
         rot_y_[id] = 0.0f;
         rot_z_[id] = 0.0f;
@@ -566,12 +566,12 @@ public:
         torque_x_[id] = 0.0f;
         torque_y_[id] = 0.0f;
         torque_z_[id] = 0.0f;
-        hx_[id] = desc.half_extents.x > 0.0f ? desc.half_extents.x : 0.001f;
-        hy_[id] = desc.half_extents.y > 0.0f ? desc.half_extents.y : 0.001f;
-        hz_[id] = desc.half_extents.z > 0.0f ? desc.half_extents.z : 0.001f;
-        radius_[id] = desc.radius > 0.0f ? desc.radius : 0.001f;
-        height_[id] = desc.height > 0.0f ? desc.height : 0.001f;
-        inv_mass_[id] = (desc.is_static != 0u || desc.inv_mass <= 0.0f) ? 0.0f : desc.inv_mass;
+        hx_[id] = (std::isfinite(desc.half_extents.x) && desc.half_extents.x > 0.0f) ? desc.half_extents.x : 0.001f;
+        hy_[id] = (std::isfinite(desc.half_extents.y) && desc.half_extents.y > 0.0f) ? desc.half_extents.y : 0.001f;
+        hz_[id] = (std::isfinite(desc.half_extents.z) && desc.half_extents.z > 0.0f) ? desc.half_extents.z : 0.001f;
+        radius_[id] = (std::isfinite(desc.radius) && desc.radius > 0.0f) ? desc.radius : 0.001f;
+        height_[id] = (std::isfinite(desc.height) && desc.height > 0.0f) ? desc.height : 0.001f;
+        inv_mass_[id] = (desc.is_static != 0u || !std::isfinite(desc.inv_mass) || desc.inv_mass <= 0.0f) ? 0.0f : desc.inv_mass;
         if (inv_mass_[id] <= 0.0f) {
             inv_inertia_x_[id] = 0.0f;
             inv_inertia_y_[id] = 0.0f;
@@ -598,8 +598,8 @@ public:
             inv_inertia_y_[id] = (12.0f * inv_mass_[id]) / (w * w + d * d);
             inv_inertia_z_[id] = (12.0f * inv_mass_[id]) / (w * w + h * h);
         }
-        restitution_[id] = clamp_f32(desc.restitution, 0.0f, 1.0f);
-        friction_[id] = desc.friction > 0.0f ? desc.friction : 0.0f;
+        restitution_[id] = std::isfinite(desc.restitution) ? clamp_f32(desc.restitution, 0.0f, 1.0f) : 0.0f;
+        friction_[id] = (std::isfinite(desc.friction) && desc.friction > 0.0f) ? desc.friction : 0.0f;
         layer_mask_[id] = desc.layer_mask;
         collide_mask_[id] = desc.collide_mask;
         shape_[id] = static_cast<u8>(desc.shape);
@@ -619,6 +619,7 @@ public:
         if (id >= high_water_ || active_[id] == 0u) {
             return;
         }
+        wake_overlapping_sleepers(body_aabb(id), id);
         for (u32 j = 0u; j < kMaxJoints; ++j) {
             if (joints_[j].active != 0u && (joints_[j].body_a == id || joints_[j].body_b == id)) {
                 joints_[j].active = 0u;
@@ -694,6 +695,7 @@ public:
         if (!is_active(id)) {
             return;
         }
+        wake_overlapping_sleepers(body_aabb(id), id);
         pos_x_[id] = p.x;
         pos_y_[id] = p.y;
         pos_z_[id] = p.z;
@@ -703,6 +705,7 @@ public:
         if (!is_active(id)) {
             return;
         }
+        wake_overlapping_sleepers(body_aabb(id), id);
         vel_x_[id] = v.x;
         vel_y_[id] = v.y;
         vel_z_[id] = v.z;
@@ -1209,9 +1212,9 @@ public:
         // Refresh bounds after spring forces (sleeping bodies may have woken, positions unchanged here).
         // Allocate temporary solver contact buffer in scratch, reserving alignment slack
         // (up to 64 bytes per allocation) so all arrays fit cleanly.
-        constexpr usize kAlignSlack = 3u * kCacheLineSize;
+        constexpr usize kAlignSlack = 4u * kCacheLineSize;
         const usize remaining = scratch.remaining_bytes();
-        const usize per_contact_bytes = sizeof(Contact3D) + sizeof(u32) + sizeof(f32);
+        const usize per_contact_bytes = sizeof(Contact3D) + sizeof(u32) + 2u * sizeof(f32);
         const usize usable = (remaining > kAlignSlack) ? (remaining - kAlignSlack) : 0u;
         const usize max_solver_cap_usize = usable / per_contact_bytes;
         const u32 solver_cap =
@@ -1220,12 +1223,15 @@ public:
             solver_cap > 0u ? scratch.alloc_array<Contact3D>(solver_cap) : nullptr;
         u32* solver_out_idx =
             solver_cap > 0u ? scratch.alloc_array<u32>(solver_cap) : nullptr;
-        f32* solver_accum_jt =
+        f32* solver_accum_jt1 =
             solver_cap > 0u ? scratch.alloc_array<f32>(solver_cap) : nullptr;
-        if (!solver_contacts || !solver_out_idx || !solver_accum_jt) {
+        f32* solver_accum_jt2 =
+            solver_cap > 0u ? scratch.alloc_array<f32>(solver_cap) : nullptr;
+        if (!solver_contacts || !solver_out_idx || !solver_accum_jt1 || !solver_accum_jt2) {
             solver_contacts = nullptr;
             solver_out_idx = nullptr;
-            solver_accum_jt = nullptr;
+            solver_accum_jt1 = nullptr;
+            solver_accum_jt2 = nullptr;
         }
         u32 solver_count = 0u;
         u32 out_count = 0u;
@@ -1312,14 +1318,16 @@ public:
                 }
 
                 if (solver_contacts != nullptr && solver_out_idx != nullptr &&
-                    solver_accum_jt != nullptr && solver_count < solver_cap) {
+                    solver_accum_jt1 != nullptr && solver_accum_jt2 != nullptr && solver_count < solver_cap) {
                     solver_contacts[solver_count] = contact;
                     solver_out_idx[solver_count] = recorded_idx;
-                    solver_accum_jt[solver_count] = 0.0f;
+                    solver_accum_jt1[solver_count] = 0.0f;
+                    solver_accum_jt2[solver_count] = 0.0f;
                     ++solver_count;
                 } else {
-                    f32 accum_tangent_impulse = 0.0f;
-                    resolve_velocity_contact(contact, true, accum_tangent_impulse);
+                    f32 accum_jt1 = 0.0f;
+                    f32 accum_jt2 = 0.0f;
+                    resolve_velocity_contact(contact, true, accum_jt1, accum_jt2);
                     resolve_position_contact(contact);
                     if (recorded_idx != kInvalidBody && out_contacts != nullptr) {
                         out_contacts[recorded_idx].impulse = contact.impulse;
@@ -1337,7 +1345,7 @@ public:
         for (u32 iter = 0u; iter < kSolverIterations; ++iter) {
             const bool apply_restitution = (iter == 0u);
             for (u32 k = 0u; k < solver_count; ++k) {
-                resolve_velocity_contact(solver_contacts[k], apply_restitution, solver_accum_jt[k]);
+                resolve_velocity_contact(solver_contacts[k], apply_restitution, solver_accum_jt1[k], solver_accum_jt2[k]);
             }
         }
 
@@ -1634,7 +1642,11 @@ public:
             return res;
         }
         Vec3 pos{pos_x_[body_id], pos_y_[body_id], pos_z_[body_id]};
-        Vec3 vel = wish_vel;
+        Vec3 vel = {
+            std::isfinite(wish_vel.x) ? wish_vel.x : 0.0f,
+            std::isfinite(wish_vel.y) ? wish_vel.y : 0.0f,
+            std::isfinite(wish_vel.z) ? wish_vel.z : 0.0f,
+        };
         if (!std::isfinite(dt) || dt <= 0.0f) {
             res.pos = pos;
             res.vel = vel;
@@ -1686,8 +1698,8 @@ public:
                     // n points from `other` toward `body_id`.
                     any_hit = true;
 
-                    // Optional stair step-up when hitting a steep obstacle while grounded.
-                    if (step_height > 0.0f && n.y < max_slope_cos && (started_grounded || grounded)) {
+                    // Optional stair step-up when hitting a steep wall-like obstacle while grounded (ignore ceilings).
+                    if (step_height > 0.0f && n.y < max_slope_cos && n.y > -0.25f && (started_grounded || grounded)) {
                         const Vec3 saved_pos = pos;
                         const Vec3 lifted_pos{pos.x, pos.y + step_height, pos.z};
                         set_position(body_id, lifted_pos);
@@ -1889,10 +1901,38 @@ private:
         }
     }
 
+    void wake_overlapping_sleepers(const AABB3& region, u32 skip_id) noexcept {
+        constexpr f32 kWakePad = 0.15f;
+        const AABB3 padded{
+            {region.min.x - kWakePad, region.min.y - kWakePad, region.min.z - kWakePad},
+            {region.max.x + kWakePad, region.max.y + kWakePad, region.max.z + kWakePad},
+        };
+        for (u32 other = 0u; other < high_water_; ++other) {
+            if (other == skip_id || active_[other] == 0u ||
+                is_static_[other] != 0u || sleeping_[other] == 0u) {
+                continue;
+            }
+            if (padded.overlaps(body_aabb(other))) {
+                sleeping_[other] = 0u;
+                sleep_timer_[other] = 0.0f;
+            }
+        }
+    }
+
+    static void compute_tangent_basis(Vec3 n, Vec3& out_t1, Vec3& out_t2) noexcept {
+        const Vec3 ref = (std::fabs(n.x) < 0.57735f) ? Vec3{1.0f, 0.0f, 0.0f} : Vec3{0.0f, 1.0f, 0.0f};
+        const Vec3 c = n.cross(ref);
+        const f32 len_sq = c.length_sq();
+        out_t1 = (len_sq > 1e-12f) ? (c * (1.0f / std::sqrt(len_sq))) : Vec3{1.0f, 0.0f, 0.0f};
+        out_t2 = n.cross(out_t1);
+    }
+
     bool probe_ground(u32 body_id, Vec3 pos, f32 max_slope_cos, Vec3& out_normal) noexcept {
         constexpr f32 kProbeDist = 0.02f;
-        const Vec3 probe_pos{pos.x, pos.y - kProbeDist, pos.z};
-        set_position(body_id, probe_pos);
+        const Vec3 saved{pos_x_[body_id], pos_y_[body_id], pos_z_[body_id]};
+        pos_x_[body_id] = pos.x;
+        pos_y_[body_id] = pos.y - kProbeDist;
+        pos_z_[body_id] = pos.z;
         bool found = false;
         f32 best_ny = -1.0f;
         for (u32 other = 0u; other < high_water_; ++other) {
@@ -1914,7 +1954,9 @@ private:
                 }
             }
         }
-        set_position(body_id, pos);
+        pos_x_[body_id] = saved.x;
+        pos_y_[body_id] = saved.y;
+        pos_z_[body_id] = saved.z;
         return found;
     }
 
@@ -2036,16 +2078,30 @@ private:
                 out_normal, out_point, out_pen);
         }
         if (shape_a == ShapeType::Capsule && shape_b == ShapeType::AABB) {
+            if (is_rotated(body_b)) {
+                return collide_capsule_obb(
+                    Capsule{pos_a, radius_[body_a], height_[body_a]},
+                    pos_b, {hx_[body_b], hy_[body_b], hz_[body_b]},
+                    {rot_x_[body_b], rot_y_[body_b], rot_z_[body_b], rot_w_[body_b]},
+                    out_normal, out_point, out_pen);
+            }
             return collide_capsule_aabb(
                 Capsule{pos_a, radius_[body_a], height_[body_a]},
                 AABB3::from_center_extents(pos_b, {hx_[body_b], hy_[body_b], hz_[body_b]}),
                 out_normal, out_point, out_pen);
         }
         if (shape_a == ShapeType::AABB && shape_b == ShapeType::Capsule) {
-            if (!collide_capsule_aabb(
-                    Capsule{pos_b, radius_[body_b], height_[body_b]},
-                    AABB3::from_center_extents(pos_a, {hx_[body_a], hy_[body_a], hz_[body_a]}),
-                    out_normal, out_point, out_pen)) {
+            const bool hit = is_rotated(body_a)
+                ? collide_capsule_obb(
+                      Capsule{pos_b, radius_[body_b], height_[body_b]},
+                      pos_a, {hx_[body_a], hy_[body_a], hz_[body_a]},
+                      {rot_x_[body_a], rot_y_[body_a], rot_z_[body_a], rot_w_[body_a]},
+                      out_normal, out_point, out_pen)
+                : collide_capsule_aabb(
+                      Capsule{pos_b, radius_[body_b], height_[body_b]},
+                      AABB3::from_center_extents(pos_a, {hx_[body_a], hy_[body_a], hz_[body_a]}),
+                      out_normal, out_point, out_pen);
+            if (!hit) {
                 return false;
             }
             out_normal = -out_normal;
@@ -2130,9 +2186,13 @@ private:
 
         f32 min_overlap = 1e30f;
         Vec3 best_axis{};
+        i32 best_type = -1;   // 0 = box_a face, 1 = box_b face, 2 = edge-edge
+        i32 best_idx_a = 0;
+        i32 best_idx_b = 0;
         bool best_valid = false;
 
-        auto test_axis = [&](Vec3 axis_world, f32 radius_a, f32 radius_b, f32 dist_signed) noexcept -> bool {
+        auto test_axis = [&](Vec3 axis_world, f32 radius_a, f32 radius_b, f32 dist_signed,
+                             i32 axis_type, i32 idx_a, i32 idx_b) noexcept -> bool {
             const f32 len_sq = axis_world.length_sq();
             if (len_sq <= 1e-10f) {
                 return true;
@@ -2151,6 +2211,9 @@ private:
                     candidate_normal = -candidate_normal;
                 }
                 best_axis = candidate_normal;
+                best_type = axis_type;
+                best_idx_a = idx_a;
+                best_idx_b = idx_b;
                 best_valid = true;
             }
             return true;
@@ -2162,7 +2225,7 @@ private:
             const f32 radius_b = extents_b[0] * abs_rot_b_in_a[i][0] +
                                  extents_b[1] * abs_rot_b_in_a[i][1] +
                                  extents_b[2] * abs_rot_b_in_a[i][2];
-            if (!test_axis(box_a.axes[i], radius_a, radius_b, center_delta_a[i])) {
+            if (!test_axis(box_a.axes[i], radius_a, radius_b, center_delta_a[i], 0, i, -1)) {
                 return false;
             }
         }
@@ -2176,7 +2239,7 @@ private:
             const f32 dist_on_b = center_delta_a[0] * rot_b_in_a[0][j] +
                                   center_delta_a[1] * rot_b_in_a[1][j] +
                                   center_delta_a[2] * rot_b_in_a[2][j];
-            if (!test_axis(box_b.axes[j], radius_a, radius_b, dist_on_b)) {
+            if (!test_axis(box_b.axes[j], radius_a, radius_b, dist_on_b, 1, -1, j)) {
                 return false;
             }
         }
@@ -2196,7 +2259,7 @@ private:
                 const f32 radius_b = extents_b[j1] * abs_rot_b_in_a[i][j2] + extents_b[j2] * abs_rot_b_in_a[i][j1];
                 const f32 dist_on_cross =
                     center_delta_a[i2] * rot_b_in_a[i1][j] - center_delta_a[i1] * rot_b_in_a[i2][j];
-                if (!test_axis(cross_axis, radius_a, radius_b, dist_on_cross)) {
+                if (!test_axis(cross_axis, radius_a, radius_b, dist_on_cross, 2, i, j)) {
                     return false;
                 }
             }
@@ -2217,9 +2280,162 @@ private:
 
         out_normal = best_axis;
         out_pen = min_overlap;
-        const Vec3 support_a = support_point(box_a, best_axis);
-        const Vec3 support_b = support_point(box_b, -best_axis);
-        out_point = (support_a + support_b) * 0.5f;
+
+        if (best_type == 0 || best_type == 1) {
+            // Face-face contact: Sutherland-Hodgman clip incident face against reference face side planes
+            // so large floors/walls never yield extreme corner support points.
+            const OBB3DData& ref = (best_type == 0) ? box_a : box_b;
+            const OBB3DData& inc = (best_type == 0) ? box_b : box_a;
+            const f32* ref_e = (best_type == 0) ? extents_a : extents_b;
+            const f32* inc_e = (best_type == 0) ? extents_b : extents_a;
+            const i32 ref_idx = (best_type == 0) ? best_idx_a : best_idx_b;
+            // best_axis points from box_a toward box_b; ref_n must point outward from ref toward inc.
+            const Vec3 ref_n = (best_type == 0) ? best_axis : -best_axis;
+
+            const i32 u_idx = (ref_idx + 1) % 3;
+            const i32 v_idx = (ref_idx + 2) % 3;
+            const Vec3 ref_u = ref.axes[u_idx];
+            const Vec3 ref_v = ref.axes[v_idx];
+            const f32 ref_eu = ref_e[u_idx];
+            const f32 ref_ev = ref_e[v_idx];
+            const Vec3 ref_face_center = ref.center + ref_n * ref_e[ref_idx];
+
+            i32 inc_idx = 0;
+            f32 max_abs_dot = -1.0f;
+            f32 inc_dot = 0.0f;
+            for (i32 k = 0; k < 3; ++k) {
+                const f32 d = ref_n.dot(inc.axes[k]);
+                const f32 ad = std::fabs(d);
+                if (ad > max_abs_dot) {
+                    max_abs_dot = ad;
+                    inc_idx = k;
+                    inc_dot = d;
+                }
+            }
+            const f32 inc_sign = (inc_dot > 0.0f) ? -1.0f : 1.0f;
+            const Vec3 inc_center = inc.center + inc.axes[inc_idx] * (inc_sign * inc_e[inc_idx]);
+            const i32 iu = (inc_idx + 1) % 3;
+            const i32 iv = (inc_idx + 2) % 3;
+            const Vec3 inc_u = inc.axes[iu] * inc_e[iu];
+            const Vec3 inc_v = inc.axes[iv] * inc_e[iv];
+
+            Vec3 poly[16]{
+                inc_center - inc_u - inc_v,
+                inc_center + inc_u - inc_v,
+                inc_center + inc_u + inc_v,
+                inc_center - inc_u + inc_v,
+            };
+            usize poly_count = 4u;
+
+            auto clip_plane = [&](Vec3 plane_n, f32 limit) noexcept {
+                if (poly_count == 0u) return;
+                Vec3 out_poly[16]{};
+                usize out_count = 0u;
+                Vec3 prev = poly[poly_count - 1u];
+                f32 prev_d = (prev - ref_face_center).dot(plane_n) - limit;
+                for (usize i = 0u; i < poly_count; ++i) {
+                    const Vec3 cur = poly[i];
+                    const f32 cur_d = (cur - ref_face_center).dot(plane_n) - limit;
+                    const bool prev_in = (prev_d <= 0.0f);
+                    const bool cur_in = (cur_d <= 0.0f);
+                    if (prev_in != cur_in) {
+                        const f32 denom = prev_d - cur_d;
+                        const f32 frac = (std::fabs(denom) > 1e-8f) ? (prev_d / denom) : 0.0f;
+                        if (out_count < 16u) {
+                            out_poly[out_count++] = prev + (cur - prev) * frac;
+                        }
+                    }
+                    if (cur_in && out_count < 16u) {
+                        out_poly[out_count++] = cur;
+                    }
+                    prev = cur;
+                    prev_d = cur_d;
+                }
+                for (usize i = 0u; i < out_count; ++i) {
+                    poly[i] = out_poly[i];
+                }
+                poly_count = out_count;
+            };
+
+            clip_plane(ref_u, ref_eu);
+            clip_plane(-ref_u, ref_eu);
+            clip_plane(ref_v, ref_ev);
+            clip_plane(-ref_v, ref_ev);
+
+            Vec3 sum_in{};
+            u32 count_in = 0u;
+            Vec3 sum_all{};
+            for (usize i = 0u; i < poly_count; ++i) {
+                sum_all += poly[i];
+                if ((poly[i] - ref_face_center).dot(ref_n) <= 0.01f) {
+                    sum_in += poly[i];
+                    ++count_in;
+                }
+            }
+            if (count_in > 0u) {
+                out_point = sum_in * (1.0f / static_cast<f32>(count_in));
+            } else if (poly_count > 0u) {
+                out_point = sum_all * (1.0f / static_cast<f32>(poly_count));
+            } else {
+                const Vec3 support_a = support_point(box_a, best_axis);
+                const Vec3 support_b = support_point(box_b, -best_axis);
+                out_point = (support_a + support_b) * 0.5f;
+            }
+        } else {
+            // Edge-edge contact: closest midpoint between the two supporting edge segments.
+            Vec3 ca = box_a.center;
+            Vec3 cb = box_b.center;
+            for (i32 k = 0; k < 3; ++k) {
+                if (k != best_idx_a) {
+                    const f32 s = (best_axis.dot(box_a.axes[k]) >= 0.0f) ? 1.0f : -1.0f;
+                    ca += box_a.axes[k] * (s * extents_a[k]);
+                }
+                if (k != best_idx_b) {
+                    const f32 s = ((-best_axis).dot(box_b.axes[k]) >= 0.0f) ? 1.0f : -1.0f;
+                    cb += box_b.axes[k] * (s * extents_b[k]);
+                }
+            }
+            const Vec3 da = box_a.axes[best_idx_a] * extents_a[best_idx_a];
+            const Vec3 db = box_b.axes[best_idx_b] * extents_b[best_idx_b];
+            const Vec3 p1 = ca - da;
+            const Vec3 q1 = ca + da;
+            const Vec3 p2 = cb - db;
+            const Vec3 q2 = cb + db;
+
+            const Vec3 d1 = q1 - p1;
+            const Vec3 d2 = q2 - p2;
+            const Vec3 rv = p1 - p2;
+            const f32 aa = d1.dot(d1);
+            const f32 ee = d2.dot(d2);
+            const f32 ff = d2.dot(rv);
+            f32 sc = 0.0f, tc = 0.0f;
+            auto clamp01 = [](f32 x) noexcept { return x < 0.0f ? 0.0f : (x > 1.0f ? 1.0f : x); };
+            if (aa <= 1e-8f && ee <= 1e-8f) {
+                sc = 0.0f; tc = 0.0f;
+            } else if (aa <= 1e-8f) {
+                sc = 0.0f; tc = clamp01(ff / ee);
+            } else {
+                const f32 c = d1.dot(rv);
+                if (ee <= 1e-8f) {
+                    tc = 0.0f; sc = clamp01(-c / aa);
+                } else {
+                    const f32 bb = d1.dot(d2);
+                    const f32 denom = aa * ee - bb * bb;
+                    sc = (denom > 1e-8f) ? clamp01((bb * ff - c * ee) / denom) : 0.0f;
+                    tc = (bb * sc + ff) / ee;
+                    if (tc < 0.0f) {
+                        tc = 0.0f;
+                        sc = clamp01(-c / aa);
+                    } else if (tc > 1.0f) {
+                        tc = 1.0f;
+                        sc = clamp01((bb - c) / aa);
+                    }
+                }
+            }
+            const Vec3 closest_a = p1 + d1 * sc;
+            const Vec3 closest_b = p2 + d2 * tc;
+            out_point = (closest_a + closest_b) * 0.5f;
+        }
         return true;
     }
 
@@ -2645,7 +2861,62 @@ private:
         return q.rotate_vec(scaled);
     }
 
-    void resolve_velocity_contact(Contact3D& c, bool apply_restitution, f32& accum_jt) noexcept {
+    static bool collide_capsule_obb(const Capsule& cap,
+                                    const Vec3& box_pos,
+                                    const Vec3& box_half,
+                                    const Quat& box_rot,
+                                    Vec3& out_normal,
+                                    Vec3& out_point,
+                                    f32& out_pen) noexcept {
+        const Quat q = box_rot.normalized();
+        const Quat q_inv = q.conjugate();
+        const f32 hs = cap.half_segment();
+        const Vec3 a_loc = q_inv.rotate_vec(Vec3{cap.center.x, cap.center.y - hs, cap.center.z} - box_pos);
+        const Vec3 b_loc = q_inv.rotate_vec(Vec3{cap.center.x, cap.center.y + hs, cap.center.z} - box_pos);
+        const Vec3 seg = b_loc - a_loc;
+        const f32 seg_len_sq = seg.length_sq();
+        const AABB3 local_box = AABB3::from_center_extents({0.0f, 0.0f, 0.0f}, box_half);
+
+        auto closest_on_box = [&](Vec3 pt) noexcept -> Vec3 {
+            return {
+                clamp_f32(pt.x, local_box.min.x, local_box.max.x),
+                clamp_f32(pt.y, local_box.min.y, local_box.max.y),
+                clamp_f32(pt.z, local_box.min.z, local_box.max.z),
+            };
+        };
+        auto seg_dist_sq = [&](Vec3 pt) noexcept -> f32 {
+            const Vec3 d = pt - closest_on_box(pt);
+            return d.length_sq();
+        };
+
+        Vec3 best_pt = (a_loc + b_loc) * 0.5f;
+        if (seg_len_sq > 1e-12f) {
+            for (u32 iter = 0u; iter < 4u; ++iter) {
+                const Vec3 bc = closest_on_box(best_pt);
+                const f32 t = clamp_f32((bc - a_loc).dot(seg) / seg_len_sq, 0.0f, 1.0f);
+                best_pt = a_loc + seg * t;
+            }
+            const f32 d_best = seg_dist_sq(best_pt);
+            const f32 d_a = seg_dist_sq(a_loc);
+            const f32 d_b = seg_dist_sq(b_loc);
+            if (d_a < d_best && d_a <= d_b) {
+                best_pt = a_loc;
+            } else if (d_b < d_best) {
+                best_pt = b_loc;
+            }
+        }
+
+        Vec3 local_n{};
+        Vec3 local_pt{};
+        if (!collide_sphere_aabb(Sphere{best_pt, cap.radius}, local_box, local_n, local_pt, out_pen)) {
+            return false;
+        }
+        out_normal = q.rotate_vec(local_n);
+        out_point = box_pos + q.rotate_vec(local_pt);
+        return true;
+    }
+
+    void resolve_velocity_contact(Contact3D& c, bool apply_restitution, f32& accum_jt1, f32& accum_jt2) noexcept {
         const u32 a = c.body_a;
         const u32 b = c.body_b;
         const f32 ima = (sleeping_[a] != 0u || is_kinematic_[a] != 0u) ? 0.0f : inv_mass_[a];
@@ -2711,48 +2982,59 @@ private:
             return;
         }
 
-        // Coulomb friction impulse clamped to total accumulated normal impulse.
+        const f32 mu = std::sqrt(friction_[a] * friction_[b]);
+        if (mu <= 0.0f) {
+            return;
+        }
+
+        // 2-axis orthonormal Coulomb friction cone clamped to total accumulated normal impulse.
         const Vec3 wa2{ang_vel_x_[a], ang_vel_y_[a], ang_vel_z_[a]};
         const Vec3 wb2{ang_vel_x_[b], ang_vel_y_[b], ang_vel_z_[b]};
         const Vec3 va_after = Vec3{vel_x_[a], vel_y_[a], vel_z_[a]} + wa2.cross(ra);
         const Vec3 vb_after = Vec3{vel_x_[b], vel_y_[b], vel_z_[b]} + wb2.cross(rb);
         const Vec3 rv_after = vb_after - va_after;
-        const Vec3 tangent = rv_after - c.normal * rv_after.dot(c.normal);
-        const f32 t_len_sq = tangent.length_sq();
-        if (t_len_sq > 1e-12f) {
-            const Vec3 t_dir = tangent * (1.0f / std::sqrt(t_len_sq));
-            const Vec3 ang_ta = (sleeping_[a] != 0u) ? Vec3{} : inv_inertia_mul(a, ra.cross(t_dir)).cross(ra);
-            const Vec3 ang_tb = (sleeping_[b] != 0u) ? Vec3{} : inv_inertia_mul(b, rb.cross(t_dir)).cross(rb);
-            const f32 denom_t = im_sum + t_dir.dot(ang_ta + ang_tb);
-            if (denom_t > 1e-12f) {
-                const f32 mu = std::sqrt(friction_[a] * friction_[b]);
-                const f32 max_jt = c.impulse * mu;
-                const f32 djt = -rv_after.dot(t_dir) / denom_t;
-                const f32 new_jt = clamp_f32(accum_jt + djt, -max_jt, max_jt);
-                const f32 applied_jt = new_jt - accum_jt;
-                accum_jt = new_jt;
+        Vec3 t1{};
+        Vec3 t2{};
+        compute_tangent_basis(c.normal, t1, t2);
+        const Vec3 ang_t1a = (sleeping_[a] != 0u) ? Vec3{} : inv_inertia_mul(a, ra.cross(t1)).cross(ra);
+        const Vec3 ang_t1b = (sleeping_[b] != 0u) ? Vec3{} : inv_inertia_mul(b, rb.cross(t1)).cross(rb);
+        const Vec3 ang_t2a = (sleeping_[a] != 0u) ? Vec3{} : inv_inertia_mul(a, ra.cross(t2)).cross(ra);
+        const Vec3 ang_t2b = (sleeping_[b] != 0u) ? Vec3{} : inv_inertia_mul(b, rb.cross(t2)).cross(rb);
+        const f32 denom_t1 = im_sum + t1.dot(ang_t1a + ang_t1b);
+        const f32 denom_t2 = im_sum + t2.dot(ang_t2a + ang_t2b);
+        f32 new_jt1 = accum_jt1 + (denom_t1 > 1e-12f ? (-rv_after.dot(t1) / denom_t1) : 0.0f);
+        f32 new_jt2 = accum_jt2 + (denom_t2 > 1e-12f ? (-rv_after.dot(t2) / denom_t2) : 0.0f);
+        const f32 max_jt = c.impulse * mu;
+        const f32 jt_sq = new_jt1 * new_jt1 + new_jt2 * new_jt2;
+        if (jt_sq > max_jt * max_jt) {
+            const f32 s = max_jt / std::sqrt(jt_sq);
+            new_jt1 *= s;
+            new_jt2 *= s;
+        }
+        const f32 applied_jt1 = new_jt1 - accum_jt1;
+        const f32 applied_jt2 = new_jt2 - accum_jt2;
+        accum_jt1 = new_jt1;
+        accum_jt2 = new_jt2;
 
-                const Vec3 imp_t = t_dir * applied_jt;
-                vel_x_[a] -= imp_t.x * ima;
-                vel_y_[a] -= imp_t.y * ima;
-                vel_z_[a] -= imp_t.z * ima;
-                vel_x_[b] += imp_t.x * imb;
-                vel_y_[b] += imp_t.y * imb;
-                vel_z_[b] += imp_t.z * imb;
+        const Vec3 imp_t = t1 * applied_jt1 + t2 * applied_jt2;
+        vel_x_[a] -= imp_t.x * ima;
+        vel_y_[a] -= imp_t.y * ima;
+        vel_z_[a] -= imp_t.z * ima;
+        vel_x_[b] += imp_t.x * imb;
+        vel_y_[b] += imp_t.y * imb;
+        vel_z_[b] += imp_t.z * imb;
 
-                if (sleeping_[a] == 0u) {
-                    const Vec3 dwa = inv_inertia_mul(a, ra.cross(imp_t));
-                    ang_vel_x_[a] -= dwa.x;
-                    ang_vel_y_[a] -= dwa.y;
-                    ang_vel_z_[a] -= dwa.z;
-                }
-                if (sleeping_[b] == 0u) {
-                    const Vec3 dwb = inv_inertia_mul(b, rb.cross(imp_t));
-                    ang_vel_x_[b] += dwb.x;
-                    ang_vel_y_[b] += dwb.y;
-                    ang_vel_z_[b] += dwb.z;
-                }
-            }
+        if (sleeping_[a] == 0u) {
+            const Vec3 dwa = inv_inertia_mul(a, ra.cross(imp_t));
+            ang_vel_x_[a] -= dwa.x;
+            ang_vel_y_[a] -= dwa.y;
+            ang_vel_z_[a] -= dwa.z;
+        }
+        if (sleeping_[b] == 0u) {
+            const Vec3 dwb = inv_inertia_mul(b, rb.cross(imp_t));
+            ang_vel_x_[b] += dwb.x;
+            ang_vel_y_[b] += dwb.y;
+            ang_vel_z_[b] += dwb.z;
         }
     }
 

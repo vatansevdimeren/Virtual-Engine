@@ -15,9 +15,21 @@
 namespace geai::gpu {
 
 void Dx11Renderer::set_directional_light_3d(const DirectionalLight3D& light) {
-    if (impl_) {
-        impl_->dir_light_cfg = light;
+    if (!impl_) {
+        return;
     }
+    if (!std::isfinite(light.dir.x) || !std::isfinite(light.dir.y) || !std::isfinite(light.dir.z) ||
+        !std::isfinite(light.r) || !std::isfinite(light.g) || !std::isfinite(light.b) ||
+        !std::isfinite(light.intensity) || !std::isfinite(light.ambient)) {
+        return;
+    }
+    DirectionalLight3D clean = light;
+    clean.r = std::max(clean.r, 0.0f);
+    clean.g = std::max(clean.g, 0.0f);
+    clean.b = std::max(clean.b, 0.0f);
+    clean.intensity = std::max(clean.intensity, 0.0f);
+    clean.ambient = std::max(clean.ambient, 0.0f);
+    impl_->dir_light_cfg = clean;
 }
 
 const DirectionalLight3D& Dx11Renderer::directional_light_3d() const noexcept {

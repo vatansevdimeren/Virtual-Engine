@@ -1,0 +1,20 @@
+{
+  "name": "combat_physics",
+  "owner_agent": "agent-combat-physics",
+  "phase": "physics",
+  "reads": ["ai", "transform", "velocity", "collider", "health", "inventory"],
+  "writes": ["transform", "velocity", "collider", "health", "inventory", "audio"],
+  "after": ["raider_nav_ai"],
+  "owned_files": ["games/bastion_cove/systems/combat_physics.cpp"],
+  "events_published": [
+    "cannon_fire",
+    "keg_explode",
+    "prop_break",
+    "raider_hit",
+    "raider_defeat",
+    "beacon_hit",
+    "wave_clear",
+    "hero_dash"
+  ],
+  "events_subscribed": []
+}

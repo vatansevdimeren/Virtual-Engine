@@ -1,0 +1,14 @@
+{
+  "name": "citadel_world_render",
+  "owner_agent": "agent-render",
+  "phase": "render",
+  "reads": ["transform", "camera", "particles", "light", "ai"],
+  "writes": ["tag"],
+  "after": ["citadel_vfx_lights"],
+  "owned_files": [
+    "games/solaris_citadel/systems/citadel_world_render.cpp",
+    "games/solaris_citadel/systems/citadel_models.hpp"
+  ],
+  "events_published": [],
+  "events_subscribed": []
+}

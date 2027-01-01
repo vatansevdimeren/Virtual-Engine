@@ -33,6 +33,11 @@ Every screenshot below is rendered natively by Virtual Engine's **zero-dependenc
 | ![Apex Horizon 3D — Procedural Terrain + Soft Shadows + Skybox + PBR + Water + Decals](docs/media/apex_horizon_dx11_strip.png) | ![Live Interactive Engine Context Window (F2)](docs/media/neon_crypt_context_window.png) |
 | *Procedural terrain, rotated PCF soft shadows, Gerstner water, decals, Set-of-Mark (`--som`)* | *Pause/Step, Snapshot/Restore, live DLL & HLSL hot-reload, Bloom & Audio controls* |
 
+| 3D Sunlit Action-Adventure (`solaris_citadel.dll`) | Solaris Citadel — 1×3 Multi-Cam (`--multi-cam`) |
+| :---: | :---: |
+| ![Solaris Citadel 3D — High-Contrast Sunlit Mediterranean Temple + GPU Skinned Hero & Golems + Physics3D](docs/media/solaris_citadel_dx11_strip.png) | ![Solaris Citadel 3D — Main, Overhead & Isometric Multi-Cam Capture](docs/media/solaris_citadel_multicam.png) |
+| *6-system ABI v5.1 DLL, 10-bone hero & 8-bone golem GPU skinning, Physics3D props, NavMesh AI, dynamic time-of-day* | *1×3 multi-cam (main, overhead, isometric), 32-bit HDR/bloom, 4-tap rotated PCF shadows, Gerstner sea* |
+
 ---
 
 ## Why Virtual Engine?
@@ -92,6 +97,9 @@ cmd /c '"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Bu
 
 # 3D Open-Canyon Rover (Procedural Terrain + Soft Shadows + Skybox + PBR v2 + Water + Decals + SoM)
 .\build\release\geai_agent.exe module-run build\release\apex_horizon.dll --window
+
+# 3D Sunlit Action-Adventure & Physics Sandbox (6-system ABI v5.1 DLL + custom filmic HLSL)
+.\build\release\geai_agent.exe module-run games\solaris_citadel\build\Release\solaris_citadel.dll --style games\solaris_citadel\style.json --shader games\solaris_citadel\shaders\solaris_citadel.hlsl --window
 
 # Play any of the 7 English blueprint games in geai_studio (no AI or API key required)
 .\build\release\geai_studio.exe play games\golden_hills.json

@@ -2,6 +2,7 @@
 
 #include "geai/types.hpp"
 
+#include <cmath>
 #include <cstdio>
 #include <fstream>
 #include <string>
@@ -59,11 +60,14 @@ inline void append_json_escaped(std::string& out, std::string_view text) {
 
 class ChromeTraceWriter {
 public:
-    void reserve(usize count) { events_.reserve(count); }
+    static constexpr usize kMaxTraceEvents = 250'000u;
+
+    void reserve(usize count) { events_.reserve(count < kMaxTraceEvents ? count : kMaxTraceEvents); }
 
     void clear() { events_.clear(); }
 
     void add_metadata(u32 pid, u32 tid, std::string_view name, std::string_view value) {
+        if (events_.size() >= kMaxTraceEvents) return;
         TraceEvent ev;
         ev.name = std::string(name);
         ev.cat = "__metadata";
@@ -80,6 +84,7 @@ public:
                       u64 dur_us,
                       u32 pid = 1u,
                       u32 tid = 1u) {
+        if (events_.size() >= kMaxTraceEvents) return;
         TraceEvent ev;
         ev.name = std::string(name);
         ev.cat = std::string(cat);
@@ -98,6 +103,7 @@ public:
                      double val,
                      u32 pid = 1u,
                      u32 tid = 1u) {
+        if (events_.size() >= kMaxTraceEvents) return;
         TraceEvent ev;
         ev.name = std::string(name);
         ev.cat = std::string(cat);
@@ -141,9 +147,17 @@ public:
                 out += ",\"args\":{\"";
                 detail::append_json_escaped(out, ev.counter_name);
                 out += "\":";
-                char num[64]{};
-                std::snprintf(num, sizeof(num), "%.4f", ev.counter_val);
-                out += num;
+                if (!std::isfinite(ev.counter_val)) {
+                    out += '0';
+                } else {
+                    char num[64]{};
+                    if (std::fabs(ev.counter_val) < 1e15) {
+                        std::snprintf(num, sizeof(num), "%.4f", ev.counter_val);
+                    } else {
+                        std::snprintf(num, sizeof(num), "%.17g", ev.counter_val);
+                    }
+                    out += num;
+                }
                 out += "}";
             } else {
                 out += ",\"ts\":";
@@ -165,6 +179,7 @@ public:
         }
         const std::string payload = to_json();
         f.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+        f.flush();
         if (!f.good()) {
             out_error = "Failed to write trace output file: " + path;
             return false;

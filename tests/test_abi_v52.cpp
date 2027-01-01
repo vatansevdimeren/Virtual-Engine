@@ -1,8 +1,10 @@
 #include "test_support.hpp"
 
+#include "agent/agent_common.hpp"
 #include "agent/host_bridge.hpp"
 #include "geai/gpu_renderer.hpp"
 #include "geai/module_api.h"
+#include "geai/sequencer_qa.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -10,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -504,6 +507,119 @@ void test_v52_doppler_audio(const std::filesystem::path& tmp_dir) {
     ctx.stop_wav_voice(ctx.render_user, voice_id);
 }
 
+void test_v52_audit_regressions() {
+    using namespace geai;
+    using namespace geai::agent;
+
+    // 1. Scenario parser u32 clamping & 1-char VK allowlist
+    const std::string edge_scen = R"JSON({
+        "name": "clamp_test",
+        "ticks": 20,
+        "inputs": [
+            {
+                "start_tick": -10,
+                "end_tick": 1e18,
+                "keys": ["a", "9", " ", "!", "/", 256, -1]
+            }
+        ],
+        "assertions": {
+            "min_quads": -5,
+            "max_anomalies": 1e18
+        }
+    })JSON";
+    geai::sequencer::ScenarioSpec spec{};
+    std::string err;
+    CHECK(geai::sequencer::parse_scenario_json(edge_scen, spec, err));
+    CHECK(spec.steps.size() == 1u);
+    if (spec.steps.size() == 1u) {
+        CHECK(spec.steps[0].start_tick == 0u);
+        CHECK(spec.steps[0].end_tick == 0xFFFFFFFFu);
+        CHECK(spec.steps[0].keys.size() == 3u);
+        if (spec.steps[0].keys.size() == 3u) {
+            CHECK(spec.steps[0].keys[0] == static_cast<u8>('A'));
+            CHECK(spec.steps[0].keys[1] == static_cast<u8>('9'));
+            CHECK(spec.steps[0].keys[2] == static_cast<u8>(' '));
+        }
+    }
+    CHECK(spec.assertions.min_quads == 0u);
+    CHECK(spec.assertions.max_anomalies == 0xFFFFFFFFu);
+
+    // 2. apply_scenario_tick_inputs() edge detection and key release
+    FrameCaptureBuffer icap;
+    GeaiHostContext ictx{};
+    init_host_context(ictx, icap);
+    std::vector<geai::sequencer::ScriptedStep> steps(1u);
+    steps[0].start_tick = 2u;
+    steps[0].end_tick = 3u;
+    steps[0].keys.push_back(static_cast<u8>('W'));
+
+    apply_scenario_tick_inputs(icap, ictx, 1u, &steps);
+    CHECK(icap.input_state.keys['W'] == 0u && icap.input_state.keys_pressed['W'] == 0u);
+    apply_scenario_tick_inputs(icap, ictx, 2u, &steps);
+    CHECK(icap.input_state.keys['W'] == 1u && icap.input_state.keys_pressed['W'] == 1u);
+    apply_scenario_tick_inputs(icap, ictx, 3u, &steps);
+    CHECK(icap.input_state.keys['W'] == 1u && icap.input_state.keys_pressed['W'] == 0u);
+    apply_scenario_tick_inputs(icap, ictx, 4u, &steps);
+    CHECK(icap.input_state.keys['W'] == 0u && icap.input_state.keys_pressed['W'] == 0u);
+
+    // 3. BuiltinMeshCache::reset_gpu_handles() and set_directional_light_3d NaN/negative guards
+    FrameCaptureBuffer capture;
+    GeaiHostContext ctx{};
+    init_host_context(ctx, capture);
+    geai::gpu::Dx11Renderer renderer;
+    geai::gpu::GpuConfig gcfg{};
+    gcfg.width = 320u;
+    gcfg.height = 180u;
+    gcfg.headless = true;
+    const bool init_ok = renderer.init(gcfg, err);
+    CHECK(init_ok);
+    if (init_ok) {
+        BuiltinMeshCache cache;
+
+        const f32 nan_v = std::numeric_limits<f32>::quiet_NaN();
+        GeaiDirectionalLight3D bad_dl{};
+        bad_dl.dir_x = 0.0f; bad_dl.dir_y = 1.0f; bad_dl.dir_z = 0.0f;
+        bad_dl.r = nan_v; bad_dl.g = -2.0f; bad_dl.b = 1.0f;
+        bad_dl.intensity = -5.0f; bad_dl.ambient = nan_v;
+        ctx.set_directional_light_3d(ctx.render_user, &bad_dl);
+        CHECK(capture.anomalies == 1u);
+        CHECK(capture.anomaly_log.size() == 1u);
+        if (capture.anomaly_log.size() == 1u) {
+            CHECK(capture.anomaly_log[0].callback == "set_directional_light_3d");
+        }
+
+        GeaiDirectionalLight3D neg_dl{};
+        neg_dl.dir_x = 0.0f; neg_dl.dir_y = 1.0f; neg_dl.dir_z = 0.0f;
+        neg_dl.r = -1.0f; neg_dl.g = -2.0f; neg_dl.b = -3.0f;
+        neg_dl.intensity = -1.0f; neg_dl.ambient = -0.5f;
+        ctx.set_directional_light_3d(ctx.render_user, &neg_dl);
+        CHECK(capture.dir_light_3d_override.r == 0.0f);
+        CHECK(capture.dir_light_3d_override.g == 0.0f);
+        CHECK(capture.dir_light_3d_override.b == 0.0f);
+        CHECK(capture.dir_light_3d_override.intensity == 0.0f);
+        CHECK(capture.dir_light_3d_override.ambient == 0.0f);
+
+        geai::gpu::DirectionalLight3D direct_bad{};
+        direct_bad.r = nan_v;
+        renderer.set_directional_light_3d(direct_bad);
+        geai::gpu::DirectionalLight3D direct_neg{};
+        direct_neg.r = -1.0f;
+        direct_neg.intensity = -2.0f;
+        direct_neg.ambient = -0.5f;
+        renderer.set_directional_light_3d(direct_neg);
+        CHECK(renderer.directional_light_3d().r == 0.0f);
+        CHECK(renderer.directional_light_3d().intensity == 0.0f);
+        CHECK(renderer.directional_light_3d().ambient == 0.0f);
+
+        render_captured_frame(renderer, capture, cache, false, 0.5f, true, true, false, nullptr);
+        std::vector<u8> rgb;
+        CHECK(renderer.readback_rgb24(rgb));
+        CHECK(rgb.size() == 320u * 180u * 3u);
+        renderer.shutdown();
+    }
+    CHECK(capture.anomalies == 1u);
+}
+
 }  // namespace
 
 int main() {
@@ -518,6 +634,7 @@ int main() {
     test_v52_physics(tmp_dir);
     test_v52_camera_frustum_and_spring_arm(tmp_dir);
     test_v52_doppler_audio(tmp_dir);
+    test_v52_audit_regressions();
 
     fs::remove_all(tmp_dir, ec);
     return test::finish("test_abi_v52");

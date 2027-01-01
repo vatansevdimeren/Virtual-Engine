@@ -1,0 +1,11 @@
+{
+  "name": "citadel_hud",
+  "owner_agent": "agent-ui",
+  "phase": "ui",
+  "reads": ["transform", "health", "inventory", "camera"],
+  "writes": ["ui"],
+  "after": ["citadel_world_render"],
+  "owned_files": ["games/solaris_citadel/systems/citadel_hud.cpp"],
+  "events_published": [],
+  "events_subscribed": ["floating_text", "wave_started", "mode_changed"]
+}

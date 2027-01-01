@@ -158,7 +158,9 @@ inline bool read_f32(const json::Value& v, f32& out) noexcept {
     if (!v.is_number()) return false;
     const f64 d = v.as_number();
     if (!std::isfinite(d)) return false;
-    out = static_cast<f32>(d);
+    const f32 f = static_cast<f32>(d);
+    if (!std::isfinite(f)) return false;
+    out = f;
     return true;
 }
 
@@ -214,19 +216,43 @@ inline bool resolve_existing_file(const std::string& rel_or_abs,
     namespace fs = std::filesystem;
     std::error_code ec;
     const fs::path p(rel_or_abs);
-    if (p.is_absolute() && fs::exists(p, ec) && fs::is_regular_file(p, ec)) {
-        out_resolved = p.string();
-        return true;
+    if (p.empty() || p.is_absolute() || p.has_root_name() || p.has_root_directory()) {
+        return false;
+    }
+    const fs::path norm_rel = p.lexically_normal();
+    for (const auto& seg : norm_rel) {
+        if (seg == "..") {
+            return false;
+        }
     }
     if (!base_dir.empty()) {
-        const fs::path cand = fs::path(base_dir) / p;
+        const fs::path base = fs::path(base_dir).lexically_normal();
+        const fs::path cand = (base / norm_rel).lexically_normal();
         if (fs::exists(cand, ec) && fs::is_regular_file(cand, ec)) {
+            std::error_code can_ec;
+            const fs::path can_base = fs::canonical(base, can_ec);
+            if (!can_ec) {
+                const fs::path can_cand = fs::canonical(cand, can_ec);
+                if (!can_ec) {
+                    const fs::path rel_back = can_cand.lexically_relative(can_base);
+                    if (rel_back.empty()) {
+                        return false;
+                    }
+                    for (const auto& seg : rel_back) {
+                        if (seg == "..") {
+                            return false;
+                        }
+                    }
+                    out_resolved = can_cand.string();
+                    return true;
+                }
+            }
             out_resolved = cand.string();
             return true;
         }
     }
-    if (fs::exists(p, ec) && fs::is_regular_file(p, ec)) {
-        out_resolved = p.string();
+    if (fs::exists(norm_rel, ec) && fs::is_regular_file(norm_rel, ec)) {
+        out_resolved = norm_rel.string();
         return true;
     }
     return false;
@@ -274,45 +300,65 @@ inline bool parse_level_json(std::string_view json_text,
             out_errors.push_back("'environment' must be an object");
         } else {
             detail::read_vec(*env, "sun_dir", out_level.environment.sun_dir, out_errors, "environment");
-            if (const auto* sky = env->find("skybox"); sky && sky->is_object()) {
-                detail::read_opt_bool(*sky, "enabled", out_level.environment.skybox.enabled, out_errors, "skybox");
-                detail::read_vec(*sky, "zenith", out_level.environment.skybox.zenith, out_errors, "skybox");
-                detail::read_vec(*sky, "horizon", out_level.environment.skybox.horizon, out_errors, "skybox");
-                detail::read_vec(*sky, "ground", out_level.environment.skybox.ground, out_errors, "skybox");
-                detail::read_vec(*sky, "sun_color", out_level.environment.skybox.sun_color, out_errors, "skybox");
-                detail::read_opt_f32(*sky, "sun_intensity", out_level.environment.skybox.sun_intensity, out_errors, "skybox");
+            if (const auto* sky = env->find("skybox")) {
+                if (!sky->is_object()) {
+                    out_errors.push_back("environment: 'skybox' must be an object");
+                } else {
+                    detail::read_opt_bool(*sky, "enabled", out_level.environment.skybox.enabled, out_errors, "skybox");
+                    detail::read_vec(*sky, "zenith", out_level.environment.skybox.zenith, out_errors, "skybox");
+                    detail::read_vec(*sky, "horizon", out_level.environment.skybox.horizon, out_errors, "skybox");
+                    detail::read_vec(*sky, "ground", out_level.environment.skybox.ground, out_errors, "skybox");
+                    detail::read_vec(*sky, "sun_color", out_level.environment.skybox.sun_color, out_errors, "skybox");
+                    detail::read_opt_f32(*sky, "sun_intensity", out_level.environment.skybox.sun_intensity, out_errors, "skybox");
+                }
             }
-            if (const auto* fog = env->find("fog"); fog && fog->is_object()) {
-                detail::read_opt_bool(*fog, "enabled", out_level.environment.fog.enabled, out_errors, "fog");
-                detail::read_opt_f32(*fog, "start", out_level.environment.fog.start, out_errors, "fog");
-                detail::read_opt_f32(*fog, "end", out_level.environment.fog.end, out_errors, "fog");
-                detail::read_vec(*fog, "color", out_level.environment.fog.color, out_errors, "fog");
+            if (const auto* fog = env->find("fog")) {
+                if (!fog->is_object()) {
+                    out_errors.push_back("environment: 'fog' must be an object");
+                } else {
+                    detail::read_opt_bool(*fog, "enabled", out_level.environment.fog.enabled, out_errors, "fog");
+                    detail::read_opt_f32(*fog, "start", out_level.environment.fog.start, out_errors, "fog");
+                    detail::read_opt_f32(*fog, "end", out_level.environment.fog.end, out_errors, "fog");
+                    detail::read_vec(*fog, "color", out_level.environment.fog.color, out_errors, "fog");
+                }
             }
-            if (const auto* wat = env->find("water"); wat && wat->is_object()) {
-                detail::read_opt_bool(*wat, "enabled", out_level.environment.water.enabled, out_errors, "water");
-                detail::read_opt_f32(*wat, "cx", out_level.environment.water.cx, out_errors, "water");
-                detail::read_opt_f32(*wat, "cy", out_level.environment.water.cy, out_errors, "water");
-                detail::read_opt_f32(*wat, "cz", out_level.environment.water.cz, out_errors, "water");
-                detail::read_opt_f32(*wat, "width", out_level.environment.water.width, out_errors, "water");
-                detail::read_opt_f32(*wat, "depth", out_level.environment.water.depth, out_errors, "water");
-                detail::read_opt_f32(*wat, "wave_amp", out_level.environment.water.wave_amp, out_errors, "water");
-                detail::read_opt_f32(*wat, "wave_freq", out_level.environment.water.wave_freq, out_errors, "water");
-                detail::read_vec(*wat, "shallow", out_level.environment.water.shallow, out_errors, "water");
-                detail::read_vec(*wat, "deep", out_level.environment.water.deep, out_errors, "water");
-                detail::read_opt_f32(*wat, "alpha", out_level.environment.water.alpha, out_errors, "water");
+            if (const auto* wat = env->find("water")) {
+                if (!wat->is_object()) {
+                    out_errors.push_back("environment: 'water' must be an object");
+                } else {
+                    detail::read_opt_bool(*wat, "enabled", out_level.environment.water.enabled, out_errors, "water");
+                    detail::read_opt_f32(*wat, "cx", out_level.environment.water.cx, out_errors, "water");
+                    detail::read_opt_f32(*wat, "cy", out_level.environment.water.cy, out_errors, "water");
+                    detail::read_opt_f32(*wat, "cz", out_level.environment.water.cz, out_errors, "water");
+                    detail::read_opt_f32(*wat, "width", out_level.environment.water.width, out_errors, "water");
+                    detail::read_opt_f32(*wat, "depth", out_level.environment.water.depth, out_errors, "water");
+                    detail::read_opt_f32(*wat, "wave_amp", out_level.environment.water.wave_amp, out_errors, "water");
+                    detail::read_opt_f32(*wat, "wave_freq", out_level.environment.water.wave_freq, out_errors, "water");
+                    detail::read_vec(*wat, "shallow", out_level.environment.water.shallow, out_errors, "water");
+                    detail::read_vec(*wat, "deep", out_level.environment.water.deep, out_errors, "water");
+                    detail::read_opt_f32(*wat, "alpha", out_level.environment.water.alpha, out_errors, "water");
+                }
             }
-            if (const auto* sh = env->find("shadow_config"); sh && sh->is_object()) {
-                detail::read_opt_bool(*sh, "enabled", out_level.environment.shadow_config.enabled, out_errors, "shadow_config");
-                detail::read_opt_f32(*sh, "ortho_half_size", out_level.environment.shadow_config.ortho_half_size, out_errors, "shadow_config");
-                detail::read_opt_f32(*sh, "near_z", out_level.environment.shadow_config.near_z, out_errors, "shadow_config");
-                detail::read_opt_f32(*sh, "far_z", out_level.environment.shadow_config.far_z, out_errors, "shadow_config");
-                detail::read_opt_f32(*sh, "bias", out_level.environment.shadow_config.bias, out_errors, "shadow_config");
-                detail::read_opt_f32(*sh, "strength", out_level.environment.shadow_config.strength, out_errors, "shadow_config");
+            if (const auto* sh = env->find("shadow_config")) {
+                if (!sh->is_object()) {
+                    out_errors.push_back("environment: 'shadow_config' must be an object");
+                } else {
+                    detail::read_opt_bool(*sh, "enabled", out_level.environment.shadow_config.enabled, out_errors, "shadow_config");
+                    detail::read_opt_f32(*sh, "ortho_half_size", out_level.environment.shadow_config.ortho_half_size, out_errors, "shadow_config");
+                    detail::read_opt_f32(*sh, "near_z", out_level.environment.shadow_config.near_z, out_errors, "shadow_config");
+                    detail::read_opt_f32(*sh, "far_z", out_level.environment.shadow_config.far_z, out_errors, "shadow_config");
+                    detail::read_opt_f32(*sh, "bias", out_level.environment.shadow_config.bias, out_errors, "shadow_config");
+                    detail::read_opt_f32(*sh, "strength", out_level.environment.shadow_config.strength, out_errors, "shadow_config");
+                }
             }
-            if (const auto* rev = env->find("reverb"); rev && rev->is_object()) {
-                detail::read_opt_f32(*rev, "room_size", out_level.environment.reverb.room_size, out_errors, "reverb");
-                detail::read_opt_f32(*rev, "damping", out_level.environment.reverb.damping, out_errors, "reverb");
-                detail::read_opt_f32(*rev, "wet_mix", out_level.environment.reverb.wet_mix, out_errors, "reverb");
+            if (const auto* rev = env->find("reverb")) {
+                if (!rev->is_object()) {
+                    out_errors.push_back("environment: 'reverb' must be an object");
+                } else {
+                    detail::read_opt_f32(*rev, "room_size", out_level.environment.reverb.room_size, out_errors, "reverb");
+                    detail::read_opt_f32(*rev, "damping", out_level.environment.reverb.damping, out_errors, "reverb");
+                    detail::read_opt_f32(*rev, "wet_mix", out_level.environment.reverb.wet_mix, out_errors, "reverb");
+                }
             }
         }
     }
@@ -340,20 +386,29 @@ inline bool parse_level_json(std::string_view json_text,
                 detail::read_vec(o, "pos", g.pos, out_errors, ctx);
                 detail::read_vec(o, "rot_deg", g.rot_deg, out_errors, ctx);
                 detail::read_vec(o, "scale", g.scale, out_errors, ctx);
-                if (const auto* mat = o.find("material"); mat && mat->is_object()) {
-                    detail::read_vec(*mat, "color", g.color, out_errors, ctx + ".material");
-                    detail::read_opt_f32(*mat, "roughness", g.roughness, out_errors, ctx + ".material");
-                    detail::read_opt_f32(*mat, "metallic", g.metallic, out_errors, ctx + ".material");
-                    detail::read_opt_f32(*mat, "emissive", g.emissive, out_errors, ctx + ".material");
+                if (const auto* mat = o.find("material")) {
+                    if (!mat->is_object()) {
+                        out_errors.push_back(ctx + ": 'material' must be an object");
+                    } else {
+                        detail::read_vec(*mat, "color", g.color, out_errors, ctx + ".material");
+                        detail::read_opt_f32(*mat, "roughness", g.roughness, out_errors, ctx + ".material");
+                        detail::read_opt_f32(*mat, "metallic", g.metallic, out_errors, ctx + ".material");
+                        detail::read_opt_f32(*mat, "emissive", g.emissive, out_errors, ctx + ".material");
+                    }
                 }
                 if (const auto* col = o.find("collider")) {
                     if (col->is_bool()) {
                         g.collider = col->as_bool();
                     } else if (col->is_object()) {
                         detail::read_opt_bool(*col, "enabled", g.collider, out_errors, ctx + ".collider");
-                        f32 lf = 1.0f;
-                        detail::read_opt_f32(*col, "layer", lf, out_errors, ctx + ".collider");
-                        g.layer = static_cast<u32>(std::max(0.0f, lf));
+                        if (const auto* lv = col->find("layer")) {
+                            if (!lv->is_number() || !std::isfinite(lv->as_number())) {
+                                out_errors.push_back(ctx + ".collider: 'layer' must be a finite number");
+                            } else {
+                                const f64 ld = std::clamp(lv->as_number(), 0.0, 4294967295.0);
+                                g.layer = static_cast<u32>(ld);
+                            }
+                        }
                     } else {
                         out_errors.push_back(ctx + ": 'collider' must be boolean or object");
                     }
@@ -414,7 +469,13 @@ inline bool parse_level_json(std::string_view json_text,
                 LightObj l{};
                 l.id = std::string(o.string_at("id"));
                 if (l.id.empty()) l.id = "light_" + std::to_string(i);
-                if (const auto* kv = o.find("kind"); kv && kv->is_string()) l.kind = kv->as_string();
+                if (const auto* kv = o.find("kind")) {
+                    if (!kv->is_string()) {
+                        out_errors.push_back(ctx + ": 'kind' must be string");
+                    } else {
+                        l.kind = kv->as_string();
+                    }
+                }
                 if (l.kind != "point" && l.kind != "spot") {
                     out_errors.push_back(ctx + ": invalid 'kind' (" + l.kind + ")");
                 }
@@ -555,7 +616,10 @@ inline ValidationReport validate_level(const Level3D& lvl, const std::string& ba
     }
     rep.objectives_total = static_cast<u32>(objectives.size());
 
-    if (player_spawn != nullptr && !objectives.empty()) {
+    if (!objectives.empty() && player_spawn == nullptr) {
+        rep.navmesh_reachable = false;
+        rep.errors.push_back("Objectives exist but no 'player' spawn is defined");
+    } else if (player_spawn != nullptr && !objectives.empty()) {
         if (lvl.nav_zones.empty()) {
             rep.navmesh_reachable = false;
             rep.errors.push_back("Objectives exist but 'nav_zones' is empty (cannot verify reachability)");
@@ -571,11 +635,40 @@ inline ValidationReport validate_level(const Level3D& lvl, const std::string& ba
             }
             nav.build_adjacency(0.2f);
 
+            auto point_on_navmesh = [&](const nav3d::Vec3& pt) noexcept -> bool {
+                f32 best_d2 = 1e30f;
+                for (const auto& poly : nav.polys()) {
+                    const f32 dx = pt.x - poly.center.x;
+                    const f32 dy = std::fabs(pt.y - poly.center.y);
+                    const f32 dz = pt.z - poly.center.z;
+                    if (dy > 2.5f) continue;
+                    // Check polygon bounding proximity (with generous tolerance for large quads)
+                    f32 max_r2 = 0.0f;
+                    for (const auto& v : poly.verts) {
+                        const f32 vx = v.x - poly.center.x;
+                        const f32 vz = v.z - poly.center.z;
+                        const f32 r2 = vx * vx + vz * vz;
+                        if (r2 > max_r2) max_r2 = r2;
+                    }
+                    const f32 d2 = dx * dx + dz * dz;
+                    const f32 pad = std::sqrt(max_r2) + 1.5f;
+                    if (d2 <= pad * pad && d2 < best_d2) {
+                        best_d2 = d2;
+                    }
+                }
+                return best_d2 < 1e29f;
+            };
+
             const nav3d::Vec3 start{player_spawn->pos[0], player_spawn->pos[1], player_spawn->pos[2]};
+            const bool start_ok = point_on_navmesh(start);
+            if (!start_ok) {
+                rep.navmesh_reachable = false;
+                rep.errors.push_back("Player spawn '" + player_spawn->id + "' is outside 3D NavMesh bounds");
+            }
             for (const SpawnObj* obj : objectives) {
                 const nav3d::Vec3 goal{obj->pos[0], obj->pos[1], obj->pos[2]};
                 std::vector<nav3d::Vec3> waypoints;
-                if (nav.find_path(start, goal, waypoints)) {
+                if (start_ok && point_on_navmesh(goal) && nav.find_path(start, goal, waypoints)) {
                     ++rep.objectives_reachable;
                 } else {
                     rep.navmesh_reachable = false;

@@ -1,0 +1,21 @@
+{
+  "name": "solaris_citadel_smoke",
+  "ticks": 180,
+  "assertions": {
+    "min_meshes_3d": 12,
+    "min_lights": 2,
+    "min_sfx": 0,
+    "max_anomalies": 0,
+    "require_state_change": false,
+    "require_deterministic": true
+  },
+  "inputs": [
+    { "start_tick": 0,   "end_tick": 25,  "buttons": 4 },
+    { "start_tick": 25,  "end_tick": 45,  "buttons": 20 },
+    { "start_tick": 45,  "end_tick": 70,  "buttons": 2 },
+    { "start_tick": 70,  "end_tick": 95,  "buttons": 16 },
+    { "start_tick": 95,  "end_tick": 125, "buttons": 1 },
+    { "start_tick": 125, "end_tick": 145, "buttons": 32 },
+    { "start_tick": 145, "end_tick": 180, "buttons": 0 }
+  ]
+}
