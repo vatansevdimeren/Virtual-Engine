@@ -477,7 +477,25 @@ public:
                                     const Mat4* bone_matrices,
                                     u32 bone_count,
                                     const Mat4* model_matrix = nullptr);
+    void draw_shadow_caster_static_instanced(u32 mesh_gpu_id,
+                                             const MeshInstance3D* instances,
+                                             u32 instance_count);
+    void draw_shadow_caster_static_skinned(u32 mesh_gpu_id,
+                                           const Mat4* bone_matrices,
+                                           u32 bone_count,
+                                           const Mat4* model_matrix = nullptr);
     void end_shadow_pass();
+
+    u32 create_static_mesh_3d(const MeshVertex3D* verts,
+                              u32 vert_count,
+                              const u32* indices,
+                              u32 index_count);
+    u32 create_static_skinned_mesh_3d(const SkinnedVertex3D* verts,
+                                      u32 vert_count,
+                                      const u32* indices,
+                                      u32 index_count);
+    bool is_static_mesh_3d_valid(u32 mesh_gpu_id) const noexcept;
+    bool is_static_skinned_mesh_3d_valid(u32 mesh_gpu_id) const noexcept;
 
     bool compile_custom_2d_shader(const std::string& hlsl_source, std::string& out_compiler_error);
     void reset_default_2d_shader();
@@ -554,6 +572,25 @@ public:
                               const PointLight3D* lights = nullptr,
                               u32 light_count = 0,
                               const Mat4* model_matrix = nullptr);
+
+    void draw_3d_static_mesh_instanced(const Camera3D& cam,
+                                       u32 mesh_gpu_id,
+                                       const MeshInstance3D* instances,
+                                       u32 instance_count,
+                                       const Material3D& material,
+                                       Vec3 light_dir = {0.4f, 0.8f, -0.4f},
+                                       const PointLight3D* lights = nullptr,
+                                       u32 light_count = 0);
+
+    void draw_3d_static_mesh_skinned(const Camera3D& cam,
+                                     u32 mesh_gpu_id,
+                                     const Mat4* bone_matrices,
+                                     u32 bone_count,
+                                     const Material3D& material,
+                                     Vec3 light_dir = {0.4f, 0.8f, -0.4f},
+                                     const PointLight3D* lights = nullptr,
+                                     u32 light_count = 0,
+                                     const Mat4* model_matrix = nullptr);
 
     void draw_3d_billboards(const Camera3D& cam,
                             const Billboard3D* billboards,

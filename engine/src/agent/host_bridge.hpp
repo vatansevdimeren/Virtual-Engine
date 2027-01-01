@@ -45,12 +45,16 @@ struct BuiltinMesh3D {
     std::vector<geai::gpu::MeshVertex3D> verts;
     std::vector<u32> indices;
     LocalBounds3D bounds{};
+    mutable u32 gpu_mesh_id = 0u;
+    mutable const void* gpu_renderer_ptr = nullptr;
 };
 
 struct CustomSkinnedMesh3D {
     std::vector<geai::gpu::SkinnedVertex3D> verts;
     std::vector<u32> indices;
     LocalBounds3D bounds{};
+    mutable u32 gpu_mesh_id = 0u;
+    mutable const void* gpu_renderer_ptr = nullptr;
 };
 
 struct CapturedSkinnedDraw3D {
@@ -259,6 +263,8 @@ struct FrameCaptureBuffer {
     std::vector<geai::gpu::MeshInstance3D> scratch_inst_batch;
     std::vector<const GeaiMesh3DPbrV3Instance*> scratch_visible_pbr_v2_opaque;
     std::vector<const GeaiMesh3DPbrV3Instance*> scratch_visible_pbr_v2_blend;
+    std::vector<const GeaiMesh3DPbrV3Instance*> scratch_shadow_pbr_v2;
+    std::vector<const GeaiMesh3DPbrInstance*> scratch_shadow_pbr;
 
     void clear_frame() noexcept {
         quads.clear();

@@ -25,7 +25,7 @@
     #endif
     #include <d3d11.h>
     #include <d3dcompiler.h>
-    #include <dxgi.h>
+    #include <dxgi1_6.h>
     #include <wrl/client.h>
 
     #pragma comment(lib, "d3d11.lib")
@@ -391,10 +391,11 @@ struct alignas(16) BonePaletteCB {
 struct alignas(16) WaterCB {
     Mat4 view_proj{};
     f32 cam_pos_x = 0.0f, cam_pos_y = 0.0f, cam_pos_z = 0.0f, time_sec = 0.0f;
-    f32 wave_amp = 0.18f, wave_freq = 0.45f, alpha = 0.86f, pad0 = 0.0f;
+    f32 wave_amp = 0.18f, wave_freq = 0.45f, alpha = 0.86f, center_y = 0.0f;
     f32 shallow_r = 0.08f, shallow_g = 0.48f, shallow_b = 0.56f, pad1 = 0.0f;
     f32 deep_r = 0.02f, deep_g = 0.12f, deep_b = 0.24f, pad2 = 0.0f;
     f32 sun_dir_x = 0.4f, sun_dir_y = 0.8f, sun_dir_z = -0.4f, pad3 = 0.0f;
+    f32 center_x = 0.0f, center_z = 0.0f, width = 40.0f, depth = 40.0f;
 };
 
 struct alignas(16) BlurCB {
@@ -426,6 +427,14 @@ struct TextureEntry {
     ComPtr<ID3D11Texture2D> tex;
     ComPtr<ID3D11ShaderResourceView> srv;
     bool pixel_art = true;
+    bool alive = false;
+};
+
+struct GpuStaticMesh {
+    ComPtr<ID3D11Buffer> vb;
+    ComPtr<ID3D11Buffer> ib;
+    u32 vert_count = 0u;
+    u32 index_count = 0u;
     bool alive = false;
 };
 
@@ -635,6 +644,31 @@ struct Dx11Renderer::Impl {
     ComPtr<ID3D11Buffer> mesh_inst_vb;
     usize mesh_inst_vb_cap = 0;
 
+    // VRAM-resident immutable static/skinned mesh caches (1-based IDs)
+    std::vector<GpuStaticMesh> static_meshes;
+    std::vector<GpuStaticMesh> static_skinned_meshes;
+
+    // Reusable immutable decal quad & unit 24x24 water grid GPU buffers
+    ComPtr<ID3D11Buffer> decal_quad_vb;
+    ComPtr<ID3D11Buffer> decal_quad_ib;
+    ComPtr<ID3D11Buffer> water_grid_vb;
+    ComPtr<ID3D11Buffer> water_grid_ib;
+    u32 water_grid_index_count = 0u;
+
+    // Persistent per-frame scratch vectors (zero per-frame heap allocs in 3D passes)
+    std::vector<u32> bb_order_scratch;
+    std::vector<GpuBillboard3D> bb_gpu_scratch;
+    std::vector<MeshInstance3D> decal_inst_scratch;
+
+    // Per-frame spot-light CB & camera view-proj caches
+    bool spot_lights_dirty = true;
+    u32 cached_active_spots = 0u;
+    bool cam_vp_valid = false;
+    Camera3D cached_cam{};
+    u32 cached_vp_w = 0u;
+    u32 cached_vp_h = 0u;
+    Mat4 cached_view_proj = Mat4::identity();
+
     // 3D Shadow Map (2048x2048 D32_FLOAT + PCF comparison sampler)
     ComPtr<ID3D11Texture2D> shadow_tex;
     ComPtr<ID3D11DepthStencilView> shadow_dsv;
@@ -756,7 +790,20 @@ struct Dx11Renderer::Impl {
 
     // Defined in dx11_renderer_3d.cpp (3D PBR, shadows & debug lines)
     void draw_3d_lines_internal(const Camera3D& cam, const DebugVertex3D* verts, u32 vert_count);
+    const Mat4& get_or_compute_view_proj(const Camera3D& cam) noexcept;
     u32 upload_and_bind_spot_lights_ps();
+    void draw_3d_mesh_instanced_buffers(const Camera3D& cam,
+                                        ID3D11Buffer* vb,
+                                        ID3D11Buffer* ib,
+                                        u32 index_count,
+                                        const MeshInstance3D* instances,
+                                        u32 instance_count,
+                                        const Material3D& material,
+                                        Vec3 light_dir,
+                                        const PointLight3D* lights,
+                                        u32 light_count,
+                                        bool depth_write,
+                                        bool clamp_albedo_sampler = false);
     void draw_3d_mesh_instanced_internal(const Camera3D& cam,
                                          const MeshVertex3D* verts,
                                          u32 vert_count,
@@ -770,6 +817,17 @@ struct Dx11Renderer::Impl {
                                          u32 light_count,
                                          bool depth_write,
                                          bool clamp_albedo_sampler = false);
+    void draw_3d_mesh_skinned_buffers(const Camera3D& cam,
+                                      ID3D11Buffer* vb,
+                                      ID3D11Buffer* ib,
+                                      u32 index_count,
+                                      const Mat4* bone_matrices,
+                                      u32 bone_count,
+                                      const Material3D& material,
+                                      Vec3 light_dir,
+                                      const PointLight3D* lights,
+                                      u32 light_count,
+                                      const Mat4* model_matrix);
 #endif  // GEAI_PLATFORM_WINDOWS
 };
 

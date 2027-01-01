@@ -87,6 +87,7 @@ void Dx11Renderer::add_spot_light_3d(const SpotLight3D& light) {
     SpotLight3D normalized = light;
     normalized.dir = vec3_normalize(light.dir);
     impl_->spot_lights_3d.push_back(normalized);
+    impl_->spot_lights_dirty = true;
 }
 
 void Dx11Renderer::set_directional_light_3d(const DirectionalLight3D& light) {
@@ -168,12 +169,16 @@ bool Dx11Renderer::Impl::create_hdr_target(u32 w,
     desc.Height = h;
     desc.MipLevels = 1u;
     desc.ArraySize = 1u;
-    desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    desc.Format = DXGI_FORMAT_R11G11B10_FLOAT;
     desc.SampleDesc.Count = 1u;
     desc.Usage = D3D11_USAGE_DEFAULT;
     desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
 
     HRESULT hr = device->CreateTexture2D(&desc, nullptr, out_tex.GetAddressOf());
+    if (FAILED(hr)) {
+        desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        hr = device->CreateTexture2D(&desc, nullptr, out_tex.GetAddressOf());
+    }
     if (FAILED(hr)) {
         out_error = hr_message(label, hr);
         return false;
@@ -280,22 +285,8 @@ bool Dx11Renderer::Impl::create_size_dependent_targets(u32 w, u32 h, std::string
         return false;
     }
 
-    // CPU-readable staging texture for readback_rgb24
-    D3D11_TEXTURE2D_DESC st_desc{};
-    st_desc.Width = w;
-    st_desc.Height = h;
-    st_desc.MipLevels = 1u;
-    st_desc.ArraySize = 1u;
-    st_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    st_desc.SampleDesc.Count = 1u;
-    st_desc.Usage = D3D11_USAGE_STAGING;
-    st_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-
-    hr = device->CreateTexture2D(&st_desc, nullptr, staging_tex.GetAddressOf());
-    if (FAILED(hr)) {
-        out_error = hr_message("Failed to create staging readback texture", hr);
-        return false;
-    }
+    // Lazily allocate staging_tex in readback_rgb24 (avoids extra 1080p allocation in windowed mode).
+    staging_tex.Reset();
 
     width = w;
     height = h;
@@ -373,6 +364,19 @@ void Dx11Renderer::Impl::reset() {
     mesh_vb_cap = 0;
     mesh_skinned_vb_cap = 0;
     mesh_inst_vb_cap = 0;
+    static_meshes.clear();
+    static_skinned_meshes.clear();
+    decal_quad_vb.Reset();
+    decal_quad_ib.Reset();
+    water_grid_vb.Reset();
+    water_grid_ib.Reset();
+    water_grid_index_count = 0u;
+    bb_order_scratch.clear();
+    bb_gpu_scratch.clear();
+    decal_inst_scratch.clear();
+    spot_lights_dirty = true;
+    cached_active_spots = 0u;
+    cam_vp_valid = false;
 
     sampler_shadow_pcf.Reset();
     shadow_srv.Reset();
@@ -458,6 +462,50 @@ void Dx11Renderer::Impl::reset() {
     stats = {};
 }
 
+namespace {
+
+ComPtr<IDXGIAdapter1> select_high_performance_adapter() {
+    ComPtr<IDXGIFactory1> factory1;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(factory1.GetAddressOf()))) || !factory1) {
+        return nullptr;
+    }
+
+    ComPtr<IDXGIFactory6> factory6;
+    if (SUCCEEDED(factory1.As(&factory6)) && factory6) {
+        for (UINT i = 0u;; ++i) {
+            ComPtr<IDXGIAdapter1> cand;
+            if (FAILED(factory6->EnumAdapterByGpuPreference(
+                    i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(cand.GetAddressOf())))) {
+                break;
+            }
+            DXGI_ADAPTER_DESC1 desc{};
+            if (SUCCEEDED(cand->GetDesc1(&desc)) && (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0u) {
+                return cand;
+            }
+        }
+    }
+
+    ComPtr<IDXGIAdapter1> best;
+    SIZE_T best_vram = 0u;
+    for (UINT i = 0u;; ++i) {
+        ComPtr<IDXGIAdapter1> cand;
+        if (FAILED(factory1->EnumAdapters1(i, cand.GetAddressOf()))) {
+            break;
+        }
+        DXGI_ADAPTER_DESC1 desc{};
+        if (FAILED(cand->GetDesc1(&desc)) || (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0u) {
+            continue;
+        }
+        if (!best || desc.DedicatedVideoMemory > best_vram) {
+            best = std::move(cand);
+            best_vram = desc.DedicatedVideoMemory;
+        }
+    }
+    return best;
+}
+
+}  // namespace
+
 // ============================================================================
 // Device & Pipeline Initialization
 // ============================================================================
@@ -491,7 +539,12 @@ bool Dx11Renderer::init(const GpuConfig& config, std::string& out_error) {
         config.prefer_warp ? D3D_DRIVER_TYPE_HARDWARE : D3D_DRIVER_TYPE_WARP,
     };
 
-    auto try_create = [&](D3D_DRIVER_TYPE driver, UINT flags) -> HRESULT {
+    ComPtr<IDXGIAdapter1> hw_adapter = select_high_performance_adapter();
+
+    auto try_create_with_effect = [&](IDXGIAdapter* adapter,
+                                      D3D_DRIVER_TYPE driver,
+                                      UINT flags,
+                                      DXGI_SWAP_EFFECT swap_effect) -> HRESULT {
         if (use_window) {
             DXGI_SWAP_CHAIN_DESC sc{};
             sc.BufferCount = 2u;
@@ -504,9 +557,9 @@ bool Dx11Renderer::init(const GpuConfig& config, std::string& out_error) {
             sc.OutputWindow = static_cast<HWND>(config.native_hwnd);
             sc.SampleDesc.Count = 1u;
             sc.Windowed = TRUE;
-            sc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+            sc.SwapEffect = swap_effect;
 
-            return D3D11CreateDeviceAndSwapChain(nullptr,
+            return D3D11CreateDeviceAndSwapChain(adapter,
                                                  driver,
                                                  nullptr,
                                                  flags,
@@ -519,7 +572,7 @@ bool Dx11Renderer::init(const GpuConfig& config, std::string& out_error) {
                                                  &chosen_level,
                                                  impl_->context.GetAddressOf());
         }
-        return D3D11CreateDevice(nullptr,
+        return D3D11CreateDevice(adapter,
                                  driver,
                                  nullptr,
                                  flags,
@@ -531,19 +584,47 @@ bool Dx11Renderer::init(const GpuConfig& config, std::string& out_error) {
                                  impl_->context.GetAddressOf());
     };
 
-    for (u32 i = 0; i < 2u; ++i) {
-        const D3D_DRIVER_TYPE driver = drivers[i];
-#if defined(_DEBUG)
-        hr = try_create(driver, base_flags | D3D11_CREATE_DEVICE_DEBUG);
-        if (FAILED(hr)) {
+    auto try_create = [&](IDXGIAdapter* adapter, D3D_DRIVER_TYPE driver, UINT flags) -> HRESULT {
+        if (use_window) {
+            HRESULT flip_hr = try_create_with_effect(adapter, driver, flags, DXGI_SWAP_EFFECT_FLIP_DISCARD);
+            if (SUCCEEDED(flip_hr)) {
+                return flip_hr;
+            }
             impl_->swap_chain.Reset();
             impl_->context.Reset();
             impl_->device.Reset();
-            hr = try_create(driver, base_flags);
         }
+        return try_create_with_effect(adapter, driver, flags, DXGI_SWAP_EFFECT_DISCARD);
+    };
+
+    auto try_create_debug_fallback = [&](IDXGIAdapter* adapter, D3D_DRIVER_TYPE driver) -> HRESULT {
+#if defined(_DEBUG)
+        HRESULT res = try_create(adapter, driver, base_flags | D3D11_CREATE_DEVICE_DEBUG);
+        if (FAILED(res)) {
+            impl_->swap_chain.Reset();
+            impl_->context.Reset();
+            impl_->device.Reset();
+            res = try_create(adapter, driver, base_flags);
+        }
+        return res;
 #else
-        hr = try_create(driver, base_flags);
+        return try_create(adapter, driver, base_flags);
 #endif
+    };
+
+    for (u32 i = 0; i < 2u; ++i) {
+        const D3D_DRIVER_TYPE driver = drivers[i];
+        if (driver == D3D_DRIVER_TYPE_HARDWARE && hw_adapter) {
+            hr = try_create_debug_fallback(hw_adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN);
+            if (SUCCEEDED(hr)) {
+                impl_->stats.used_warp = false;
+                break;
+            }
+            impl_->swap_chain.Reset();
+            impl_->context.Reset();
+            impl_->device.Reset();
+        }
+        hr = try_create_debug_fallback(nullptr, driver);
         if (SUCCEEDED(hr)) {
             impl_->stats.used_warp = (driver == D3D_DRIVER_TYPE_WARP);
             break;
@@ -676,7 +757,7 @@ bool Dx11Renderer::init(const GpuConfig& config, std::string& out_error) {
         }
         D3D11_SAMPLER_DESC asd{};
         asd.Filter = D3D11_FILTER_ANISOTROPIC;
-        asd.MaxAnisotropy = 16u;
+        asd.MaxAnisotropy = 8u;
         asd.AddressU = D3D11_TEXTURE_ADDRESS_WRAP;
         asd.AddressV = D3D11_TEXTURE_ADDRESS_WRAP;
         asd.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
@@ -1363,6 +1444,9 @@ void Dx11Renderer::begin_frame(f32 clear_r, f32 clear_g, f32 clear_b) {
     }
     impl_->unbind_ps_srvs();
     impl_->spot_lights_3d.clear();
+    impl_->spot_lights_dirty = true;
+    impl_->cached_active_spots = 0u;
+    impl_->cam_vp_valid = false;
     impl_->pending_texts.clear();
     impl_->pending_ui_rects.clear();
     impl_->pending_hud_cmds.clear();

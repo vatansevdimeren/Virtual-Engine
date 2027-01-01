@@ -1545,78 +1545,112 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
         auto resolve_mesh = [&](u32 mesh_id) -> const BuiltinMesh3D& {
             return resolve_gpu_mesh(capture, mesh_cache, mesh_id);
         };
-        for (const auto& inst : capture.meshes_3d) {
-            const auto& base = resolve_mesh(inst.mesh_id);
-            geai::gpu::Mat4 model{};
-            std::memcpy(model.m, inst.model_mat4, sizeof(model.m));
-            renderer.draw_shadow_caster(base.verts.data(), static_cast<u32>(base.verts.size()),
-                                        base.indices.data(), static_cast<u32>(base.indices.size()), &model);
-        }
+        auto resolve_gpu_static_mesh = [&](const BuiltinMesh3D& base) -> u32 {
+            if (base.gpu_renderer_ptr != &renderer || !renderer.is_static_mesh_3d_valid(base.gpu_mesh_id)) {
+                base.gpu_mesh_id = renderer.create_static_mesh_3d(
+                    base.verts.data(), static_cast<u32>(base.verts.size()),
+                    base.indices.data(), static_cast<u32>(base.indices.size()));
+                base.gpu_renderer_ptr = &renderer;
+            }
+            return base.gpu_mesh_id;
+        };
+        auto resolve_gpu_static_skinned = [&](const CustomSkinnedMesh3D& base) -> u32 {
+            if (base.gpu_renderer_ptr != &renderer || !renderer.is_static_skinned_mesh_3d_valid(base.gpu_mesh_id)) {
+                base.gpu_mesh_id = renderer.create_static_skinned_mesh_3d(
+                    base.verts.data(), static_cast<u32>(base.verts.size()),
+                    base.indices.data(), static_cast<u32>(base.indices.size()));
+                base.gpu_renderer_ptr = &renderer;
+            }
+            return base.gpu_mesh_id;
+        };
         auto& sh_batch = capture.scratch_inst_batch;
         sh_batch.clear();
-        usize sh_i = 0u;
-        while (sh_i < capture.meshes_3d_pbr.size()) {
-            if (capture.meshes_3d_pbr[sh_i].cast_shadow == 0u) {
-                ++sh_i;
-                continue;
+        for (const auto& inst : capture.meshes_3d) {
+            const auto& base = resolve_mesh(inst.mesh_id);
+            const u32 gpu_id = resolve_gpu_static_mesh(base);
+            if (gpu_id != 0u) {
+                geai::gpu::MeshInstance3D mi{};
+                std::memcpy(mi.model.m, inst.model_mat4, sizeof(mi.model.m));
+                mi.r = inst.r; mi.g = inst.g; mi.b = inst.b; mi.a = inst.a;
+                renderer.draw_shadow_caster_static_instanced(gpu_id, &mi, 1u);
+            } else {
+                geai::gpu::Mat4 model{};
+                std::memcpy(model.m, inst.model_mat4, sizeof(model.m));
+                renderer.draw_shadow_caster(base.verts.data(), static_cast<u32>(base.verts.size()),
+                                            base.indices.data(), static_cast<u32>(base.indices.size()), &model);
             }
-            const u32 mid = capture.meshes_3d_pbr[sh_i].mesh_id;
+        }
+        auto& sh_pbr = capture.scratch_shadow_pbr;
+        sh_pbr.clear();
+        for (const auto& inst : capture.meshes_3d_pbr) {
+            if (inst.cast_shadow != 0u) {
+                sh_pbr.push_back(&inst);
+            }
+        }
+        if (sh_pbr.size() > 1u) {
+            std::sort(sh_pbr.begin(), sh_pbr.end(),
+                      [](const GeaiMesh3DPbrInstance* a, const GeaiMesh3DPbrInstance* b) noexcept {
+                          return a->mesh_id < b->mesh_id;
+                      });
+        }
+        usize sh_i = 0u;
+        while (sh_i < sh_pbr.size()) {
+            const u32 mid = sh_pbr[sh_i]->mesh_id;
             usize sh_end = sh_i + 1u;
-            while (sh_end < capture.meshes_3d_pbr.size() &&
-                   capture.meshes_3d_pbr[sh_end].cast_shadow != 0u &&
-                   capture.meshes_3d_pbr[sh_end].mesh_id == mid) {
+            while (sh_end < sh_pbr.size() && sh_pbr[sh_end]->mesh_id == mid) {
                 ++sh_end;
             }
             const auto& base = resolve_mesh(mid);
+            const u32 gpu_id = resolve_gpu_static_mesh(base);
             const usize count = sh_end - sh_i;
-            if (count >= 2u) {
-                sh_batch.resize(count);
-                for (usize k = 0u; k < count; ++k) {
-                    std::memcpy(sh_batch[k].model.m, capture.meshes_3d_pbr[sh_i + k].model_mat4, sizeof(sh_batch[k].model.m));
-                }
+            sh_batch.resize(count);
+            for (usize k = 0u; k < count; ++k) {
+                std::memcpy(sh_batch[k].model.m, sh_pbr[sh_i + k]->model_mat4, sizeof(sh_batch[k].model.m));
+            }
+            if (gpu_id != 0u) {
+                renderer.draw_shadow_caster_static_instanced(gpu_id, sh_batch.data(), static_cast<u32>(count));
+            } else {
                 renderer.draw_shadow_caster_instanced(
                     base.verts.data(), static_cast<u32>(base.verts.size()),
                     base.indices.data(), static_cast<u32>(base.indices.size()),
                     sh_batch.data(), static_cast<u32>(count));
-            } else {
-                geai::gpu::Mat4 model{};
-                std::memcpy(model.m, capture.meshes_3d_pbr[sh_i].model_mat4, sizeof(model.m));
-                renderer.draw_shadow_caster(base.verts.data(), static_cast<u32>(base.verts.size()),
-                                            base.indices.data(), static_cast<u32>(base.indices.size()), &model);
             }
             sh_i = sh_end;
         }
-        usize sh2_i = 0u;
-        while (sh2_i < capture.meshes_3d_pbr_v2.size()) {
-            if (capture.meshes_3d_pbr_v2[sh2_i].cast_shadow == 0u ||
-                capture.meshes_3d_pbr_v2[sh2_i].alpha_mode == 2u) {
-                ++sh2_i;
-                continue;
+        auto& sh_pbr_v2 = capture.scratch_shadow_pbr_v2;
+        sh_pbr_v2.clear();
+        for (const auto& inst : capture.meshes_3d_pbr_v2) {
+            if (inst.cast_shadow != 0u && inst.alpha_mode != 2u) {
+                sh_pbr_v2.push_back(&inst);
             }
-            const u32 mid = capture.meshes_3d_pbr_v2[sh2_i].mesh_id;
+        }
+        if (sh_pbr_v2.size() > 1u) {
+            std::sort(sh_pbr_v2.begin(), sh_pbr_v2.end(),
+                      [](const GeaiMesh3DPbrV3Instance* a, const GeaiMesh3DPbrV3Instance* b) noexcept {
+                          return a->mesh_id < b->mesh_id;
+                      });
+        }
+        usize sh2_i = 0u;
+        while (sh2_i < sh_pbr_v2.size()) {
+            const u32 mid = sh_pbr_v2[sh2_i]->mesh_id;
             usize sh2_end = sh2_i + 1u;
-            while (sh2_end < capture.meshes_3d_pbr_v2.size() &&
-                   capture.meshes_3d_pbr_v2[sh2_end].cast_shadow != 0u &&
-                   capture.meshes_3d_pbr_v2[sh2_end].alpha_mode != 2u &&
-                   capture.meshes_3d_pbr_v2[sh2_end].mesh_id == mid) {
+            while (sh2_end < sh_pbr_v2.size() && sh_pbr_v2[sh2_end]->mesh_id == mid) {
                 ++sh2_end;
             }
             const auto& base = resolve_mesh(mid);
+            const u32 gpu_id = resolve_gpu_static_mesh(base);
             const usize count = sh2_end - sh2_i;
-            if (count >= 2u) {
-                sh_batch.resize(count);
-                for (usize k = 0u; k < count; ++k) {
-                    std::memcpy(sh_batch[k].model.m, capture.meshes_3d_pbr_v2[sh2_i + k].model_mat4, sizeof(sh_batch[k].model.m));
-                }
+            sh_batch.resize(count);
+            for (usize k = 0u; k < count; ++k) {
+                std::memcpy(sh_batch[k].model.m, sh_pbr_v2[sh2_i + k]->model_mat4, sizeof(sh_batch[k].model.m));
+            }
+            if (gpu_id != 0u) {
+                renderer.draw_shadow_caster_static_instanced(gpu_id, sh_batch.data(), static_cast<u32>(count));
+            } else {
                 renderer.draw_shadow_caster_instanced(
                     base.verts.data(), static_cast<u32>(base.verts.size()),
                     base.indices.data(), static_cast<u32>(base.indices.size()),
                     sh_batch.data(), static_cast<u32>(count));
-            } else {
-                geai::gpu::Mat4 model{};
-                std::memcpy(model.m, capture.meshes_3d_pbr_v2[sh2_i].model_mat4, sizeof(model.m));
-                renderer.draw_shadow_caster(base.verts.data(), static_cast<u32>(base.verts.size()),
-                                            base.indices.data(), static_cast<u32>(base.indices.size()), &model);
             }
             sh2_i = sh2_end;
         }
@@ -1624,11 +1658,19 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
             if (sk.alpha_mode == 2u) continue;
             const auto* base = resolve_gpu_skinned_mesh(capture, sk.skinned_mesh_id);
             if (!base) continue;
-            renderer.draw_shadow_caster_skinned(
-                base->verts.data(), static_cast<u32>(base->verts.size()),
-                base->indices.data(), static_cast<u32>(base->indices.size()),
-                sk.bones.empty() ? nullptr : sk.bones.data(), static_cast<u32>(sk.bones.size()),
-                &sk.model);
+            const u32 gpu_id = resolve_gpu_static_skinned(*base);
+            if (gpu_id != 0u) {
+                renderer.draw_shadow_caster_static_skinned(
+                    gpu_id,
+                    sk.bones.empty() ? nullptr : sk.bones.data(), static_cast<u32>(sk.bones.size()),
+                    &sk.model);
+            } else {
+                renderer.draw_shadow_caster_skinned(
+                    base->verts.data(), static_cast<u32>(base->verts.size()),
+                    base->indices.data(), static_cast<u32>(base->indices.size()),
+                    sk.bones.empty() ? nullptr : sk.bones.data(), static_cast<u32>(sk.bones.size()),
+                    &sk.model);
+            }
         }
         renderer.end_shadow_pass();
 
@@ -1794,6 +1836,19 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
                 ++capture.culled_3d_count;
             }
         }
+        if (visible_pbr.size() > 1u) {
+            std::sort(visible_pbr.begin(), visible_pbr.end(),
+                      [](const GeaiMesh3DPbrInstance* a, const GeaiMesh3DPbrInstance* b) noexcept {
+                          if (a->mesh_id != b->mesh_id) return a->mesh_id < b->mesh_id;
+                          if (a->albedo_tex_id != b->albedo_tex_id) return a->albedo_tex_id < b->albedo_tex_id;
+                          if (a->normal_tex_id != b->normal_tex_id) return a->normal_tex_id < b->normal_tex_id;
+                          if (a->orm_tex_id != b->orm_tex_id) return a->orm_tex_id < b->orm_tex_id;
+                          if (a->roughness != b->roughness) return a->roughness < b->roughness;
+                          if (a->metallic != b->metallic) return a->metallic < b->metallic;
+                          if (a->emissive != b->emissive) return a->emissive < b->emissive;
+                          return a->normal_scale < b->normal_scale;
+                      });
+        }
         usize pbr_i = 0u;
         auto& inst_batch = capture.scratch_inst_batch;
         inst_batch.clear();
@@ -1815,6 +1870,7 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
                 ++pbr_end;
             }
             const auto& base = resolve_mesh(first.mesh_id);
+            const u32 gpu_id = resolve_gpu_static_mesh(base);
             geai::gpu::Material3D mat{};
             mat.roughness = std::clamp(first.roughness, 0.05f, 1.0f);
             mat.metallic = std::clamp(first.metallic, 0.0f, 1.0f);
@@ -1825,37 +1881,25 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
             mat.orm_tex_id = resolve_gpu_texture(renderer, capture, first.orm_tex_id);
 
             const usize batch_count = pbr_end - pbr_i;
-            if (batch_count >= 2u) {
-                inst_batch.resize(batch_count);
-                for (usize k = 0u; k < batch_count; ++k) {
-                    const auto& src = *visible_pbr[pbr_i + k];
-                    std::memcpy(inst_batch[k].model.m, src.model_mat4, sizeof(inst_batch[k].model.m));
-                    inst_batch[k].r = src.r;
-                    inst_batch[k].g = src.g;
-                    inst_batch[k].b = src.b;
-                    inst_batch[k].a = src.a;
-                }
+            inst_batch.resize(batch_count);
+            for (usize k = 0u; k < batch_count; ++k) {
+                const auto& src = *visible_pbr[pbr_i + k];
+                std::memcpy(inst_batch[k].model.m, src.model_mat4, sizeof(inst_batch[k].model.m));
+                inst_batch[k].r = src.r;
+                inst_batch[k].g = src.g;
+                inst_batch[k].b = src.b;
+                inst_batch[k].a = src.a;
+            }
+            if (gpu_id != 0u) {
+                renderer.draw_3d_static_mesh_instanced(
+                    cam3d, gpu_id, inst_batch.data(), static_cast<u32>(batch_count),
+                    mat, sun_dir, l3d, l3d_count);
+            } else {
                 renderer.draw_3d_mesh_instanced(
                     cam3d, base.verts.data(), static_cast<u32>(base.verts.size()),
                     base.indices.data(), static_cast<u32>(base.indices.size()),
                     inst_batch.data(), static_cast<u32>(batch_count),
                     mat, sun_dir, l3d, l3d_count);
-            } else {
-                geai::gpu::Mat4 model{};
-                std::memcpy(model.m, first.model_mat4, sizeof(model.m));
-                const bool tinted = (first.r != 1.0f || first.g != 1.0f || first.b != 1.0f || first.a != 1.0f);
-                const geai::gpu::MeshVertex3D* vptr = base.verts.data();
-                if (tinted) {
-                    mesh_cache.tinted_scratch = base.verts;
-                    for (auto& v : mesh_cache.tinted_scratch) {
-                        v.r *= first.r; v.g *= first.g; v.b *= first.b; v.a *= first.a;
-                    }
-                    vptr = mesh_cache.tinted_scratch.data();
-                }
-                renderer.draw_3d_mesh_pbr(
-                    cam3d, vptr, static_cast<u32>(base.verts.size()),
-                    base.indices.data(), static_cast<u32>(base.indices.size()),
-                    mat, sun_dir, l3d, l3d_count, &model);
             }
             pbr_i = pbr_end;
         }
@@ -1875,6 +1919,28 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
             } else {
                 visible_pbr_v2_opaque.push_back(&inst);
             }
+        }
+        if (visible_pbr_v2_opaque.size() > 1u) {
+            std::sort(visible_pbr_v2_opaque.begin(), visible_pbr_v2_opaque.end(),
+                      [](const GeaiMesh3DPbrV3Instance* a, const GeaiMesh3DPbrV3Instance* b) noexcept {
+                          if (a->mesh_id != b->mesh_id) return a->mesh_id < b->mesh_id;
+                          if (a->shading_mode != b->shading_mode) return a->shading_mode < b->shading_mode;
+                          if (a->albedo_tex_id != b->albedo_tex_id) return a->albedo_tex_id < b->albedo_tex_id;
+                          if (a->normal_tex_id != b->normal_tex_id) return a->normal_tex_id < b->normal_tex_id;
+                          if (a->orm_tex_id != b->orm_tex_id) return a->orm_tex_id < b->orm_tex_id;
+                          if (a->emissive_tex_id != b->emissive_tex_id) return a->emissive_tex_id < b->emissive_tex_id;
+                          if (a->alpha_mode != b->alpha_mode) return a->alpha_mode < b->alpha_mode;
+                          if (a->double_sided != b->double_sided) return a->double_sided < b->double_sided;
+                          if (a->roughness != b->roughness) return a->roughness < b->roughness;
+                          if (a->metallic != b->metallic) return a->metallic < b->metallic;
+                          if (a->emissive != b->emissive) return a->emissive < b->emissive;
+                          if (a->normal_scale != b->normal_scale) return a->normal_scale < b->normal_scale;
+                          if (a->alpha_cutoff != b->alpha_cutoff) return a->alpha_cutoff < b->alpha_cutoff;
+                          if (a->uv_scale_x != b->uv_scale_x) return a->uv_scale_x < b->uv_scale_x;
+                          if (a->uv_scale_y != b->uv_scale_y) return a->uv_scale_y < b->uv_scale_y;
+                          if (a->uv_offset_x != b->uv_offset_x) return a->uv_offset_x < b->uv_offset_x;
+                          return a->uv_offset_y < b->uv_offset_y;
+                      });
         }
         auto render_pbr_v2_list = [&](const std::vector<const GeaiMesh3DPbrV3Instance*>& list) {
             usize idx = 0u;
@@ -1905,6 +1971,7 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
                     ++end_idx;
                 }
                 const auto& base = resolve_mesh(first.mesh_id);
+                const u32 gpu_id = resolve_gpu_static_mesh(base);
                 geai::gpu::Material3D mat{};
                 mat.roughness = std::clamp(first.roughness, 0.05f, 1.0f);
                 mat.metallic = std::clamp(first.metallic, 0.0f, 1.0f);
@@ -1927,37 +1994,25 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
                 mat.shading_mode = (first.shading_mode <= 2u) ? first.shading_mode : 0u;
 
                 const usize batch_count = end_idx - idx;
-                if (batch_count >= 2u) {
-                    inst_batch.resize(batch_count);
-                    for (usize k = 0u; k < batch_count; ++k) {
-                        const auto& src = *list[idx + k];
-                        std::memcpy(inst_batch[k].model.m, src.model_mat4, sizeof(inst_batch[k].model.m));
-                        inst_batch[k].r = src.r;
-                        inst_batch[k].g = src.g;
-                        inst_batch[k].b = src.b;
-                        inst_batch[k].a = src.a;
-                    }
+                inst_batch.resize(batch_count);
+                for (usize k = 0u; k < batch_count; ++k) {
+                    const auto& src = *list[idx + k];
+                    std::memcpy(inst_batch[k].model.m, src.model_mat4, sizeof(inst_batch[k].model.m));
+                    inst_batch[k].r = src.r;
+                    inst_batch[k].g = src.g;
+                    inst_batch[k].b = src.b;
+                    inst_batch[k].a = src.a;
+                }
+                if (gpu_id != 0u) {
+                    renderer.draw_3d_static_mesh_instanced(
+                        cam3d, gpu_id, inst_batch.data(), static_cast<u32>(batch_count),
+                        mat, sun_dir, l3d, l3d_count);
+                } else {
                     renderer.draw_3d_mesh_instanced(
                         cam3d, base.verts.data(), static_cast<u32>(base.verts.size()),
                         base.indices.data(), static_cast<u32>(base.indices.size()),
                         inst_batch.data(), static_cast<u32>(batch_count),
                         mat, sun_dir, l3d, l3d_count);
-                } else {
-                    geai::gpu::Mat4 model{};
-                    std::memcpy(model.m, first.model_mat4, sizeof(model.m));
-                    const bool tinted = (first.r != 1.0f || first.g != 1.0f || first.b != 1.0f || first.a != 1.0f);
-                    const geai::gpu::MeshVertex3D* vptr = base.verts.data();
-                    if (tinted) {
-                        mesh_cache.tinted_scratch = base.verts;
-                        for (auto& v : mesh_cache.tinted_scratch) {
-                            v.r *= first.r; v.g *= first.g; v.b *= first.b; v.a *= first.a;
-                        }
-                        vptr = mesh_cache.tinted_scratch.data();
-                    }
-                    renderer.draw_3d_mesh_pbr(
-                        cam3d, vptr, static_cast<u32>(base.verts.size()),
-                        base.indices.data(), static_cast<u32>(base.indices.size()),
-                        mat, sun_dir, l3d, l3d_count, &model);
                 }
                 idx = end_idx;
             }
@@ -1983,11 +2038,19 @@ void render_captured_frame(geai::gpu::Dx11Renderer& renderer,
                                                           : geai::gpu::AlphaMode3D::Opaque);
             mat.alpha_cutoff = std::clamp(sk.alpha_cutoff, 0.0f, 1.0f);
             mat.double_sided = (sk.double_sided != 0u);
-            renderer.draw_3d_mesh_skinned(
-                cam3d, base->verts.data(), static_cast<u32>(base->verts.size()),
-                base->indices.data(), static_cast<u32>(base->indices.size()),
-                sk.bones.empty() ? nullptr : sk.bones.data(), static_cast<u32>(sk.bones.size()),
-                mat, sun_dir, l3d, l3d_count, &sk.model);
+            const u32 gpu_id = resolve_gpu_static_skinned(*base);
+            if (gpu_id != 0u) {
+                renderer.draw_3d_static_mesh_skinned(
+                    cam3d, gpu_id,
+                    sk.bones.empty() ? nullptr : sk.bones.data(), static_cast<u32>(sk.bones.size()),
+                    mat, sun_dir, l3d, l3d_count, &sk.model);
+            } else {
+                renderer.draw_3d_mesh_skinned(
+                    cam3d, base->verts.data(), static_cast<u32>(base->verts.size()),
+                    base->indices.data(), static_cast<u32>(base->indices.size()),
+                    sk.bones.empty() ? nullptr : sk.bones.data(), static_cast<u32>(sk.bones.size()),
+                    mat, sun_dir, l3d, l3d_count, &sk.model);
+            }
         }
 
         // 5. 3D Decals, Animated Water, and Billboard Particles

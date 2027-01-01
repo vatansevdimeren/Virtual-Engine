@@ -1,0 +1,11 @@
+{
+  "name": "citadel_input",
+  "owner_agent": "agent-gameplay",
+  "phase": "input",
+  "reads": ["transform", "camera"],
+  "writes": ["camera", "velocity"],
+  "after": [],
+  "owned_files": ["games/solaris_citadel/systems/citadel_input.cpp"],
+  "events_published": ["ability_cast", "interact", "mode_changed"],
+  "events_subscribed": []
+}

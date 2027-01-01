@@ -797,6 +797,36 @@ int run_module_window(const ModuleRunOptions& opts,
 #if defined(_WIN32)
     enable_dpi_awareness();
 
+    struct ScopedHighResTimer {
+        using TimePeriodFn = UINT(WINAPI*)(UINT);
+        HMODULE winmm = nullptr;
+        TimePeriodFn end_fn = nullptr;
+        ScopedHighResTimer() noexcept {
+            winmm = LoadLibraryExA("winmm.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+            if (winmm) {
+                auto begin_fn = reinterpret_cast<TimePeriodFn>(
+                    reinterpret_cast<void*>(GetProcAddress(winmm, "timeBeginPeriod")));
+                end_fn = reinterpret_cast<TimePeriodFn>(
+                    reinterpret_cast<void*>(GetProcAddress(winmm, "timeEndPeriod")));
+                if (begin_fn && end_fn) {
+                    (void)begin_fn(1u);
+                } else {
+                    end_fn = nullptr;
+                }
+            }
+        }
+        ~ScopedHighResTimer() {
+            if (end_fn) {
+                (void)end_fn(1u);
+            }
+            if (winmm) {
+                FreeLibrary(winmm);
+            }
+        }
+        ScopedHighResTimer(const ScopedHighResTimer&) = delete;
+        ScopedHighResTimer& operator=(const ScopedHighResTimer&) = delete;
+    } high_res_timer;
+
     const wchar_t* kClassName = L"GeaiAgentWindowClassV10";
     HINSTANCE hinst = GetModuleHandleW(nullptr);
     WNDCLASSW wc{};
@@ -1143,10 +1173,13 @@ int run_module_window(const ModuleRunOptions& opts,
         }
         accumulator = std::min(accumulator + elapsed, kMaxAccumulator);
 
-        // Fixed-timestep simulation loop (60 Hz)
+        // Fixed-timestep simulation loop (60 Hz), capped to prevent spiral of death
+        constexpr u32 kMaxTicksPerFrame = 2u;
+        u32 ticks_this_frame = 0u;
         bool should_render = false;
-        while (accumulator >= kDt) {
+        while (accumulator >= kDt && ticks_this_frame < kMaxTicksPerFrame) {
             accumulator -= kDt;
+            ++ticks_this_frame;
             should_render = true;
 
             if (paused && !step_once) {
@@ -1201,6 +1234,9 @@ int run_module_window(const ModuleRunOptions& opts,
             if (stepping_while_paused) {
                 break;
             }
+        }
+        if (ticks_this_frame >= kMaxTicksPerFrame) {
+            accumulator = std::min(accumulator, kDt * static_cast<double>(kMaxTicksPerFrame));
         }
 
         // Frame rendering & overlays

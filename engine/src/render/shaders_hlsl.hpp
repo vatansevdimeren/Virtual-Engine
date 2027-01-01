@@ -129,9 +129,7 @@ bool segment_hits_aabb(float2 p0, float2 p1, float4 box) {
 
 float3 srgb_to_linear(float3 c) {
     c = saturate(c);
-    float3 lo = c / 12.92f;
-    float3 hi = pow(max((c + 0.055f) / 1.055f, 1e-6f), float3(2.4f, 2.4f, 2.4f));
-    return lerp(lo, hi, step(0.04045f, c));
+    return c * (c * (c * 0.305306011f + 0.682171111f) + 0.012522878f);
 }
 
 float4 main(PSIn input) : SV_TARGET {
@@ -589,9 +587,7 @@ float3 safe_normalize(float3 v, float3 fallback) {
 
 float3 srgb_to_linear(float3 c) {
     c = saturate(c);
-    float3 lo = c / 12.92f;
-    float3 hi = pow(max((c + 0.055f) / 1.055f, 1e-6f), float3(2.4f, 2.4f, 2.4f));
-    return lerp(lo, hi, step(0.04045f, c));
+    return c * (c * (c * 0.305306011f + 0.682171111f) + 0.012522878f);
 }
 
 float3 perturb_normal(float3 n, float3 world_pos, float2 uv, float normal_scale) {
@@ -616,23 +612,19 @@ float sample_shadow_pcf(float4 shadow_pos, float bias, float strength, float inv
     if (uv.x < 0.0f || uv.x > 1.0f || uv.y < 0.0f || uv.y > 1.0f || proj.z < 0.0f || proj.z > 1.0f) {
         return 1.0f;
     }
-    // Rotated 9-tap Gaussian-weighted PCF kernel (~26.57 deg) for smooth penumbra edges under ps_4_0.
-    static const float2 kRotOffsets[9] = {
-        float2(-0.447214f, -1.341641f), float2( 0.447214f, -0.894427f), float2( 1.341641f, -0.447214f),
-        float2(-0.894427f, -0.447214f), float2( 0.0f,       0.0f     ), float2( 0.894427f,  0.447214f),
-        float2(-1.341641f,  0.447214f), float2(-0.447214f,  0.894427f), float2( 0.447214f,  1.341641f)
-    };
-    static const float kWeights[9] = {
-        1.0f / 16.0f, 2.0f / 16.0f, 1.0f / 16.0f,
-        2.0f / 16.0f, 4.0f / 16.0f, 2.0f / 16.0f,
-        1.0f / 16.0f, 2.0f / 16.0f, 1.0f / 16.0f
+    // 4-tap rotated RGSS hardware PCF kernel (16 effective sub-samples via 2x2 bilinear PCF).
+    static const float2 kRotOffsets[4] = {
+        float2(-0.375f, -0.875f),
+        float2( 0.875f, -0.375f),
+        float2( 0.375f,  0.875f),
+        float2(-0.875f,  0.375f),
     };
     float depth = proj.z - bias;
-    float spread = inv_res * 1.35f;
+    float spread = inv_res * 1.45f;
     float vis = 0.0f;
     [unroll]
-    for (int i = 0; i < 9; ++i) {
-        vis += g_shadow_tex.SampleCmpLevelZero(g_shadow_samp, uv + kRotOffsets[i] * spread, depth) * kWeights[i];
+    for (int i = 0; i < 4; ++i) {
+        vis += g_shadow_tex.SampleCmpLevelZero(g_shadow_samp, uv + kRotOffsets[i] * spread, depth) * 0.25f;
     }
     float edge_dist = min(min(uv.x, 1.0f - uv.x), min(uv.y, 1.0f - uv.y));
     float edge_fade = smoothstep(0.0f, 0.04f, edge_dist);
@@ -703,7 +695,7 @@ float4 main(PSIn input) : SV_TARGET {
     float ambient = max(light_dir.w, 0.0f);
 
     float shadow = 1.0f;
-    if (shadow_params.x > 0.5f) {
+    if (shadow_params.x > 0.5f && ndl > 0.0001f) {
         float slope_tan = clamp(sqrt(max(1.0f - ndl * ndl, 0.0f)) / max(ndl, 0.18f), 0.0f, 3.5f);
         float base_bias = max(shadow_params.y, shadow_params.w * 0.35f);
         float slope_bias = base_bias * (1.0f + slope_tan * 1.25f);
@@ -787,9 +779,12 @@ float4 main(PSIn input) : SV_TARGET {
             att = att * att;
             float3 pl_dir = (dist > 0.0001f) ? (to_light / dist) : float3(0.0f, 1.0f, 0.0f);
             float pl_ndl = max(dot(n, pl_dir), 0.0f);
-            float3 pl_spec = ggx_spec(n, view_dir, pl_dir, roughness, f0) * (pl_ndl * 0.45f);
-            light_accum += point_lights[i].color_int.rgb * (point_lights[i].color_int.w * att * (0.22f + 0.78f * pl_ndl) * diffuse_scale);
-            spec_accum += point_lights[i].color_int.rgb * (point_lights[i].color_int.w * att) * pl_spec;
+            float pl_w = point_lights[i].color_int.w * att;
+            light_accum += point_lights[i].color_int.rgb * (pl_w * (0.22f + 0.78f * pl_ndl) * diffuse_scale);
+            if (pl_ndl > 0.0001f) {
+                float3 pl_spec = ggx_spec(n, view_dir, pl_dir, roughness, f0) * (pl_ndl * 0.45f);
+                spec_accum += point_lights[i].color_int.rgb * pl_w * pl_spec;
+            }
         }
 
         uint spot_count = (uint)spot_meta.x;
@@ -816,10 +811,12 @@ float4 main(PSIn input) : SV_TARGET {
                 continue;
             }
             float sl_ndl = max(dot(n, sl_dir), 0.0f);
-            float3 sl_spec = ggx_spec(n, view_dir, sl_dir, roughness, f0) * (sl_ndl * 0.55f);
             float contrib = spot_lights[s].intensity_pad.x * att * cone;
             light_accum += spot_lights[s].color_outer.rgb * (contrib * (0.18f + 0.82f * sl_ndl) * diffuse_scale);
-            spec_accum += spot_lights[s].color_outer.rgb * contrib * sl_spec;
+            if (sl_ndl > 0.0001f) {
+                float3 sl_spec = ggx_spec(n, view_dir, sl_dir, roughness, f0) * (sl_ndl * 0.55f);
+                spec_accum += spot_lights[s].color_outer.rgb * contrib * sl_spec;
+            }
         }
 
         float em_factor = max(pbr_extra.x, 0.0f) * 2.2f;
@@ -881,9 +878,7 @@ float3 safe_normalize(float3 v, float3 fallback) {
 
 float3 srgb_to_linear(float3 c) {
     c = saturate(c);
-    float3 lo = c / 12.92f;
-    float3 hi = pow(max((c + 0.055f) / 1.055f, 1e-6f), float3(2.4f, 2.4f, 2.4f));
-    return lerp(lo, hi, step(0.04045f, c));
+    return c * (c * (c * 0.305306011f + 0.682171111f) + 0.012522878f);
 }
 
 float4 main(PSIn input) : SV_TARGET {
@@ -992,9 +987,7 @@ struct PSIn {
 
 float3 srgb_to_linear(float3 c) {
     c = saturate(c);
-    float3 lo = c / 12.92f;
-    float3 hi = pow(max((c + 0.055f) / 1.055f, 1e-6f), float3(2.4f, 2.4f, 2.4f));
-    return lerp(lo, hi, step(0.04045f, c));
+    return c * (c * (c * 0.305306011f + 0.682171111f) + 0.012522878f);
 }
 
 float4 main(PSIn input) : SV_TARGET {
@@ -1017,10 +1010,11 @@ inline constexpr const char* kWaterVS = R"HLSL(
 cbuffer WaterCB : register(b0) {
     row_major float4x4 view_proj;
     float4 cam_pos_time;     // xyz = cam_pos, w = time_sec
-    float4 wave_params;      // x = amp, y = freq, z = alpha, w = pad
+    float4 wave_params;      // x = amp, y = freq, z = alpha, w = center_y
     float4 shallow_col;      // rgb
     float4 deep_col;         // rgb
     float4 sun_dir_pad;      // xyz = sun_dir
+    float4 rect_params;      // xy = center_xz, zw = width, depth
 };
 
 struct VSIn {
@@ -1041,6 +1035,10 @@ PSIn main(VSIn input) {
     float t = cam_pos_time.w;
     float amp = wave_params.x;
     float freq = wave_params.y;
+    float3 base_pos = float3(
+        rect_params.x + input.pos.x * rect_params.z,
+        wave_params.w,
+        rect_params.y + input.pos.z * rect_params.w);
 
     // True 3-wave directional Gerstner displacement with analytical surface normal.
     static const float2 kDirs[3] = {
@@ -1065,7 +1063,7 @@ PSIn main(VSIn input) {
         float ai = amp * kAmpScale[i];
         // Guard steepness so wave crests never self-intersect at extreme amp/freq settings.
         float qi = kSteepness[i] / max(wi * ai * 2.2f, 1.0f);
-        float phase = wi * dot(dir, input.pos.xz) + kSpeed[i] * t;
+        float phase = wi * dot(dir, base_pos.xz) + kSpeed[i] * t;
         float s = sin(phase);
         float c = cos(phase);
 
@@ -1078,7 +1076,7 @@ PSIn main(VSIn input) {
         ny_sub += qi * wi * ai * s;
     }
 
-    float3 wpos = input.pos + disp;
+    float3 wpos = base_pos + disp;
     PSIn o;
     o.sv_pos = mul(float4(wpos, 1.0f), view_proj);
     o.world_pos = wpos;
@@ -1200,23 +1198,13 @@ struct PSIn {
 };
 
 float4 main(PSIn input) : SV_TARGET {
-    // Wide 9-tap separable Gaussian kernel (center + +/-1, +/-2, +/-3, +/-4; sum = 1.0).
-    static const float kWeights[5] = {
-        0.2270270f,
-        0.1945946f,
-        0.1216216f,
-        0.0540540f,
-        0.0162160f,
-    };
-
+    // 5-tap hardware-bilinear separable Gaussian (equivalent to 9-tap Gaussian).
     float2 step_uv = blur_params.xy * blur_params.zw;
-    float3 sum = g_src_tex.Sample(g_linear_clamp, input.uv).rgb * kWeights[0];
-    [unroll]
-    for (int i = 1; i < 5; ++i) {
-        float2 offs = step_uv * (float)i;
-        sum += g_src_tex.Sample(g_linear_clamp, input.uv + offs).rgb * kWeights[i];
-        sum += g_src_tex.Sample(g_linear_clamp, input.uv - offs).rgb * kWeights[i];
-    }
+    float3 sum = g_src_tex.Sample(g_linear_clamp, input.uv).rgb * 0.2270270270f;
+    sum += g_src_tex.Sample(g_linear_clamp, input.uv + step_uv * 1.3846153846f).rgb * 0.3162162162f;
+    sum += g_src_tex.Sample(g_linear_clamp, input.uv - step_uv * 1.3846153846f).rgb * 0.3162162162f;
+    sum += g_src_tex.Sample(g_linear_clamp, input.uv + step_uv * 3.2307692308f).rgb * 0.0702702703f;
+    sum += g_src_tex.Sample(g_linear_clamp, input.uv - step_uv * 3.2307692308f).rgb * 0.0702702703f;
     return float4(sum, 1.0f);
 }
 )HLSL";
@@ -1262,29 +1250,27 @@ float3 safe_normalize_post(float3 v, float3 fallback) {
 
 float compute_depth_ssao(float2 uv, float2 inv_res, float strength, float near_z, float far_z) {
     float d0 = g_depth_tex.SampleLevel(g_point_clamp, uv, 0.0f).r;
-    float lin_d = linearize_depth(d0, near_z, far_z);
-    // Compute depth-derived slopes & view-space normal outside non-uniform branches for ps_4_0 safety.
+    // Keep depth derivatives outside non-uniform branches for ps_4_0 safety.
     float ddx_d0 = ddx(d0);
     float ddy_d0 = ddy(d0);
-    float3 view_pos = float3((uv * 2.0f - 1.0f) * lin_d, lin_d);
-    float3 dp_dx = ddx(view_pos);
-    float3 dp_dy = ddy(view_pos);
-    float3 view_n = safe_normalize_post(cross(dp_dx, dp_dy), float3(0.0f, 0.0f, 1.0f));
-
     if (strength <= 0.001f || d0 >= 0.9995f) {
         return 1.0f; // Disabled, sky, or 2D pass (depth cleared to 1.0)
     }
 
-    static const float2 kKernel[12] = {
-        float2( 1.0f,  0.0f), float2(-1.0f,  0.0f), float2( 0.0f,  1.0f), float2( 0.0f, -1.0f),
-        float2( 0.7f,  0.7f), float2(-0.7f,  0.7f), float2( 0.7f, -0.7f), float2(-0.7f, -0.7f),
-        float2( 2.2f,  1.0f), float2(-2.2f, -1.0f), float2( 1.0f, -2.2f), float2(-1.0f,  2.2f),
+    float lin_d = linearize_depth(d0, near_z, far_z);
+    static const float2 kKernel[6] = {
+        float2( 1.00f,  0.00f),
+        float2(-0.50f,  0.866f),
+        float2(-0.50f, -0.866f),
+        float2( 1.90f,  0.90f),
+        float2(-1.90f,  0.90f),
+        float2( 0.00f, -2.10f),
     };
-    float bias = max(0.03f, lin_d * 0.008f) * (1.0f + (1.0f - abs(view_n.z)) * 1.5f);
+    float bias = max(0.03f, lin_d * 0.008f);
     float max_range = clamp(lin_d * 0.15f, 0.5f, 4.0f);
     float occ = 0.0f;
     [unroll]
-    for (int i = 0; i < 12; ++i) {
+    for (int i = 0; i < 6; ++i) {
         float2 tap_px = kKernel[i] * 3.0f;
         float ds = g_depth_tex.SampleLevel(g_point_clamp, uv + tap_px * inv_res, 0.0f).r;
         if (ds >= 0.9995f) {
@@ -1300,7 +1286,7 @@ float compute_depth_ssao(float2 uv, float2 inv_res, float strength, float near_z
             occ += saturate((diff - bias) / max(max_range * 0.5f, 0.1f)) * range_fade;
         }
     }
-    float ao = 1.0f - saturate((occ / 12.0f) * strength * 1.65f);
+    float ao = 1.0f - saturate((occ / 6.0f) * strength * 1.65f);
     return clamp(ao, 0.35f, 1.0f);
 }
 
@@ -1370,11 +1356,11 @@ float4 main(PSIn input) : SV_TARGET {
     }
     float2 centered = input.uv - float2(0.5f, 0.5f);
 
-    // Optional radial Chromatic Aberration preserving FXAA anti-aliasing across shifted channels
+    // Optional radial Chromatic Aberration using direct linear taps for R/B channels
     if (params3.x > 0.001f) {
         float2 ca_off = centered * params3.x * 0.012f;
-        hdr.r = sample_scene_fxaa(saturate(input.uv + ca_off), params1.xy).r;
-        hdr.b = sample_scene_fxaa(saturate(input.uv - ca_off), params1.xy).b;
+        hdr.r = g_scene_tex.SampleLevel(g_linear_clamp, saturate(input.uv + ca_off), 0.0f).r;
+        hdr.b = g_scene_tex.SampleLevel(g_linear_clamp, saturate(input.uv - ca_off), 0.0f).b;
     }
 
     // Depth-reconstructed Screen-Space Ambient Occlusion (active on 3D geometry)
@@ -1384,10 +1370,14 @@ float4 main(PSIn input) : SV_TARGET {
     hdr *= ssao;
 
     // 2-level multi-mip bloom: half-res crisp core glow + quarter-res wide cinematic halo.
-    float3 bloom_half = g_bloom_tex.Sample(g_linear_clamp, input.uv).rgb;
-    float3 bloom_quarter = g_bloom_q_tex.Sample(g_linear_clamp, input.uv).rgb;
-    float3 bloom = bloom_half * 0.55f + bloom_quarter * 0.45f;
-    float3 color = hdr + bloom * (params0.z * params1.w);
+    float bloom_weight = params0.z * params1.w;
+    float3 color = hdr;
+    if (bloom_weight > 0.001f) {
+        float3 bloom_half = g_bloom_tex.Sample(g_linear_clamp, input.uv).rgb;
+        float3 bloom_quarter = g_bloom_q_tex.Sample(g_linear_clamp, input.uv).rgb;
+        float3 bloom = bloom_half * 0.55f + bloom_quarter * 0.45f;
+        color += bloom * bloom_weight;
+    }
     color *= max(params0.y, 0.001f);
 
     // White-balance Temperature shift
