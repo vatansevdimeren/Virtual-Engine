@@ -1,0 +1,9 @@
+{
+  "name": "sim_3d",
+  "owner_agent": "agent-vfx-sim",
+  "phase": "simulation",
+  "reads": ["transform", "velocity", "particles", "audio"],
+  "writes": ["transform", "velocity", "particles", "audio", "light"],
+  "after": [],
+  "owned_files": ["games/vfx_showcase/systems/sim_3d.cpp"]
+}

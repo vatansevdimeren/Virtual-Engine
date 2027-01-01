@@ -1,0 +1,9 @@
+{
+  "name": "render_3d",
+  "owner_agent": "agent-vfx-render",
+  "phase": "render",
+  "reads": ["transform", "particles", "light", "camera", "ui"],
+  "writes": ["camera", "light", "ui"],
+  "after": ["sim_3d"],
+  "owned_files": ["games/vfx_showcase/systems/render_3d.cpp"]
+}

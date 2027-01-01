@@ -228,6 +228,9 @@ if(GEAI_BUILD_CLI AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/main_agent.
         "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/cmd_assets_cook.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/cmd_qa.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/cmd_level3d.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/cmd_vfx.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/cmd_material.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/cmd_postfx.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/agent/cmd_daemon.cpp"
     )
     target_include_directories(geai_agent PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/engine/src")
@@ -256,6 +259,13 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/games/cyber_arena/cyber_arena_module.cpp"
     target_include_directories(cyber_arena PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/engine/include")
     target_link_libraries(cyber_arena PRIVATE geai_build_options geai_sanitizers)
     set_target_properties(cyber_arena PROPERTIES PREFIX "")
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/games/vfx_showcase/vfx_showcase_module.cpp")
+    add_library(vfx_showcase SHARED "${CMAKE_CURRENT_SOURCE_DIR}/games/vfx_showcase/vfx_showcase_module.cpp")
+    target_include_directories(vfx_showcase PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/engine/include")
+    target_link_libraries(vfx_showcase PRIVATE geai_build_options geai_sanitizers)
+    set_target_properties(vfx_showcase PROPERTIES PREFIX "")
 endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/games/apex_horizon/apex_horizon_module.cpp")
@@ -499,6 +509,8 @@ if(GEAI_BUILD_TESTS)
     geai_add_test(test_trace_export "tests/test_trace_export.cpp")
     geai_add_test(test_procedural_mesh_3d "tests/test_procedural_mesh_3d.cpp")
     geai_add_test(test_level_3d "tests/test_level_3d.cpp")
+    geai_add_test(test_vfx_lab "tests/test_vfx_lab.cpp")
+    geai_add_test(test_visual_labs "tests/test_visual_labs.cpp")
 
     if(TARGET geai_agent)
         add_test(NAME agent_capabilities
@@ -513,6 +525,32 @@ if(GEAI_BUILD_TESTS)
             COMMAND geai_agent asset-gen-3d test_proc_tree.glb --kind tree)
         add_test(NAME agent_sfx_gen
             COMMAND geai_agent sfx-gen test_proc_laser.wav --kind laser --duration 0.2)
+        add_test(NAME agent_vfx_init
+            COMMAND geai_agent vfx-init agent_test_explosion.vfx.json --preset explosion --overwrite)
+        add_test(NAME agent_vfx_validate
+            COMMAND geai_agent vfx-validate agent_test_explosion.vfx.json)
+        set_tests_properties(agent_vfx_validate PROPERTIES DEPENDS agent_vfx_init)
+        add_test(NAME agent_mat_init
+            COMMAND geai_agent mat-init agent_test_steel.mat.json --preset brushed_steel --overwrite)
+        add_test(NAME agent_mat_validate
+            COMMAND geai_agent mat-validate agent_test_steel.mat.json)
+        set_tests_properties(agent_mat_validate PROPERTIES DEPENDS agent_mat_init)
+        add_test(NAME agent_fx_init
+            COMMAND geai_agent fx-init agent_test_cyber.fx.json --preset cyberpunk_bloom --overwrite)
+        add_test(NAME agent_fx_validate
+            COMMAND geai_agent fx-validate agent_test_cyber.fx.json)
+        set_tests_properties(agent_fx_validate PROPERTIES DEPENDS agent_fx_init)
+        if(WIN32)
+            add_test(NAME agent_vfx_preview
+                COMMAND geai_agent vfx-preview agent_test_explosion.vfx.json --out agent_test_vfx_strip.png --frames 4 --width 256 --height 192 --audit-visual)
+            set_tests_properties(agent_vfx_preview PROPERTIES DEPENDS agent_vfx_validate)
+            add_test(NAME agent_mat_preview
+                COMMAND geai_agent mat-preview agent_test_steel.mat.json --out agent_test_mat_strip.png --width 256 --height 192 --audit-visual)
+            set_tests_properties(agent_mat_preview PROPERTIES DEPENDS agent_mat_validate)
+            add_test(NAME agent_fx_preview
+                COMMAND geai_agent fx-preview agent_test_cyber.fx.json --out agent_test_fx_strip.png --width 256 --height 192 --audit-visual)
+            set_tests_properties(agent_fx_preview PROPERTIES DEPENDS agent_fx_validate)
+        endif()
         if(WIN32)
             add_test(NAME agent_new_game_fps3d
                 COMMAND powershell -NoProfile -Command "Remove-Item -Recurse -Force -ErrorAction SilentlyContinue '${CMAKE_CURRENT_BINARY_DIR}/test_scaffold_fps3d'; & '$<TARGET_FILE:geai_agent>' new-game '${CMAKE_CURRENT_BINARY_DIR}/test_scaffold_fps3d' --name test_fps --template fps3d --style tactical_clean; exit $LASTEXITCODE")
@@ -573,6 +611,17 @@ if(GEAI_BUILD_TESTS)
                     COMMAND geai_agent qa-gate $<TARGET_FILE:neon_crypt> --manifests "${CMAKE_CURRENT_SOURCE_DIR}/games/neon_crypt/manifests" --scenario "${CMAKE_CURRENT_SOURCE_DIR}/games/neon_crypt/smoke.scenario.json" --repo-root "${CMAKE_CURRENT_SOURCE_DIR}" --style tactical_clean --out agent_neon_qa_gate.png)
             endif()
         endif()
+        if(TARGET vfx_showcase)
+            add_test(NAME agent_verify_vfx_showcase_conflicts
+                COMMAND geai_agent verify-conflicts "${CMAKE_CURRENT_SOURCE_DIR}/games/vfx_showcase/manifests" --check-files --repo-root "${CMAKE_CURRENT_SOURCE_DIR}")
+            add_test(NAME agent_inspect_vfx_showcase
+                COMMAND geai_agent inspect-dll $<TARGET_FILE:vfx_showcase>)
+            if(WIN32)
+                add_test(NAME agent_run_vfx_showcase
+                    COMMAND geai_agent module-run $<TARGET_FILE:vfx_showcase> --ticks 240 --frames 6 --verify-determinism --verify-snapshot --out agent_vfx_showcase_strip.png)
+            endif()
+        endif()
+
         if(TARGET cyber_arena)
             add_test(NAME agent_verify_cyber_arena_conflicts
                 COMMAND geai_agent verify-conflicts "${CMAKE_CURRENT_SOURCE_DIR}/games/cyber_arena/manifests" --check-files --repo-root "${CMAKE_CURRENT_SOURCE_DIR}")
