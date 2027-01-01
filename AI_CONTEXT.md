@@ -12,7 +12,7 @@
 - **Namespace:** `geai::` (C ABIs in `engine_api.h` & `module_api.h` use `extern "C"`).
 - **Honest Architecture Boundary:**
   - **Wired Runtime Systems** (`geai_agent` + DX11 + WASAPI + ABI v5.6, **166** nullable `GeaiHostContext` callbacks + `struct_size`/`abi_minor`/`GEAI_HOST_HAS`): Multi-DLL orchestrator, `get_last_error`, structured `anomaly_details` (`tick`/`callback`/`reason`), Chrome Trace export (`trace_export.hpp`, `--trace-out`), full input/window/audio-voice/sandboxed-save callbacks, 1024-slot `pixel_art`-aware texture cache, live hot-reload (DLL/HLSL/`style.json`/`input_map.json`), F2 **Entity Inspector**, OBB-aware 15-axis SAT **3D rigid-body physics** (`physics_3d_add_dynamic_box`/`sphere`/`capsule`/`remove_body`/`step`, `physics_3d_set_terrain` live heightmap collider, `physics_3d_set_body_flags` kinematic/CCD/`gravity_scale`, `get_body_vel`/`set_body_pos`/`add_force`/`add_torque`, `rot`/`ang_vel`, `apply_impulse_at_point`, `sleeping`, `set_body_material`, `set_body_filter`, `add_joint`/`remove_joint`, `add_joint_ex` Fixed/Hinge/Slider, `physics_3d_debug_draw`, `raycast_all`, `sphere_cast`, `poll_contacts`/`GeaiPhysicsContact3D`), **4-wheel raycast vehicle physics** (`vehicle_3d_create`/`step`/`get_state`/`destroy`, native terrain heightmap integration), capsule **character controller** (`character_3d_move_and_slide`), **Verlet cloth/rope/chain 3D** (`verlet_chain_3d_create`/`set_pin`/`step`/`destroy`), persistent **3D particle emitters** (`particle_3d_create_emitter`/`update_emitter`/`burst`/`step`/`destroy_emitter`, billboard & spinning 3D mesh debris), **mesh LOD groups + Gribb-Hartmann frustum culling** (`mesh_lod_group_create`, `emit_mesh_3d_lod`, `mesh_lod_group_destroy`), `set_viewport_3d` (multi-viewport/split-screen), `create_terrain_3d`/`terrain_3d_sample_height` (`GeaiTerrainConfig3D`), `spline_3d_create`/`sample`/`destroy`, `ik_solve_two_bone_3d` (`GeaiTwoBoneIkResult3D`), `ik_solve_fabrik_3d` (FABRIK multi-bone chain IK, up to 32 joints), `camera_screen_to_ray_3d`, `camera_is_aabb_visible_3d`, `camera_spring_arm_3d`, **Cinemachine-style 3D camera rig** (`camera_rig_3d_create`/`update`/`add_trauma`/`destroy`), `world_to_screen_3d`, 3D NavMesh (`nav_3d_*`), **non-blocking UDP + deterministic rollback netcode** (`net_udp_bind`/`send`/`recv`/`close`, `net_rollback_create`/`submit_input`/`step`/`destroy`), **PBR v3 / Toon / Unlit / Foliage / Terrain Splat** (`emit_mesh_3d_pbr_v3`/`GeaiMesh3DMaterialExt`: `GEAI_SHADING_FOLIAGE` (3) wind sway + subsurface translucency, `GEAI_SHADING_TERRAIN_SPLAT` (4) triplanar height/slope splatting), 8 built-in primitives (`CONE`/`CAPSULE`/`TORUS`/`WEDGE`), `update_mesh_3d`, `emit_mesh_3d_instanced` (+ shadow casters), **Skinned PBR v2**, `blend_glb_animations`, **16 GGX spot lights**, `set_directional_light_3d`, **dynamic atmosphere & weather** (`set_time_of_day_3d`, `step_atmosphere_3d` advancing clock/weather/wind/lightning & foliage wind params), `emit_billboard_3d_ex`, `emit_decal_3d_ex`, `emit_trail_3d`, DX11 AAA shaders (**3-cascade CSM `3072×1024` shadow atlas** via `ShadowConfig3D::cascade_count`, **1024×1024 primary spot-light shadow map** with 3×3 PCF, `set_post_process_v3` **AgX/ACES/Neutral** + 8-tap bokeh **DoF** + 12-tap radial **Volumetric Sun Shafts**, `set_post_process_v4` **Screen-Space Reflections (SSR)** + **1024×1024 spot shadow** + customizable **Toon Outline Ink Color**, hemisphere sky/horizon/ground IBL + Fresnel sky reflection, inverted-hull back-face toon outline pass, upgraded Gerstner water with Fresnel/sun glint/backlit crest glow/wave-crest foam, height+exp fog, SSAO, 2-level HDR Bloom, **CAS** via `PostProcessConfig::sharpen_strength` / `set_post_process_sharpen`, mipmaps + 16× aniso + alpha sort + GPU timing), styled HUD/UI (`measure_text`, `emit_text_ex`/`GeaiTextStyle`, `emit_ui_image`, `emit_ui_rounded_rect`, `emit_ui_circle`, `ui_button`/`ui_slider`), `emit_sfx_material_3d` (`GEAI_MAT_SFX_*`), `audio_set_bus_lowpass` (independent per-bus Biquad low-pass filter on SFX (1), Music (2), Ambient (3) before Master (0)), `audio_3d_add_reverb_zone`/`clear_reverb_zones`, `update_wav_voice_3d_ex` (Doppler + occlusion), declarative 3D levels (`level_3d.hpp`), procedural 3D mesh recipes (`procedural_mesh_3d.hpp`), `input_map.json`, `build-game` (auto `vcvars64.bat`), `smoke.scenario.json`, glTF 2.0/GLB, `.gpak` VFS, `--som`, and **1×3 `--multi-cam`**.
-  - **Header-Only C++20 Libraries** (`engine/include/geai/*.hpp`, 80 total headers): Embeddable deterministic modules (OBB/CCD, vehicles, terrain, navmesh 3D, GOAP/EQS, behavior trees, IK, motion matching, rollback netcode, reflection, 3D level format, procedural 3D mesh recipes, Chrome Trace export, etc.) tested via CTest and `#include`d directly by gameplay DLLs as needed.
+  - **Header-Only C++20 Libraries** (`engine/include/geai/*.hpp`, 83 total headers): Embeddable deterministic modules (OBB/CCD, vehicles, terrain, navmesh 3D, GOAP/EQS, behavior trees, IK, motion matching, rollback netcode, reflection, 3D level format, procedural 3D mesh recipes, Visual Labs for VFX/Materials/Post-FX, Chrome Trace export, etc.) tested via CTest and `#include`d directly by gameplay DLLs as needed.
 
 ---
 
@@ -42,6 +42,17 @@ cmd /c '"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Bu
 .\build\release\geai_agent.exe level3d-validate games\my_game\levels\arena.level3d.json
 .\build\release\geai_agent.exe level3d-preview games\my_game\levels\arena.level3d.json --out arena_preview.png
 .\build\release\geai_agent.exe level3d-patch games\my_game\levels\arena.level3d.json patch.json --out arena_patched.level3d.json
+
+# Visual / Look-Dev Labs (shared lookdev_stage.hpp — verify before integrating into gameplay DLLs)
+.\build\release\geai_agent.exe vfx-init fx.vfx.json --preset explosion --overwrite
+.\build\release\geai_agent.exe vfx-validate fx.vfx.json
+.\build\release\geai_agent.exe vfx-preview fx.vfx.json --out vfx_strip.png --frames 6 --audit-visual
+.\build\release\geai_agent.exe mat-init steel.mat.json --preset brushed_steel --overwrite
+.\build\release\geai_agent.exe mat-validate steel.mat.json
+.\build\release\geai_agent.exe mat-preview steel.mat.json --out mat_strip.png --audit-visual
+.\build\release\geai_agent.exe fx-init look.fx.json --preset cyberpunk_bloom --overwrite
+.\build\release\geai_agent.exe fx-validate look.fx.json
+.\build\release\geai_agent.exe fx-preview look.fx.json --out fx_strip.png --audit-visual
 
 # Scaffold a complete non-slop multi-agent starter game (templates: topdown, platformer, fps3d, racing3d)
 .\build\release\geai_agent.exe new-game games\my_game --name my_game --template topdown --style pixel_art
@@ -146,6 +157,7 @@ Open **only** the row matching your task:
 | **Observer & PNG** | `observer.hpp`, `image.hpp` | `observer/*.cpp` | `test_observer.cpp` |
 | **Pure C11 ABI (`geai.dll`)** | `engine_api.h` | `ipc/c_api.cpp`, `ipc/c_api_game.cpp` | `test_c_api.c` |
 | **Blueprint Studio** | `blueprint.hpp`, `game.hpp`, `playtest.hpp`, `studio.hpp` | `game/*.cpp`, `studio/*.cpp`, `ai/*.cpp` | `test_game.cpp`, `test_studio.cpp` |
+| **Visual / Look-Dev Labs** | `vfx_lab.hpp`, `material_lab.hpp`, `postfx_lab.hpp` | `agent/lookdev_stage.hpp`, `agent/cmd_vfx.cpp`, `agent/cmd_material.cpp`, `agent/cmd_postfx.cpp` | `test_vfx_lab.cpp`, `test_visual_labs.cpp`, `agent_{vfx,mat,fx}_*` |
 
 ---
 
@@ -153,6 +165,7 @@ Open **only** the row matching your task:
 - **2.5D Action-Roguelike DLL:** `games/neon_crypt/` (7 modular `systems/*.cpp` + `shaders/neon_crypt.hlsl` + `manifests/*.manifest.json`).
 - **3D Action Arena DLL:** `games/cyber_arena/` (articulated 6-bone GPU-skinned cyber-mech hero via `emit_mesh_3d_skinned_pbr_v2`, capsule character controller, dynamic arena spotlights, 3 modular `systems/*.cpp` + `manifests/*.manifest.json`).
 - **3D Open-Canyon Rover DLL:** `games/apex_horizon/` (procedural terrain + directional shadows + skybox + PBR + GPU instancing + water + decals + `manifests/*.manifest.json`).
+- **PyroForge VFX Showcase DLL:** `games/vfx_showcase/` (live `BEFORE / AFTER` Particle Lab showcase with 4 elemental stations + multi-layer explosions + `[V]` toggle).
 - **7 Declarative JSON Games:** `games/*.json` (playable via `geai_studio.exe play <file.json>`).
 - **Polyglot Wrappers (full CLI/daemon parity):** `examples/python/` (`geai.py`, `geai_gym.py`, `benchmark_rl.py`), `examples/typescript/` (`geai.ts`), `examples/csharp/` (`GeaiNative.cs`, `GeaiAgentClient.cs`).
 

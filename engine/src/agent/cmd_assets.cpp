@@ -800,7 +800,7 @@ int cmd_capabilities() {
         << "\"zero_third_party_deps\":true,"
         << "\"cli_commands\":["
         << "\"capabilities\",\"daemon\",\"style-init\",\"asset-gen\",\"asset-gen-3d\",\"sfx-gen\",\"asset-cook\",\"asset-cook-3d\",\"asset-verify\",\"audit-visual\",\"new-game\",\"build-game\",\"qa-gate\",\"playtest-bot\",\"package\","
-        << "\"scene-validate\",\"scene-patch\",\"input-validate\",\"level-validate\",\"level3d-validate\",\"level3d-preview\",\"level3d-patch\",\"test-scenario\","
+        << "\"scene-validate\",\"scene-patch\",\"input-validate\",\"level-validate\",\"level3d-validate\",\"level3d-preview\",\"level3d-patch\",\"vfx-init\",\"vfx-validate\",\"vfx-preview\",\"mat-init\",\"mat-validate\",\"mat-preview\",\"fx-init\",\"fx-validate\",\"fx-preview\",\"test-scenario\","
         << "\"verify-conflicts\",\"module-run\",\"context-dump\",\"render-3d-demo\","
         << "\"check-shader\",\"diff-png\",\"inspect-dll\",\"benchmark\",\"scaffold\""
         << "],"

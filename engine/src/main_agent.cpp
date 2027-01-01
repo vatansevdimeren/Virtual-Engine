@@ -83,6 +83,33 @@ int main(int argc, char** argv) {
     if (cmd == "level3d-patch") {
         return cmd_level3d_patch(argc, argv);
     }
+    if (cmd == "vfx-init") {
+        return cmd_vfx_init(argc, argv);
+    }
+    if (cmd == "vfx-validate") {
+        return cmd_vfx_validate(argc, argv);
+    }
+    if (cmd == "vfx-preview") {
+        return cmd_vfx_preview(argc, argv);
+    }
+    if (cmd == "mat-init") {
+        return cmd_mat_init(argc, argv);
+    }
+    if (cmd == "mat-validate") {
+        return cmd_mat_validate(argc, argv);
+    }
+    if (cmd == "mat-preview") {
+        return cmd_mat_preview(argc, argv);
+    }
+    if (cmd == "fx-init") {
+        return cmd_fx_init(argc, argv);
+    }
+    if (cmd == "fx-validate") {
+        return cmd_fx_validate(argc, argv);
+    }
+    if (cmd == "fx-preview") {
+        return cmd_fx_preview(argc, argv);
+    }
     if (cmd == "test-scenario") {
         return cmd_test_scenario(argc, argv);
     }

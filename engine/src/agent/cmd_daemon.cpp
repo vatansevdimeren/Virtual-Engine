@@ -324,6 +324,15 @@ int dispatch_daemon_subcommand(int argc, char** argv) {
     if (sub == "level3d-validate") return cmd_level3d_validate(argc, argv);
     if (sub == "level3d-preview") return cmd_level3d_preview(argc, argv);
     if (sub == "level3d-patch") return cmd_level3d_patch(argc, argv);
+    if (sub == "vfx-init") return cmd_vfx_init(argc, argv);
+    if (sub == "vfx-validate") return cmd_vfx_validate(argc, argv);
+    if (sub == "vfx-preview") return cmd_vfx_preview(argc, argv);
+    if (sub == "mat-init") return cmd_mat_init(argc, argv);
+    if (sub == "mat-validate") return cmd_mat_validate(argc, argv);
+    if (sub == "mat-preview") return cmd_mat_preview(argc, argv);
+    if (sub == "fx-init") return cmd_fx_init(argc, argv);
+    if (sub == "fx-validate") return cmd_fx_validate(argc, argv);
+    if (sub == "fx-preview") return cmd_fx_preview(argc, argv);
     if (sub == "test-scenario") return cmd_test_scenario(argc, argv);
     if (sub == "playtest-bot") return cmd_playtest_bot(argc, argv);
     if (sub == "verify-conflicts") return cmd_verify_conflicts(argc, argv);

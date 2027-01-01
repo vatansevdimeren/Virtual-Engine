@@ -61,6 +61,22 @@ Virtual Engine is a zero-dependency, bare-metal C++20 / DirectX 11 game engine e
 - Always define or initialize `style.json` via `geai_agent style-init` or `new-game`.
 - Never ship flat untextured rectangles or black screens; run `geai_agent audit-visual strip.png --frames 4 --style style.json` and require a passing score.
 
+### 1.5 Visual / Look-Dev Labs (`vfx-*`, `mat-*`, `fx-*`)
+- Iterate and visually verify particles, materials, and post-FX in the isolated DX11 Visual Labs (shared `lookdev_stage.hpp`) **before** wiring them into gameplay DLLs:
+  ```powershell
+  # Particle / VFX Lab (timeline contact strip, converts via geai::vfx::to_abi_emitter_desc)
+  .\build\debug\geai_agent.exe vfx-init fx.vfx.json --preset explosion --overwrite
+  .\build\debug\geai_agent.exe vfx-preview fx.vfx.json --out vfx_strip.png --frames 6 --audit-visual
+
+  # Material / PBR Shaderball Lab (3-panel: SHADERBALL, LIGHT ROTATED, MULTI-SHAPE)
+  .\build\debug\geai_agent.exe mat-init steel.mat.json --preset brushed_steel --overwrite
+  .\build\debug\geai_agent.exe mat-preview steel.mat.json --out mat_strip.png --audit-visual
+
+  # Post-FX / Shader Lab (2-panel BEFORE / AFTER + optional custom_hlsl)
+  .\build\debug\geai_agent.exe fx-init look.fx.json --preset cyberpunk_bloom --overwrite
+  .\build\debug\geai_agent.exe fx-preview look.fx.json --out fx_strip.png --audit-visual
+  ```
+
 ### 2. Parallel Multi-Agent Partitioning (15–40 Sub-Agents)
 - Give each sub-agent **strictly disjoint files**:
   - `games/<game>/systems/<system>.cpp`
@@ -105,8 +121,8 @@ Virtual Engine is a zero-dependency, bare-metal C++20 / DirectX 11 game engine e
   - **Prior ABI v4.7–v5.0**: `get_last_error`, `emit_spot_light_3d` (16 GGX cone lights), `physics_3d_add_capsule`, `character_3d_move_and_slide`, `blend_glb_animations`, `emit_mesh_3d_skinned_pbr_v2`, `camera_screen_to_ray_3d`, and `nav_3d_*`.
 - **DX11 AAA Visual Upgrades (v11.0.0)**: **`GEAI_SHADING_FOLIAGE` (3)** (GPU vertex wind sway driven by world time/wind vector + sun-backlit subsurface translucency) and **`GEAI_SHADING_TERRAIN_SPLAT` (4)** (height/slope-based procedural triplanar rock, grass/soil, and high-altitude snow splatting in a single pass), plus **3-Cascade Directional Shadow Map Atlas (`3072×1024`, `ShadowConfig3D::cascade_count`, texel-snapped nested cascades with per-tile 3×3 PCF)**, **1024×1024 Primary Spot-Light Shadow Map** (3×3 PCF), **`set_post_process_v4`** (**Screen-Space Reflections (SSR)** + customizable **Toon Outline Ink Color**), **`set_post_process_v3`** (**AgX / ACES / Neutral** tonemapping, 8-tap bokeh DoF, 12-tap radial Volumetric Sun Shafts), hemisphere sky/horizon/ground IBL + Fresnel specular sky reflection in `kMesh3DPS`, true inverted-hull back-face toon outline pass, and upgraded 3-wave Gerstner water shader. Also includes 1024-slot `pixel_art`-aware texture cache, height+exponential atmospheric fog, `ddx`/`ddy` normal-reconstructed SSAO, **2-level multi-mip HDR Bloom pyramid** + **CAS**, automatic mipmaps, 16× anisotropic filtering, back-to-front alpha sorting, and GPU timing queries.
 - **Phase A Tooling (v10.2.0+)**: Contrast Adaptive Sharpening (`PostProcessConfig::sharpen_strength`), Chrome Trace export (`geai/trace_export.hpp`, `--trace-out <file.json>` on `module-run`/`benchmark`), declarative 3D levels (`geai/level_3d.hpp`, `level3d-validate`, `level3d-preview`, `level3d-patch`), and procedural 3D mesh recipes with turntable previews (`geai/procedural_mesh_3d.hpp`, `asset-gen-3d --mesh-json --preview-out --size`).
-- **QA, DX & Polyglot SDKs**: `geai_agent capabilities` reports `11.0.0` / `5.6` with all 32 CLI commands and 166 ABI v5.6 callbacks; **240/240 CTests** (120 Debug + 120 Release, including `test_abi_v56`); structured `anomaly_details` (`tick`, `callback`, `reason`) in `module-run`/`qa-gate`/`test-scenario`, full keyboard/mouse (`keys`, `mouse_x/y`, `lmb`/`rmb`) in `smoke.scenario.json`, auto MSVC `vcvars64.bat` detection in `build-game`, `playtest-bot --visual-audit --out heatmap.json`, `tools/install.ps1` PATH installer, `debug-asan` CMake preset, atomic Windows rename retry in `geai_studio_lib` (`files.cpp`) + isolated temp dir in `test_studio`, and Python (`geai.py`), TypeScript (`geai.ts`), and C# (`GeaiAgentClient.cs`) SDKs (`examples/{python,typescript,csharp}/README.md` synced to `v11.0.0 / ABI v5.6`).
-- **Showcases, Live Window & Hot-Reload**: `games/{apex_horizon,cyber_arena,neon_crypt}` synced to `v11.0.0 / ABI v5.6`. `cyber_arena` features an articulated 6-bone GPU-skinned cyber-mech hero (`emit_mesh_3d_skinned_pbr_v2`), capsule character controller, and dynamic arena spotlights. F2 **Entity Inspector** (`context_window.cpp`) plus live hot-reload for DLL, HLSL, `style.json`, and `input_map.json`.
+- **QA, DX & Polyglot SDKs**: `geai_agent capabilities` reports `11.0.0` / `5.6` with all 41 CLI commands and 166 ABI v5.6 callbacks; **240/240 CTests** (120 Debug + 120 Release, including `test_abi_v56`); structured `anomaly_details` (`tick`, `callback`, `reason`) in `module-run`/`qa-gate`/`test-scenario`, full keyboard/mouse (`keys`, `mouse_x/y`, `lmb`/`rmb`) in `smoke.scenario.json`, auto MSVC `vcvars64.bat` detection in `build-game`, `playtest-bot --visual-audit --out heatmap.json`, `tools/install.ps1` PATH installer, `debug-asan` CMake preset, atomic Windows rename retry in `geai_studio_lib` (`files.cpp`) + isolated temp dir in `test_studio`, and Python (`geai.py`), TypeScript (`geai.ts`), and C# (`GeaiAgentClient.cs`) SDKs (`examples/{python,typescript,csharp}/README.md` synced to `v11.0.0 / ABI v5.6`).
+- **Showcases, Live Window & Hot-Reload**: `games/{apex_horizon,cyber_arena,neon_crypt}` synced to `v11.0.0 / ABI v5.6`, plus `games/vfx_showcase` (PyroForge BEFORE/AFTER Particle Lab showcase DLL). `cyber_arena` features an articulated 6-bone GPU-skinned cyber-mech hero (`emit_mesh_3d_skinned_pbr_v2`), capsule character controller, and dynamic arena spotlights. F2 **Entity Inspector** (`context_window.cpp`) plus live hot-reload for DLL, HLSL, `style.json`, and `input_map.json`.
 
 ## Common Mistakes
 
