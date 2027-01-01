@@ -888,6 +888,140 @@ void test_obb_raycast_ccd_and_sleep_wake() {
     arena.shutdown();
 }
 
+// 13. Rotated OBB vs Capsule (both body orders), ceiling non-step-up, NaN guards, sleep_timer hash
+void test_obb_capsule_nan_ceiling_and_sleep_hash() {
+    const f32 half_ang = 0.78539816f * 0.5f;  // 45 deg around Y
+    const Quat yaw45{0.0f, std::sin(half_ang), 0.0f, std::cos(half_ang)};
+    const Vec3 arm_pt = yaw45.rotate_vec({1.5f, 0.0f, 0.0f});  // off unrotated AABB
+
+    for (u32 cap_first = 0u; cap_first <= 1u; ++cap_first) {
+        memory::LinearArena arena;
+        CHECK(arena.init(1024ULL * 1024ULL, 64ULL * 1024ULL, memory::MEM_PHYSICS));
+        memory::FrameStackAllocator scratch;
+        CHECK(scratch.init(256ULL * 1024ULL, memory::MEM_PHYSICS));
+
+        PhysicsWorld3D world;
+        CHECK(world.init(16u, arena));
+
+        BodyDesc3D bar{};
+        bar.pos = {0.0f, 1.0f, 0.0f};
+        bar.half_extents = {2.0f, 0.5f, 0.3f};
+        bar.shape = ShapeType::AABB;
+        bar.is_static = 1u;
+        bar.friction = 0.6f;
+
+        BodyDesc3D cap{};
+        cap.pos = {arm_pt.x, 2.25f, arm_pt.z};
+        cap.radius = 0.3f;
+        cap.height = 1.2f;
+        cap.shape = ShapeType::Capsule;
+        cap.inv_mass = 1.0f;
+        cap.friction = 0.6f;
+
+        u32 bar_id = kInvalidBody;
+        u32 cap_id = kInvalidBody;
+        if (cap_first != 0u) {
+            cap_id = world.add_body(cap);
+            bar_id = world.add_body(bar);
+        } else {
+            bar_id = world.add_body(bar);
+            cap_id = world.add_body(cap);
+        }
+        world.set_rotation(bar_id, yaw45);
+
+        Contact3D contacts[8]{};
+        bool saw_contact = false;
+        for (u32 tick = 0u; tick < 60u; ++tick) {
+            const u32 nc = world.step(scratch, 1.0f / 60.0f, {0.0f, -9.81f, 0.0f}, contacts, 8u);
+            if (nc > 0u) saw_contact = true;
+        }
+        CHECK(saw_contact);
+        CHECK(world.position(cap_id).y > 1.85f);
+
+        scratch.shutdown();
+        arena.shutdown();
+    }
+
+    memory::LinearArena arena;
+    CHECK(arena.init(1024ULL * 1024ULL, 64ULL * 1024ULL, memory::MEM_PHYSICS));
+    memory::FrameStackAllocator scratch;
+    CHECK(scratch.init(256ULL * 1024ULL, memory::MEM_PHYSICS));
+
+    PhysicsWorld3D world;
+    CHECK(world.init(16u, arena));
+
+    // Low ceiling above grounded capsule must NOT trigger step-up
+    BodyDesc3D floor{};
+    floor.pos = {0.0f, -0.5f, 0.0f};
+    floor.half_extents = {5.0f, 0.5f, 5.0f};
+    floor.shape = ShapeType::AABB;
+    floor.is_static = 1u;
+    (void)world.add_body(floor);
+
+    BodyDesc3D ceil{};
+    ceil.pos = {0.0f, 1.75f, 1.0f};
+    ceil.half_extents = {2.0f, 0.5f, 2.0f};  // bottom at y = 1.25
+    ceil.shape = ShapeType::AABB;
+    ceil.is_static = 1u;
+    (void)world.add_body(ceil);
+
+    BodyDesc3D mover{};
+    mover.pos = {0.0f, 0.6f, 0.0f};
+    mover.radius = 0.3f;
+    mover.height = 1.2f;  // top at y = 1.20
+    mover.shape = ShapeType::Capsule;
+    mover.inv_mass = 1.0f;
+    const u32 mover_id = world.add_body(mover);
+
+    MoveSlideResult last_ms{};
+    for (u32 tick = 0u; tick < 30u; ++tick) {
+        last_ms = world.move_and_slide(mover_id, {0.0f, 0.5f, 4.0f}, 1.0f / 60.0f, 0.7f, 0.5f);
+    }
+    CHECK(last_ms.pos.y <= 0.75f);
+
+    // NaN/Inf sanitization in add_body() and move_and_slide()
+    const f32 nan_v = std::numeric_limits<f32>::quiet_NaN();
+    const f32 inf_v = std::numeric_limits<f32>::infinity();
+    BodyDesc3D bad{};
+    bad.pos = {nan_v, inf_v, nan_v};
+    bad.vel = {inf_v, nan_v, inf_v};
+    bad.half_extents = {nan_v, -1.0f, inf_v};
+    bad.restitution = nan_v;
+    bad.friction = nan_v;
+    bad.shape = ShapeType::AABB;
+    bad.inv_mass = 1.0f;
+    const u32 bad_id = world.add_body(bad);
+    CHECK(bad_id != kInvalidBody);
+    const Vec3 bp = world.position(bad_id);
+    const Vec3 bv = world.velocity(bad_id);
+    CHECK(std::isfinite(bp.x) && std::isfinite(bp.y) && std::isfinite(bp.z));
+    CHECK(std::isfinite(bv.x) && std::isfinite(bv.y) && std::isfinite(bv.z));
+    const MoveSlideResult bad_ms = world.move_and_slide(mover_id, {nan_v, inf_v, nan_v}, 1.0f / 60.0f);
+    CHECK(std::isfinite(bad_ms.pos.x) && std::isfinite(bad_ms.pos.y) && std::isfinite(bad_ms.pos.z));
+    CHECK(std::isfinite(bad_ms.vel.x) && std::isfinite(bad_ms.vel.y) && std::isfinite(bad_ms.vel.z));
+    world.remove_body(bad_id);
+
+    // sleep_timer_ contributes to state_hash() while a calm body is counting down to sleep
+    BodyDesc3D calm{};
+    calm.pos = {3.0f, 0.5f, 0.0f};
+    calm.half_extents = {0.5f, 0.5f, 0.5f};
+    calm.shape = ShapeType::AABB;
+    calm.inv_mass = 1.0f;
+    calm.friction = 0.6f;
+    const u32 calm_id = world.add_body(calm);
+    for (u32 tick = 0u; tick < 10u; ++tick) {
+        (void)world.step(scratch, 1.0f / 60.0f, {0.0f, -9.81f, 0.0f}, nullptr, 0u);
+    }
+    CHECK(!world.is_sleeping(calm_id));
+    const u64 h1 = world.state_hash();
+    (void)world.step(scratch, 1.0f / 60.0f, {0.0f, -9.81f, 0.0f}, nullptr, 0u);
+    CHECK(!world.is_sleeping(calm_id));
+    CHECK(world.state_hash() != h1);
+
+    scratch.shutdown();
+    arena.shutdown();
+}
+
 }  // namespace
 
 int main() {
@@ -903,5 +1037,6 @@ int main() {
     test_3d_fast_sphere_ccd_no_tunnel();
     test_obb_large_floor_contact_point();
     test_obb_raycast_ccd_and_sleep_wake();
+    test_obb_capsule_nan_ceiling_and_sleep_hash();
     return test::finish("test_physics3d_particles");
 }

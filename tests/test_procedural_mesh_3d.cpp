@@ -101,6 +101,21 @@ int main() {
         CHECK(cx * nx + cy * ny + cz * nz > 0.0f);
     }
 
+    // 6. Post-narrowing float overflow rejection
+    CHECK(!geai::proc3d::compile_recipe_json(
+        R"({"parts":[{"shape":"box","pos":[1e308,0,0]}]})", bad, err));
+
+    // 7. kMaxParts cap rejection (513 parts > 512)
+    std::string too_many = R"({"parts":[)";
+    for (size_t i = 0u; i < static_cast<size_t>(geai::proc3d::kMaxParts) + 1u; ++i) {
+        if (i > 0u) too_many += ',';
+        too_many += R"({"shape":"box"})";
+    }
+    too_many += "]}";
+    err.clear();
+    CHECK(!geai::proc3d::compile_recipe_json(too_many, bad, err));
+    CHECK(!err.empty());
+
     if (g_failures == 0) {
         std::printf("PASS test_procedural_mesh_3d\n");
         return 0;

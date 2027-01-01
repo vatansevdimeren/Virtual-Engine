@@ -1,12 +1,14 @@
 #include "heap_check.hpp"
 #include "test_support.hpp"
 
+#include "agent/agent_common.hpp"
 #include "agent/host_bridge.hpp"
 #include "geai/gpu_renderer.hpp"
 #include "geai/module_api.h"
 #include "geai/sequencer_qa.hpp"
 
 #include <cmath>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -237,6 +239,130 @@ void test_anomaly_details_and_scenario_keys() {
     CHECK((spec.steps[0].mouse_buttons & 1u) != 0u);
 }
 
+void test_v51_regressions() {
+    // 1. Partial physics_3d_poll_contacts preserves unread tail
+    FrameCaptureBuffer capture;
+    GeaiHostContext ctx{};
+    init_host_context(ctx, capture);
+    ctx.physics_3d_clear(ctx.render_user);
+    (void)ctx.physics_3d_add_box(ctx.render_user, -20.0f, -1.0f, -20.0f, 20.0f, 0.0f, 20.0f, 1u);
+    for (u32 i = 0u; i < 3u; ++i) {
+        (void)ctx.physics_3d_add_dynamic_box(
+            ctx.render_user, static_cast<f32>(i) * 3.0f - 3.0f, 0.45f, 0.0f, 0.5f, 0.5f, 0.5f, 1.0f, 1u);
+    }
+    for (u32 t = 0u; t < 10u; ++t) {
+        ctx.physics_3d_step(ctx.render_user, 1.0f / 60.0f, -9.81f);
+    }
+    const u32 avail = ctx.physics_3d_poll_contacts(ctx.render_user, nullptr, 0u);
+    CHECK(avail >= 2u);
+    GeaiPhysicsContact3D one[1]{};
+    CHECK(ctx.physics_3d_poll_contacts(ctx.render_user, one, 1u) == 1u);
+    const u32 remaining = ctx.physics_3d_poll_contacts(ctx.render_user, nullptr, 0u);
+    CHECK(remaining == avail - 1u);
+    std::vector<GeaiPhysicsContact3D> rest(remaining > 0u ? remaining : 1u);
+    CHECK(ctx.physics_3d_poll_contacts(ctx.render_user, rest.data(), remaining) == remaining);
+    CHECK(ctx.physics_3d_poll_contacts(ctx.render_user, nullptr, 0u) == 0u);
+
+    // 2. Scenario parser u32 clamping & 1-char VK allowlist
+    const std::string edge_scen = R"JSON({
+        "name": "clamp_test",
+        "ticks": 20,
+        "inputs": [
+            {
+                "start_tick": -10,
+                "end_tick": 1e18,
+                "keys": ["a", "9", " ", "!", "/", 256, -1]
+            }
+        ],
+        "assertions": {
+            "min_quads": -5,
+            "max_anomalies": 1e18
+        }
+    })JSON";
+    geai::sequencer::ScenarioSpec spec{};
+    std::string err;
+    CHECK(geai::sequencer::parse_scenario_json(edge_scen, spec, err));
+    CHECK(spec.steps.size() == 1u);
+    if (spec.steps.size() == 1u) {
+        CHECK(spec.steps[0].start_tick == 0u);
+        CHECK(spec.steps[0].end_tick == 0xFFFFFFFFu);
+        CHECK(spec.steps[0].keys.size() == 3u);
+        if (spec.steps[0].keys.size() == 3u) {
+            CHECK(spec.steps[0].keys[0] == static_cast<u8>('A'));
+            CHECK(spec.steps[0].keys[1] == static_cast<u8>('9'));
+            CHECK(spec.steps[0].keys[2] == static_cast<u8>(' '));
+        }
+    }
+    CHECK(spec.assertions.min_quads == 0u);
+    CHECK(spec.assertions.max_anomalies == 0xFFFFFFFFu);
+
+    // 3. apply_scenario_tick_inputs() edge detection and key release
+    FrameCaptureBuffer icap;
+    GeaiHostContext ictx{};
+    init_host_context(ictx, icap);
+    std::vector<geai::sequencer::ScriptedStep> steps(1u);
+    steps[0].start_tick = 2u;
+    steps[0].end_tick = 3u;
+    steps[0].keys.push_back(static_cast<u8>('W'));
+
+    apply_scenario_tick_inputs(icap, ictx, 1u, &steps);
+    CHECK(icap.input_state.keys['W'] == 0u && icap.input_state.keys_pressed['W'] == 0u);
+    apply_scenario_tick_inputs(icap, ictx, 2u, &steps);
+    CHECK(icap.input_state.keys['W'] == 1u && icap.input_state.keys_pressed['W'] == 1u);
+    apply_scenario_tick_inputs(icap, ictx, 3u, &steps);
+    CHECK(icap.input_state.keys['W'] == 1u && icap.input_state.keys_pressed['W'] == 0u);
+    apply_scenario_tick_inputs(icap, ictx, 4u, &steps);
+    CHECK(icap.input_state.keys['W'] == 0u && icap.input_state.keys_pressed['W'] == 0u);
+
+    // 4. BuiltinMeshCache::reset_gpu_handles() and DX11 directional light NaN/negative guard
+    geai::gpu::Dx11Renderer renderer;
+    geai::gpu::GpuConfig gcfg{};
+    gcfg.width = 320u;
+    gcfg.height = 180u;
+    gcfg.headless = true;
+    const bool init_ok = renderer.init(gcfg, err);
+    CHECK(init_ok);
+    if (init_ok) {
+        BuiltinMeshCache cache;
+        cache.meshes[0].gpu_mesh_id = 77u;
+        cache.meshes[0].gpu_renderer_ptr = &renderer;
+        cache.reset_gpu_handles();
+        CHECK(cache.meshes[0].gpu_mesh_id == 0u);
+        CHECK(cache.meshes[0].gpu_renderer_ptr == nullptr);
+
+        const f32 nan_v = std::numeric_limits<f32>::quiet_NaN();
+        GeaiDirectionalLight3D bad_dl{};
+        bad_dl.dir_x = 0.0f; bad_dl.dir_y = 1.0f; bad_dl.dir_z = 0.0f;
+        bad_dl.r = nan_v; bad_dl.g = -2.0f; bad_dl.b = 1.0f;
+        bad_dl.intensity = -5.0f; bad_dl.ambient = nan_v;
+        ctx.set_directional_light_3d(ctx.render_user, &bad_dl);
+        CHECK(capture.anomalies == 1u);
+        CHECK(capture.anomaly_details.size() == 1u);
+        if (capture.anomaly_details.size() == 1u) {
+            CHECK(capture.anomaly_details[0].callback == "set_directional_light_3d");
+            CHECK(capture.anomaly_details[0].reason == "non-finite field");
+        }
+
+        GeaiDirectionalLight3D neg_dl{};
+        neg_dl.dir_x = 0.0f; neg_dl.dir_y = 1.0f; neg_dl.dir_z = 0.0f;
+        neg_dl.r = -1.0f; neg_dl.g = -2.0f; neg_dl.b = -3.0f;
+        neg_dl.intensity = -1.0f; neg_dl.ambient = -0.5f;
+        ctx.set_directional_light_3d(ctx.render_user, &neg_dl);
+        CHECK(capture.dir_light_3d_override.r == 0.0f);
+        CHECK(capture.dir_light_3d_override.g == 0.0f);
+        CHECK(capture.dir_light_3d_override.b == 0.0f);
+        CHECK(capture.dir_light_3d_override.intensity == 0.0f);
+        CHECK(capture.dir_light_3d_override.ambient == 0.0f);
+
+        render_captured_frame(renderer, capture, cache, false, 0.5f, true, true, false, nullptr);
+        std::vector<u8> rgb;
+        CHECK(renderer.readback_rgb24(rgb));
+        CHECK(rgb.size() == 320u * 180u * 3u);
+        renderer.shutdown();
+    }
+    CHECK(capture.anomalies == 1u);
+}
+
 }  // namespace
 
 int main() {
@@ -244,5 +370,6 @@ int main() {
     test_physics_rot_impulse_sleep_contacts();
     test_world_to_screen_and_render_v51();
     test_anomaly_details_and_scenario_keys();
+    test_v51_regressions();
     return test::finish("test_abi_v51");
 }

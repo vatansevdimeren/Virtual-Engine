@@ -97,6 +97,14 @@ int main() {
         CHECK(a2 != nullptr && a2->find("big_v") != nullptr && a2->find("big_v")->as_number() > 1e79);
     }
 
+    // Verify kMaxTraceEvents cap is enforced on reserve() and add_complete()
+    geai::trace::ChromeTraceWriter cap_writer;
+    cap_writer.reserve(geai::trace::ChromeTraceWriter::kMaxTraceEvents + 100u);
+    for (geai::usize i = 0u; i < geai::trace::ChromeTraceWriter::kMaxTraceEvents + 16u; ++i) {
+        cap_writer.add_complete("e", "c", i, 1u, 1u, 1u);
+    }
+    CHECK(cap_writer.event_count() == geai::trace::ChromeTraceWriter::kMaxTraceEvents);
+
     if (g_failures == 0) {
         std::printf("PASS test_trace_export\n");
         return 0;
