@@ -2,6 +2,7 @@
 
 #include "geai/module_api.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -41,6 +42,7 @@ constexpr uint32_t kLayerWorld  = 1u << 0;
 constexpr uint32_t kLayerProp   = 1u << 1;
 constexpr uint32_t kLayerEnemy  = 1u << 2;
 constexpr uint32_t kLayerGrenade = 1u << 3;
+constexpr uint32_t kInvalidBodyId = 0xFFFFFFFFu;
 
 // Deterministic Inter-Module Event IDs
 enum EventType : uint32_t {
@@ -145,6 +147,7 @@ struct AegisState {
 
     // World bootstrap flags
     uint32_t world_built;
+    uint32_t wave_initialized;
     uint32_t wave;
     uint32_t score;
     uint32_t kills;

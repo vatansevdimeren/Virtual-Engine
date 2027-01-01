@@ -4,7 +4,9 @@
 
 namespace aegis_bastion {
 
-static void detonate_at(GeaiHostContext* ctx, AegisState& st, float ex, float ey, float ez, float radius, float max_dmg) noexcept {
+static void detonate_at(GeaiHostContext* ctx, AegisState& st, float ex, float ey, float ez,
+                        float radius, float max_dmg, int depth = 0) noexcept {
+    if (depth > 3) return;
     spawn_decal(st, ex, 0.02f, ez, 3.6f, 0u);
     for (uint32_t k = 0u; k < 14u; ++k) {
         const float a = rand_range(st.rng_state, 0.0f, 2.0f * kPi);
@@ -33,7 +35,7 @@ static void detonate_at(GeaiHostContext* ctx, AegisState& st, float ex, float ey
                 st.combo = (st.combo_timer > 0.0f) ? (st.combo + 1u) : 1u;
                 st.combo_timer = 4.0f;
                 st.score += (100u + static_cast<uint32_t>(e.archetype) * 75u) * st.combo;
-                if (ctx->publish_event != nullptr) {
+                if (GEAI_HOST_HAS(ctx, publish_event) && ctx->publish_event != nullptr) {
                     GeaiEvent ev{};
                     ev.type_id = kEvtEnemyKilled;
                     ev.sender_id = i + 100u;
@@ -45,8 +47,47 @@ static void detonate_at(GeaiHostContext* ctx, AegisState& st, float ex, float ey
         }
     }
 
+    // Radial damage, physics impulses & chain-detonation on crates/barrels
+    uint32_t chain_indices[kMaxProps]{};
+    uint32_t chain_count = 0u;
+    const bool has_imp = GEAI_HOST_HAS(ctx, physics_3d_apply_impulse_at_point) &&
+                         ctx->physics_3d_apply_impulse_at_point != nullptr;
+    const bool has_rm = GEAI_HOST_HAS(ctx, physics_3d_remove_body) &&
+                        ctx->physics_3d_remove_body != nullptr;
+    for (uint32_t i = 0u; i < kMaxProps; ++i) {
+        DynamicProp& pr = st.props[i];
+        if (!pr.active) continue;
+        const float dx = pr.x - ex;
+        const float dy = pr.y - ey;
+        const float dz = pr.z - ez;
+        const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+        if (dist >= radius) continue;
+        const float falloff = 1.0f - (dist / radius);
+        if (has_imp && pr.phys_body_id != kInvalidBodyId && dist > 1e-4f) {
+            const float imp = 85.0f * falloff;
+            ctx->physics_3d_apply_impulse_at_point(
+                ctx->render_user, pr.phys_body_id,
+                (dx / dist) * imp, (dy / dist + 0.6f) * imp, (dz / dist) * imp,
+                pr.x, pr.y - pr.half_ext * 0.25f, pr.z);
+        }
+        pr.hp -= max_dmg * (0.35f + 0.65f * falloff);
+        pr.flash = 1.0f;
+        if (pr.hp <= 0.0f) {
+            pr.active = 0u;
+            if (pr.phys_body_id != kInvalidBodyId && has_rm) {
+                ctx->physics_3d_remove_body(ctx->render_user, pr.phys_body_id);
+            }
+            pr.phys_body_id = kInvalidBodyId;
+            if (pr.kind == 1u && chain_count < kMaxProps) {
+                chain_indices[chain_count++] = i;
+            } else {
+                st.score += 25u;
+            }
+        }
+    }
+
     st.camera_shake = std::max(st.camera_shake, 0.45f);
-    if (ctx->publish_event != nullptr) {
+    if (GEAI_HOST_HAS(ctx, publish_event) && ctx->publish_event != nullptr) {
         GeaiEvent ev{};
         ev.type_id = kEvtExplosion;
         ev.sender_id = 1u;
@@ -56,6 +97,11 @@ static void detonate_at(GeaiHostContext* ctx, AegisState& st, float ex, float ey
     }
     if (ctx->emit_sfx_spatial != nullptr) {
         ctx->emit_sfx_spatial(ctx->render_user, GEAI_SFX_EXPLOSION, ex * 10.0f, ez * 10.0f, 0.65f, 0.92f);
+    }
+
+    for (uint32_t k = 0u; k < chain_count; ++k) {
+        const DynamicProp& bp = st.props[chain_indices[k]];
+        detonate_at(ctx, st, bp.x, bp.y, bp.z, 7.5f, 110.0f, depth + 1);
     }
 }
 
@@ -72,7 +118,7 @@ static void fire_player_weapon(GeaiHostContext* ctx, AegisState& st) noexcept {
     int hit_prop = -1;
 
     // 1. Check 3D raycast against static physics world
-    if (ctx->physics_3d_raycast != nullptr) {
+    if (GEAI_HOST_HAS(ctx, physics_3d_raycast) && ctx->physics_3d_raycast != nullptr) {
         GeaiRaycastHit3D hit{};
         if (ctx->physics_3d_raycast(ctx->render_user, ox, oy, oz, fx, fy, fz, best_t, kLayerWorld, &hit) && hit.hit) {
             best_t = hit.t;
@@ -157,13 +203,18 @@ static void fire_player_weapon(GeaiHostContext* ctx, AegisState& st) noexcept {
         DynamicProp& pr = st.props[hit_prop];
         pr.hp -= 20.0f;
         pr.flash = 1.0f;
-        if (pr.kind == 1u && pr.hp <= 0.0f) {
+        if (pr.hp <= 0.0f) {
             pr.active = 0u;
-            if (pr.phys_body_id != 0u && ctx->physics_3d_remove_body != nullptr) {
+            if (pr.phys_body_id != kInvalidBodyId &&
+                GEAI_HOST_HAS(ctx, physics_3d_remove_body) && ctx->physics_3d_remove_body != nullptr) {
                 ctx->physics_3d_remove_body(ctx->render_user, pr.phys_body_id);
-                pr.phys_body_id = 0u;
             }
-            detonate_at(ctx, st, pr.x, pr.y, pr.z, 7.5f, 110.0f);
+            pr.phys_body_id = kInvalidBodyId;
+            if (pr.kind == 1u) {
+                detonate_at(ctx, st, pr.x, pr.y, pr.z, 7.5f, 110.0f);
+            } else {
+                st.score += 25u;
+            }
         }
     }
 
@@ -187,7 +238,7 @@ int ab_tick_player_ctrl(GeaiHostContext* ctx) {
     const float dt = (ctx->dt > 0.0f && ctx->dt < 0.1f) ? ctx->dt : (1.0f / 60.0f);
 
     // Consume events (demonstrates subscriber side of ABI v5.0 Event Bus)
-    if (ctx->poll_events != nullptr) {
+    if (GEAI_HOST_HAS(ctx, poll_events) && ctx->poll_events != nullptr) {
         const GeaiEvent* events = nullptr;
         const uint32_t ev_count = ctx->poll_events(ctx->event_user, &events);
         st->events_consumed_total += ev_count;
@@ -216,7 +267,7 @@ int ab_tick_player_ctrl(GeaiHostContext* ctx) {
     const bool has_btn_input = (ctx->buttons != 0u) || (ctx->mouse_buttons != 0u);
     bool key_c_pressed = false;
     bool key_q_pressed = false;
-    if (ctx->input_state != nullptr) {
+    if (GEAI_HOST_HAS(ctx, input_state) && ctx->input_state != nullptr) {
         if (std::fabs(ctx->input_state->mouse_dx) > 0.01f || std::fabs(ctx->input_state->mouse_dy) > 0.01f) {
             st->manual_control = 1u;
             st->pyaw = wrap_angle(st->pyaw + ctx->input_state->mouse_dx * 0.0045f);
@@ -315,7 +366,7 @@ int ab_tick_player_ctrl(GeaiHostContext* ctx) {
     }
 
     // Move player using ABI v4.11+ Capsule Character Controller
-    if (ctx->character_3d_move_and_slide != nullptr) {
+    if (GEAI_HOST_HAS(ctx, character_3d_move_and_slide) && ctx->character_3d_move_and_slide != nullptr) {
         GeaiCharMoveResult3D res{};
         if (ctx->character_3d_move_and_slide(
                 ctx->render_user,
@@ -357,10 +408,11 @@ int ab_tick_player_ctrl(GeaiHostContext* ctx) {
             g.x = st->px + fx * 1.1f;
             g.y = st->py + 0.6f;
             g.z = st->pz + fz * 1.1f;
-            g.phys_body_id = 0u;
-            if (ctx->physics_3d_add_sphere != nullptr) {
+            g.phys_body_id = kInvalidBodyId;
+            if (GEAI_HOST_HAS(ctx, physics_3d_add_sphere) && ctx->physics_3d_add_sphere != nullptr) {
                 g.phys_body_id = ctx->physics_3d_add_sphere(ctx->render_user, g.x, g.y, g.z, 0.28f, 2.0f, kLayerGrenade);
-                if (g.phys_body_id != 0u && ctx->physics_3d_set_body_vel != nullptr) {
+                if (g.phys_body_id != kInvalidBodyId &&
+                    GEAI_HOST_HAS(ctx, physics_3d_set_body_vel) && ctx->physics_3d_set_body_vel != nullptr) {
                     ctx->physics_3d_set_body_vel(ctx->render_user, g.phys_body_id, fx * 15.0f, 6.5f, fz * 15.0f);
                 }
             }
@@ -373,14 +425,16 @@ int ab_tick_player_ctrl(GeaiHostContext* ctx) {
         Grenade& g = st->grenades[i];
         if (!g.active) continue;
         g.fuse -= dt;
-        if (g.phys_body_id != 0u && ctx->physics_3d_get_body_pos != nullptr) {
+        if (g.phys_body_id != kInvalidBodyId &&
+            GEAI_HOST_HAS(ctx, physics_3d_get_body_pos) && ctx->physics_3d_get_body_pos != nullptr) {
             ctx->physics_3d_get_body_pos(ctx->render_user, g.phys_body_id, &g.x, &g.y, &g.z);
         }
         if (g.fuse <= 0.0f) {
             g.active = 0u;
-            if (g.phys_body_id != 0u && ctx->physics_3d_remove_body != nullptr) {
+            if (g.phys_body_id != kInvalidBodyId &&
+                GEAI_HOST_HAS(ctx, physics_3d_remove_body) && ctx->physics_3d_remove_body != nullptr) {
                 ctx->physics_3d_remove_body(ctx->render_user, g.phys_body_id);
-                g.phys_body_id = 0u;
+                g.phys_body_id = kInvalidBodyId;
             }
             detonate_at(ctx, *st, g.x, std::max(g.y, 0.2f), g.z, 8.5f, 130.0f);
         }

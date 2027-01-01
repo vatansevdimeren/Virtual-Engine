@@ -98,6 +98,13 @@ struct BuiltinMeshCache {
     bool initialized = false;
 
     void init();
+
+    void reset_gpu_handles() noexcept {
+        for (auto& m : meshes) {
+            m.gpu_mesh_id = 0u;
+            m.gpu_renderer_ptr = nullptr;
+        }
+    }
 };
 
 // ============================================================================

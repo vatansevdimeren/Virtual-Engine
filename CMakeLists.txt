@@ -579,14 +579,13 @@ if(GEAI_BUILD_TESTS)
         endif()
         if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/games/aegis_bastion/assets/turret_tower.mesh.json")
             add_test(NAME agent_gen3d_turret_tower
-                COMMAND geai_agent asset-gen-3d "${CMAKE_CURRENT_SOURCE_DIR}/games/aegis_bastion/assets/turret_tower.glb" --mesh-json "${CMAKE_CURRENT_SOURCE_DIR}/games/aegis_bastion/assets/turret_tower.mesh.json" --preview-out "${CMAKE_CURRENT_BINARY_DIR}/turret_tower_turntable.png" --size 512)
+                COMMAND geai_agent asset-gen-3d "${CMAKE_CURRENT_BINARY_DIR}/gen3d_turret_tower.glb" --mesh-json "${CMAKE_CURRENT_SOURCE_DIR}/games/aegis_bastion/assets/turret_tower.mesh.json" --preview-out "${CMAKE_CURRENT_BINARY_DIR}/turret_tower_turntable.png" --size 512)
             add_test(NAME agent_gen3d_hover_drone
-                COMMAND geai_agent asset-gen-3d "${CMAKE_CURRENT_SOURCE_DIR}/games/aegis_bastion/assets/hover_drone.glb" --mesh-json "${CMAKE_CURRENT_SOURCE_DIR}/games/aegis_bastion/assets/hover_drone.mesh.json" --preview-out "${CMAKE_CURRENT_BINARY_DIR}/hover_drone_turntable.png" --size 512)
+                COMMAND geai_agent asset-gen-3d "${CMAKE_CURRENT_BINARY_DIR}/gen3d_hover_drone.glb" --mesh-json "${CMAKE_CURRENT_SOURCE_DIR}/games/aegis_bastion/assets/hover_drone.mesh.json" --preview-out "${CMAKE_CURRENT_BINARY_DIR}/hover_drone_turntable.png" --size 512)
             add_test(NAME agent_gen3d_bastion_mech
-                COMMAND geai_agent asset-gen-3d "${CMAKE_CURRENT_SOURCE_DIR}/games/aegis_bastion/assets/bastion_mech.glb" --mesh-json "${CMAKE_CURRENT_SOURCE_DIR}/games/aegis_bastion/assets/bastion_mech.mesh.json" --preview-out "${CMAKE_CURRENT_BINARY_DIR}/bastion_mech_turntable.png" --size 512)
+                COMMAND geai_agent asset-gen-3d "${CMAKE_CURRENT_BINARY_DIR}/gen3d_bastion_mech.glb" --mesh-json "${CMAKE_CURRENT_SOURCE_DIR}/games/aegis_bastion/assets/bastion_mech.mesh.json" --preview-out "${CMAKE_CURRENT_BINARY_DIR}/bastion_mech_turntable.png" --size 512)
             add_test(NAME agent_level3d_validate_bastion
                 COMMAND geai_agent level3d-validate "${CMAKE_CURRENT_SOURCE_DIR}/games/aegis_bastion/assets/bastion_arena.level3d.json")
-            set_tests_properties(agent_level3d_validate_bastion PROPERTIES DEPENDS "agent_gen3d_turret_tower;agent_gen3d_hover_drone;agent_gen3d_bastion_mech")
             add_test(NAME agent_level3d_preview_bastion
                 COMMAND geai_agent level3d-preview "${CMAKE_CURRENT_SOURCE_DIR}/games/aegis_bastion/assets/bastion_arena.level3d.json" --out "${CMAKE_CURRENT_BINARY_DIR}/bastion_arena_multicam.png" --multi-cam --som --audit-visual)
             set_tests_properties(agent_level3d_preview_bastion PROPERTIES DEPENDS agent_level3d_validate_bastion)

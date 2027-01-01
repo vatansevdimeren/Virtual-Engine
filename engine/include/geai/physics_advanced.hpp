@@ -211,9 +211,13 @@ inline ContactInfo intersect_obb_obb(const OBB3D& a, const OBB3D& b) noexcept {
 
     f32 min_overlap = std::numeric_limits<f32>::max();
     Vec3f best_axis{};
+    i32 best_type = -1;   // 0 = A face, 1 = B face, 2 = edge-edge
+    i32 best_idx_a = 0;
+    i32 best_idx_b = 0;
     bool best_valid = false;
 
-    auto test_axis = [&](Vec3f axis_world, f32 ra, f32 rb, f32 dist_signed) noexcept -> bool {
+    auto test_axis = [&](Vec3f axis_world, f32 ra, f32 rb, f32 dist_signed,
+                         i32 axis_type, i32 idx_a, i32 idx_b) noexcept -> bool {
         const f32 len_sq = axis_world.length_sq();
         if (len_sq <= 1e-10f) {
             return true;  // Near-parallel cross-product axis; cannot prove separation.
@@ -233,6 +237,9 @@ inline ContactInfo intersect_obb_obb(const OBB3D& a, const OBB3D& b) noexcept {
                 n = -n;
             }
             best_axis = n;
+            best_type = axis_type;
+            best_idx_a = idx_a;
+            best_idx_b = idx_b;
             best_valid = true;
         }
         return true;
@@ -242,7 +249,7 @@ inline ContactInfo intersect_obb_obb(const OBB3D& a, const OBB3D& b) noexcept {
     for (i32 i = 0; i < 3; ++i) {
         const f32 ra = ea[i];
         const f32 rb = eb[0] * abs_r[i][0] + eb[1] * abs_r[i][1] + eb[2] * abs_r[i][2];
-        if (!test_axis(a.axes[i], ra, rb, t[i])) {
+        if (!test_axis(a.axes[i], ra, rb, t[i], 0, i, -1)) {
             return result;
         }
     }
@@ -252,7 +259,7 @@ inline ContactInfo intersect_obb_obb(const OBB3D& a, const OBB3D& b) noexcept {
         const f32 ra = ea[0] * abs_r[0][j] + ea[1] * abs_r[1][j] + ea[2] * abs_r[2][j];
         const f32 rb = eb[j];
         const f32 dist = t[0] * r[0][j] + t[1] * r[1][j] + t[2] * r[2][j];
-        if (!test_axis(b.axes[j], ra, rb, dist)) {
+        if (!test_axis(b.axes[j], ra, rb, dist, 1, -1, j)) {
             return result;
         }
     }
@@ -272,7 +279,7 @@ inline ContactInfo intersect_obb_obb(const OBB3D& a, const OBB3D& b) noexcept {
             const f32 ra = ea[i1] * abs_r[i2][j] + ea[i2] * abs_r[i1][j];
             const f32 rb = eb[j1] * abs_r[i][j2] + eb[j2] * abs_r[i][j1];
             const f32 dist = t[i2] * r[i1][j] - t[i1] * r[i2][j];
-            if (!test_axis(cross_axis, ra, rb, dist)) {
+            if (!test_axis(cross_axis, ra, rb, dist, 2, i, j)) {
                 return result;
             }
         }
@@ -285,19 +292,159 @@ inline ContactInfo intersect_obb_obb(const OBB3D& a, const OBB3D& b) noexcept {
     result.hit = true;
     result.penetration = min_overlap;
     result.normal = best_axis;
-    // Approximate contact point as the midpoint between support points along the separating normal.
-    auto support_point = [](const OBB3D& box, Vec3f dir) noexcept -> Vec3f {
-        const f32 ex[3] = {box.half_extents.x, box.half_extents.y, box.half_extents.z};
-        Vec3f p = box.center;
-        for (i32 i = 0; i < 3; ++i) {
-            const f32 s = (dir.dot(box.axes[i]) >= 0.0f) ? 1.0f : -1.0f;
-            p += box.axes[i] * (s * ex[i]);
+
+    if (best_type == 0 || best_type == 1) {
+        // Face-face contact: clip incident face polygon against reference face side planes
+        // so large floors/walls never yield extreme corner support points.
+        const OBB3D& ref = (best_type == 0) ? a : b;
+        const OBB3D& inc = (best_type == 0) ? b : a;
+        const f32* ref_e = (best_type == 0) ? ea : eb;
+        const f32* inc_e = (best_type == 0) ? eb : ea;
+        const i32 ref_idx = (best_type == 0) ? best_idx_a : best_idx_b;
+        const Vec3f ref_n = (best_type == 0) ? -best_axis : best_axis;
+
+        const i32 u_idx = (ref_idx + 1) % 3;
+        const i32 v_idx = (ref_idx + 2) % 3;
+        const Vec3f ref_u = ref.axes[u_idx];
+        const Vec3f ref_v = ref.axes[v_idx];
+        const f32 ref_eu = ref_e[u_idx];
+        const f32 ref_ev = ref_e[v_idx];
+        const Vec3f ref_face_center = ref.center + ref_n * ref_e[ref_idx];
+
+        i32 inc_idx = 0;
+        f32 max_abs_dot = -1.0f;
+        f32 inc_dot = 0.0f;
+        for (i32 k = 0; k < 3; ++k) {
+            const f32 d = ref_n.dot(inc.axes[k]);
+            const f32 ad = std::fabs(d);
+            if (ad > max_abs_dot) {
+                max_abs_dot = ad;
+                inc_idx = k;
+                inc_dot = d;
+            }
         }
-        return p;
-    };
-    const Vec3f sup_a = support_point(a, -best_axis);
-    const Vec3f sup_b = support_point(b, best_axis);
-    result.point = (sup_a + sup_b) * 0.5f;
+        const f32 inc_sign = (inc_dot > 0.0f) ? -1.0f : 1.0f;
+        const Vec3f inc_center = inc.center + inc.axes[inc_idx] * (inc_sign * inc_e[inc_idx]);
+        const i32 iu = (inc_idx + 1) % 3;
+        const i32 iv = (inc_idx + 2) % 3;
+        const Vec3f inc_u = inc.axes[iu] * inc_e[iu];
+        const Vec3f inc_v = inc.axes[iv] * inc_e[iv];
+
+        Vec3f poly[8]{
+            inc_center - inc_u - inc_v,
+            inc_center + inc_u - inc_v,
+            inc_center + inc_u + inc_v,
+            inc_center - inc_u + inc_v,
+        };
+        usize poly_count = 4u;
+
+        auto clip_plane = [&](Vec3f plane_n, f32 limit) noexcept {
+            if (poly_count == 0u) return;
+            Vec3f out_poly[8]{};
+            usize out_count = 0u;
+            Vec3f prev = poly[poly_count - 1u];
+            f32 prev_d = (prev - ref_face_center).dot(plane_n) - limit;
+            for (usize i = 0u; i < poly_count; ++i) {
+                const Vec3f cur = poly[i];
+                const f32 cur_d = (cur - ref_face_center).dot(plane_n) - limit;
+                const bool prev_in = (prev_d <= 0.0f);
+                const bool cur_in = (cur_d <= 0.0f);
+                if (prev_in != cur_in) {
+                    const f32 denom = prev_d - cur_d;
+                    const f32 frac = (std::fabs(denom) > 1e-8f) ? (prev_d / denom) : 0.0f;
+                    if (out_count < 8u) {
+                        out_poly[out_count++] = prev + (cur - prev) * frac;
+                    }
+                }
+                if (cur_in && out_count < 8u) {
+                    out_poly[out_count++] = cur;
+                }
+                prev = cur;
+                prev_d = cur_d;
+            }
+            for (usize i = 0u; i < out_count; ++i) {
+                poly[i] = out_poly[i];
+            }
+            poly_count = out_count;
+        };
+
+        clip_plane(ref_u, ref_eu);
+        clip_plane(-ref_u, ref_eu);
+        clip_plane(ref_v, ref_ev);
+        clip_plane(-ref_v, ref_ev);
+
+        Vec3f sum_in{};
+        u32 count_in = 0u;
+        Vec3f sum_all{};
+        for (usize i = 0u; i < poly_count; ++i) {
+            sum_all += poly[i];
+            if ((poly[i] - ref_face_center).dot(ref_n) <= 1e-3f) {
+                sum_in += poly[i];
+                ++count_in;
+            }
+        }
+        if (count_in > 0u) {
+            result.point = sum_in * (1.0f / static_cast<f32>(count_in));
+        } else if (poly_count > 0u) {
+            result.point = sum_all * (1.0f / static_cast<f32>(poly_count));
+        } else {
+            result.point = (a.center + b.center) * 0.5f;
+        }
+    } else {
+        // Edge-edge contact: closest midpoint between the two supporting edge segments.
+        Vec3f ca = a.center;
+        Vec3f cb = b.center;
+        for (i32 k = 0; k < 3; ++k) {
+            if (k != best_idx_a) {
+                const f32 s = ((-best_axis).dot(a.axes[k]) >= 0.0f) ? 1.0f : -1.0f;
+                ca += a.axes[k] * (s * ea[k]);
+            }
+            if (k != best_idx_b) {
+                const f32 s = (best_axis.dot(b.axes[k]) >= 0.0f) ? 1.0f : -1.0f;
+                cb += b.axes[k] * (s * eb[k]);
+            }
+        }
+        const Vec3f da = a.axes[best_idx_a] * ea[best_idx_a];
+        const Vec3f db = b.axes[best_idx_b] * eb[best_idx_b];
+        const Vec3f p1 = ca - da;
+        const Vec3f q1 = ca + da;
+        const Vec3f p2 = cb - db;
+        const Vec3f q2 = cb + db;
+
+        const Vec3f d1 = q1 - p1;
+        const Vec3f d2 = q2 - p2;
+        const Vec3f rv = p1 - p2;
+        const f32 aa = d1.dot(d1);
+        const f32 ee = d2.dot(d2);
+        const f32 ff = d2.dot(rv);
+        f32 sc = 0.0f, tc = 0.0f;
+        auto clamp01 = [](f32 x) noexcept { return x < 0.0f ? 0.0f : (x > 1.0f ? 1.0f : x); };
+        if (aa <= 1e-8f && ee <= 1e-8f) {
+            sc = 0.0f; tc = 0.0f;
+        } else if (aa <= 1e-8f) {
+            sc = 0.0f; tc = clamp01(ff / ee);
+        } else {
+            const f32 c = d1.dot(rv);
+            if (ee <= 1e-8f) {
+                tc = 0.0f; sc = clamp01(-c / aa);
+            } else {
+                const f32 bb = d1.dot(d2);
+                const f32 denom = aa * ee - bb * bb;
+                sc = (denom > 1e-8f) ? clamp01((bb * ff - c * ee) / denom) : 0.0f;
+                tc = (bb * sc + ff) / ee;
+                if (tc < 0.0f) {
+                    tc = 0.0f;
+                    sc = clamp01(-c / aa);
+                } else if (tc > 1.0f) {
+                    tc = 1.0f;
+                    sc = clamp01((bb - c) / aa);
+                }
+            }
+        }
+        const Vec3f closest_a = p1 + d1 * sc;
+        const Vec3f closest_b = p2 + d2 * tc;
+        result.point = (closest_a + closest_b) * 0.5f;
+    }
     return result;
 }
 

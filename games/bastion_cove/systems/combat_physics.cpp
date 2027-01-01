@@ -13,10 +13,10 @@ constexpr uint32_t kLayerProjectile = 1u << 2;
 
 constexpr uint32_t kSaveMagic = 0x42435631u; // "BCV1"
 
-constexpr float kCannonCooldown = 0.28f;
-constexpr float kMortarCooldown = 1.20f;
 constexpr float kCannonRadius   = 0.26f;
 constexpr float kMortarRadius   = 0.38f;
+
+uint64_t g_seen_host_tick = 0xFFFFFFFFFFFFFFFFull;
 
 struct HighScoreSave {
     uint32_t magic;
@@ -540,9 +540,10 @@ void process_blast_queue(GeaiHostContext* ctx, CoveState& st,
             r.hit_flash = 0.24f;
             if (dist > 1e-3f) {
                 const float kb = (b.is_keg != 0u ? 4.2f : 2.1f) * falloff;
+                const float prev_z = r.z;
                 r.x += (dx / dist) * kb * 0.18f;
                 r.z += (dz / dist) * kb * 0.18f;
-                clamp_actor_to_island(r.z, r.x, r.z, 0.45f);
+                clamp_actor_to_island(prev_z, r.x, r.z, 0.45f);
                 r.y = island_ground_height(r.x, r.z);
             }
 
@@ -572,6 +573,10 @@ void process_blast_queue(GeaiHostContext* ctx, CoveState& st,
 
 } // namespace
 
+void bc_reset_host_tick_tracker() noexcept {
+    g_seen_host_tick = 0xFFFFFFFFFFFFFFFFull;
+}
+
 int bc_tick_combat_physics(GeaiHostContext* ctx) {
     CoveState* st = get_state(ctx);
     if (!st) return -1;
@@ -586,11 +591,14 @@ int bc_tick_combat_physics(GeaiHostContext* ctx) {
     void* u = ctx->render_user;
 
     // Rebuild static+dynamic Physics3D world on init, hot-reload, restart, or snapshot rollback.
-    const bool needs_rebuild = (st->phys_dirty != 0u) ||
+    const bool host_jumped = (g_seen_host_tick != 0xFFFFFFFFFFFFFFFFull &&
+                              g_seen_host_tick + 1ULL != ctx->tick);
+    const bool needs_rebuild = (st->phys_dirty != 0u) || host_jumped ||
                                (ctx->tick > 0u && st->last_phys_tick + 1ULL != ctx->tick);
     if (needs_rebuild) {
         rebuild_physics_world(ctx, *st);
     }
+    g_seen_host_tick = ctx->tick;
 
     update_audio_env(ctx, *st, needs_rebuild || ctx->tick == 0u);
 

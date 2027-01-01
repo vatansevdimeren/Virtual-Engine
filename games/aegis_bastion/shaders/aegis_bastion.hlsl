@@ -30,7 +30,7 @@ float4 main(PSIn input) : SV_TARGET {
     float3 w = g_scene_tex.Sample(g_linear_clamp, input.uv + float2(-inv_res.x, 0.0f)).rgb;
 
     // Subtle tactical CAS sharpening
-    float3 sharp = c + (c * 4.0f - (n + s + e + w)) * (0.18f * max(params3.w, 0.15f));
+    float3 sharp = c + (c * 4.0f - (n + s + e + w)) * (0.18f * max(params3.w, 0.0f));
     float3 hdr = max(sharp, 0.0f);
 
     float3 bloom = g_bloom_tex.Sample(g_linear_clamp, input.uv).rgb * 0.55f +

@@ -532,22 +532,7 @@ int cmd_qa_gate(int argc, char** argv) {
         ctx.tick = t;
         ctx.dt = 1.0f / 60.0f;
         capture.current_tick = t;
-        sync_input_state_from_buttons(capture, ctx.buttons, ctx.prev_buttons);
-        for (const auto& step : spec.steps) {
-            if (t >= step.start_tick && t <= step.end_tick) {
-                for (u8 vk : step.keys) {
-                    const bool was_down = (capture.input_state.keys[vk] != 0u);
-                    capture.input_state.keys[vk] = 1u;
-                    if (!was_down) capture.input_state.keys_pressed[vk] = 1u;
-                }
-                if (step.has_mouse_screen) {
-                    ctx.mouse_x = step.mouse_x;
-                    ctx.mouse_y = step.mouse_y;
-                    capture.ui_mouse_x = step.mouse_x;
-                    capture.ui_mouse_y = step.mouse_y;
-                }
-            }
-        }
+        apply_scenario_tick_inputs(capture, ctx, t, &spec.steps);
         capture.clear_frame();
         clear_host_error(&capture);
         capture.ui_prev_mouse_buttons = capture.ui_mouse_buttons;
@@ -591,7 +576,7 @@ int cmd_qa_gate(int argc, char** argv) {
     if (spec.assertions.require_state_change && final_hash == init_hash) gate_failures.emplace_back("state unchanged");
 
     std::string det_err;
-    const bool deterministic = run_determinism_check({dll_path}, spec.ticks, inputs, &capture.art_style, final_hash, det_err);
+    const bool deterministic = run_determinism_check({dll_path}, spec.ticks, inputs, &capture.art_style, final_hash, det_err, &spec.steps);
     if (!deterministic) gate_failures.push_back("determinism failed: " + det_err);
 
     // Gate 3: Anti-slop visual audit on captured 4-frame strip
@@ -854,22 +839,7 @@ int cmd_test_scenario(int argc, char** argv) {
         ctx.tick = t;
         ctx.dt = 1.0f / 60.0f;
         capture.current_tick = t;
-        sync_input_state_from_buttons(capture, ctx.buttons, ctx.prev_buttons);
-        for (const auto& step : spec.steps) {
-            if (t >= step.start_tick && t <= step.end_tick) {
-                for (u8 vk : step.keys) {
-                    const bool was_down = (capture.input_state.keys[vk] != 0u);
-                    capture.input_state.keys[vk] = 1u;
-                    if (!was_down) capture.input_state.keys_pressed[vk] = 1u;
-                }
-                if (step.has_mouse_screen) {
-                    ctx.mouse_x = step.mouse_x;
-                    ctx.mouse_y = step.mouse_y;
-                    capture.ui_mouse_x = step.mouse_x;
-                    capture.ui_mouse_y = step.mouse_y;
-                }
-            }
-        }
+        apply_scenario_tick_inputs(capture, ctx, t, &spec.steps);
         capture.clear_frame();
         clear_host_error(&capture);
         capture.ui_prev_mouse_buttons = capture.ui_mouse_buttons;
@@ -906,7 +876,7 @@ int cmd_test_scenario(int argc, char** argv) {
         failures.emplace_back("Simulation state did not change from initial_hash");
     if (spec.assertions.require_deterministic) {
         std::string det_err;
-        if (!run_determinism_check({dll_path}, spec.ticks, inputs, nullptr, final_hash, det_err)) {
+        if (!run_determinism_check({dll_path}, spec.ticks, inputs, nullptr, final_hash, det_err, &spec.steps)) {
             failures.push_back("Determinism check failed: " + det_err);
         }
     }
@@ -1250,6 +1220,7 @@ int cmd_playtest_bot(int argc, char** argv) {
         sync_key(0x20u, (btns & (GEAI_BTN_JUMP | GEAI_BTN_ACTION)) != 0u);  // VK_SPACE
         sync_key(0x10u, (btns & GEAI_BTN_DASH) != 0u);                      // VK_SHIFT
 
+        capture.current_tick = t;
         capture.clear_frame();
         clear_host_error(&capture);
         capture.ui_prev_mouse_buttons = capture.ui_mouse_buttons;

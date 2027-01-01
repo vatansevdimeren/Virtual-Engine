@@ -79,6 +79,11 @@ int solaris_tick_input(GeaiHostContext* ctx) {
     SolarisState* st = get_solaris_state(ctx);
     if (!st) return 1;
 
+    if (st->restart_req != 0u) {
+        reset_solaris_state(st);
+        return 0;
+    }
+
     const float dt = clampf(ctx->dt > 0.0f ? ctx->dt : (1.0f / 60.0f), 0.001f, 0.05f);
     st->world_time += dt;
 
@@ -158,7 +163,8 @@ int solaris_tick_input(GeaiHostContext* ctx) {
 
     if (key_pressed(inp, kVkR)) {
         if (st->game_over || st->victory || key_down(inp, kVkShift)) {
-            st->restart_req = 1u;
+            reset_solaris_state(st);
+            return 0;
         }
     }
 
@@ -177,32 +183,22 @@ int solaris_tick_input(GeaiHostContext* ctx) {
     // --------------------------------------------------------------------
     // Automatic Cursor Lock & Mouse-Look (no RMB hold required)
     // --------------------------------------------------------------------
-    static bool s_auto_lock_init = false;
-    static bool s_user_unlocked = false;
-    static bool s_prev_host_locked = false;
-    static uint32_t s_prev_studio = 0u;
-    static uint32_t s_prev_ended = 0u;
-    static uint32_t s_prev_lmb = 0u;
-
     const bool is_live_window = (GEAI_HOST_HAS(ctx, window_info) &&
                                  ctx->window_info != nullptr &&
-                                 ctx->window_info->framebuffer_w > 0u);
+                                 ctx->window_info->framebuffer_w > 0u &&
+                                 ctx->window_info->framebuffer_h > 0u);
     const uint32_t ended = (st->game_over || st->victory) ? 1u : 0u;
 
     // Edge-detect LMB once so both click-to-recapture and ability casting share it.
     const uint32_t cur_lmb = (mouse_btn & GEAI_MOUSE_LMB) ? 1u : 0u;
-    bool lmb_pressed = (cur_lmb != 0u && s_prev_lmb == 0u);
-    s_prev_lmb = cur_lmb;
+    bool lmb_pressed = (cur_lmb != 0u && st->prev_lmb == 0u);
+    st->prev_lmb = cur_lmb;
 
-    if (is_live_window && !s_auto_lock_init) {
-        s_auto_lock_init = true;
-        s_user_unlocked = false;
+    if (is_live_window && st->auto_lock_init == 0u) {
+        st->auto_lock_init = 1u;
+        st->user_unlocked = 0u;
         st->cursor_locked = 1u;
-        s_prev_host_locked = true;
-        if (GEAI_HOST_HAS(ctx, set_fullscreen) && ctx->set_fullscreen &&
-            ctx->window_info->is_fullscreen == 0u) {
-            ctx->set_fullscreen(ctx->render_user, 1u);
-        }
+        st->prev_host_locked = 1u;
         if (GEAI_HOST_HAS(ctx, set_cursor_locked) && ctx->set_cursor_locked) {
             ctx->set_cursor_locked(ctx->render_user, 1u);
         }
@@ -210,21 +206,21 @@ int solaris_tick_input(GeaiHostContext* ctx) {
         // Sync with host window cursor state (host unlocks cursor on ESC / focus loss)
         const bool host_locked = (ctx->window_info->cursor_locked != 0u);
         st->cursor_locked = host_locked ? 1u : 0u;
-        if (!host_locked && s_prev_host_locked && st->show_studio_panel == 0u && ended == 0u) {
-            s_user_unlocked = true;
+        if (!host_locked && st->prev_host_locked != 0u && st->show_studio_panel == 0u && ended == 0u) {
+            st->user_unlocked = 1u;
         }
     }
 
     // Unlock automatically when Studio Panel opens or match ends; re-lock when closed
-    if (is_live_window && (st->show_studio_panel != s_prev_studio || ended != s_prev_ended)) {
-        const bool want_lock = (st->show_studio_panel == 0u && ended == 0u && !s_user_unlocked);
+    if (is_live_window && (st->show_studio_panel != st->prev_studio || ended != st->prev_ended)) {
+        const bool want_lock = (st->show_studio_panel == 0u && ended == 0u && st->user_unlocked == 0u);
         st->cursor_locked = want_lock ? 1u : 0u;
         if (GEAI_HOST_HAS(ctx, set_cursor_locked) && ctx->set_cursor_locked) {
             ctx->set_cursor_locked(ctx->render_user, st->cursor_locked);
         }
     }
-    s_prev_studio = st->show_studio_panel;
-    s_prev_ended = ended;
+    st->prev_studio = st->show_studio_panel;
+    st->prev_ended = ended;
 
     bool toggle_cursor = false;
     if (st->cursor_toggle_req != 0u) {
@@ -235,15 +231,15 @@ int solaris_tick_input(GeaiHostContext* ctx) {
         toggle_cursor = true;
     }
     if (key_pressed(inp, kVkEscape)) {
-        if (s_prev_host_locked) {
-            s_user_unlocked = true;
+        if (st->prev_host_locked != 0u) {
+            st->user_unlocked = 1u;
             st->cursor_locked = 0u;
             if (GEAI_HOST_HAS(ctx, set_cursor_locked) && ctx->set_cursor_locked) {
                 ctx->set_cursor_locked(ctx->render_user, 0u);
             }
         } else if (st->show_studio_panel == 0u && ended == 0u) {
             // Pressing ESC again while unlocked re-locks cursor so mouse-look resumes immediately
-            s_user_unlocked = false;
+            st->user_unlocked = 0u;
             st->cursor_locked = 1u;
             if (GEAI_HOST_HAS(ctx, set_cursor_locked) && ctx->set_cursor_locked) {
                 ctx->set_cursor_locked(ctx->render_user, 1u);
@@ -252,19 +248,19 @@ int solaris_tick_input(GeaiHostContext* ctx) {
     }
     if (toggle_cursor) {
         st->cursor_locked = st->cursor_locked ? 0u : 1u;
-        s_user_unlocked = (st->cursor_locked == 0u);
+        st->user_unlocked = (st->cursor_locked == 0u) ? 1u : 0u;
         if (GEAI_HOST_HAS(ctx, set_cursor_locked) && ctx->set_cursor_locked) {
             ctx->set_cursor_locked(ctx->render_user, st->cursor_locked);
         }
     }
 
     // Click-to-recapture when unlocked during gameplay (skip top-right Studio button region)
-    if (is_live_window && s_user_unlocked && st->show_studio_panel == 0u && ended == 0u && lmb_pressed) {
+    if (is_live_window && st->user_unlocked != 0u && st->show_studio_panel == 0u && ended == 0u && lmb_pressed) {
         const float ui_x = ctx->mouse_x * 640.0f / static_cast<float>(ctx->window_info->framebuffer_w);
         const float ui_y = ctx->mouse_y * 360.0f / static_cast<float>(ctx->window_info->framebuffer_h);
         const bool over_studio_btn = (ui_x >= 550.0f && ui_y <= 105.0f);
         if (!over_studio_btn) {
-            s_user_unlocked = false;
+            st->user_unlocked = 0u;
             st->cursor_locked = 1u;
             if (GEAI_HOST_HAS(ctx, set_cursor_locked) && ctx->set_cursor_locked) {
                 ctx->set_cursor_locked(ctx->render_user, 1u);
@@ -272,14 +268,14 @@ int solaris_tick_input(GeaiHostContext* ctx) {
             lmb_pressed = false; // Consume recapture click so it does not fire accidentally
         }
     }
-    s_prev_host_locked = (st->cursor_locked != 0u);
+    st->prev_host_locked = (st->cursor_locked != 0u) ? 1u : 0u;
 
     // --------------------------------------------------------------------
     // Camera Rotation (Automatic mouse-look, Arrow keys, right stick)
     // RMB no longer rotates camera; Q/E no longer rotate camera (E = interact).
     // --------------------------------------------------------------------
     const float mouse_sens = 0.0052f;
-    if (inp != nullptr && st->show_studio_panel == 0u && ended == 0u && !s_user_unlocked) {
+    if (inp != nullptr && st->show_studio_panel == 0u && ended == 0u && st->user_unlocked == 0u) {
         const float dx = clampf(inp->mouse_dx, -120.0f, 120.0f);
         const float dy = clampf(inp->mouse_dy, -120.0f, 120.0f);
         st->cam_yaw = wrap_angle(st->cam_yaw + dx * mouse_sens);

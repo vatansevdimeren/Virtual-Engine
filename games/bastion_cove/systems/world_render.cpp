@@ -735,7 +735,6 @@ int bc_tick_world_render(GeaiHostContext* ctx) {
     if (st == nullptr) return -1;
 
     ensure_cove_assets_built(ctx, *st);
-    st->beacon_angle += kFixedDt * 1.15f;
 
     update_camera(ctx, *st);
     configure_environment(ctx, *st);

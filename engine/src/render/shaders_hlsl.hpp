@@ -734,6 +734,26 @@ float4 main(PSIn input) : SV_TARGET {
             float t_band = (t_ndl > 0.35f) ? 1.0f : 0.35f;
             toon_light += point_lights[ti].color_int.rgb * (point_lights[ti].color_int.w * att * att * t_band);
         }
+        uint spot_count_t = (uint)spot_meta.x;
+        for (uint ts = 0u; ts < 16u; ++ts) {
+            if (ts >= spot_count_t) break;
+            float3 to_spot = spot_lights[ts].pos_range.xyz - input.world_pos;
+            float range = max(spot_lights[ts].pos_range.w, 0.0001f);
+            float d2 = dot(to_spot, to_spot);
+            if (d2 >= range * range) continue;
+            float d = sqrt(d2);
+            float att = 1.0f - smoothstep(0.0f, range, d);
+            float3 sl_dir = (d > 0.0001f) ? (to_spot / d) : float3(0.0f, 1.0f, 0.0f);
+            float3 cone_dir = safe_normalize(spot_lights[ts].dir_inner.xyz, float3(0.0f, -1.0f, 0.0f));
+            float theta = dot(-sl_dir, cone_dir);
+            float outer_cos = spot_lights[ts].color_outer.w;
+            float inner_cos = max(spot_lights[ts].dir_inner.w, outer_cos + 0.0001f);
+            float cone = smoothstep(outer_cos, inner_cos, theta);
+            if (cone <= 0.0001f) continue;
+            float sl_ndl = max(dot(n, sl_dir), 0.0f);
+            float t_band = (sl_ndl > 0.35f) ? 1.0f : 0.35f;
+            toon_light += spot_lights[ts].color_outer.rgb * (spot_lights[ts].intensity_pad.x * att * att * cone * t_band);
+        }
         float ndv_t = saturate(dot(n, view_dir));
         float rim = smoothstep(0.62f, 0.72f, 1.0f - ndv_t) * 0.22f;
         float em_factor = max(pbr_extra.x, 0.0f) * 2.2f;
@@ -939,6 +959,7 @@ struct PSIn {
     float2 uv       : TEXCOORD0;
     float4 color    : COLOR0;
     float  emissive : TEXCOORD1;
+    float2 local_uv : TEXCOORD2;
 };
 
 PSIn main(VSIn input) {
@@ -964,6 +985,7 @@ PSIn main(VSIn input) {
     o.uv = lerp(input.uv_rect.xy, input.uv_rect.zw, kUvs[input.vid]);
     o.color = input.color;
     o.emissive = input.emissive;
+    o.local_uv = kUvs[input.vid];
     return o;
 }
 )HLSL";
@@ -983,6 +1005,7 @@ struct PSIn {
     float2 uv       : TEXCOORD0;
     float4 color    : COLOR0;
     float  emissive : TEXCOORD1;
+    float2 local_uv : TEXCOORD2;
 };
 
 float3 srgb_to_linear(float3 c) {
@@ -994,7 +1017,7 @@ float4 main(PSIn input) : SV_TARGET {
     float4 tex = g_bb_tex.Sample(g_bb_samp, input.uv);
     float mask = 1.0f;
     if (cam_right.w < 0.5f) {
-        float2 centered = input.uv * 2.0f - 1.0f;
+        float2 centered = input.local_uv * 2.0f - 1.0f;
         mask = saturate(1.0f - dot(centered, centered));
     }
     float alpha = tex.a * input.color.a * mask;
@@ -1328,21 +1351,34 @@ float3 sample_scene_fxaa(float2 uv, float2 inv_res) {
     return (luma_b < luma_min || luma_b > luma_max) ? rgb_a : rgb_b;
 }
 
-float3 apply_cas_sharpen(float3 center, float2 uv, float2 inv_res, float strength) {
-    float3 n = g_scene_tex.SampleLevel(g_linear_clamp, uv + float2(0.0f, -inv_res.y), 0.0f).rgb;
-    float3 s = g_scene_tex.SampleLevel(g_linear_clamp, uv + float2(0.0f,  inv_res.y), 0.0f).rgb;
-    float3 e = g_scene_tex.SampleLevel(g_linear_clamp, uv + float2( inv_res.x, 0.0f), 0.0f).rgb;
-    float3 w = g_scene_tex.SampleLevel(g_linear_clamp, uv + float2(-inv_res.x, 0.0f), 0.0f).rgb;
+float3 reinhard_fwd(float3 c) {
+    float3 x = max(c, float3(0.0f, 0.0f, 0.0f));
+    return x / (1.0f + x);
+}
 
-    float3 mn = min(center, min(min(n, s), min(e, w)));
-    float3 mx = max(center, max(max(n, s), max(e, w)));
+float3 reinhard_inv(float3 t) {
+    float3 clamped = clamp(t, float3(0.0f, 0.0f, 0.0f), float3(0.9995f, 0.9995f, 0.9995f));
+    return clamped / (1.0f - clamped);
+}
+
+float3 apply_cas_sharpen(float3 fxaa_hdr, float2 uv, float2 inv_res, float strength) {
+    float3 raw_c = max(g_scene_tex.SampleLevel(g_linear_clamp, uv, 0.0f).rgb, float3(0.0f, 0.0f, 0.0f));
+    float3 tc = reinhard_fwd(raw_c);
+    float3 tn = reinhard_fwd(g_scene_tex.SampleLevel(g_linear_clamp, uv + float2(0.0f, -inv_res.y), 0.0f).rgb);
+    float3 ts = reinhard_fwd(g_scene_tex.SampleLevel(g_linear_clamp, uv + float2(0.0f,  inv_res.y), 0.0f).rgb);
+    float3 te = reinhard_fwd(g_scene_tex.SampleLevel(g_linear_clamp, uv + float2( inv_res.x, 0.0f), 0.0f).rgb);
+    float3 tw = reinhard_fwd(g_scene_tex.SampleLevel(g_linear_clamp, uv + float2(-inv_res.x, 0.0f), 0.0f).rgb);
+
+    float3 mn = min(tc, min(min(tn, ts), min(te, tw)));
+    float3 mx = max(tc, max(max(tn, ts), max(te, tw)));
     float3 inv_mx = 1.0f / max(mx, float3(1e-4f, 1e-4f, 1e-4f));
     float3 amp = saturate(min(mn, 2.0f - mx) * inv_mx);
     amp = sqrt(max(amp, float3(0.0f, 0.0f, 0.0f)));
     float3 weight = amp * (-0.125f * strength);
     float3 rcp_w = 1.0f / (1.0f + 4.0f * weight);
-    float3 out_c = (center + (n + s + e + w) * weight) * rcp_w;
-    return max(out_c, float3(0.0f, 0.0f, 0.0f));
+    float3 out_t = (tc + (tn + ts + te + tw) * weight) * rcp_w;
+    float3 delta = reinhard_inv(out_t) - reinhard_inv(tc);
+    return max(fxaa_hdr + delta, float3(0.0f, 0.0f, 0.0f));
 }
 
 float4 main(PSIn input) : SV_TARGET {
@@ -1351,16 +1387,17 @@ float4 main(PSIn input) : SV_TARGET {
     }
 
     float3 hdr = sample_scene_fxaa(input.uv, params1.xy);
-    if (params3.w > 0.001f) {
-        hdr = apply_cas_sharpen(hdr, input.uv, params1.xy, params3.w);
-    }
     float2 centered = input.uv - float2(0.5f, 0.5f);
 
-    // Optional radial Chromatic Aberration using direct linear taps for R/B channels
+    // Optional radial Chromatic Aberration preserving FXAA smoothing on R/B channels
     if (params3.x > 0.001f) {
         float2 ca_off = centered * params3.x * 0.012f;
-        hdr.r = g_scene_tex.SampleLevel(g_linear_clamp, saturate(input.uv + ca_off), 0.0f).r;
-        hdr.b = g_scene_tex.SampleLevel(g_linear_clamp, saturate(input.uv - ca_off), 0.0f).b;
+        hdr.r = sample_scene_fxaa(saturate(input.uv + ca_off), params1.xy).r;
+        hdr.b = sample_scene_fxaa(saturate(input.uv - ca_off), params1.xy).b;
+    }
+
+    if (params3.w > 0.001f) {
+        hdr = apply_cas_sharpen(hdr, input.uv, params1.xy, params3.w);
     }
 
     // Depth-reconstructed Screen-Space Ambient Occlusion (active on 3D geometry)
@@ -1449,6 +1486,22 @@ struct PSIn {
 float4 main(PSIn input) : SV_TARGET {
     float4 s = g_font_tex.Sample(g_point_clamp, input.uv);
     return float4(input.color.rgb * s.rgb, input.color.a * s.a);
+}
+)HLSL";
+
+inline constexpr const char* kHudGlyphPS = R"HLSL(
+Texture2D g_font_tex : register(t0);
+SamplerState g_point_clamp : register(s0);
+
+struct PSIn {
+    float4 sv_pos : SV_POSITION;
+    float2 uv     : TEXCOORD0;
+    float4 color  : COLOR0;
+};
+
+float4 main(PSIn input) : SV_TARGET {
+    float4 s = g_font_tex.Sample(g_point_clamp, input.uv);
+    return float4(input.color.rgb, input.color.a * s.a);
 }
 )HLSL";
 

@@ -39,7 +39,7 @@ static const GeaiSystemManifest kSystemManifests[kSystemCount] = {
         "world_sim",
         "games/aegis_bastion/systems/enemy_ai.cpp",
         &ab_tick_enemy_ai,
-        "enemy_killed,player_damage",
+        "player_damage",
         nullptr
     },
     {
@@ -51,8 +51,8 @@ static const GeaiSystemManifest kSystemManifests[kSystemCount] = {
         "world_sim,enemy_ai",
         "games/aegis_bastion/systems/player_ctrl.cpp",
         &ab_tick_player_ctrl,
-        "shot_fired,enemy_hit,explosion",
-        "enemy_killed"
+        "shot_fired,enemy_hit,enemy_killed,explosion",
+        nullptr
     },
     {
         "fx_lighting",
@@ -102,6 +102,9 @@ static int ab_on_init(GeaiHostContext* ctx) {
     if (st == nullptr) return 1;
 
     std::memset(st, 0, sizeof(AegisState));
+    for (uint32_t i = 0u; i < kMaxProps; ++i) st->props[i].phys_body_id = kInvalidBodyId;
+    for (uint32_t i = 0u; i < kMaxEnemies; ++i) st->enemies[i].phys_body_id = kInvalidBodyId;
+    for (uint32_t i = 0u; i < kMaxGrenades; ++i) st->grenades[i].phys_body_id = kInvalidBodyId;
     st->initialized = 1u;
     st->rng_state = 0xAE615B05u;
     st->wave = 1u;
@@ -116,8 +119,18 @@ static int ab_on_init(GeaiHostContext* ctx) {
     st->player_shield = 60.0f;
     st->grounded = 1u;
     st->third_person = 1u;
+    {
+        const float fx = std::sin(st->pyaw);
+        const float fz = std::cos(st->pyaw);
+        st->cam_x = st->px - fx * 9.5f;
+        st->cam_y = st->py + 5.8f;
+        st->cam_z = st->pz - fz * 9.5f;
+        st->cam_tx = st->px + fx * 6.0f;
+        st->cam_ty = st->py + 1.0f;
+        st->cam_tz = st->pz + fz * 6.0f;
+    }
 
-    if (ctx->set_window_title != nullptr) {
+    if (GEAI_HOST_HAS(ctx, set_window_title) && ctx->set_window_title != nullptr) {
         ctx->set_window_title(ctx->render_user, "Aegis Bastion 3D — Virtual Engine v10.0.1 / ABI v5.0");
     }
     return 0;
@@ -142,10 +155,10 @@ static int ab_on_hot_reload(GeaiHostContext* ctx) {
 }
 
 static void ab_on_shutdown(GeaiHostContext* ctx) {
-    if (ctx != nullptr && ctx->physics_3d_clear != nullptr) {
+    if (ctx != nullptr && GEAI_HOST_HAS(ctx, physics_3d_clear) && ctx->physics_3d_clear != nullptr) {
         ctx->physics_3d_clear(ctx->render_user);
     }
-    if (ctx != nullptr && ctx->nav_3d_clear != nullptr) {
+    if (ctx != nullptr && GEAI_HOST_HAS(ctx, nav_3d_clear) && ctx->nav_3d_clear != nullptr) {
         ctx->nav_3d_clear(ctx->render_user);
     }
 }

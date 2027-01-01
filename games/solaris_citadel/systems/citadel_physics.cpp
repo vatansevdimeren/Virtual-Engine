@@ -38,11 +38,18 @@ void persist_save(GeaiHostContext* ctx, const SolarisState* st) {
 void load_audio_once(GeaiHostContext* ctx, SolarisState* st) {
     if (st->assets.audio_ready) return;
     if (GEAI_HOST_HAS(ctx, load_wav_clip) && ctx->load_wav_clip) {
-        st->assets.wav_bolt   = ctx->load_wav_clip(ctx->render_user, "assets/sfx_bolt.wav");
-        st->assets.wav_push   = ctx->load_wav_clip(ctx->render_user, "assets/sfx_push.wav");
-        st->assets.wav_boom   = ctx->load_wav_clip(ctx->render_user, "assets/sfx_boom.wav");
-        st->assets.wav_hit    = ctx->load_wav_clip(ctx->render_user, "assets/sfx_hit.wav");
-        st->assets.wav_pickup = ctx->load_wav_clip(ctx->render_user, "assets/sfx_pickup.wav");
+        auto load_wav_fallback = [&](const char* local_path, const char* repo_path) -> uint32_t {
+            uint32_t id = ctx->load_wav_clip(ctx->render_user, local_path);
+            if (id == 0u) {
+                id = ctx->load_wav_clip(ctx->render_user, repo_path);
+            }
+            return id;
+        };
+        st->assets.wav_bolt   = load_wav_fallback("assets/sfx_bolt.wav",   "games/solaris_citadel/assets/sfx_bolt.wav");
+        st->assets.wav_push   = load_wav_fallback("assets/sfx_push.wav",   "games/solaris_citadel/assets/sfx_push.wav");
+        st->assets.wav_boom   = load_wav_fallback("assets/sfx_boom.wav",   "games/solaris_citadel/assets/sfx_boom.wav");
+        st->assets.wav_hit    = load_wav_fallback("assets/sfx_hit.wav",    "games/solaris_citadel/assets/sfx_hit.wav");
+        st->assets.wav_pickup = load_wav_fallback("assets/sfx_pickup.wav", "games/solaris_citadel/assets/sfx_pickup.wav");
     }
     if (GEAI_HOST_HAS(ctx, set_audio_reverb) && ctx->set_audio_reverb) {
         ctx->set_audio_reverb(ctx->render_user, 0.55f, 0.35f, 0.22f);
@@ -67,7 +74,7 @@ void add_static_box(GeaiHostContext* ctx,
 
 void add_prop_body(GeaiHostContext* ctx, DynProp& p) {
     if (!GEAI_HOST_HAS(ctx, physics_3d_add_dynamic_box) || !ctx->physics_3d_add_dynamic_box) {
-        p.body_id = 0u;
+        p.body_id = kInvalidBodyId;
         return;
     }
     float mass = 10.0f;
@@ -77,7 +84,7 @@ void add_prop_body(GeaiHostContext* ctx, DynProp& p) {
     if (p.kind == kPropSolarBarrel) mass = 8.0f;
     p.body_id = ctx->physics_3d_add_dynamic_box(
         ctx->render_user, p.x, p.y, p.z, p.hx, p.hy, p.hz, mass, kLayerProp);
-    if (p.body_id != 0u && GEAI_HOST_HAS(ctx, physics_3d_set_body_vel) && ctx->physics_3d_set_body_vel) {
+    if (p.body_id != kInvalidBodyId && GEAI_HOST_HAS(ctx, physics_3d_set_body_vel) && ctx->physics_3d_set_body_vel) {
         ctx->physics_3d_set_body_vel(ctx->render_user, p.body_id, p.vx, p.vy, p.vz);
     }
 }
@@ -298,7 +305,7 @@ void trigger_explosion(GeaiHostContext* ctx, SolarisState* st,
         if (d2 <= r2) {
             const float d = std::sqrt(d2) + 0.001f;
             const float falloff = 1.0f - clampf(d / radius, 0.0f, 0.85f);
-            if (has_imp && p.body_id != 0u) {
+            if (has_imp && p.body_id != kInvalidBodyId) {
                 const float imp = impulse_mag * falloff;
                 ctx->physics_3d_apply_impulse_at_point(
                     ctx->render_user, p.body_id,
@@ -310,10 +317,10 @@ void trigger_explosion(GeaiHostContext* ctx, SolarisState* st,
                 if (p.hp <= 0.0f) {
                     p.exploded = 1u;
                     p.alive = 0u;
-                    if (GEAI_HOST_HAS(ctx, physics_3d_remove_body) && ctx->physics_3d_remove_body && p.body_id != 0u) {
+                    if (GEAI_HOST_HAS(ctx, physics_3d_remove_body) && ctx->physics_3d_remove_body && p.body_id != kInvalidBodyId) {
                         ctx->physics_3d_remove_body(ctx->render_user, p.body_id);
                     }
-                    p.body_id = 0u;
+                    p.body_id = kInvalidBodyId;
                     if (chain_count < kMaxProps) {
                         chain_list[chain_count++] = i;
                     }
@@ -368,14 +375,14 @@ void handle_ability_cast(GeaiHostContext* ctx, SolarisState* st, uint32_t abilit
     const float spawn_z = st->hz + dz * 0.9f;
 
     if (ability_id == kAbilitySolarBolt) {
-        st->cooldown[0] = 0.26f;
+        st->cooldown[0] = kAbilityCooldown[0];
         st->attack_timer = 0.22f;
         spawn_projectile(st, kProjSolarBolt, spawn_x, spawn_y, spawn_z, dx, dy, dz);
         play_wav_3d_safe(ctx, st->assets.wav_bolt, spawn_x, spawn_y, spawn_z, 1.5f, 24.0f, 0.72f, GEAI_SFX_SHOOT);
     } else if (ability_id == kAbilityForcePush) {
         if (st->energy < 18.0f) return;
         st->energy -= 18.0f;
-        st->cooldown[1] = 1.15f;
+        st->cooldown[1] = kAbilityCooldown[1];
         st->attack_timer = 0.30f;
 
         const float cx = st->hx + dx * 3.2f;
@@ -392,7 +399,7 @@ void handle_ability_cast(GeaiHostContext* ctx, SolarisState* st, uint32_t abilit
                              ctx->physics_3d_apply_impulse_at_point != nullptr;
         for (uint32_t i = 0u; i < kMaxProps; ++i) {
             DynProp& p = st->props[i];
-            if (!p.alive || p.body_id == 0u) continue;
+            if (!p.alive || p.body_id == kInvalidBodyId) continue;
             const float px = p.x - st->hx;
             const float py = p.y - st->hy;
             const float pz = p.z - st->hz;
@@ -430,7 +437,7 @@ void handle_ability_cast(GeaiHostContext* ctx, SolarisState* st, uint32_t abilit
     } else if (ability_id == kAbilityMeteorOrb) {
         if (st->energy < 28.0f) return;
         st->energy -= 28.0f;
-        st->cooldown[2] = 2.0f;
+        st->cooldown[2] = kAbilityCooldown[2];
         st->attack_timer = 0.35f;
         spawn_projectile(st, kProjMeteorOrb, spawn_x, spawn_y + 0.35f, spawn_z, dx, dy, dz);
         play_wav_3d_safe(ctx, st->assets.wav_bolt, spawn_x, spawn_y, spawn_z, 2.0f, 30.0f, 0.9f, GEAI_SFX_SHOOT);
@@ -459,6 +466,12 @@ void handle_interact(GeaiHostContext* ctx, SolarisState* st) {
 
 } // namespace
 
+static uint64_t g_seen_host_tick = 0xFFFFFFFFFFFFFFFFull;
+
+void solaris_reset_host_tick_tracker() {
+    g_seen_host_tick = 0xFFFFFFFFFFFFFFFFull;
+}
+
 int solaris_tick_physics(GeaiHostContext* ctx) {
     SolarisState* st = get_solaris_state(ctx);
     if (!st) return 1;
@@ -469,13 +482,12 @@ int solaris_tick_physics(GeaiHostContext* ctx) {
     load_audio_once(ctx, st);
 
     // Snapshot-rollback resync: rebuild host PhysicsWorld3D whenever state jumped or first tick
-    static uint64_t s_seen_host_tick = 0xFFFFFFFFFFFFFFFFull;
-    const bool host_jumped = (s_seen_host_tick != 0xFFFFFFFFFFFFFFFFull &&
-                              s_seen_host_tick + 1ull != ctx->tick);
+    const bool host_jumped = (g_seen_host_tick != 0xFFFFFFFFFFFFFFFFull &&
+                              g_seen_host_tick + 1ull != ctx->tick);
     if (!st->phys_ready || ctx->tick == 0ull || (st->last_phys_tick + 1ull != ctx->tick) || host_jumped) {
         rebuild_physics_world(ctx, st);
     }
-    s_seen_host_tick = ctx->tick;
+    g_seen_host_tick = ctx->tick;
 
     if (st->spawn_tower_req != 0u) {
         st->spawn_tower_req = 0u;
@@ -595,7 +607,7 @@ int solaris_tick_physics(GeaiHostContext* ctx) {
 
     for (uint32_t i = 0u; i < kMaxProps; ++i) {
         DynProp& p = st->props[i];
-        if (!p.alive || p.body_id == 0u) continue;
+        if (!p.alive || p.body_id == kInvalidBodyId) continue;
         if (has_get_pos) {
             float px = p.x, py = p.y, pz = p.z;
             if (ctx->physics_3d_get_body_pos(ctx->render_user, p.body_id, &px, &py, &pz) != 0) {
@@ -616,14 +628,14 @@ int solaris_tick_physics(GeaiHostContext* ctx) {
             if (GEAI_HOST_HAS(ctx, physics_3d_remove_body) && ctx->physics_3d_remove_body) {
                 ctx->physics_3d_remove_body(ctx->render_user, p.body_id);
             }
-            p.body_id = 0u;
+            p.body_id = kInvalidBodyId;
         }
     }
 
     // Poll rigid-body contacts (ABI v5.1) for impact sparks & sound
     if (GEAI_HOST_HAS(ctx, physics_3d_poll_contacts) && ctx->physics_3d_poll_contacts) {
-        GeaiPhysicsContact3D contacts[16];
-        const uint32_t nc = ctx->physics_3d_poll_contacts(ctx->render_user, contacts, 16u);
+        GeaiPhysicsContact3D contacts[64];
+        const uint32_t nc = ctx->physics_3d_poll_contacts(ctx->render_user, contacts, 64u);
         for (uint32_t i = 0u; i < nc; ++i) {
             if (contacts[i].impulse > 18.0f) {
                 emit_event_safe(ctx, EV_IMPACT_FX, 0u,
@@ -699,7 +711,7 @@ int solaris_tick_physics(GeaiHostContext* ctx) {
                 const float pz = std::fabs(pr.z - p.z);
                 if (px <= p.hx + pr.radius && py <= p.hy + pr.radius && pz <= p.hz + pr.radius) {
                     hit = true;
-                    if (has_imp && p.body_id != 0u) {
+                    if (has_imp && p.body_id != kInvalidBodyId) {
                         ctx->physics_3d_apply_impulse_at_point(
                             ctx->render_user, p.body_id,
                             pr.vx * 1.4f, pr.vy * 1.4f + 8.0f, pr.vz * 1.4f,
@@ -710,11 +722,13 @@ int solaris_tick_physics(GeaiHostContext* ctx) {
                         if (p.hp <= 0.0f) {
                             p.exploded = 1u;
                             p.alive = 0u;
-                            if (GEAI_HOST_HAS(ctx, physics_3d_remove_body) && ctx->physics_3d_remove_body && p.body_id != 0u) {
+                            if (GEAI_HOST_HAS(ctx, physics_3d_remove_body) && ctx->physics_3d_remove_body && p.body_id != kInvalidBodyId) {
                                 ctx->physics_3d_remove_body(ctx->render_user, p.body_id);
                             }
-                            p.body_id = 0u;
-                            trigger_explosion(ctx, st, p.x, p.y + 0.4f, p.z, 5.2f, 52.0f, 95.0f, 0);
+                            p.body_id = kInvalidBodyId;
+                            if (pr.kind != kProjMeteorOrb) {
+                                trigger_explosion(ctx, st, p.x, p.y + 0.4f, p.z, 5.2f, 52.0f, 95.0f, 0);
+                            }
                         }
                     } else {
                         emit_event_safe(ctx, EV_IMPACT_FX, 0u, pr.x, pr.y, pr.z, 0.5f);

@@ -91,6 +91,7 @@ static const GeaiSystemManifest* bc_get_manifest(uint32_t index) {
 static int bc_on_init(GeaiHostContext* ctx) {
     CoveState* st = get_state(ctx);
     if (!st) return -1;
+    bc_reset_host_tick_tracker();
     init_fresh_state(*st);
     if (ctx->set_window_title != nullptr) {
         ctx->set_window_title(ctx->render_user, "Bastion Cove 3D — Island Fortress Siege");

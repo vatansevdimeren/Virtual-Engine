@@ -701,6 +701,7 @@ struct Dx11Renderer::Impl {
     // HUD bitmap text & UI rect pipeline
     ComPtr<ID3D11VertexShader> hud_vs;
     ComPtr<ID3D11PixelShader> hud_ps;
+    ComPtr<ID3D11PixelShader> hud_glyph_ps;
     ComPtr<ID3D11InputLayout> hud_layout;
     ComPtr<ID3D11Buffer> hud_cb;
     ComPtr<ID3D11Buffer> hud_vb;

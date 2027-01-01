@@ -757,6 +757,137 @@ void test_3d_fast_sphere_ccd_no_tunnel() {
     arena.shutdown();
 }
 
+// 11. Yawed OBB resting on large static floor must not get phantom corner torque
+void test_obb_large_floor_contact_point() {
+    memory::LinearArena arena;
+    CHECK(arena.init(1024ULL * 1024ULL, 64ULL * 1024ULL, memory::MEM_PHYSICS));
+    memory::FrameStackAllocator scratch;
+    CHECK(scratch.init(256ULL * 1024ULL, memory::MEM_PHYSICS));
+
+    PhysicsWorld3D world;
+    CHECK(world.init(32u, arena));
+
+    BodyDesc3D floor{};
+    floor.pos = {0.0f, -0.5f, 0.0f};
+    floor.half_extents = {20.0f, 0.5f, 20.0f};
+    floor.shape = ShapeType::AABB;
+    floor.is_static = 1u;
+    floor.friction = 0.6f;
+    (void)world.add_body(floor);
+
+    BodyDesc3D box{};
+    box.pos = {-2.0f, 1.0f, 3.0f};
+    box.half_extents = {0.5f, 0.5f, 0.5f};
+    box.shape = ShapeType::AABB;
+    box.inv_mass = 1.0f;
+    box.restitution = 0.0f;
+    box.friction = 0.6f;
+    const u32 box_id = world.add_body(box);
+    CHECK(box_id != kInvalidBody);
+
+    // Yaw 45 degrees around Y
+    const f32 half_ang = 0.78539816f * 0.5f;
+    world.set_rotation(box_id, {0.0f, std::sin(half_ang), 0.0f, std::cos(half_ang)});
+
+    Contact3D contacts[16]{};
+    bool saw_contact = false;
+    for (u32 tick = 0u; tick < 90u; ++tick) {
+        const u32 nc = world.step(scratch, 1.0f / 60.0f, {0.0f, -9.81f, 0.0f}, contacts, 16u);
+        for (u32 i = 0u; i < nc; ++i) {
+            saw_contact = true;
+            CHECK(std::fabs(contacts[i].point.x - (-2.0f)) < 1.0f);
+            CHECK(std::fabs(contacts[i].point.z - 3.0f) < 1.0f);
+        }
+    }
+    CHECK(saw_contact);
+    const Vec3 p = world.position(box_id);
+    CHECK(std::fabs(p.x - (-2.0f)) < 0.25f);
+    CHECK(std::fabs(p.z - 3.0f) < 0.25f);
+    CHECK(p.y >= 0.40f && p.y <= 0.65f);
+
+    scratch.shutdown();
+    arena.shutdown();
+}
+
+// 12. OBB raycast, CCD trigger bypass, and sleeper wake on support removal
+void test_obb_raycast_ccd_and_sleep_wake() {
+    memory::LinearArena arena;
+    CHECK(arena.init(1024ULL * 1024ULL, 64ULL * 1024ULL, memory::MEM_PHYSICS));
+    memory::FrameStackAllocator scratch;
+    CHECK(scratch.init(256ULL * 1024ULL, memory::MEM_PHYSICS));
+
+    PhysicsWorld3D world;
+    CHECK(world.init(32u, arena));
+
+    // A) Rotated OBB raycast: long thin bar rotated 45 deg around Y
+    BodyDesc3D bar{};
+    bar.pos = {0.0f, 1.0f, 5.0f};
+    bar.half_extents = {2.0f, 0.5f, 0.25f};
+    bar.shape = ShapeType::AABB;
+    bar.is_static = 1u;
+    const u32 bar_id = world.add_body(bar);
+    const f32 half_ang = 0.78539816f * 0.5f;
+    world.set_rotation(bar_id, {0.0f, std::sin(half_ang), 0.0f, std::cos(half_ang)});
+
+    // Ray along -X..+X at z=6.0 hits rotated bar arm (unrotated bar would miss!)
+    const RaycastHit3D obb_hit = world.raycast({-4.0f, 1.0f, 6.0f}, {1.0f, 0.0f, 0.0f}, 10.0f);
+    CHECK(obb_hit.hit && obb_hit.body == bar_id);
+    // Ray along +Z at x=1.9 misses rotated bar (unrotated bar would hit!)
+    const RaycastHit3D obb_miss = world.raycast({1.9f, 1.0f, 0.0f}, {0.0f, 0.0f, 1.0f}, 10.0f);
+    CHECK(!obb_miss.hit);
+
+    // B) Swept-sphere CCD ignores triggers
+    BodyDesc3D trig{};
+    trig.pos = {20.0f, 1.0f, 0.0f};
+    trig.half_extents = {0.5f, 2.0f, 2.0f};
+    trig.shape = ShapeType::AABB;
+    trig.is_static = 1u;
+    trig.is_trigger = 1u;
+    (void)world.add_body(trig);
+
+    BodyDesc3D fast_ball{};
+    fast_ball.pos = {18.0f, 1.0f, 0.0f};
+    fast_ball.vel = {60.0f, 0.0f, 0.0f};
+    fast_ball.radius = 0.3f;
+    fast_ball.shape = ShapeType::Sphere;
+    fast_ball.inv_mass = 1.0f;
+    const u32 ball_id = world.add_body(fast_ball);
+    for (u32 tick = 0u; tick < 6u; ++tick) {
+        (void)world.step(scratch, 1.0f / 60.0f, {0.0f, 0.0f, 0.0f}, nullptr, 0u);
+    }
+    CHECK(world.position(ball_id).x > 21.0f);
+    world.remove_body(ball_id);
+
+    // C) Sleeping dynamic box wakes and falls when static floor below it is removed
+    BodyDesc3D floor{};
+    floor.pos = {40.0f, -0.5f, 0.0f};
+    floor.half_extents = {2.0f, 0.5f, 2.0f};
+    floor.shape = ShapeType::AABB;
+    floor.is_static = 1u;
+    const u32 floor_id = world.add_body(floor);
+
+    BodyDesc3D box{};
+    box.pos = {40.0f, 0.5f, 0.0f};
+    box.half_extents = {0.5f, 0.5f, 0.5f};
+    box.shape = ShapeType::AABB;
+    box.inv_mass = 1.0f;
+    const u32 box_id = world.add_body(box);
+    for (u32 tick = 0u; tick < 60u; ++tick) {
+        (void)world.step(scratch, 1.0f / 60.0f, {0.0f, -9.81f, 0.0f}, nullptr, 0u);
+    }
+    CHECK(world.is_sleeping(box_id));
+    const f32 y_before = world.position(box_id).y;
+    world.remove_body(floor_id);
+    CHECK(!world.is_sleeping(box_id));
+    for (u32 tick = 0u; tick < 20u; ++tick) {
+        (void)world.step(scratch, 1.0f / 60.0f, {0.0f, -9.81f, 0.0f}, nullptr, 0u);
+    }
+    CHECK(world.position(box_id).y < y_before - 0.2f);
+
+    scratch.shutdown();
+    arena.shutdown();
+}
+
 }  // namespace
 
 int main() {
@@ -770,5 +901,7 @@ int main() {
     test_physics3d_regressions();
     test_3d_box_stack_stability();
     test_3d_fast_sphere_ccd_no_tunnel();
+    test_obb_large_floor_contact_point();
+    test_obb_raycast_ccd_and_sleep_wake();
     return test::finish("test_physics3d_particles");
 }

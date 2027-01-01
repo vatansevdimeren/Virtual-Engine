@@ -78,6 +78,29 @@ int main() {
     CHECK(!geai::proc3d::compile_recipe_json("{broken json", bad, err));
     CHECK(!geai::proc3d::compile_recipe_json(R"({"parts":[]})", bad, err));
 
+    // 5. Torus outward winding check (DX11 LH CW convention: (p1-p0)x(p2-p0) . avg_n > 0)
+    const char* torus_json = R"({
+      "name": "torus_winding",
+      "parts": [{ "shape": "torus", "segments": 16, "torus_minor": 0.25 }]
+    })";
+    geai::proc3d::CompiledMesh tm;
+    CHECK(geai::proc3d::compile_recipe_json(torus_json, tm, err));
+    CHECK(!tm.indices.empty() && (tm.indices.size() % 3u) == 0u);
+    for (size_t i = 0u; i < tm.indices.size(); i += 3u) {
+        const auto& v0 = tm.verts[tm.indices[i + 0u]];
+        const auto& v1 = tm.verts[tm.indices[i + 1u]];
+        const auto& v2 = tm.verts[tm.indices[i + 2u]];
+        const float e1x = v1.px - v0.px, e1y = v1.py - v0.py, e1z = v1.pz - v0.pz;
+        const float e2x = v2.px - v0.px, e2y = v2.py - v0.py, e2z = v2.pz - v0.pz;
+        const float cx = e1y * e2z - e1z * e2y;
+        const float cy = e1z * e2x - e1x * e2z;
+        const float cz = e1x * e2y - e1y * e2x;
+        const float nx = v0.nx + v1.nx + v2.nx;
+        const float ny = v0.ny + v1.ny + v2.ny;
+        const float nz = v0.nz + v1.nz + v2.nz;
+        CHECK(cx * nx + cy * ny + cz * nz > 0.0f);
+    }
+
     if (g_failures == 0) {
         std::printf("PASS test_procedural_mesh_3d\n");
         return 0;

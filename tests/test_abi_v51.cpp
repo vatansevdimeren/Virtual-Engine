@@ -177,7 +177,9 @@ void test_world_to_screen_and_render_v51() {
     gcfg.height = 360u;
     gcfg.headless = true;
     std::string err;
-    if (renderer.init(gcfg, err)) {
+    const bool init_ok = renderer.init(gcfg, err);
+    CHECK(init_ok);
+    if (init_ok) {
         BuiltinMeshCache mesh_cache;
         render_captured_frame(renderer, capture, mesh_cache, false, 0.5f, true, true, false, nullptr);
         std::vector<u8> rgb;

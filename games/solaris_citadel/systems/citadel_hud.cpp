@@ -449,7 +449,7 @@ inline void draw_ability_dock_and_hints(GeaiHostContext* ctx, const SolarisState
     };
     static const char* const kKeys[3]  = { "1", "2", "3" };
     static const char* const kNames[3] = { "BOLT", "PUSH", "METEOR" };
-    static const float kMaxCd[3] = { 0.45f, 3.0f, 5.0f };
+    static const float kMaxCd[3] = { kAbilityCooldown[0], kAbilityCooldown[1], kAbilityCooldown[2] };
 
     for (uint32_t i = 0u; i < 3u; ++i) {
         const float sx = start_x + static_cast<float>(i) * (slot_s + gap);

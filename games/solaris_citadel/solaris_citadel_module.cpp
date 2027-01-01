@@ -60,7 +60,7 @@ static const GeaiSystemManifest kManifests[] = {
         GEAI_COMP_TRANSFORM | GEAI_COMP_CAMERA | GEAI_COMP_PARTICLES | GEAI_COMP_LIGHT | GEAI_COMP_AI,
         GEAI_COMP_TAG,
         "citadel_vfx_lights",
-        "games/solaris_citadel/systems/citadel_world_render.cpp",
+        "games/solaris_citadel/systems/citadel_world_render.cpp,games/solaris_citadel/systems/citadel_models.hpp",
         &solaris_tick_world_render,
         nullptr,
         nullptr
@@ -89,12 +89,10 @@ const GeaiSystemManifest* get_manifest_fn(uint32_t index) {
 int on_init_fn(GeaiHostContext* ctx) {
     SolarisState* st = get_solaris_state(ctx);
     if (!st) return 1;
+    solaris_reset_host_tick_tracker();
     reset_solaris_state(st);
     if (GEAI_HOST_HAS(ctx, set_window_title) && ctx->set_window_title) {
         ctx->set_window_title(ctx->render_user, "Solaris Citadel — Virtual Engine v10.0.1 / ABI v5.1");
-    }
-    if (GEAI_HOST_HAS(ctx, set_fullscreen) && ctx->set_fullscreen) {
-        ctx->set_fullscreen(ctx->render_user, 1u);
     }
     if (ctx->log_msg) {
         ctx->log_msg(ctx->render_user, "Solaris Citadel initialized (ABI v5.1 full showcase)");
@@ -126,6 +124,9 @@ int on_hot_reload_fn(GeaiHostContext* ctx) {
     // Force clean GPU asset/physics/nav re-sync only if missing
     if (!st->initialized) {
         reset_solaris_state(st);
+    } else {
+        st->phys_ready = 0u;
+        st->nav_ready = 0u;
     }
     if (ctx->log_msg) {
         ctx->log_msg(ctx->render_user, "Solaris Citadel hot-reloaded");

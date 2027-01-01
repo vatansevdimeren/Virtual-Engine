@@ -113,9 +113,9 @@ u32 Dx11Renderer::Impl::upload_and_bind_spot_lights_ps() {
         if (SUCCEEDED(context->Map(spot_lights_cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
             std::memcpy(mapped.pData, &scb, sizeof(scb));
             context->Unmap(spot_lights_cb.Get(), 0u);
+            cached_active_spots = active_sl;
+            spot_lights_dirty = false;
         }
-        cached_active_spots = active_sl;
-        spot_lights_dirty = false;
     }
     ID3D11Buffer* ps_spot_cb[1] = {spot_lights_cb.Get()};
     context->PSSetConstantBuffers(3u, 1u, ps_spot_cb);
@@ -432,16 +432,22 @@ u32 Dx11Renderer::create_static_mesh_3d(const MeshVertex3D* verts,
     if (!is_initialized() || !verts || vert_count == 0u || !indices || index_count < 3u) {
         return 0u;
     }
+    const usize vb_bytes = static_cast<usize>(vert_count) * sizeof(MeshVertex3D);
+    const usize ib_bytes = static_cast<usize>(index_count) * sizeof(u32);
+    if (vb_bytes > static_cast<usize>(std::numeric_limits<UINT>::max()) ||
+        ib_bytes > static_cast<usize>(std::numeric_limits<UINT>::max())) {
+        return 0u;
+    }
     GpuStaticMesh entry{};
     D3D11_BUFFER_DESC vbd{};
-    vbd.ByteWidth = static_cast<UINT>(static_cast<usize>(vert_count) * sizeof(MeshVertex3D));
+    vbd.ByteWidth = static_cast<UINT>(vb_bytes);
     vbd.Usage = D3D11_USAGE_IMMUTABLE;
     vbd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
     D3D11_SUBRESOURCE_DATA vsd{};
     vsd.pSysMem = verts;
 
     D3D11_BUFFER_DESC ibd{};
-    ibd.ByteWidth = static_cast<UINT>(static_cast<usize>(index_count) * sizeof(u32));
+    ibd.ByteWidth = static_cast<UINT>(ib_bytes);
     ibd.Usage = D3D11_USAGE_IMMUTABLE;
     ibd.BindFlags = D3D11_BIND_INDEX_BUFFER;
     D3D11_SUBRESOURCE_DATA isd{};
@@ -465,16 +471,22 @@ u32 Dx11Renderer::create_static_skinned_mesh_3d(const SkinnedVertex3D* verts,
     if (!is_initialized() || !verts || vert_count == 0u || !indices || index_count < 3u) {
         return 0u;
     }
+    const usize vb_bytes = static_cast<usize>(vert_count) * sizeof(SkinnedVertex3D);
+    const usize ib_bytes = static_cast<usize>(index_count) * sizeof(u32);
+    if (vb_bytes > static_cast<usize>(std::numeric_limits<UINT>::max()) ||
+        ib_bytes > static_cast<usize>(std::numeric_limits<UINT>::max())) {
+        return 0u;
+    }
     GpuStaticMesh entry{};
     D3D11_BUFFER_DESC vbd{};
-    vbd.ByteWidth = static_cast<UINT>(static_cast<usize>(vert_count) * sizeof(SkinnedVertex3D));
+    vbd.ByteWidth = static_cast<UINT>(vb_bytes);
     vbd.Usage = D3D11_USAGE_IMMUTABLE;
     vbd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
     D3D11_SUBRESOURCE_DATA vsd{};
     vsd.pSysMem = verts;
 
     D3D11_BUFFER_DESC ibd{};
-    ibd.ByteWidth = static_cast<UINT>(static_cast<usize>(index_count) * sizeof(u32));
+    ibd.ByteWidth = static_cast<UINT>(ib_bytes);
     ibd.Usage = D3D11_USAGE_IMMUTABLE;
     ibd.BindFlags = D3D11_BIND_INDEX_BUFFER;
     D3D11_SUBRESOURCE_DATA isd{};

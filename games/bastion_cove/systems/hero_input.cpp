@@ -177,7 +177,6 @@ int bc_tick_hero_input(GeaiHostContext* ctx) {
     st->req_fire = 0u;
     st->req_mortar = 0u;
     st->req_dash = 0u;
-    st->req_restart = 0u;
     st->req_cam_cycle = 0u;
     st->req_tod_cycle = 0u;
     st->has_aim_hit = 0u;

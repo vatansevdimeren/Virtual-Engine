@@ -9,7 +9,13 @@
 #include <string_view>
 #include <vector>
 
+namespace geai::sequencer {
+struct ScriptedStep;
+}  // namespace geai::sequencer
+
 namespace geai::agent {
+
+struct FrameCaptureBuffer;
 
 namespace fs = std::filesystem;
 
@@ -74,12 +80,18 @@ bool load_style_arg(std::string_view spec,
                     geai::style::StyleProfile& out,
                     std::string& out_error);
 
+void apply_scenario_tick_inputs(FrameCaptureBuffer& capture,
+                                GeaiHostContext& ctx,
+                                u32 t,
+                                const std::vector<geai::sequencer::ScriptedStep>* steps) noexcept;
+
 bool run_determinism_check(const std::vector<std::string>& dll_paths,
                            u32 ticks,
                            const std::vector<GeaiInputRecord>& inputs,
                            const GeaiArtStyle* art_style,
                            u64 expected_hash,
-                           std::string& out_error);
+                           std::string& out_error,
+                           const std::vector<geai::sequencer::ScriptedStep>* steps = nullptr);
 
 void print_usage();
 

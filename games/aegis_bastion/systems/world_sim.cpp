@@ -6,29 +6,42 @@ namespace aegis_bastion {
 
 static void build_arena_physics_and_nav(GeaiHostContext* ctx, AegisState& st) noexcept {
     // 1. Static 3D physics arena (platform, walls, ramps, central dais, pillars)
-    if (ctx->physics_3d_clear != nullptr && ctx->physics_3d_add_box != nullptr) {
+    if (GEAI_HOST_HAS(ctx, physics_3d_clear) && GEAI_HOST_HAS(ctx, physics_3d_add_box) &&
+        ctx->physics_3d_clear != nullptr && ctx->physics_3d_add_box != nullptr) {
         ctx->physics_3d_clear(ctx->render_user);
-        // Main citadel deck (top surface at y = 0)
-        ctx->physics_3d_add_box(ctx->render_user, 0.0f, -1.0f, 0.0f, kArenaHalf, 1.0f, kArenaHalf, kLayerWorld);
-        // Low perimeter battlements
-        ctx->physics_3d_add_box(ctx->render_user, 0.0f, 0.9f, -kArenaHalf, kArenaHalf + 0.8f, 0.9f, 0.7f, kLayerWorld);
-        ctx->physics_3d_add_box(ctx->render_user, 0.0f, 0.9f,  kArenaHalf, kArenaHalf + 0.8f, 0.9f, 0.7f, kLayerWorld);
-        ctx->physics_3d_add_box(ctx->render_user, -kArenaHalf, 0.9f, 0.0f, 0.7f, 0.9f, kArenaHalf + 0.8f, kLayerWorld);
-        ctx->physics_3d_add_box(ctx->render_user,  kArenaHalf, 0.9f, 0.0f, 0.7f, 0.9f, kArenaHalf + 0.8f, kLayerWorld);
-        // Central elevated bastion core dais (step-up friendly)
-        ctx->physics_3d_add_box(ctx->render_user, 0.0f, 0.35f, 0.0f, 3.6f, 0.35f, 3.6f, kLayerWorld);
-        // Eight architectural pillars
+        // Main citadel deck (top surface at y = 0, bottom at y = -2)
+        ctx->physics_3d_add_box(ctx->render_user,
+                                -kArenaHalf, -2.0f, -kArenaHalf,
+                                 kArenaHalf,  0.0f,  kArenaHalf, kLayerWorld);
+        // Low perimeter battlements (center y=0.9, half_ext y=0.9 -> [0.0, 1.8])
+        ctx->physics_3d_add_box(ctx->render_user,
+                                -(kArenaHalf + 0.8f), 0.0f, -kArenaHalf - 0.7f,
+                                 (kArenaHalf + 0.8f), 1.8f, -kArenaHalf + 0.7f, kLayerWorld);
+        ctx->physics_3d_add_box(ctx->render_user,
+                                -(kArenaHalf + 0.8f), 0.0f,  kArenaHalf - 0.7f,
+                                 (kArenaHalf + 0.8f), 1.8f,  kArenaHalf + 0.7f, kLayerWorld);
+        ctx->physics_3d_add_box(ctx->render_user,
+                                -kArenaHalf - 0.7f, 0.0f, -(kArenaHalf + 0.8f),
+                                -kArenaHalf + 0.7f, 1.8f,  (kArenaHalf + 0.8f), kLayerWorld);
+        ctx->physics_3d_add_box(ctx->render_user,
+                                 kArenaHalf - 0.7f, 0.0f, -(kArenaHalf + 0.8f),
+                                 kArenaHalf + 0.7f, 1.8f,  (kArenaHalf + 0.8f), kLayerWorld);
+        // Central elevated bastion core dais (step-up friendly: y=[0.0, 0.7])
+        ctx->physics_3d_add_box(ctx->render_user, -3.6f, 0.0f, -3.6f, 3.6f, 0.7f, 3.6f, kLayerWorld);
+        // Eight architectural pillars (y=[0.0, p.height])
         for (uint32_t i = 0u; i < kArenaPillars; ++i) {
             const PillarDef& p = kPillars[i];
             ctx->physics_3d_add_box(ctx->render_user,
-                                    p.x, p.height * 0.5f, p.z,
-                                    p.half_w, p.height * 0.5f, p.half_w,
+                                    p.x - p.half_w, 0.0f, p.z - p.half_w,
+                                    p.x + p.half_w, p.height, p.z + p.half_w,
                                     kLayerWorld);
         }
     }
 
-    // 2. Dynamic physics crates & volatile fuel barrels
-    if (ctx->physics_3d_add_dynamic_box != nullptr) {
+    // 2. Dynamic physics crates & volatile fuel barrels (preserve active props on hot-reload)
+    const bool has_dyn = GEAI_HOST_HAS(ctx, physics_3d_add_dynamic_box) &&
+                         ctx->physics_3d_add_dynamic_box != nullptr;
+    if (st.wave_initialized == 0u) {
         for (uint32_t i = 0u; i < kMaxProps; ++i) {
             DynamicProp& pr = st.props[i];
             pr.active = 1u;
@@ -38,34 +51,37 @@ static void build_arena_physics_and_nav(GeaiHostContext* ctx, AegisState& st) no
             pr.x = std::cos(angle) * ring;
             pr.z = std::sin(angle) * ring;
             pr.half_ext = (pr.kind == 1u) ? 0.55f : 0.65f;
-            pr.y = pr.half_ext + 0.2f;
+            pr.y = pr.half_ext + (has_dyn ? 0.2f : 0.0f);
             pr.hp = (pr.kind == 1u) ? 30.0f : 60.0f;
             pr.flash = 0.0f;
-            pr.phys_body_id = ctx->physics_3d_add_dynamic_box(
-                ctx->render_user, pr.x, pr.y, pr.z,
-                pr.half_ext, pr.half_ext, pr.half_ext,
-                (pr.kind == 1u) ? 18.0f : 35.0f,
-                kLayerProp);
+            pr.phys_body_id = has_dyn
+                ? ctx->physics_3d_add_dynamic_box(
+                      ctx->render_user, pr.x, pr.y, pr.z,
+                      pr.half_ext, pr.half_ext, pr.half_ext,
+                      (pr.kind == 1u) ? 18.0f : 35.0f,
+                      kLayerProp)
+                : kInvalidBodyId;
         }
     } else {
         for (uint32_t i = 0u; i < kMaxProps; ++i) {
             DynamicProp& pr = st.props[i];
-            pr.active = 1u;
-            pr.kind = (i % 3u == 0u) ? 1u : 0u;
-            const float angle = (static_cast<float>(i) / static_cast<float>(kMaxProps)) * 2.0f * kPi;
-            const float ring = (pr.kind == 1u) ? 8.2f : 6.4f;
-            pr.x = std::cos(angle) * ring;
-            pr.z = std::sin(angle) * ring;
-            pr.half_ext = (pr.kind == 1u) ? 0.55f : 0.65f;
-            pr.y = pr.half_ext;
-            pr.hp = (pr.kind == 1u) ? 30.0f : 60.0f;
-            pr.flash = 0.0f;
-            pr.phys_body_id = 0u;
+            if (!pr.active) {
+                pr.phys_body_id = kInvalidBodyId;
+                continue;
+            }
+            pr.phys_body_id = has_dyn
+                ? ctx->physics_3d_add_dynamic_box(
+                      ctx->render_user, pr.x, pr.y, pr.z,
+                      pr.half_ext, pr.half_ext, pr.half_ext,
+                      (pr.kind == 1u) ? 18.0f : 35.0f,
+                      kLayerProp)
+                : kInvalidBodyId;
         }
     }
 
     // 3. Live 3D NavMesh convex grid covering the citadel deck (4x4 quads)
-    if (ctx->nav_3d_clear != nullptr && ctx->nav_3d_add_poly != nullptr) {
+    if (GEAI_HOST_HAS(ctx, nav_3d_clear) && GEAI_HOST_HAS(ctx, nav_3d_add_poly) &&
+        ctx->nav_3d_clear != nullptr && ctx->nav_3d_add_poly != nullptr) {
         ctx->nav_3d_clear(ctx->render_user);
         const float cell = 9.5f;
         for (int gz = -2; gz < 2; ++gz) {
@@ -86,7 +102,7 @@ static void build_arena_physics_and_nav(GeaiHostContext* ctx, AegisState& st) no
     }
 
     // 4. Configure coastal open-air reverb
-    if (ctx->set_audio_reverb != nullptr) {
+    if (GEAI_HOST_HAS(ctx, set_audio_reverb) && ctx->set_audio_reverb != nullptr) {
         ctx->set_audio_reverb(ctx->render_user, 0.58f, 0.42f, 0.18f);
     }
 
@@ -99,7 +115,7 @@ static void spawn_wave(GeaiHostContext* ctx, AegisState& st, uint32_t wave_num) 
     for (uint32_t i = 0u; i < kMaxEnemies; ++i) {
         Enemy& e = st.enemies[i];
         e.active = 0u;
-        e.phys_body_id = 0u;
+        e.phys_body_id = kInvalidBodyId;
         if (i >= count) continue;
 
         const float angle = (static_cast<float>(i) / static_cast<float>(count)) * 2.0f * kPi + static_cast<float>(wave_num) * 0.45f;
@@ -133,7 +149,7 @@ static void spawn_wave(GeaiHostContext* ctx, AegisState& st, uint32_t wave_num) 
         e.path_timer = 0.0f;
     }
 
-    if (ctx->publish_event != nullptr) {
+    if (GEAI_HOST_HAS(ctx, publish_event) && ctx->publish_event != nullptr) {
         GeaiEvent ev{};
         ev.type_id = kEvtWaveStarted;
         ev.sender_id = 1u;
@@ -158,19 +174,22 @@ int ab_tick_world_sim(GeaiHostContext* ctx) {
 
     if (!st->world_built) {
         build_arena_physics_and_nav(ctx, *st);
-        spawn_wave(ctx, *st, 1u);
+        if (!st->wave_initialized) {
+            spawn_wave(ctx, *st, 1u);
+            st->wave_initialized = 1u;
+        }
     }
 
     // Step 3D dynamic physics world (crates, barrels, grenades)
-    if (ctx->physics_3d_step != nullptr) {
+    if (GEAI_HOST_HAS(ctx, physics_3d_step) && ctx->physics_3d_step != nullptr) {
         ctx->physics_3d_step(ctx->render_user, dt, -19.6f);
     }
 
     // Sync dynamic prop positions from physics bodies
-    if (ctx->physics_3d_get_body_pos != nullptr) {
+    if (GEAI_HOST_HAS(ctx, physics_3d_get_body_pos) && ctx->physics_3d_get_body_pos != nullptr) {
         for (uint32_t i = 0u; i < kMaxProps; ++i) {
             DynamicProp& pr = st->props[i];
-            if (!pr.active || pr.phys_body_id == 0u) continue;
+            if (!pr.active || pr.phys_body_id == kInvalidBodyId) continue;
             float bx = pr.x, by = pr.y, bz = pr.z;
             if (ctx->physics_3d_get_body_pos(ctx->render_user, pr.phys_body_id, &bx, &by, &bz)) {
                 pr.x = bx;
@@ -192,7 +211,7 @@ int ab_tick_world_sim(GeaiHostContext* ctx) {
     }
 
     // Update audio listener to match camera orientation
-    if (ctx->set_audio_listener_3d != nullptr) {
+    if (GEAI_HOST_HAS(ctx, set_audio_listener_3d) && ctx->set_audio_listener_3d != nullptr) {
         float fx = st->cam_tx - st->cam_x;
         float fy = st->cam_ty - st->cam_y;
         float fz = st->cam_tz - st->cam_z;

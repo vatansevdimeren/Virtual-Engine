@@ -711,6 +711,7 @@ void populate_window_tick_input(HWND hwnd,
     ctx.mouse_world_y = capture.camera.center_y + ny * capture.camera.view_height;
     ctx.tick = total_ticks;
     ctx.dt = dt;
+    capture.current_tick = static_cast<u32>(total_ticks);
     capture.clear_frame();
     clear_host_error(&capture);
     capture.ui_prev_mouse_buttons = capture.ui_mouse_buttons;
@@ -774,8 +775,11 @@ void print_window_result_json(const ModuleRunOptions& opts,
               << ",\"ticks\":" << total_ticks
               << ",\"reloads\":" << total_reloads
               << ",\"sfx_events\":" << capture.sfx_events
-              << ",\"anomalies\":" << capture.anomalies
-              << ",\"state_hash\":\"" << format_hex_u64(state_hash) << "\""
+              << ",\"anomalies\":" << capture.anomalies;
+    if (capture.anomalies > 0u) {
+        std::cout << ",\"anomaly_details\":" << serialize_anomaly_details_json(capture, 10u);
+    }
+    std::cout << ",\"state_hash\":\"" << format_hex_u64(state_hash) << "\""
               << ",\"used_warp\":" << (used_warp ? "true" : "false")
               << ",\"window\":true"
               << "}\n";

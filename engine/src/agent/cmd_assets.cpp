@@ -1050,8 +1050,8 @@ int cmd_build_game(int argc, char** argv) {
         msvc_env_wrapped = true;
         wchar_t cmd_exe_buf[1024]{};
         const DWORD cmd_len = SearchPathW(nullptr, L"cmd.exe", nullptr, 1024u, cmd_exe_buf, nullptr);
-        if (cmd_len == 0u) {
-            launch_err = "cmd.exe not found on PATH";
+        if (cmd_len == 0u || cmd_len >= 1024u) {
+            launch_err = "cmd.exe not found on PATH or path exceeds buffer";
             rc = -1;
         } else {
             const std::wstring cmd_exe(cmd_exe_buf, cmd_len);
@@ -1059,8 +1059,14 @@ int cmd_build_game(int argc, char** argv) {
                 "call \"" + vcvars_path + "\" >nul && cmake -S \"" + root_gen + "\" -B \"" + build_gen +
                 "\" \"-DGEAI_ENGINE_INCLUDE=" + inc_gen + "\" && cmake --build \"" + build_gen +
                 "\" --config " + config;
-            std::wstring full_cmdline = L"cmd.exe /d /s /c \"" + utf8_to_wide(inner) + L"\"";
-            rc = run_win32_process_impl(cmd_exe, full_cmdline, launch_err);
+            const std::wstring wide_inner = utf8_to_wide(inner);
+            if (wide_inner.empty()) {
+                launch_err = "Failed to encode build command line as UTF-16";
+                rc = -1;
+            } else {
+                std::wstring full_cmdline = L"cmd.exe /d /s /c \"" + wide_inner + L"\"";
+                rc = run_win32_process_impl(cmd_exe, full_cmdline, launch_err);
+            }
         }
     } else
 #endif

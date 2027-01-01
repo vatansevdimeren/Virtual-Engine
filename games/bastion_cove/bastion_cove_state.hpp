@@ -43,6 +43,8 @@ constexpr float kLighthouseZ = 13.8f;
 constexpr float kHeroRadius = 0.42f;
 constexpr float kHeroHalfHeight = 0.65f;
 constexpr float kHeroSpeed = 9.0f;
+constexpr float kCannonCooldown = 0.28f;
+constexpr float kMortarCooldown = 1.20f;
 constexpr float kHeroDashSpeed = 19.5f;
 
 // Pool capacities (keep CoveState comfortably < 128 KB)
@@ -638,6 +640,7 @@ inline uint64_t compute_state_hash(const CoveState& st) noexcept {
 }
 
 // Per-system tick entry points (compiled as separate translation units)
+void bc_reset_host_tick_tracker() noexcept;
 int bc_tick_hero_input(GeaiHostContext* ctx);
 int bc_tick_raider_nav_ai(GeaiHostContext* ctx);
 int bc_tick_combat_physics(GeaiHostContext* ctx);

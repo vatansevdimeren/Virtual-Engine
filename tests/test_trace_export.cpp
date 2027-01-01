@@ -1,10 +1,12 @@
 #include "geai/json.hpp"
 #include "geai/trace_export.hpp"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
 
 static int g_failures = 0;
@@ -74,6 +76,26 @@ int main() {
 
     std::error_code ec;
     std::filesystem::remove(tmp_path, ec);
+
+    // Verify NaN/Inf and extreme finite counters serialize to valid JSON
+    geai::trace::ChromeTraceWriter edge_writer;
+    edge_writer.add_counter("edge", "perf", 1u, "nan_v", std::numeric_limits<double>::quiet_NaN());
+    edge_writer.add_counter("edge", "perf", 2u, "inf_v", std::numeric_limits<double>::infinity());
+    edge_writer.add_counter("edge", "perf", 3u, "big_v", 1e80);
+    const std::string edge_json = edge_writer.to_json();
+    geai::json::Value edge_root;
+    geai::json::ParseError edge_err;
+    CHECK(geai::json::parse(edge_json, edge_root, edge_err));
+    const auto* edge_events = edge_root.find("traceEvents");
+    CHECK(edge_events != nullptr && edge_events->is_array() && edge_events->size() == 3u);
+    if (edge_events != nullptr && edge_events->is_array() && edge_events->size() == 3u) {
+        const auto* a0 = (*edge_events)[0].find("args");
+        const auto* a1 = (*edge_events)[1].find("args");
+        const auto* a2 = (*edge_events)[2].find("args");
+        CHECK(a0 != nullptr && a0->find("nan_v") != nullptr && a0->find("nan_v")->as_number() == 0.0);
+        CHECK(a1 != nullptr && a1->find("inf_v") != nullptr && a1->find("inf_v")->as_number() == 0.0);
+        CHECK(a2 != nullptr && a2->find("big_v") != nullptr && a2->find("big_v")->as_number() > 1e79);
+    }
 
     if (g_failures == 0) {
         std::printf("PASS test_trace_export\n");

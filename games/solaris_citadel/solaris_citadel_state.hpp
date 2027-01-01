@@ -57,6 +57,7 @@ constexpr float kObeliskZ = 23.0f;
 
 constexpr float kJumpPadX[2] = { -11.5f, 11.5f };
 constexpr float kJumpPadZ[2] = { 10.5f, 10.5f };
+constexpr uint32_t kInvalidBodyId = 0xFFFFFFFFu;
 
 constexpr uint32_t kLayerStatic = 1u << 0;
 constexpr uint32_t kLayerProp   = 1u << 1;
@@ -97,6 +98,8 @@ enum AbilityId : uint32_t {
     kAbilityForcePush = 1u,
     kAbilityMeteorOrb = 2u
 };
+
+inline constexpr float kAbilityCooldown[3] = { 0.26f, 1.15f, 2.0f };
 
 enum EventType : uint32_t {
     EV_ABILITY_CAST  = 1u,
@@ -278,6 +281,14 @@ struct SolarisState {
     uint32_t cursor_toggle_req;
     uint32_t restart_req;
     uint32_t hero_phys_body_id; // unused placeholder for telemetry if needed
+
+    // Determinism-safe input/cursor tracking (snapshotted inside SolarisState)
+    uint32_t auto_lock_init;
+    uint32_t user_unlocked;
+    uint32_t prev_host_locked;
+    uint32_t prev_studio;
+    uint32_t prev_ended;
+    uint32_t prev_lmb;
 
     // Hero state
     float hx, hy, hz;
@@ -542,6 +553,10 @@ static inline void reset_solaris_state(SolarisState* st) {
         st->chests[i].glow_phase = static_cast<float>(i) * 1.4f;
     }
 
+    for (uint32_t i = 0u; i < kMaxProps; ++i) {
+        st->props[i].body_id = kInvalidBodyId;
+    }
+
     st->aim_dir_z = 1.0f;
 }
 
@@ -605,6 +620,8 @@ static inline float terrain_height_at(float x, float z) {
 /* ============================================================================
  * System Tick Entry Points (Implemented in separate systems/*.cpp TUs)
  * ============================================================================ */
+
+void solaris_reset_host_tick_tracker();
 
 int solaris_tick_input(GeaiHostContext* ctx);
 int solaris_tick_ai(GeaiHostContext* ctx);

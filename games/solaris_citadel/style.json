@@ -3,13 +3,13 @@
   "preset": "tactical_clean",
   "pixel_art": false,
   "palette": {
-    "background": [0.42, 0.68, 0.92],
+    "bg": [0.42, 0.68, 0.92],
     "primary": [0.92, 0.88, 0.80],
     "secondary": [0.76, 0.36, 0.22],
     "accent": [0.95, 0.74, 0.24],
     "danger": [0.85, 0.22, 0.16]
   },
-  "lighting": {
+  "post_process": {
     "ambient": 0.14,
     "bloom_intensity": 0.04,
     "exposure": 0.90,

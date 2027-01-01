@@ -6,7 +6,8 @@ namespace aegis_bastion {
 
 static void draw_rect(GeaiHostContext* ctx, float x, float y, float w, float h,
                       float r, float g, float b, float a) noexcept {
-    if (ctx->emit_ui_rect != nullptr) {
+    if (w <= 0.0f || h <= 0.0f) return;
+    if (GEAI_HOST_HAS(ctx, emit_ui_rect) && ctx->emit_ui_rect != nullptr) {
         ctx->emit_ui_rect(ctx->render_user, x, y, w, h, r, g, b, a);
     }
 }
@@ -84,7 +85,7 @@ int ab_tick_tactical_hud(GeaiHostContext* ctx) {
     draw_rect(ctx, rx, ry + rsize - 2.0f, rsize, 2.0f, 0.20f, 0.82f, 1.0f, 0.85f);
 
     // Radar cross lines
-    if (ctx->emit_line_2d != nullptr) {
+    if (GEAI_HOST_HAS(ctx, emit_line_2d) && ctx->emit_line_2d != nullptr) {
         ctx->emit_line_2d(ctx->render_user, rx + 4.0f, rcy, rx + rsize - 4.0f, rcy, 0.18f, 0.42f, 0.52f);
         ctx->emit_line_2d(ctx->render_user, rcx, ry + 4.0f, rcx, ry + rsize - 4.0f, 0.18f, 0.42f, 0.52f);
     }

@@ -94,7 +94,17 @@ void Dx11Renderer::set_directional_light_3d(const DirectionalLight3D& light) {
     if (!impl_) {
         return;
     }
-    impl_->dir_light_3d = light;
+    if (!std::isfinite(light.r) || !std::isfinite(light.g) || !std::isfinite(light.b) ||
+        !std::isfinite(light.intensity) || !std::isfinite(light.ambient)) {
+        return;
+    }
+    DirectionalLight3D clean = light;
+    clean.r = std::max(clean.r, 0.0f);
+    clean.g = std::max(clean.g, 0.0f);
+    clean.b = std::max(clean.b, 0.0f);
+    clean.intensity = std::max(clean.intensity, 0.0f);
+    clean.ambient = std::max(clean.ambient, 0.0f);
+    impl_->dir_light_3d = clean;
     impl_->has_dir_light_3d = true;
 }
 
@@ -102,12 +112,18 @@ void Dx11Renderer::measure_text_default(std::string_view text,
                                         f32 scale,
                                         f32& out_w,
                                         f32& out_h) noexcept {
-    static detail::FontAtlas s_atlas{};
-    static bool s_ready = false;
-    if (!s_ready) {
-        s_ready = detail::build_default_font_atlas(s_atlas, 30);
-    }
-    if (!s_ready) {
+    static const detail::FontAtlas s_atlas = []() noexcept {
+        detail::FontAtlas atlas{};
+        try {
+            if (!detail::build_default_font_atlas(atlas, 30)) {
+                atlas = detail::FontAtlas{};
+            }
+        } catch (...) {
+            atlas = detail::FontAtlas{};
+        }
+        return atlas;
+    }();
+    if (s_atlas.width == 0u || s_atlas.height == 0u) {
         out_w = 0.0f;
         out_h = 0.0f;
         return;
@@ -325,6 +341,7 @@ void Dx11Renderer::Impl::reset() {
     hud_vb.Reset();
     hud_cb.Reset();
     hud_layout.Reset();
+    hud_glyph_ps.Reset();
     hud_ps.Reset();
     hud_vs.Reset();
     hud_vb_cap = 0;
@@ -696,30 +713,23 @@ bool Dx11Renderer::init(const GpuConfig& config, std::string& out_error) {
         D3D11_TEXTURE2D_DESC td{};
         td.Width = impl_->font_atlas.width;
         td.Height = impl_->font_atlas.height;
-        td.MipLevels = 0u;
+        td.MipLevels = 1u;
         td.ArraySize = 1u;
         td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
         td.SampleDesc.Count = 1u;
-        td.Usage = D3D11_USAGE_DEFAULT;
-        td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
-        td.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
+        td.Usage = D3D11_USAGE_IMMUTABLE;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
 
-        D3D11_SHADER_RESOURCE_VIEW_DESC srvd{};
-        srvd.Format = td.Format;
-        srvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-        srvd.Texture2D.MipLevels = static_cast<UINT>(-1);
-        srvd.Texture2D.MostDetailedMip = 0u;
+        D3D11_SUBRESOURCE_DATA init_data{};
+        init_data.pSysMem = impl_->font_atlas.rgba.data();
+        init_data.SysMemPitch = impl_->font_atlas.width * 4u;
 
-        if (FAILED(impl_->device->CreateTexture2D(&td, nullptr, impl_->font_tex.GetAddressOf())) ||
-            FAILED(impl_->device->CreateShaderResourceView(impl_->font_tex.Get(), &srvd, impl_->font_srv.GetAddressOf()))) {
+        if (FAILED(impl_->device->CreateTexture2D(&td, &init_data, impl_->font_tex.GetAddressOf())) ||
+            FAILED(impl_->device->CreateShaderResourceView(impl_->font_tex.Get(), nullptr, impl_->font_srv.GetAddressOf()))) {
             out_error = "Failed to create UTF-8 font atlas texture.";
             impl_->reset();
             return false;
         }
-        impl_->context->UpdateSubresource(impl_->font_tex.Get(), 0u, nullptr,
-                                          impl_->font_atlas.rgba.data(),
-                                          impl_->font_atlas.width * 4u, 0u);
-        impl_->context->GenerateMips(impl_->font_srv.Get());
     }
 
     // Samplers
@@ -1109,8 +1119,10 @@ bool Dx11Renderer::init(const GpuConfig& config, std::string& out_error) {
     // Compile HUD bitmap text shaders
     ComPtr<ID3DBlob> hud_vs_blob;
     ComPtr<ID3DBlob> hud_ps_blob;
+    ComPtr<ID3DBlob> hud_glyph_ps_blob;
     if (!compile_hlsl_blob(shaders::kHudTextVS, "main", "vs_4_0", hud_vs_blob, out_error) ||
-        !compile_hlsl_blob(shaders::kHudTextPS, "main", "ps_4_0", hud_ps_blob, out_error)) {
+        !compile_hlsl_blob(shaders::kHudTextPS, "main", "ps_4_0", hud_ps_blob, out_error) ||
+        !compile_hlsl_blob(shaders::kHudGlyphPS, "main", "ps_4_0", hud_glyph_ps_blob, out_error)) {
         impl_->reset();
         return false;
     }
@@ -1121,7 +1133,11 @@ bool Dx11Renderer::init(const GpuConfig& config, std::string& out_error) {
         FAILED(impl_->device->CreatePixelShader(hud_ps_blob->GetBufferPointer(),
                                                 hud_ps_blob->GetBufferSize(),
                                                 nullptr,
-                                                impl_->hud_ps.GetAddressOf()))) {
+                                                impl_->hud_ps.GetAddressOf())) ||
+        FAILED(impl_->device->CreatePixelShader(hud_glyph_ps_blob->GetBufferPointer(),
+                                                hud_glyph_ps_blob->GetBufferSize(),
+                                                nullptr,
+                                                impl_->hud_glyph_ps.GetAddressOf()))) {
         out_error = "Failed to create HUD text shaders.";
         impl_->reset();
         return false;

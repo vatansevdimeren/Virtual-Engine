@@ -696,11 +696,12 @@ static inline uint32_t build_hero_skinned(GeaiHostContext* ctx) {
     mb.add_tapered_box({ 0.0f, 0.0f, -0.25f }, 0.24f, 0.88f, 0.35f, 0.022f, 0.28f, 0.025f, pal::kCrimsonDark);
     mb.add_box({ 0.0f, 0.27f, -0.255f }, { 0.34f, 0.03f, 0.028f }, pal::kGold);
 
-    // Bone 9: Pauldrons & Round Solar Buckler Shield
-    mb.cur_bone = 9u;
+    // Pauldrons attached to Torso (Bone 1) so they stay anchored to the shoulders
+    mb.cur_bone = 1u;
     mb.add_uv_sphere({ -0.32f, 1.42f, 0.0f }, { 0.14f, 0.11f, 0.15f }, 6, 8, pal::kGold);
     mb.add_uv_sphere({ 0.32f, 1.42f, 0.0f }, { 0.14f, 0.11f, 0.15f }, 6, 8, pal::kGold);
-    // Shield on left forearm facing outward (-X)
+    // Buckler shield attached to Left Arm (Bone 3) facing outward (-X)
+    mb.cur_bone = 3u;
     mb.add_box_rot({ -0.44f, 0.96f, 0.07f }, { 0.035f, 0.24f, 0.21f }, 0.0f, 0.18f, 0.0f, pal::kBronze);
     mb.add_uv_sphere({ -0.47f, 0.96f, 0.07f }, { 0.03f, 0.09f, 0.09f }, 6, 8, pal::kSolarAmber);
 

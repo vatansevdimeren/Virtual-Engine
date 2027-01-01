@@ -85,6 +85,7 @@ void Dx11Renderer::Impl::draw_pending_hud() {
         const UINT offset = 0u;
         ID3D11Buffer* vbs[1] = {hud_vb.Get()};
         context->IASetVertexBuffers(0u, 1u, vbs, &stride, &offset);
+        context->PSSetShader(is_text ? hud_glyph_ps.Get() : hud_ps.Get(), nullptr, 0u);
         context->PSSetShaderResources(0u, 1u, &srv);
         context->PSSetSamplers(0u, 1u, &samp);
         context->Draw(static_cast<UINT>(hud_verts.size()), 0u);
@@ -527,6 +528,12 @@ void Dx11Renderer::draw_text_screen_ex(const TextDraw& td) {
     if (!is_initialized() || td.text.empty() ||
         !std::isfinite(td.x) || !std::isfinite(td.y) || !std::isfinite(td.scale) ||
         !std::isfinite(td.r) || !std::isfinite(td.g) || !std::isfinite(td.b) || !std::isfinite(td.a)) {
+        return;
+    }
+    if (td.effect != 0u &&
+        (!std::isfinite(td.effect_r) || !std::isfinite(td.effect_g) ||
+         !std::isfinite(td.effect_b) || !std::isfinite(td.effect_a) ||
+         !std::isfinite(td.effect_offset))) {
         return;
     }
     impl_->pending_hud_cmds.push_back(HudCmd{true, impl_->pending_texts.size()});

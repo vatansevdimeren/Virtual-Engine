@@ -79,12 +79,16 @@ struct DaemonSession {
         capture.fog_3d_override = geai::gpu::Fog3D{};
         capture.has_skybox_3d_override = false;
         capture.skybox_3d_override = geai::gpu::Skybox3D{};
+        capture.has_dir_light_3d_override = false;
+        capture.dir_light_3d_override = geai::gpu::DirectionalLight3D{};
         capture.art_style = GeaiArtStyle{};
         capture.has_art_style = false;
         capture.music_track_id = geai::audio::Mixer::kNoMusic;
         capture.music_intensity = 0.0f;
         capture.sfx_events = 0u;
         capture.anomalies = 0u;
+        capture.anomaly_details.clear();
+        capture.current_tick = 0u;
         capture.mixer = nullptr;
         capture.input_state = GeaiInputState{};
         capture.window_info = GeaiWindowInfo{};
@@ -100,6 +104,7 @@ struct DaemonSession {
         capture.physics_3d_arena.shutdown();
         capture.physics_3d_layers.clear();
         capture.physics_3d_bodies.clear();
+        capture.physics_3d_contacts.clear();
         capture.nav_3d.clear();
         capture.nav_3d_dirty = false;
         capture.input_map = geai::input::InputMap{};
@@ -130,6 +135,7 @@ struct DaemonSession {
             renderer.shutdown();
             renderer_ready = false;
         }
+        mesh_cache.reset_gpu_handles();
         reset_capture();
         ctx = GeaiHostContext{};
         snapshot = geai::module::MultiModuleSnapshot{};
@@ -644,6 +650,7 @@ int cmd_daemon(int /*argc*/, char** argv) {
                 session.ctx.mouse_world_y = mouse_y;
                 session.ctx.tick = session.tick;
                 session.ctx.dt = 1.0f / 60.0f;
+                session.capture.current_tick = static_cast<u32>(session.tick);
 
                 if (has_keys_field && i == 0u) {
                     for (usize vk = 0u; vk < 256u; ++vk) {

@@ -17,8 +17,8 @@ constexpr float kVirtualW = 640.0f;
 constexpr float kVirtualH = 360.0f;
 
 // Reference cooldown windows for dock readiness bars (seconds)
-constexpr float kCannonCdRef = 0.45f;
-constexpr float kMortarCdRef = 2.60f;
+constexpr float kCannonCdRef = kCannonCooldown;
+constexpr float kMortarCdRef = kMortarCooldown;
 constexpr float kDashActiveRef = 0.25f;
 
 // Consistent maritime palette

@@ -2,6 +2,7 @@
 #include "agent/host_bridge.hpp"
 
 #include "geai/module_host.hpp"
+#include "geai/sequencer_qa.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -610,12 +611,51 @@ bool load_style_arg(std::string_view spec,
     return geai::style::parse_style_json(text, out, out_error);
 }
 
+void apply_scenario_tick_inputs(FrameCaptureBuffer& capture,
+                                GeaiHostContext& ctx,
+                                u32 t,
+                                const std::vector<geai::sequencer::ScriptedStep>* steps) noexcept {
+    u8 prev_keys[256]{};
+    std::memcpy(prev_keys, capture.input_state.keys, sizeof(prev_keys));
+    u8 next_keys[256]{};
+
+    if ((ctx.buttons & GEAI_BTN_UP) != 0u) next_keys['W'] = 1u;
+    if ((ctx.buttons & GEAI_BTN_DOWN) != 0u) next_keys['S'] = 1u;
+    if ((ctx.buttons & GEAI_BTN_LEFT) != 0u) next_keys['A'] = 1u;
+    if ((ctx.buttons & GEAI_BTN_RIGHT) != 0u) next_keys['D'] = 1u;
+    if ((ctx.buttons & GEAI_BTN_INTERACT) != 0u) next_keys['E'] = 1u;
+    if ((ctx.buttons & (GEAI_BTN_JUMP | GEAI_BTN_ACTION)) != 0u) next_keys[0x20u] = 1u;
+    if ((ctx.buttons & GEAI_BTN_DASH) != 0u) next_keys[0x10u] = 1u;
+
+    if (steps != nullptr) {
+        for (const auto& step : *steps) {
+            if (t >= step.start_tick && t <= step.end_tick) {
+                for (u8 vk : step.keys) {
+                    next_keys[vk] = 1u;
+                }
+                if (step.has_mouse_screen) {
+                    ctx.mouse_x = step.mouse_x;
+                    ctx.mouse_y = step.mouse_y;
+                    capture.ui_mouse_x = step.mouse_x;
+                    capture.ui_mouse_y = step.mouse_y;
+                }
+            }
+        }
+    }
+
+    for (usize vk = 0u; vk < 256u; ++vk) {
+        capture.input_state.keys[vk] = next_keys[vk];
+        capture.input_state.keys_pressed[vk] = (next_keys[vk] != 0u && prev_keys[vk] == 0u) ? 1u : 0u;
+    }
+}
+
 bool run_determinism_check(const std::vector<std::string>& dll_paths,
                            u32 ticks,
                            const std::vector<GeaiInputRecord>& inputs,
                            const GeaiArtStyle* art_style,
                            u64 expected_hash,
-                           std::string& out_error) {
+                           std::string& out_error,
+                           const std::vector<geai::sequencer::ScriptedStep>* steps) {
     geai::module::MultiModuleOrchestrator check_orch;
     for (const auto& path : dll_paths) {
         if (!check_orch.load_module(path, kModulePersistentBytes, out_error)) {
@@ -654,7 +694,7 @@ bool run_determinism_check(const std::vector<std::string>& dll_paths,
         check_ctx.dt = 1.0f / 60.0f;
         check_buf.clear_frame();
         clear_host_error(&check_buf);
-        sync_input_state_from_buttons(check_buf, check_ctx.buttons, check_ctx.prev_buttons);
+        apply_scenario_tick_inputs(check_buf, check_ctx, t, steps);
         check_buf.ui_prev_mouse_buttons = check_buf.ui_mouse_buttons;
         check_buf.ui_mouse_buttons = check_ctx.mouse_buttons;
         check_buf.ui_buttons_mask = check_ctx.buttons;

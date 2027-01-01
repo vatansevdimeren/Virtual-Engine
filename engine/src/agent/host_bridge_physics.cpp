@@ -373,7 +373,8 @@ uint32_t cb_physics_3d_poll_contacts(void* user,
     for (u32 i = 0u; i < copy_count; ++i) {
         out_contacts[i] = buf->physics_3d_contacts[i];
     }
-    buf->physics_3d_contacts.clear();
+    buf->physics_3d_contacts.erase(buf->physics_3d_contacts.begin(),
+                                   buf->physics_3d_contacts.begin() + static_cast<std::ptrdiff_t>(copy_count));
     return copy_count;
 }
 

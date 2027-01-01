@@ -81,7 +81,7 @@ int ab_tick_fx_lighting(GeaiHostContext* ctx) {
     }
 
     // 4. Emit sweeping 3D Spot Lights (ABI v4.11+)
-    if (ctx->emit_spot_light_3d != nullptr) {
+    if (GEAI_HOST_HAS(ctx, emit_spot_light_3d) && ctx->emit_spot_light_3d != nullptr) {
         for (int s = 0; s < 2; ++s) {
             const float a = st->turret_angle + static_cast<float>(s) * kPi;
             GeaiSpotLight3D sp{};
@@ -103,7 +103,7 @@ int ab_tick_fx_lighting(GeaiHostContext* ctx) {
     }
 
     // 5. Emit decals, billboards, tracers & Set-of-Mark entity metadata
-    if (ctx->emit_decal_3d != nullptr) {
+    if (GEAI_HOST_HAS(ctx, emit_decal_3d) && ctx->emit_decal_3d != nullptr) {
         for (uint32_t i = 0u; i < kMaxDecals; ++i) {
             const DecalMark& d = st->decals[i];
             if (!d.active) continue;
@@ -121,7 +121,7 @@ int ab_tick_fx_lighting(GeaiHostContext* ctx) {
         }
     }
 
-    if (ctx->emit_billboard_3d != nullptr) {
+    if (GEAI_HOST_HAS(ctx, emit_billboard_3d) && ctx->emit_billboard_3d != nullptr) {
         for (uint32_t i = 0u; i < kMaxParticles; ++i) {
             const Particle3D& p = st->particles[i];
             if (!p.active) continue;
@@ -137,7 +137,7 @@ int ab_tick_fx_lighting(GeaiHostContext* ctx) {
         }
     }
 
-    if (ctx->emit_line_3d != nullptr) {
+    if (GEAI_HOST_HAS(ctx, emit_line_3d) && ctx->emit_line_3d != nullptr) {
         for (uint32_t i = 0u; i < kMaxTracers; ++i) {
             const TracerBeam& tr = st->tracers[i];
             if (!tr.active) continue;
@@ -149,7 +149,7 @@ int ab_tick_fx_lighting(GeaiHostContext* ctx) {
         }
     }
 
-    if (ctx->report_entity_meta != nullptr) {
+    if (GEAI_HOST_HAS(ctx, report_entity_meta) && ctx->report_entity_meta != nullptr) {
         GeaiEntityMeta pmeta{};
         pmeta.entity_id = 1u;
         pmeta.name = "AegisOperator";

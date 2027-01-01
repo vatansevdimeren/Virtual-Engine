@@ -26,7 +26,8 @@ int ab_tick_enemy_ai(GeaiHostContext* ctx) {
 
         // Periodically refresh 3D NavMesh path for grounded units
         e.path_timer -= dt;
-        if (e.archetype != kArchetypeScout && e.path_timer <= 0.0f && ctx->nav_3d_find_path != nullptr) {
+        if (e.archetype != kArchetypeScout && e.path_timer <= 0.0f &&
+            GEAI_HOST_HAS(ctx, nav_3d_find_path) && ctx->nav_3d_find_path != nullptr) {
             e.path_timer = 0.65f + static_cast<float>(i % 3u) * 0.15f;
             float out_xyz[kMaxPathPts * 3u]{};
             const uint32_t npts = ctx->nav_3d_find_path(
@@ -121,13 +122,25 @@ int ab_tick_enemy_ai(GeaiHostContext* ctx) {
                 if (st->player_shield > 0.0f) {
                     const float absorbed = std::min(st->player_shield, dmg);
                     st->player_shield -= absorbed;
-                    st->player_hp = std::max(15.0f, st->player_hp - (dmg - absorbed));
+                    st->player_hp = std::max(0.0f, st->player_hp - (dmg - absorbed));
                 } else {
-                    st->player_hp = std::max(15.0f, st->player_hp - dmg);
+                    st->player_hp = std::max(0.0f, st->player_hp - dmg);
+                }
+                if (st->player_hp <= 0.0f) {
+                    st->player_hp = st->player_max_hp;
+                    st->player_shield = st->player_max_shield;
+                    st->px = 0.0f;
+                    st->py = 1.6f;
+                    st->pz = 14.5f;
+                    st->pvx = 0.0f;
+                    st->pvy = 0.0f;
+                    st->pvz = 0.0f;
+                    st->score = 0u;
+                    st->combo = 0u;
                 }
                 st->shield_regen_delay = 2.5f;
                 st->damage_flash = 0.55f;
-                if (ctx->publish_event != nullptr) {
+                if (GEAI_HOST_HAS(ctx, publish_event) && ctx->publish_event != nullptr) {
                     GeaiEvent ev{};
                     ev.type_id = kEvtPlayerDamage;
                     ev.sender_id = i + 100u;

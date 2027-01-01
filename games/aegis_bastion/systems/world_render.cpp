@@ -42,7 +42,7 @@ int ab_tick_world_render(GeaiHostContext* ctx) {
     }
 
     // 2. Skybox, Fog, PCF Shadows & Post-FX v2 (HDR Bloom + SSAO + CAS default)
-    if (ctx->set_skybox_3d != nullptr) {
+    if (GEAI_HOST_HAS(ctx, set_skybox_3d) && ctx->set_skybox_3d != nullptr) {
         GeaiSkybox3D sky{};
         sky.enabled = 1u;
         sky.zenith_r = 0.09f; sky.zenith_g = 0.22f; sky.zenith_b = 0.48f;
@@ -53,7 +53,7 @@ int ab_tick_world_render(GeaiHostContext* ctx) {
         sky.sun_intensity = 2.6f;
         ctx->set_skybox_3d(ctx->render_user, &sky);
     }
-    if (ctx->set_fog_3d != nullptr) {
+    if (GEAI_HOST_HAS(ctx, set_fog_3d) && ctx->set_fog_3d != nullptr) {
         GeaiFog3D fog{};
         fog.enabled = 1u;
         fog.start = 28.0f;
@@ -61,7 +61,7 @@ int ab_tick_world_render(GeaiHostContext* ctx) {
         fog.r = 0.42f; fog.g = 0.48f; fog.b = 0.56f;
         ctx->set_fog_3d(ctx->render_user, &fog);
     }
-    if (ctx->set_shadow_config_3d != nullptr) {
+    if (GEAI_HOST_HAS(ctx, set_shadow_config_3d) && ctx->set_shadow_config_3d != nullptr) {
         GeaiShadowConfig3D scfg{};
         scfg.enabled = 1u;
         scfg.ortho_half_size = 28.0f;
@@ -71,7 +71,7 @@ int ab_tick_world_render(GeaiHostContext* ctx) {
         scfg.strength = 0.72f;
         ctx->set_shadow_config_3d(ctx->render_user, &scfg);
     }
-    if (ctx->set_post_process_v2 != nullptr) {
+    if (GEAI_HOST_HAS(ctx, set_post_process_v2) && ctx->set_post_process_v2 != nullptr) {
         GeaiPostProcessV2 pp{};
         pp.enable_bloom = 1u;
         pp.bloom_threshold = 0.78f;
@@ -88,7 +88,7 @@ int ab_tick_world_render(GeaiHostContext* ctx) {
     }
 
     // 3. Surrounding animated Gerstner ocean water
-    if (ctx->emit_water_3d != nullptr) {
+    if (GEAI_HOST_HAS(ctx, emit_water_3d) && ctx->emit_water_3d != nullptr) {
         GeaiWaterPlane3D water{};
         water.cx = 0.0f; water.cy = kWaterLevel; water.cz = 0.0f;
         water.width = 180.0f; water.depth = 180.0f;
@@ -171,7 +171,7 @@ int ab_tick_world_render(GeaiHostContext* ctx) {
         if (!g.active) continue;
         make_trs(m, g.x, g.y, g.z, 0.0f, 0.48f, 0.48f, 0.48f);
         emit_pbr(ctx, GEAI_MESH_SPHERE, m, 0.2f, 0.95f, 1.0f, 1.0f, 0.15f, 0.9f, 2.8f, 0u);
-        if (ctx->emit_sphere_wire_3d != nullptr) {
+        if (GEAI_HOST_HAS(ctx, emit_sphere_wire_3d) && ctx->emit_sphere_wire_3d != nullptr) {
             ctx->emit_sphere_wire_3d(ctx->render_user, g.x, g.y, g.z, 0.7f, 0.2f, 0.95f, 1.0f);
         }
     }

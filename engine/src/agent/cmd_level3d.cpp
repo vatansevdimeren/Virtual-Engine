@@ -70,8 +70,8 @@ void build_ramp_mesh(std::vector<geai::gpu::MeshVertex3D>& v, std::vector<u32>& 
         push_v(x1, y1, z1, nx, ny, nz);
         push_v(x2, y2, z2, nx, ny, nz);
         push_v(x3, y3, z3, nx, ny, nz);
-        idx.push_back(b + 0u); idx.push_back(b + 1u); idx.push_back(b + 2u);
-        idx.push_back(b + 0u); idx.push_back(b + 2u); idx.push_back(b + 3u);
+        idx.push_back(b + 0u); idx.push_back(b + 2u); idx.push_back(b + 1u);
+        idx.push_back(b + 0u); idx.push_back(b + 3u); idx.push_back(b + 2u);
     };
     // Slope (-Z low, +Z high)
     quad(-0.5f, -0.5f, -0.5f,  0.5f, -0.5f, -0.5f,  0.5f,  0.5f,  0.5f, -0.5f,  0.5f,  0.5f,  0.0f,  0.707f, -0.707f);
@@ -84,13 +84,13 @@ void build_ramp_mesh(std::vector<geai::gpu::MeshVertex3D>& v, std::vector<u32>& 
     push_v(-0.5f, -0.5f, -0.5f, -1.0f, 0.0f, 0.0f);
     push_v(-0.5f,  0.5f,  0.5f, -1.0f, 0.0f, 0.0f);
     push_v(-0.5f, -0.5f,  0.5f, -1.0f, 0.0f, 0.0f);
-    idx.push_back(lbase); idx.push_back(lbase + 1u); idx.push_back(lbase + 2u);
+    idx.push_back(lbase); idx.push_back(lbase + 2u); idx.push_back(lbase + 1u);
 
     const u32 rbase = static_cast<u32>(v.size());
     push_v( 0.5f, -0.5f, -0.5f,  1.0f, 0.0f, 0.0f);
     push_v( 0.5f, -0.5f,  0.5f,  1.0f, 0.0f, 0.0f);
     push_v( 0.5f,  0.5f,  0.5f,  1.0f, 0.0f, 0.0f);
-    idx.push_back(rbase); idx.push_back(rbase + 1u); idx.push_back(rbase + 2u);
+    idx.push_back(rbase); idx.push_back(rbase + 2u); idx.push_back(rbase + 1u);
 }
 
 bool project_world_to_screen(const geai::gpu::Camera3D& cam,
@@ -229,14 +229,32 @@ int cmd_level3d_patch(int argc, char** argv) {
 
     if (!out_path.empty()) {
         const fs::path dst(out_path);
+        const fs::path tmp_path(out_path + ".tmp");
         std::error_code ec;
         if (dst.has_parent_path()) fs::create_directories(dst.parent_path(), ec);
-        std::ofstream f(dst, std::ios::binary | std::ios::trunc);
-        if (!f) {
-            print_json_error("Failed to write patched level: " + out_path);
+        {
+            std::ofstream f(tmp_path, std::ios::binary | std::ios::trunc);
+            if (!f) {
+                print_json_error("Failed to write patched level: " + out_path);
+                return 1;
+            }
+            f.write(patched_json.data(), static_cast<std::streamsize>(patched_json.size()));
+            f.flush();
+            if (!f.good()) {
+                f.close();
+                std::error_code rm_ec;
+                fs::remove(tmp_path, rm_ec);
+                print_json_error("Failed to write patched level: " + out_path);
+                return 1;
+            }
+        }
+        fs::rename(tmp_path, dst, ec);
+        if (ec) {
+            std::error_code rm_ec;
+            fs::remove(tmp_path, rm_ec);
+            print_json_error("Failed to atomically replace patched level: " + out_path + ": " + ec.message());
             return 1;
         }
-        f.write(patched_json.data(), static_cast<std::streamsize>(patched_json.size()));
     }
 
     std::string extra;
@@ -594,19 +612,24 @@ int cmd_level3d_preview(int argc, char** argv) {
         visual_pass = audit.pass;
     }
 
-    std::cout << "{\"ok\":true"
+    u32 loaded_count = 0u;
+    for (const auto& lp_item : loaded_prefabs) {
+        if (lp_item.loaded) ++loaded_count;
+    }
+    const bool ok = !audit_visual || visual_pass;
+    std::cout << "{\"ok\":" << (ok ? "true" : "false")
               << ",\"command\":\"level3d-preview\""
               << ",\"name\":\"" << json_escape(lvl.name) << "\""
               << ",\"frames\":" << cam_count
               << ",\"multi_cam\":" << (multi_cam ? "true" : "false")
               << ",\"som_marks\":" << som_marks
-              << ",\"prefabs_loaded\":" << loaded_prefabs.size();
+              << ",\"prefabs_loaded\":" << loaded_count;
     if (audit_visual) {
         std::cout << ",\"visual_score\":" << visual_score
                   << ",\"visual_audit_passed\":" << (visual_pass ? "true" : "false");
     }
     std::cout << ",\"out\":\"" << json_escape(normalize_slashes(out_path)) << "\"}\n";
-    return 0;
+    return ok ? 0 : 1;
 }
 
 } // namespace geai::agent

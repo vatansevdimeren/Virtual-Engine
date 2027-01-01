@@ -833,6 +833,16 @@ void install_locked_render_callbacks(GeaiHostContext& ctx,
     GEAI_WRAP_RENDER_CB(physics_3d_add_capsule, uint32_t, (float cx, float cy, float cz, float r, float hh, float m, uint32_t lm), (cx, cy, cz, r, hh, m, lm))
     GEAI_WRAP_RENDER_CB(character_3d_move_and_slide, int, (float x, float y, float z, float vx, float vy, float vz, float r, float hh, float dt, float gy, float sh, uint32_t lm, GeaiCharMoveResult3D* out), (x, y, z, vx, vy, vz, r, hh, dt, gy, sh, lm, out))
     GEAI_WRAP_RENDER_CB(blend_glb_animations, uint32_t, (uint32_t sid, uint32_t aa, float ta, uint32_t ab, float tb, float ba, uint32_t loop, float* out_m, uint32_t mb), (sid, aa, ta, ab, tb, ba, loop, out_m, mb))
+    GEAI_WRAP_RENDER_CB(physics_3d_get_body_rot, int, (uint32_t id, float* ox, float* oy, float* oz, float* ow), (id, ox, oy, oz, ow))
+    GEAI_WRAP_RENDER_CB(physics_3d_apply_impulse_at_point, int, (uint32_t id, float ix, float iy, float iz, float px, float py, float pz), (id, ix, iy, iz, px, py, pz))
+    GEAI_WRAP_RENDER_CB(physics_3d_poll_contacts, uint32_t, (GeaiPhysicsContact3D* oc, uint32_t mc), (oc, mc))
+    GEAI_WRAP_RENDER_CB(camera_world_to_screen_3d, int, (float wx, float wy, float wz, float* osx, float* osy, uint32_t* oif), (wx, wy, wz, osx, osy, oif))
+    GEAI_WRAP_RENDER_CB(emit_mesh_3d_pbr_v3, void, (const GeaiMesh3DPbrV3Instance* m), (m))
+    GEAI_WRAP_RENDER_CB(emit_billboard_3d_ex, void, (const GeaiBillboard3DEx* bb), (bb))
+    GEAI_WRAP_RENDER_CB(set_directional_light_3d, void, (const GeaiDirectionalLight3D* l), (l))
+    GEAI_WRAP_RENDER_CB(measure_text, void, (const char* txt, float sc, float* ow, float* oh), (txt, sc, ow, oh))
+    GEAI_WRAP_RENDER_CB(emit_ui_image, void, (float x, float y, float w, float h, uint32_t tid, float u0, float v0, float u1, float v1, float r, float g, float b, float a), (x, y, w, h, tid, u0, v0, u1, v1, r, g, b, a))
+    GEAI_WRAP_RENDER_CB(emit_text_ex, void, (const GeaiDrawTextEx* t), (t))
 #undef GEAI_UNWRAP
 #undef GEAI_WRAP_RENDER_CB
 }
