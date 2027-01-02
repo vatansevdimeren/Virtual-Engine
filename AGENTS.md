@@ -1,6 +1,6 @@
-# AGENTS.md — CLI-First Agent Contract (v10.0.1 / ABI v5.0)
+# AGENTS.md — CLI-First Agent Contract (v10.0.1 / ABI v5.1)
 
-Operational manual for **any** AI coding agent (Claude Code, Gemini CLI, Antigravity, Cursor, Codex, Aider) working in `GameEngineForAI` (**Virtual Engine v10.0.1 / ABI v5.0**).
+Operational manual for **any** AI coding agent (Claude Code, Gemini CLI, Antigravity, Cursor, Codex, Aider) working in `GameEngineForAI` (**Virtual Engine v10.0.1 / ABI v5.1**).
 
 > **ZERO MCP required. ZERO extra API keys required.** Every verification, build, headless render, and multi-agent conflict check runs locally via standard CLI tools.
 > See [.agents/skills/virtual-engine/SKILL.md](.agents/skills/virtual-engine/SKILL.md) for the bundled Antigravity skill workflow.
@@ -18,14 +18,14 @@ Operational manual for **any** AI coding agent (Claude Code, Gemini CLI, Antigra
 
 ---
 
-## 2. v10.0.1 Hybrid Architecture (Multi-DLL Orchestrator + DX11 2D/3D, ABI v5.0)
+## 2. v10.0.1 Hybrid Architecture (Multi-DLL Orchestrator + DX11 2D/3D, ABI v5.1)
 
 GameEngineForAI combines four layers so 15–40 parallel agents can build rich 2D/2.5D/3D games rapidly and safely:
 
 | Layer | Component | Responsibility |
 |---|---|---|
 | **Core** | `geai_core` | Bare-metal C++20 engine: `LinearArena` / pool allocators, SoA ECS with `memcpy` snapshots, deterministic 2D physics, strict JSON / RFC 6902 patch, procedural 2D spatial audio synthesizer & WAV writer, semantic observer, CPU renderer, `MemoryTracker`. |
-| **Gameplay DLLs (ABI v5.0)** | `module_api.h` + `module_host.hpp` | Hot-reloadable C++20 gameplay modules (`GEAI_MODULE_API_VERSION == 5`, `GEAI_MODULE_ABI_MINOR == 0`, `struct_size` + `abi_minor` + `GEAI_HOST_HAS` guards) orchestrated by `MultiModuleOrchestrator`. Isolated `LinearArena` persistent state slices, deterministic cross-DLL topological `(phase, name)` scheduling, per-tick deterministic Event Bus (`GeaiEvent`, `publish_event`/`poll_events`), full `save_all_snapshots`/`restore_all_snapshots` rollback, SEH crash guard, structured `get_last_error` diagnostics, and `compute_parallel_batches()`. |
+| **Gameplay DLLs (ABI v5.1)** | `module_api.h` + `module_host.hpp` | Hot-reloadable C++20 gameplay modules (`GEAI_MODULE_API_VERSION == 5`, `GEAI_MODULE_ABI_MINOR == 1`, `struct_size` + `abi_minor` + `GEAI_HOST_HAS` guards) orchestrated by `MultiModuleOrchestrator`. Isolated `LinearArena` persistent state slices, deterministic cross-DLL topological `(phase, name)` scheduling, per-tick deterministic Event Bus (`GeaiEvent`, `publish_event`/`poll_events`), full `save_all_snapshots`/`restore_all_snapshots` rollback, SEH crash guard, structured `get_last_error` diagnostics, and `compute_parallel_batches()`. |
 | **GPU Renderer** | `gpu_renderer.hpp` | DirectX 11 hardware renderer: 2D/2.5D dynamic point lights & 2D shadows, additive/alpha blending (`GeaiBlendMode`), textured quads (1024-slot `pixel_art`-aware deduplicated texture cache), 3D PBR v2 mesh pipeline (`set_camera_3d`, `emit_mesh_3d`, `emit_mesh_3d_pbr`, `emit_mesh_3d_pbr_v2`, `emit_mesh_3d_skinned`, `emit_mesh_3d_skinned_pbr_v2`, `emit_billboard_3d`, `emit_decal_3d`, `emit_water_3d`, `emit_light_3d`, `emit_spot_light_3d`, `Skybox3D`, `Fog3D`, directional PCF shadows, mipmaps + 16× anisotropic filtering, back-to-front alpha sort, GPU timing, OBJ & glTF 2.0/GLB loaders), 3-wave horizontal Gerstner water, height+exponential atmospheric fog, `ddx`/`ddy` normal-reconstructed SSAO, 2-level multi-mip HDR Bloom pyramid (half-res + quarter-res ping-pong Gaussian/Kawase composite) + color grading + custom HLSL shaders, HUD text & immediate UI widgets, and **headless PNG frame/strip/SoM/1×3 multi-cam capture**. |
 | **Conflict Checker** | `geai_agent verify-conflicts` | Static DAG validator over `*.manifest.json` files: catches file ownership collisions, write-write/read-write hazards, dependency cycles, missing owned files (`--check-files`), event publisher/subscriber edges, and Mermaid DAG export (`--mermaid`). |
 
@@ -34,7 +34,7 @@ Supporting libraries:
 - `geai_ai` — Optional WinHTTP LLM client & director (not required for CLI-first agent workflows).
 - `geai_studio_lib` — Interactive play screen, level editor (F4), and `geai_studio` CLI commands.
 
-### ABI v5.0 Host Callbacks (`GeaiHostContext` — 83 Nullable Function Pointers)
+### ABI v5.1 Host Callbacks (`GeaiHostContext` — 93 Nullable Function Pointers)
 
 All callbacks are nullable and must be null-checked by modules before invocation:
 - **2D / HUD / Immediate UI**: `set_camera_2d`, `emit_quad` (supports `texture_id`, UVs, `GEAI_BLEND_ALPHA` / `GEAI_BLEND_ADDITIVE`), `emit_light`, `emit_occluder_2d`, `emit_debug_box`, `emit_line_2d`, `emit_text`, `emit_ui_rect`, `ui_button`, `ui_slider`, `log_msg`.
@@ -44,6 +44,7 @@ All callbacks are nullable and must be null-checked by modules before invocation
 - **3D Physics, Character Controller & NavMesh (ABI v4.6–v4.11)**: `physics_3d_clear`, `physics_3d_add_box`, `physics_3d_add_dynamic_box`, `physics_3d_add_sphere`, `physics_3d_add_capsule`, `physics_3d_remove_body`, `physics_3d_step`, `physics_3d_get_body_pos`, `physics_3d_set_body_vel`, `physics_3d_raycast` (`GeaiRaycastHit3D`), `physics_3d_sphere_overlap`, `character_3d_move_and_slide` (`GeaiCharMoveResult3D`: deterministic gravity, wall-sliding, ceiling stop, auto step-up), `nav_3d_clear`, `nav_3d_add_poly`, `nav_3d_find_path`.
 - **Audio (Multi-Bus WAV Voices & 3D `SchroederReverb`)**: `emit_sfx`, `emit_sfx_spatial`, `set_music_state`, `load_wav_clip`, `play_wav_clip`, `play_wav_clip_ex`, `play_wav_clip_3d`, `play_wav_voice`, `stop_wav_voice`, `update_wav_voice_3d`, `set_audio_bus_volume`, `set_audio_listener_3d`, `set_audio_reverb`.
 - **Deterministic Event Bus, Telemetry, Diagnostics & Style (ABI v4.11 / v5.0)**: `publish_event(event_user, &GeaiEvent)` / `poll_events(event_user, &out_events)` (cleared each tick, capped at `MultiModuleOrchestrator::kMaxEventsPerTick = 1024`), `report_entity_meta` (`GeaiEntityMeta`), `art_style` (`GeaiArtStyle`), and `get_last_error` (ABI v4.10 structured error query). ABI v5.0 adds `struct_size`, `abi_minor`, and `GEAI_HOST_HAS(ctx, field)` header guards. Declare `events_published` / `events_subscribed` in `GeaiSystemManifest` and `*.manifest.json`.
+- **ABI v5.1 Extensions (Rigid-Body Contacts, Projection, PBR v3, BillboardEx, DirLight & HUD)**: `physics_3d_get_body_rot`, `physics_3d_apply_impulse_at_point`, `physics_3d_poll_contacts` (`GeaiPhysicsContact3D`), `camera_world_to_screen_3d`, `emit_mesh_3d_pbr_v3` (`GeaiMesh3DPbrV3Instance`), `emit_billboard_3d_ex` (`GeaiBillboard3DEx`), `set_directional_light_3d` (`GeaiDirectionalLight3D`), `measure_text`, `emit_ui_image`, and `emit_text_ex` (`GeaiDrawTextEx`).
 
 ---
 
@@ -71,14 +72,14 @@ cmake --build --preset debug-asan
 
 ## 4. CLI Reference
 
-### 4.1 `geai_agent` (v10.0.1 / ABI v5.0 Agent, Vision-QA & Swarm Gatekeeper — 29 Commands)
+### 4.1 `geai_agent` (v10.0.1 / ABI v5.1 Agent, Vision-QA & Swarm Gatekeeper — 32 Commands)
 
 | Command | Purpose |
 |---|---|
-| `geai_agent capabilities` | Print compact JSON listing every CLI command, ABI v5.0 callback, style preset, asset generator, template, and anti-slop gate. |
+| `geai_agent capabilities` | Print compact JSON listing every CLI command, ABI v5.1 callback, style preset, asset generator, template, and anti-slop gate. |
 | `geai_agent daemon` | Run a persistent zero-cold-start JSON-RPC session (`ping`, `capabilities`, `exec`, `session_open`, `session_step`, `session_inspect`, `session_screenshot`, `session_snapshot_save`, `session_snapshot_restore`, `session_close`, `quit`). |
 | `geai_agent style-init <out.style.json> [--preset <name>]` | Create a user-editable art direction & anti-slop QA contract (`tactical_clean`, `pixel_art`, `noir`, `cozy_pastel`, `retro_crt`, `cyberpunk`, `custom`). |
-| `geai_agent new-game <dir> --name <game> [--template topdown\|platformer\|fps3d\|racing3d] [--style <preset>] [--3d]` | Scaffold a complete non-slop multi-agent starter game with `style.json`, ABI v5.0 module, manifest, and `smoke.scenario.json`. |
+| `geai_agent new-game <dir> --name <game> [--template topdown\|platformer\|fps3d\|racing3d] [--style <preset>] [--3d]` | Scaffold a complete non-slop multi-agent starter game with `style.json`, ABI v5.1 module, manifest, and `smoke.scenario.json`. |
 | `geai_agent build-game <dir>` | One-command build wrapper for scaffolded game modules. |
 | `geai_agent asset-gen <out.png> [--kind hd_hero\|hd_enemy\|hd_orb\|hd_tile\|hd_crate\|brick\|metal\|wood\|grass\|water\|grid\|hero_sheet\|enemy_sheet] [--vector-json <recipe.json>] [--size N] [--style <preset\|file>]` | Generate deterministic 4× SSAA HD vector sprites or procedural textures driven by `style.json`. |
 | `geai_agent asset-gen-3d <out.glb> [--kind <kind>]` | Generate deterministic procedural 3D `.glb` mesh assets. |
@@ -90,16 +91,19 @@ cmake --build --preset debug-asan
 | `geai_agent audit-visual <image.png> [--frames N] [--style <preset\|file>]` | Deterministic anti-slop visual QA auditor (`BLACK_SCREEN`, `LOW_COLOR_VARIETY`, `MONOCHROME_SLOP`, `LOW_CONTRAST`, `LOW_DETAIL_PRIMITIVES`, `FROZEN_FRAMES`, 0–100 score). |
 | `geai_agent scene-validate <scene.json>` / `scene-patch <scene.json> <patch.json> [--out <out.json>]` | Validate UUID scene graph DAGs and apply atomic RFC 6902 JSON patches with cycle & schema rejection. |
 | `geai_agent input-validate <input_map.json>` / `level-validate <level.json>` | Validate declarative input action maps and tilemap levels (4-bit autotile + BFS spawn-to-goal reachability). |
+| `geai_agent level3d-validate <level3d.json>` | Validate declarative 3D level specs (meshes, spawn points, bounds, lighting). |
+| `geai_agent level3d-preview <level3d.json> [--out file.png] [--multi-cam] [--som] [--audit-visual]` | Render a headless DX11 preview of a declarative 3D level with optional multi-cam, Set-of-Mark, and anti-slop audit. |
+| `geai_agent level3d-patch <level3d.json> <patch.json> [--out out.json]` | Apply atomic RFC 6902 JSON patches to a declarative 3D level file. |
 | `geai_agent test-scenario <dll> <scenario.json>` | Run scripted input playtest scenarios and enforce draw/light/SFX/anomaly/determinism assertions. |
 | `geai_agent playtest-bot <dll> --persona <explorer\|combat\|speedrunner> --ticks N [--visual-audit] [--out heatmap.json]` | Run an autonomous persona-driven QA bot against a gameplay DLL (optional `--visual-audit` anti-slop gate and `--out heatmap.json` coverage heatmap export). |
 | `geai_agent qa-gate <dll> --manifests <dir> --scenario <file.json> [--style <preset\|file>] [--repo-root <dir>]` | All-in-one master gatekeeper combining conflict DAG + determinism + scenario assertions + visual anti-slop audit. |
 | `geai_agent verify-conflicts <manifest_dir> [--check-files] [--repo-root <dir>] [--mermaid]` | Validate all `*.manifest.json` files for disjoint `owned_files`, resolved `reads`/`writes` hazards, valid phases/components, acyclic `after` ordering, and event edges. `--check-files` verifies owned files exist on disk; `--mermaid` outputs a Mermaid `flowchart LR` DAG. Exits non-zero on conflict. |
-| `geai_agent module-run <dll> [dll2 ...] [options]` | Load one or more ABI v5.0 gameplay DLLs via `MultiModuleOrchestrator`, step fixed ticks, and capture a PNG contact strip (`--out strip.png`) or run live (`--window`). Options: `--ticks N`, `--frames K`, `--width W`, `--height H`, `--debug`, `--shader <file.hlsl>`, `--style <preset\|file>`, `--pak <assets.gpak>`, `--som`, `--som-json <file.json>`, `--multi-cam` (1×3: main, overhead, isometric), `--debug-view`, `--context-window`, `--verify-determinism`, `--verify-snapshot`, `--fuzz-ticks N --seed S`, `--record-inputs <file.bin>`, `--replay-inputs <file.bin>`, `--export-wav <file.wav>`, `--profile`, `--window` (XInput gamepad, F1 stats overlay, F2 live **Entity Inspector** / Context Window, F3 debug, F12 screenshot, M mute, +/- volume, live hot-reload for DLL, HLSL, `style.json`, and `input_map.json`). |
+| `geai_agent module-run <dll> [dll2 ...] [options]` | Load one or more ABI v5.1 gameplay DLLs via `MultiModuleOrchestrator`, step fixed ticks, and capture a PNG contact strip (`--out strip.png`) or run live (`--window`). Options: `--ticks N`, `--frames K`, `--width W`, `--height H`, `--debug`, `--shader <file.hlsl>`, `--style <preset\|file>`, `--pak <assets.gpak>`, `--som`, `--som-json <file.json>`, `--multi-cam` (1×3: main, overhead, isometric), `--debug-view`, `--context-window`, `--verify-determinism`, `--verify-snapshot`, `--fuzz-ticks N --seed S`, `--record-inputs <file.bin>`, `--replay-inputs <file.bin>`, `--export-wav <file.wav>`, `--trace-out <file.json>`, `--profile`, `--window` (XInput gamepad, F1 stats overlay, F2 live **Entity Inspector** / Context Window, F3 debug, F12 screenshot, M mute, +/- volume, live hot-reload for DLL, HLSL, `style.json`, and `input_map.json`). |
 | `geai_agent context-dump <dll_path> [--ticks N]` | Export low-token live semantic entity/world context as JSON. |
 | `geai_agent diff-png <a.png> <b.png> [--out diff.png] [--threshold T]` | Compare two PNGs pixel-by-pixel, reporting `diff_pixels`, `max_channel_diff`, `mae`, and `psnr_db` as JSON. Optionally writes a red/green visual diff PNG (`--out`). Exits `0` if `mae <= threshold` (default `0.0`), else `1`. |
 | `geai_agent inspect-dll <dll_path>` | Load a gameplay DLL via `ModuleHost` and print JSON with `api_version`, `module_name`, `system_count`, `manifests` (including masks, `after`, events, `owned_files`), and `conflicts` analysis. |
 | `geai_agent benchmark <dll_path> [dll2 ...] [--ticks 3600]` | Run `N` headless simulation ticks without GPU/PNG overhead and output JSON with `total_ms`, `avg_us`, `p99_us`, `ticks_per_sec`, `state_hash`, and `memory_stats` (`MemoryTracker`). |
-| `geai_agent scaffold <game_dir> <system_name> --phase <phase> --owner <agent> [--3d] [--with-shader]` | Generate a ready-to-compile ABI v5.0 system `.cpp` and matching `.manifest.json`. `--3d` emits `set_camera_3d`/`emit_mesh_3d`/`emit_light_3d` boilerplate; `--with-shader` generates a `ps_5_0` post-process `.hlsl` template and registers it in `owned_files`. |
+| `geai_agent scaffold <game_dir> <system_name> --phase <phase> --owner <agent> [--3d] [--with-shader]` | Generate a ready-to-compile ABI v5.1 system `.cpp` and matching `.manifest.json`. `--3d` emits `set_camera_3d`/`emit_mesh_3d`/`emit_light_3d` boilerplate; `--with-shader` generates a `ps_5_0` post-process `.hlsl` template and registers it in `owned_files`. |
 | `geai_agent render-3d-demo [--out demo3d.png] [--width W] [--height H] [--obj mesh.obj]` | Render the DirectX 11 3D mesh + dynamic lighting + HDR Bloom verification scene headlessly to a PNG. |
 | `geai_agent check-shader <file.hlsl> [--entry main] [--profile ps_5_0]` | Compile-check an HLSL shader using the D3D11/D3DCompiler toolchain with zero warnings/errors. |
 
@@ -192,7 +196,7 @@ If you edited any `.hlsl` file, also run:
 
 ```text
 games/neon_crypt/
-├── neon_crypt_module.cpp          # ABI v5.0 DLL entry & manifest table
+├── neon_crypt_module.cpp          # ABI v5.1 DLL entry & manifest table
 ├── neon_crypt_state.hpp           # Shared POD persistent state & helpers
 ├── manifests/
 │   ├── ai_boss.manifest.json      # phase: ai           | writes: ai, velocity

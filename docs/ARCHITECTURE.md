@@ -1,4 +1,4 @@
-# GameEngineForAI — Technical Architecture (v10.0.1 / ABI v5.0)
+# GameEngineForAI — Technical Architecture (v10.0.1 / ABI v5.1)
 
 ## High-Level System Overview
 
@@ -10,21 +10,22 @@ flowchart TD
     end
 
     subgraph Gate["Agent Command Processor & Swarm Gatekeeper"]
-        AgentCLI["geai_agent.exe (29 commands + persistent JSON-RPC daemon)"]
+        AgentCLI["geai_agent.exe (32 commands + persistent JSON-RPC daemon)"]
         Conflict["Conflict Checker (Write-Write, Read-Write, DAG Cycles, File Ownership)"]
-        Orchestrator["MultiModuleOrchestrator (ABI v5.0, Atomic Hot-Reload, Event Bus, Snapshots)"]
+        Orchestrator["MultiModuleOrchestrator (ABI v5.1, Atomic Hot-Reload, Event Bus, Snapshots)"]
     end
 
     subgraph Games["Hot-Reloadable Gameplay DLLs & Blueprints"]
         DLL1["neon_crypt.dll (7 Modular Systems + HLSL)"]
         DLL2["cyber_arena.dll (3 Modular Skinned 3D Systems)"]
         DLL3["apex_horizon.dll (Open-Canyon 3D PBR v2 Showcase)"]
+        DLL4["bastion_cove / solaris_citadel / aegis_bastion (6-System ABI v5.1)"]
         BP["geai.blueprint/1 JSON Games (7 Built-in)"]
     end
 
-    subgraph Engine["Bare-Metal C++20 Engine Layers (77 Headers)"]
+    subgraph Engine["Bare-Metal C++20 Engine Layers (80 Headers)"]
         Core["geai_core (VirtualAlloc Arenas, SoA ECS, Lock-Free JobSystem, SIMD 2D Physics, Spatial Audio)"]
-        GPU["geai_gpu (DirectX 11: PBR v2, Skinning, PCF Shadows, SSAO, 2-Level HDR Bloom, Headless PNG)"]
+        GPU["geai_gpu (DirectX 11: PBR v2/v3, Skinning, PCF Shadows, SSAO, 2-Level HDR Bloom, CAS, Headless PNG)"]
         Platform["geai_platform (Win32 Window, XInput Gamepad, WASAPI Audio, WIC Picture)"]
         CABI["geai.dll Pure C11 ABI (Python / TypeScript / C#)"]
     end
@@ -60,14 +61,14 @@ flowchart TD
   - Acyclic `after` DAG ordering and no backwards cross-phase edges
   - Zero unordered Write-Write or Read-Write component hazards within any phase
   - Event publisher/subscriber graph (`events_published` / `events_subscribed`)
-- `MultiModuleOrchestrator` loads multiple ABI v5.0 `.dll` modules simultaneously (`GEAI_MODULE_API_VERSION == 5`, `struct_size` + `abi_minor` + `GEAI_HOST_HAS` guards, 83 nullable `GeaiHostContext` callbacks) with isolated `LinearArena` persistent slices, atomic shadow-copy hot-reload (rolling back cleanly on compile/load errors), a deterministic per-tick Event Bus (`kMaxEventsPerTick = 1024`), and full `save_all_snapshots`/`restore_all_snapshots` rollback.
+- `MultiModuleOrchestrator` loads multiple ABI v5.1 `.dll` modules simultaneously (`GEAI_MODULE_API_VERSION == 5`, `GEAI_MODULE_ABI_MINOR == 1`, `struct_size` + `abi_minor` + `GEAI_HOST_HAS` guards, 93 nullable `GeaiHostContext` callbacks) with isolated `LinearArena` persistent slices, atomic shadow-copy hot-reload (rolling back cleanly on compile/load errors), a deterministic per-tick Event Bus (`kMaxEventsPerTick = 1024`), and full `save_all_snapshots`/`restore_all_snapshots` rollback.
 
 ### 3. DirectX 11 HDR & 3D Pipeline (`geai_gpu`)
 - Zero third-party dependencies (Windows SDK `d3d11`, `d3dcompiler`, `dxgi`, `ole32`, `windowscodecs`).
 - **Render pipeline:**
   1. 2D/2.5D instanced quads (Alpha + Additive blend, 1024-slot `pixel_art`-aware texture cache, 64 dynamic point lights, 32 ray-tested 2D shadow occluders) and/or 3D meshes (`Mat4` transforms, cube/plane/sphere/cylinder, UV `.obj`, glTF 2.0/GLB multi-mesh & GPU-skinned PBR v2, 2048×2048 rotated Gaussian PCF soft shadows, 64 camera-prioritized 3D point lights + 16 GGX spot lights, 3-wave Gerstner water, decals, height+exponential `Fog3D`) render into an `R16G16B16A16_FLOAT` HDR target.
   2. Half-res + quarter-res 2-level multi-mip HDR Bloom pyramid with ping-pong Gaussian/Kawase blur + `ddx`/`ddy` depth SSAO.
-  3. ACES filmic tonemapping, color grading, and bloom composite (default or hot-reloadable custom `ps_5_0` HLSL post-process shader).
+  3. ACES filmic tonemapping, color grading, Contrast Adaptive Sharpening (CAS), and bloom composite (default or hot-reloadable custom `ps_5_0` HLSL post-process shader).
   4. Crisp post-tonemap screen-space UI rects, TrueType/bitmap HUD text, optional 2D/3D wireframe debug overlays, and F2 live Entity Inspector.
 - **Headless Vision-QA:** Hardware D3D11 with automatic WARP software fallback captures lossless PNG frames, N-frame `KeyframeStrip` contact sheets, Set-of-Mark (`--som`), and 1×3 `--multi-cam` strips (main, overhead, isometric) for AI visual inspection and `diff-png` regression checks.
 

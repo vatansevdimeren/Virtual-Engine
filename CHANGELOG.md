@@ -2,6 +2,15 @@
 
 All notable changes to **GameEngineForAI** are documented in this file.
 
+## [Unreleased]
+
+### Added & Changed — ABI v5.1, Level3D, CAS, Trace Export & New Showcases
+- **ABI v5.1 (`module_api.h`)**: Added 10 append-only nullable callbacks (`93` total): `physics_3d_get_body_rot`, `physics_3d_apply_impulse_at_point`, `physics_3d_poll_contacts`, `camera_world_to_screen_3d`, `emit_mesh_3d_pbr_v3`, `emit_billboard_3d_ex`, `set_directional_light_3d`, `measure_text`, `emit_ui_image`, and `emit_text_ex`.
+- **New Headers (`80` total) & CLI Commands (`32` total)**: Added `level_3d.hpp`, `procedural_mesh_3d.hpp`, and `trace_export.hpp`, plus `level3d-validate`, `level3d-preview`, `level3d-patch`, and `module-run --trace-out`.
+- **Renderer**: Added Contrast Adaptive Sharpening (CAS) and universal DX11 performance improvements.
+- **Showcase Games**: Added `games/bastion_cove`, `games/solaris_citadel`, and standalone `games/aegis_bastion/CMakeLists.txt`.
+- **Docs Sync**: Aligned `README.md`, `AGENTS.md`, `AI_CONTEXT.md`, `docs/ARCHITECTURE.md`, and `.agents/skills/virtual-engine/SKILL.md` with ABI v5.1, 32 CLI commands, 80 headers, 93 callbacks, and 121 CTests.
+
 ## [10.0.1] - 2026-12-29
 
 ### Fixed — Audit Hardening, Security Fixes, Build/CI/SDK Fixes & ABI v5.0 Sync
