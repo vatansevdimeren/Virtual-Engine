@@ -46,7 +46,7 @@ Traditional engines (Unreal, Unity, Godot) are designed for humans clicking insi
 
 | Pain Point for AI Agents | Traditional GUI Engines | Virtual Engine (`v11.0.0` / `ABI v5.6`) |
 |---|---|---|
-| **Setup & Tooling** | Heavy SDKs, plugins, fragile MCP bridges | **1 local CLI (`geai_agent.exe`, 32 commands)** + persistent JSON-RPC `daemon`, **0 MCPs, 0 external deps** |
+| **Setup & Tooling** | Heavy SDKs, plugins, fragile MCP bridges | **1 local CLI (`geai_agent.exe`, 41 commands)** + persistent JSON-RPC `daemon`, **0 MCPs, 0 external deps** |
 | **Parallel Multi-Agent Coding** | Merge conflicts & silent ECS data races | **Hot-reloadable Multi-DLL ABI** + static DAG conflict checker (`verify-conflicts`) for **15–40 parallel agents** |
 | **Visual Self-Verification** | Agents fly blind after compiling | **Headless DX11 PNG contact strips**, **Set-of-Mark (`--som`)**, **1×3 multi-cam**, depth/normal/wireframe views & **automated `audit-visual` anti-slop gate** |
 | **Automated Playtesting** | Manual human QA | **Closed-loop `playtest-bot --visual-audit`**, scripted `smoke.scenario.json` (`keys`/`mouse_x/y`/`lmb`/`rmb`), structured **`anomaly_details`** & determinism checks |
@@ -116,22 +116,23 @@ cmd /c '"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Bu
 - **Zero-Dependency DirectX 11 GPU Renderer (`geai_gpu` v11.0)**:
   - **2D / 2.5D**: Instanced textured quads, 64 dynamic point lights, real-time 2D shadow occluders, 4× SSAA HD Vector/SDF sprites, UTF-8/TrueType Font Atlas + styled HUD text (`measure_text`, `emit_text_ex`/`GeaiTextStyle`: alignment, 8-way outline, drop shadow) + textured/rounded/circle UI (`emit_ui_image`, `emit_ui_rounded_rect`, `emit_ui_circle`), GPU FXAA, **2-level multi-mip HDR Bloom pyramid** + **CAS** (`set_post_process_sharpen`) + **`set_post_process_v3`** (**AgX / ACES / Neutral** `GeaiTonemapMode`, 8-tap bokeh **DoF**, 12-tap radial **Volumetric Sun Shafts**) + **`set_post_process_v4`** (**Screen-Space Reflections (SSR)**, **1024×1024 Primary Spot-Light Shadow Map**, customizable **Toon Outline Ink Color**) + hot-reloadable HLSL.
   - **3D**: **3-Cascade Directional Shadow Map Atlas (`3072×1024`, `ShadowConfig3D::cascade_count`, texel-snapped nested cascades with per-tile 3×3 PCF)** + **1024×1024 Primary Spot-Light Shadow Map** (3×3 PCF) (+ instanced shadow casters), **Hemisphere sky/horizon/ground IBL + Fresnel specular sky reflection** (`kMesh3DPS`, driven by `Skybox3D` or neutral studio sky defaults), **true inverted-hull back-face toon outline pass** (`D3D11_CULL_FRONT` + normal extrusion + customizable ink color), **auto-mipmaps + 16× anisotropic filtering**, **Cook-Torrance GGX PBR v2/v3** (`emit_mesh_3d_pbr_v3`/`GeaiMesh3DMaterialExt`: `GEAI_SHADING_FOLIAGE` (3) GPU wind sway + subsurface translucency, `GEAI_SHADING_TERRAIN_SPLAT` (4) single-pass triplanar height/slope rock/grass/snow splatting), 8 built-in primitives (`CUBE`–`WEDGE`), `update_mesh_3d`, **GPU instancing** (`emit_mesh_3d_instanced`), standalone `set_directional_light_3d`, **hardware GPU skinning (Skinned PBR v2)**, glTF 2.0/GLB multi-mesh & animation loader, `.obj`/`.mtl`, **`ddx`/`ddy` SSAO**, **height + exponential atmospheric fog**, **upgraded 3-wave horizontal Gerstner water** (Schlick Fresnel sky reflection, sun specular glint, backlit crest glow, animated wave-crest foam), oriented **3D decals** (`emit_decal_3d_ex`), **3D ribbon trails** (`emit_trail_3d`), extended billboards (`emit_billboard_3d_ex`), **64 dynamic 3D point lights** + **16 GGX spot lights**, **GPU timestamp timing**, and headless PNG / SoM / **1×3 multi-cam** capture.
-- **CLI-First Agent Command Processor (`geai_agent.exe`, 32 Commands)** + **Persistent JSON-RPC `daemon`** + **Interactive Studio (`geai_studio.exe`)**.
+- **CLI-First Agent Command Processor (`geai_agent.exe`, 41 Commands)** + **Persistent JSON-RPC `daemon`** + **Interactive Studio (`geai_studio.exe`)**.
 
 <details>
-<summary><strong>Full CLI Commands (32), ABI v5.6 Highlights & 80 Engine Headers</strong></summary>
+<summary><strong>Full CLI Commands (41), ABI v5.6 Highlights & 83 Engine Headers</strong></summary>
 
-#### `geai_agent.exe` Commands (32)
+#### `geai_agent.exe` Commands (41)
 - **Authoring & Generators:** `capabilities`, `daemon`, `style-init`, `new-game`, `build-game`, `scaffold`, `asset-gen`, `asset-gen-3d` (`--mesh-json` / `--preview-out`), `sfx-gen`, `asset-cook`, `asset-cook-3d`, `asset-verify`, `package`
+- **Visual Labs (Look-Dev):** `vfx-init`, `vfx-validate`, `vfx-preview`, `mat-init`, `mat-validate`, `mat-preview`, `fx-init`, `fx-validate`, `fx-preview`
 - **Scene, Level & Conflict Gates:** `scene-validate`, `scene-patch`, `level-validate`, `level3d-validate`, `level3d-preview`, `level3d-patch`, `input-validate`, `verify-conflicts`
 - **Simulation, Vision-QA & Profiling:** `module-run` (`--trace-out`), `audit-visual`, `test-scenario`, `playtest-bot`, `qa-gate`, `context-dump`, `diff-png`, `inspect-dll`, `benchmark` (`--trace-out`), `render-3d-demo`, `check-shader`
 
 #### Embeddable Header-Only C++20 Libraries (`engine/include/geai/`)
 - **Physics & Spatial:** `physics3d.hpp`, `physics_advanced.hpp` (OBB SAT, heightmap, CCD), `character_joints.hpp`, `vehicle.hpp`, `spatial.hpp` (`Quadtree2D`, `Bvh3D`)
-- **3D World & Assets:** `gltf.hpp`, `terrain.hpp`, `splines_triggers.hpp`, `atmosphere.hpp`, `procgen.hpp`, `world_streaming.hpp`, `destruction_acoustics.hpp`
+- **3D World, Visual Labs & Assets:** `gltf.hpp`, `terrain.hpp`, `level_3d.hpp`, `procedural_mesh_3d.hpp`, `vfx_lab.hpp`, `material_lab.hpp`, `postfx_lab.hpp`, `splines_triggers.hpp`, `atmosphere.hpp`, `procgen.hpp`, `world_streaming.hpp`, `destruction_acoustics.hpp`
 - **Animation & IK:** `anim.hpp`, `skeleton.hpp`, `ik_solver.hpp` (2-bone, FABRIK), `motion_matching.hpp`
 - **Game AI & Gameplay:** `nav.hpp`, `navmesh_3d.hpp` (portal A\*, funnel, RVO), `behavior_ai.hpp`, `ai_tactical.hpp` (GOAP, EQS), `combat_frames.hpp`, `rpg_systems.hpp`, `crafting_economy.hpp`
-- **Audio, UI, Netcode & Infra:** `audio_dsp.hpp`, `audio_3d.hpp`, `wav_loader.hpp`, `camera_i18n.hpp`, `ui.hpp`, `ui_layout.hpp`, `save.hpp`, `net.hpp`, `netcode.hpp` (rollback), `udp_transport.hpp`, `pak_archive.hpp`, `platform_hal.hpp`, `resource_cache.hpp`, `prefab.hpp`, `render_graph.hpp`, `reflection.hpp`, `analytics.hpp`
+- **Audio, UI, Netcode & Infra:** `audio_dsp.hpp`, `audio_3d.hpp`, `wav_loader.hpp`, `camera_i18n.hpp`, `ui.hpp`, `ui_layout.hpp`, `save.hpp`, `net.hpp`, `netcode.hpp` (rollback), `udp_transport.hpp`, `pak_archive.hpp`, `platform_hal.hpp`, `resource_cache.hpp`, `prefab.hpp`, `render_graph.hpp`, `reflection.hpp`, `analytics.hpp`, `trace_export.hpp`
 
 </details>
 
